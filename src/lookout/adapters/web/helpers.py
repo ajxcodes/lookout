@@ -105,6 +105,7 @@ def build_camera_card_data(
         "ptz_max_speed": getattr(cam, "ptz_max_speed", 0.5),
         "motion_tag_enabled": getattr(cam, "motion_tag_enabled", None),
         "pan_scan_enabled": getattr(cam, "pan_scan_enabled", None),
+        "sd_coverage_enabled": bool(getattr(cam, "sd_coverage_enabled", False)),
         "wyze_push_settings": dict(getattr(cam, "wyze_push_settings", None) or {}),
         "native_provider": getattr(cam, "native_provider", None),
         "auth_required": bool(auth_required),

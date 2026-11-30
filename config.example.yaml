@@ -28,6 +28,7 @@ cameras:
     location: "Front Porch"
     sensitivity: 0.75
     record_duration: 15.0
+    sd_coverage_enabled: false
 
 notification_targets:
   - name: "primary-webhook"

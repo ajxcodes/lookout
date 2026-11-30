@@ -2,6 +2,11 @@
  * 24-Hour continuous visual scrubber timeline bar with heatmap density.
  */
 import { resolveUrl } from "../utils/url.js";
+import {
+  coverageBuckets,
+  coverageSeconds,
+  formatCoverageDuration,
+} from "../utils/coverage.js";
 
 export class TimelineScrubber {
   constructor({ container, onTimeSelect }) {
@@ -11,12 +16,18 @@ export class TimelineScrubber {
     this.total = 0; // server total when known; falls back to the loaded count
     this.bucketCount = 48; // 30-minute buckets across 24h
     this.playheadPosition = 0; // 0 to 1
+    this.coverage = null; // read-only SD coverage snapshot for the focused camera
   }
 
   // One-argument callers (e.g. the SSE path) keep working via opts = {}.
   setEvents(events, opts = {}) {
     this.events = events || [];
     this.total = Number.isFinite(opts.total) ? opts.total : this.events.length;
+    this.render();
+  }
+
+  setCoverage(coverage) {
+    this.coverage = coverage && coverage.supported ? coverage : null;
     this.render();
   }
 
@@ -139,6 +150,50 @@ export class TimelineScrubber {
     });
 
     scrubberWrap.appendChild(trackContainer);
+
+    // Read-only SD coverage lane. It is derived state: no click handler and
+    // no media control lives here, so the scrubber's interactions are
+    // untouched (segments are pointer-events: none in CSS).
+    if (this.coverage && this.coverage.supported) {
+      const lane = document.createElement("div");
+      lane.className = "sd-coverage-lane";
+
+      const laneStart = new Date(this.coverage.start).getTime();
+      const laneEnd = new Date(this.coverage.end).getTime();
+      const seconds = coverageSeconds(this.coverage.intervals);
+      const summary = formatCoverageDuration(seconds);
+      const cameraName = this.coverage.cameraName || "Camera";
+
+      const laneHeader = document.createElement("div");
+      laneHeader.className = "sd-coverage-header";
+      laneHeader.innerHTML = `
+        <span>SD coverage · ${cameraName}</span>
+        <span>${summary}</span>
+      `;
+      lane.setAttribute("aria-label", `SD coverage for ${cameraName}: ${summary}`);
+      lane.appendChild(laneHeader);
+
+      const laneTrack = document.createElement("div");
+      laneTrack.className = "sd-coverage-track";
+      coverageBuckets(
+        this.coverage.intervals,
+        laneStart,
+        laneEnd,
+        this.bucketCount,
+      ).forEach((fraction) => {
+        const segment = document.createElement("div");
+        segment.className = "sd-coverage-segment";
+        segment.style.opacity = `${fraction > 0 ? Math.max(0.25, fraction) : 0}`;
+        segment.title =
+          fraction > 0
+            ? `${Math.round(fraction * 100)}% recorded`
+            : "No recording";
+        laneTrack.appendChild(segment);
+      });
+      lane.appendChild(laneTrack);
+      scrubberWrap.appendChild(lane);
+    }
+
     this.container.appendChild(scrubberWrap);
   }
 }

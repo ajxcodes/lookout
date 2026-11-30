@@ -239,6 +239,10 @@ class CameraConfig(BaseModel):
         default=None,
         description="Tri-state Pan Scan toggle for Wyze pan-class devices (None = unknown/hidden)",
     )
+    sd_coverage_enabled: bool = Field(
+        default=False,
+        description=("Whether the read-only SD coverage panel queries this camera's SD card"),
+    )
     wyze_push_settings: dict[str, bool] | None = Field(
         default=None,
         description=(
@@ -374,6 +378,10 @@ class WyzeConfig(BaseModel):
         description=(
             "Product model strings that support the HL/Hualai camera-property motion_tagging lane"
         ),
+    )
+    sd_coverage_models: list[str] = Field(
+        default_factory=lambda: ["WYZE_CAKP2JFUS", "HL_PAN3"],
+        description=("Product models that support sd-card::query-playback-info (V3-class only)"),
     )
     hl_control_timeout_seconds: float = Field(
         default=10.0,
