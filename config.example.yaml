@@ -67,6 +67,7 @@ ring:
   timeout_seconds: 15.0
   webrtc_live: false
   evm_history: false
+  snapshot_rest: false
 
 transcode:
   ffmpeg_path: "ffmpeg"

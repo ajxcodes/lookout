@@ -35,6 +35,9 @@ EVM_EVENT_PATH = "evm/v2/history/events/{event_id}"
 DEFAULT_EVM_USER_AGENT = "android:com.ringapp"
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
 
+_SNAPSHOT_URL_KEYS = ("url", "snapshotUrl", "snapshot_url", "thumbnailUrl", "thumbnail_url")
+_MAX_SNAPSHOT_URL_DEPTH = 4
+
 
 class MediaKind(StrEnum):
     """Classification of a Ring cloud media reference."""
@@ -202,6 +205,33 @@ class RingCloudMedia(BaseModel):
         }
 
 
+def _first_snapshot_url(value: Any, *, depth: int = 0) -> str | None:
+    """Return the first string under a known snapshot/thumbnail key.
+
+    The walk is bounded so a hostile or deeply nested payload cannot recurse
+    without limit. The value is returned to the caller for redaction; this
+    helper never logs and never renders it.
+    """
+    if value is None or depth > _MAX_SNAPSHOT_URL_DEPTH:
+        return None
+    if isinstance(value, dict):
+        for key in _SNAPSHOT_URL_KEYS:
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        for nested in value.values():
+            found = _first_snapshot_url(nested, depth=depth + 1)
+            if found:
+                return found
+        return None
+    if isinstance(value, (list, tuple)):
+        for nested in value:
+            found = _first_snapshot_url(nested, depth=depth + 1)
+            if found:
+                return found
+    return None
+
+
 class RingEvmEvent(BaseModel):
     """A Ring EVM history event, tolerating camelCase and snake-case fields."""
 
@@ -249,7 +279,7 @@ class RingEvmEvent(BaseModel):
     media: list[RingCloudMedia] = Field(
         default_factory=list, validation_alias=AliasChoices("media", "medias")
     )
-    visualizations: list[Any] | None = Field(default=None, repr=False)
+    visualizations: list[Any] | dict[str, Any] | None = Field(default=None, repr=False)
     device: dict[str, Any] | None = Field(default=None, repr=False)
     credentials: Any | None = Field(default=None, repr=False, exclude=True)
 
@@ -257,6 +287,10 @@ class RingEvmEvent(BaseModel):
     def started_at(self) -> datetime | None:
         """Return the event start time as an aware UTC datetime."""
         return _parse_evm_time(self.start_time)
+
+    def snapshot_url(self) -> str | None:
+        """Return the first visualization/thumbnail URL without rendering it."""
+        return _first_snapshot_url(self.visualizations)
 
     def primary_media(self) -> RingCloudMedia | None:
         """Return the best downloadable, non-E2EE media reference."""
