@@ -330,6 +330,86 @@ async def test_poller_two_pass_records_10s_clip_and_invokes_on_clip_ready(
     assert saved_mp4.read_bytes() == mp4_bytes
 
 
+async def test_poller_uses_event_scoped_clip_and_persists_snapshot_fallback(
+    tmp_path: Any,
+) -> None:
+    """TR-30: the poller prefers record_event_clip and stores a .jpg as snapshot."""
+    import json
+    from pathlib import Path
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"poller-snapshot" * 32
+
+    class EventScopedAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    "door": [
+                        {
+                            "event_id": "evt-1",
+                            "camera_id": "door",
+                            "kind": "motion",
+                            "timestamp": "2026-01-01T00:00:00+00:00",
+                        }
+                    ]
+                }
+            )
+            self.event_calls: list[tuple[str, str, float]] = []
+
+        async def record_event_clip(
+            self, camera_id: str, event_id: str, duration_seconds: float = 10.0
+        ) -> str:
+            self.event_calls.append((camera_id, event_id, duration_seconds))
+            clip_file = Path(tmp_path) / f"temp_{event_id}.jpg"
+            clip_file.write_bytes(jpeg_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = EventScopedAdapter()
+    manager = FakeFrameManager()
+    manager.streams["door"] = "ring:?camera_id=1&device_id=abc&snapshot"
+
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "ring-evt-1",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+            "metadata": {"event_id": "evt-1", "provider": "ring"},
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_clip_ready=on_clip_ready,
+        stream_manager=manager,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert adapter.event_calls == [("door", "evt-1", 10.0)]
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] is None
+    assert updated["snapshot_uri"] == "/media/events/door_evt-1.jpg"
+    saved_jpg = Path(tmp_path) / "events" / "door_evt-1.jpg"
+    assert saved_jpg.is_file()
+    assert saved_jpg.read_bytes() == jpeg_bytes
+    assert "://" not in json.dumps(updated["metadata"])
+
+
 async def test_poller_persists_snapshots_to_media_and_updates_latest_camera_snapshot(
     tmp_path: Any,
 ) -> None:

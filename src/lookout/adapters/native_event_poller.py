@@ -452,6 +452,25 @@ class NativeEventPoller:
                 return None, str(path)
         return None, None
 
+    @staticmethod
+    def _native_event_id(event: Any) -> str | None:
+        """Extract the provider-native event id from an event or payload dict."""
+        metadata = (
+            event.get("metadata") if isinstance(event, dict) else getattr(event, "metadata", None)
+        )
+        if isinstance(metadata, dict):
+            native = metadata.get("event_id")
+            if native:
+                return str(native)
+        raw_id = event.get("id") if isinstance(event, dict) else getattr(event, "id", None)
+        if not raw_id:
+            return None
+        text = str(raw_id)
+        prefix = "ring-"
+        if text.startswith(prefix) and len(text) > len(prefix):
+            return text[len(prefix) :]
+        return text
+
     async def _record_clip_background(
         self, camera_id: str, provider: str, event: Any, duration: float = 10.0
     ) -> None:
@@ -459,6 +478,7 @@ class NativeEventPoller:
         event_id = (
             event.get("id") if isinstance(event, dict) else getattr(event, "id", None)
         ) or str(uuid.uuid4())
+        native_event_id = self._native_event_id(event)
         clip_bytes: bytes | None = None
         temp_clip_path: Path | None = None
         clip_path: Path | None = None
@@ -467,7 +487,15 @@ class NativeEventPoller:
             manager = self._manager_for(provider)
             adapter = self._adapter_for(provider)
 
-            if adapter is not None and hasattr(adapter, "record_clip"):
+            record_event_clip = (
+                getattr(adapter, "record_event_clip", None) if adapter is not None else None
+            )
+            if callable(record_event_clip) and native_event_id:
+                path_str = await record_event_clip(camera_id, native_event_id, duration)
+                temp_clip_path = Path(path_str)
+                if temp_clip_path.is_file():
+                    clip_bytes = temp_clip_path.read_bytes()
+            elif adapter is not None and hasattr(adapter, "record_clip"):
                 path_str = await adapter.record_clip(camera_id, duration)
                 temp_clip_path = Path(path_str)
                 if temp_clip_path.is_file():
@@ -486,15 +514,24 @@ class NativeEventPoller:
             base_path = self._storage_base_path() or Path("./data")
             events_dir = base_path / "events"
             events_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{camera_id}_{event_id}.mp4"
+            raw_suffix = temp_clip_path.suffix.lower() if temp_clip_path is not None else ""
+            suffix = ".jpg" if raw_suffix in (".jpg", ".jpeg") else ".mp4"
+            stored_id = native_event_id or event_id
+            name = f"{camera_id}_{stored_id}{suffix}"
             clip_path = events_dir / name
             clip_path.write_bytes(clip_bytes)
 
             media_uri = f"/media/events/{name}"
-            if isinstance(event, dict):
-                event["media_uri"] = media_uri
+            if suffix == ".mp4":
+                if isinstance(event, dict):
+                    event["media_uri"] = media_uri
+                else:
+                    event.media_uri = media_uri
             else:
-                event.media_uri = media_uri
+                if isinstance(event, dict):
+                    event["snapshot_uri"] = media_uri
+                else:
+                    event.snapshot_uri = media_uri
 
             if self.on_clip_ready is not None:
                 await self.on_clip_ready(event)
