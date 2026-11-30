@@ -1,0 +1,9 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 400,
+  "response": {
+    "error": "invalid_grant",
+    "error_description": "synthetic invalid grant description"
+  }
+}

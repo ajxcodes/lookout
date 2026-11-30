@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from lookout.providers.config_io import atomic_write_text
+
 if TYPE_CHECKING:
     from lookout.config.schema import LookoutConfig
 
@@ -30,6 +32,5 @@ def sync_ring_environment(config: LookoutConfig, target_dir: Path) -> list[Path]
     if ring.auth_token:
         lines.append(f"RING_TOKEN={ring.auth_token}")
 
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    env_path.chmod(0o600)
+    atomic_write_text(env_path, "\n".join(lines) + "\n")
     return [env_path]
