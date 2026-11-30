@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic mic_enable shape only.",
+  "message": {
+    "type": "mic_enable",
+    "body": {
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

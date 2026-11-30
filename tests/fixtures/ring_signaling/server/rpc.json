@@ -1,0 +1,14 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic server RPC shape only.",
+  "message": {
+    "type": "rpc",
+    "body": {
+      "rpc": {
+        "rpc_id": "synthetic-rpc-0001",
+        "method": "synthetic_method"
+      },
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

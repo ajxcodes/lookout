@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push unsubscribe shape only.",
+  "message": {
+    "type": "push_unsubscribe",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001"
+    }
+  }
+}

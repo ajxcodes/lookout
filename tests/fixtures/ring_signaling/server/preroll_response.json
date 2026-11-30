@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic pre-roll response shape only.",
+  "message": {
+    "type": "preroll_response",
+    "body": {
+      "session_id": "synthetic-session-0001",
+      "url": "https://synthetic.invalid/preroll/synthetic-session-0001"
+    }
+  }
+}

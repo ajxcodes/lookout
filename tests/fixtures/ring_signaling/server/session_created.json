@@ -1,0 +1,16 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic session_created shape; camelCase aliases come from notes §4.4.",
+  "message": {
+    "type": "session_created",
+    "body": {
+      "session_id": "synthetic-session-0001",
+      "session_info": {
+        "createdAt": "2026-01-01T00:00:00Z",
+        "authType": "synthetic-auth-type"
+      },
+      "event_id": "synthetic-event-0001",
+      "event_kind": "synthetic-kind"
+    }
+  }
+}

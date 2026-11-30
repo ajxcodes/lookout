@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic stream_info shape; carries an explicit null transcoding_reason and omits is_recording.",
+  "message": {
+    "type": "stream_info",
+    "body": {
+      "session_id": "synthetic-session-0001",
+      "url": "https://synthetic.invalid/live/synthetic-session-0001",
+      "is_transcoding": false,
+      "transcoding_reason": null
+    }
+  }
+}

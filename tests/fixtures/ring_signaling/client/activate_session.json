@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic activate_session shape only.",
+  "message": {
+    "type": "activate_session",
+    "body": {
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

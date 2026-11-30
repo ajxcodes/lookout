@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push error shape only.",
+  "message": {
+    "type": "push_error",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001",
+      "error": {
+        "code": "synthetic_error"
+      }
+    }
+  }
+}

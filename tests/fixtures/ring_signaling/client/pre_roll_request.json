@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic pre-roll request shape only.",
+  "message": {
+    "type": "pre_roll_request",
+    "body": {
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}
