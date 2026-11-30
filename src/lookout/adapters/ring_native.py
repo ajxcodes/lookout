@@ -10,6 +10,7 @@ import logging
 import os
 import tempfile
 import uuid
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,13 @@ from lookout.adapters.ring_api_compat import (
     skip_legacy_session,
 )
 from lookout.adapters.ring_api_compat import apply as apply_profile
+from lookout.adapters.ring_evm import (
+    RingCloudMedia,
+    RingEvmClient,
+    RingEvmEvent,
+    is_mp4_payload,
+    redact_url,
+)
 from lookout.config.schema import RingConfig
 from lookout.domain.models import CameraEvent, DetectionMetrics, EventCategory, ThreatLevel
 from lookout.ports.egress import VideoRecorderPort
@@ -35,6 +43,23 @@ logger = logging.getLogger(__name__)
 
 _JPEG_MAGIC = b"\xff\xd8"
 _MP4_FTYP = b"ftyp"
+_EVM_MEDIA_CACHE_SIZE = 128
+_EVM_MAX_PAGES = 5
+_LOCAL_MEDIA_PREFIX = "media/"
+_BLOCKED_METADATA_KEYS = frozenset({"media_url", "signed_url", "download_url", "recording_url"})
+_EVM_REASON_TOKENS = frozenset(
+    {
+        "e2ee_unsupported",
+        "hls_not_downloadable",
+        "dash_not_downloadable",
+        "webm_not_mp4",
+        "unsupported_content_type",
+        "invalid_mp4_payload",
+        "media_too_large",
+        "network_error",
+        "missing_url",
+    }
+)
 
 
 class RingAuthError(RuntimeError):
@@ -138,6 +163,67 @@ def _category_from(kind: Any, detection_type: Any) -> EventCategory:
     return EventCategory.ABSTAINED
 
 
+def _access_token_from(source: Any) -> str | None:
+    """Extract a usable bearer token from a ring_doorbell auth/client object."""
+    if source is None:
+        return None
+    for attr in ("token", "_token"):
+        try:
+            value = getattr(source, attr, None)
+        except Exception:  # noqa: BLE001 - a guarded attribute probe
+            continue
+        if isinstance(value, dict):
+            token = value.get("access_token") or value.get("token")
+            if token:
+                return str(token)
+        elif isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _strip_native_prefix(event_id: str) -> str:
+    """Strip a Lookout ``ring-`` id prefix so the native id is addressed."""
+    prefix = "ring-"
+    if event_id.startswith(prefix) and len(event_id) > len(prefix):
+        return event_id[len(prefix) :]
+    return event_id
+
+
+def _local_media_uri(value: Any) -> str | None:
+    """Accept only a local ``media/`` server path, never an external URL."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or "://" in candidate or candidate.startswith("//"):
+        return None
+    if candidate.lstrip("/").startswith(_LOCAL_MEDIA_PREFIX):
+        return candidate
+    return None
+
+
+def _evm_reason_token(text: str) -> str:
+    """Return only a known media reason token, never free-form error text."""
+    for token in _EVM_REASON_TOKENS:
+        if token in text:
+            return token
+    return "media_unavailable"
+
+
+def _sanitise_metadata_value(value: Any) -> Any:
+    """Recursively drop URL-bearing keys and redact URL queries."""
+    if isinstance(value, str):
+        return redact_url(value)
+    if isinstance(value, dict):
+        return {
+            key: _sanitise_metadata_value(item)
+            for key, item in value.items()
+            if key not in _BLOCKED_METADATA_KEYS
+        }
+    if isinstance(value, list):
+        return [_sanitise_metadata_value(item) for item in value]
+    return value
+
+
 class RingNativeAdapter(VideoRecorderPort):
     """Native Ring adapter using the Ring REST API and embedded go2rtc streaming."""
 
@@ -148,6 +234,7 @@ class RingNativeAdapter(VideoRecorderPort):
         stream_manager: NativeStreamManager | None = None,
         client: Any | None = None,
         cameras: list[Any] | None = None,
+        evm_client: Any | None = None,
         **kwargs: Any,
     ) -> None:
         self.config = config or RingConfig()
@@ -157,6 +244,9 @@ class RingNativeAdapter(VideoRecorderPort):
         self.cameras = list(cameras) if cameras is not None else []
         self._ring_client: Any | None = None
         self._auth: Any | None = None
+        self._evm_client: Any | None = evm_client
+        self._owns_evm_client = False
+        self._evm_media_cache: OrderedDict[str, RingCloudMedia] = OrderedDict()
         self._lock = asyncio.Lock()
         self._devices_cache: list[dict[str, Any]] = []
         self._last_error: str | None = None
@@ -272,10 +362,42 @@ class RingNativeAdapter(VideoRecorderPort):
             inner["hid"] = hardware_id
         self.config.refresh_token = encode_ring_token(inner)
 
+    def _evm_access_token(self) -> str | None:
+        """Return the current Ring bearer token for EVM history calls, if any."""
+        token = _access_token_from(self._auth)
+        if token:
+            return token
+        return _access_token_from(getattr(self._external_client, "auth", None))
+
+    def _evm_client_or_none(self) -> Any | None:
+        """Return the EVM client only when the opt-in flag is enabled."""
+        if not getattr(self.config, "evm_history", False):
+            return None
+        if self._evm_client is None:
+            self._evm_client = RingEvmClient(self.config, token_provider=self._evm_access_token)
+            self._owns_evm_client = True
+        return self._evm_client
+
+    def _cache_evm_media(self, event_id: str, media: RingCloudMedia) -> None:
+        self._evm_media_cache[event_id] = media
+        self._evm_media_cache.move_to_end(event_id)
+        while len(self._evm_media_cache) > _EVM_MEDIA_CACHE_SIZE:
+            self._evm_media_cache.popitem(last=False)
+
+    def _cached_evm_media(self, event_id: str) -> RingCloudMedia | None:
+        return self._evm_media_cache.get(event_id)
+
     async def close(self) -> None:
-        """Close the underlying Ring auth session."""
+        """Close the underlying Ring auth session and any owned EVM client."""
         auth, self._auth = self._auth, None
         self._ring_client = None
+        if self._owns_evm_client and self._evm_client is not None:
+            close_client = getattr(self._evm_client, "close", None)
+            if close_client is not None:
+                with contextlib.suppress(Exception):
+                    await close_client()
+            self._evm_client = None
+            self._owns_evm_client = False
         if auth is not None:
             async_close = getattr(auth, "async_close", None)
             if async_close is not None:
@@ -494,8 +616,8 @@ class RingNativeAdapter(VideoRecorderPort):
             )
         return self._write_temp(".jpg", content)
 
-    async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
-        """Record a real MP4 clip for a native Ring camera."""
+    async def _record_live_clip(self, camera_id: str, duration_seconds: float) -> str:
+        """Record a live go2rtc MP4 clip for a native Ring camera."""
         camera_id = str(camera_id)
         source = self._resolve_source(camera_id, snapshot=False)
         manager = self._require_stream_manager()
@@ -504,6 +626,70 @@ class RingNativeAdapter(VideoRecorderPort):
         if _MP4_FTYP not in content[:64]:
             raise MediaCaptureError(f"Clip for '{camera_id}' is not an MP4 ({len(content)} bytes)")
         return self._write_temp(".mp4", content)
+
+    async def _record_cloud_clip(self, camera_id: str, event_id: str) -> str:
+        """Download and validate the recorded cloud MP4 for an EVM event."""
+        client = self._evm_client_or_none()
+        if client is None:
+            raise MediaCaptureError(f"No Ring EVM client for event '{event_id}'")
+        media = self._cached_evm_media(event_id)
+        if media is None:
+            event = await client.get_event(event_id)
+            if event is None:
+                raise MediaCaptureError(f"Ring EVM event '{event_id}' was not found")
+            media = event.primary_media()
+        if media is None:
+            raise MediaCaptureError(f"Ring EVM event '{event_id}' has no usable media")
+        probe = await client.fetch_media(media)
+        if not probe.usable or probe.content is None:
+            reason = probe.reason or probe.kind.value
+            raise MediaCaptureError(f"Ring EVM media for '{event_id}' is unusable: {reason}")
+        if not is_mp4_payload(probe.content):
+            raise MediaCaptureError(
+                f"Ring EVM media for '{event_id}' is unusable: invalid_mp4_payload"
+            )
+        return self._write_temp(".mp4", probe.content)
+
+    async def record_clip(
+        self,
+        camera_id: str,
+        duration_seconds: float = 10.0,
+        *,
+        event_id: str | None = None,
+    ) -> str:
+        """Record a clip using the documented EVM → go2rtc → snapshot chain.
+
+        Without ``event_id`` this is exactly the historical go2rtc-only path.
+        With ``event_id`` a validated cloud MP4 is preferred, then the live
+        go2rtc clip, then a snapshot.
+        """
+        camera_id = str(camera_id)
+        if event_id is None:
+            return await self._record_live_clip(camera_id, duration_seconds)
+        native_id = _strip_native_prefix(str(event_id))
+        media_reason = "media_unavailable"
+        try:
+            return await self._record_cloud_clip(camera_id, native_id)
+        except Exception as exc:  # noqa: BLE001 - fall through to the live clip
+            media_reason = _evm_reason_token(str(exc))
+        try:
+            return await self._record_live_clip(camera_id, duration_seconds)
+        except MediaCaptureError as exc:
+            logger.info(
+                "Ring clip fallback for camera '%s' event '%s': clip_fallback=snapshot "
+                "(media=%s, live=%s)",
+                camera_id,
+                native_id,
+                media_reason,
+                redact_error(str(exc)),
+            )
+            return await self.capture_snapshot(camera_id)
+
+    async def record_event_clip(
+        self, camera_id: str, event_id: str, duration_seconds: float = 10.0
+    ) -> str:
+        """Event-scoped clip capability preferred by the native event poller."""
+        return await self.record_clip(camera_id, duration_seconds, event_id=str(event_id))
 
     async def ensure_h264_stream(self, camera_id: Any = None, **kwargs: Any) -> Any:
         """Resolve/register the transcoded H.264 stream for a Ring camera."""
@@ -546,14 +732,134 @@ class RingNativeAdapter(VideoRecorderPort):
     # ------------------------------------------------------------------
     # Events
     # ------------------------------------------------------------------
+    def _evm_device_id(self, camera_id: str, device: Any) -> str:
+        """Resolve the device id used by the EVM history request."""
+        camera = self._camera_config(camera_id)
+        for value in (
+            getattr(device, "device_api_id", None),
+            getattr(camera, "native_device_id", None) if camera is not None else None,
+            camera_id,
+        ):
+            if value:
+                return str(value)
+        return camera_id
+
+    def _map_evm_event(
+        self, camera_id: str, event: RingEvmEvent, *, since: datetime | None = None
+    ) -> dict[str, Any] | None:
+        """Map a typed EVM event onto the legacy payload shape, URL-free."""
+        started = event.started_at
+        if since is not None and started is not None and started < _as_utc(since):
+            return None
+        event_id = str(event.event_id or "")
+        if not event_id:
+            return None
+        media = event.primary_media()
+        if media is not None:
+            self._cache_evm_media(event_id, media)
+        elif any(item.is_e2ee for item in event.media):
+            logger.info("Ring EVM media skipped for event %s: e2ee_unsupported", event_id)
+        descriptor = media.public_descriptor() if media is not None else {"available": False}
+        cv = event.cv
+        cv_properties = {
+            "detection_type": cv.detection_type if cv is not None else None,
+            "person_detected": cv.person_detected if cv is not None else None,
+            "other_motion": cv.other_motion if cv is not None else None,
+        }
+        return {
+            "event_id": event_id,
+            "camera_id": camera_id,
+            "timestamp": started.isoformat() if started is not None else None,
+            "kind": event.event_type,
+            "answered": None,
+            "detection_type": cv.detection_type if cv is not None else None,
+            "metadata": {
+                "provider": "ring",
+                "sources": ["evm"],
+                "media": descriptor,
+                "cv_properties": cv_properties,
+                "cv": cv.model_dump() if cv is not None else None,
+            },
+        }
+
+    async def _poll_evm(
+        self, camera_id: str, device: Any, since: datetime | None
+    ) -> list[dict[str, Any]]:
+        """Fetch up to ``_EVM_MAX_PAGES`` EVM history pages and map them."""
+        client = self._evm_client_or_none()
+        if client is None:
+            return []
+        device_id = self._evm_device_id(camera_id, device)
+        payloads: list[dict[str, Any]] = []
+        page: int | None = 0
+        fetched = 0
+        while page is not None and fetched < _EVM_MAX_PAGES:
+            result = await client.get_events(device_id, since=since, page=page)
+            for event in getattr(result, "events", ()):
+                payload = self._map_evm_event(camera_id, event, since=since)
+                if payload is not None:
+                    payloads.append(payload)
+            page = getattr(result, "next_page", None)
+            fetched += 1
+        return payloads
+
+    @staticmethod
+    def _combine_payloads(legacy: dict[str, Any], evm: dict[str, Any]) -> dict[str, Any]:
+        """Enrich a legacy payload with EVM metadata without adding any URL."""
+        combined = dict(legacy)
+        metadata = dict(legacy.get("metadata") or {})
+        evm_metadata = evm.get("metadata") or {}
+        metadata["provider"] = "ring"
+        metadata["sources"] = ["ring_history", "evm"]
+        for key in ("media", "cv_properties", "cv"):
+            if key in evm_metadata:
+                metadata[key] = evm_metadata[key]
+        metadata = _sanitise_metadata_value(metadata)
+        combined["metadata"] = metadata
+        if combined.get("detection_type") is None:
+            combined["detection_type"] = evm.get("detection_type")
+        return combined
+
+    def _merge_payloads(
+        self, legacy: list[dict[str, Any]], evm: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Merge legacy and EVM payloads, deduplicating on ``event_id``."""
+        evm_by_id: dict[str, dict[str, Any]] = {}
+        for payload in evm:
+            event_id = str(payload.get("event_id") or "")
+            if event_id and event_id not in evm_by_id:
+                evm_by_id[event_id] = payload
+        merged: list[dict[str, Any]] = []
+        merged_ids: set[str] = set()
+        for payload in legacy:
+            event_id = str(payload.get("event_id") or "")
+            enriched = evm_by_id.get(event_id) if event_id else None
+            if enriched is not None:
+                merged.append(self._combine_payloads(payload, enriched))
+            else:
+                merged.append(payload)
+            if event_id:
+                merged_ids.add(event_id)
+        for payload in evm:
+            event_id = str(payload.get("event_id") or "")
+            if event_id and event_id in merged_ids:
+                continue
+            merged.append(payload)
+            if event_id:
+                merged_ids.add(event_id)
+        return merged
+
     async def poll_events(
         self, camera_id: str, since: datetime | None = None
     ) -> list[dict[str, Any]]:
         """Poll real Ring history events for a camera."""
         camera_id = str(camera_id)
+        resolved_device: Any | None = None
 
         async def _attempt() -> list[dict[str, Any]]:
+            nonlocal resolved_device
             device = await self._resolve_ring_device(camera_id)
+            resolved_device = device
             history = await device.async_history(limit=50)
             raw_empty = not (isinstance(history, Sequence) and len(history) > 0)
             if not isinstance(history, Sequence):
@@ -616,6 +922,20 @@ class RingNativeAdapter(VideoRecorderPort):
                     continue
                 raise
 
+            if getattr(self.config, "evm_history", False) and resolved_device is not None:
+                try:
+                    evm_payloads = await self._poll_evm(camera_id, resolved_device, since)
+                except Exception as exc:  # noqa: BLE001 - EVM is best-effort only
+                    logger.info(
+                        "Ring EVM history unavailable for '%s': %s",
+                        camera_id,
+                        type(exc).__name__,
+                    )
+                    evm_payloads = []
+                if evm_payloads:
+                    payloads = self._merge_payloads(payloads, evm_payloads)
+                self._last_ring_raw_empty = not payloads
+
             raw_empty = getattr(self, "_last_ring_raw_empty", False)
             # Retry once on suspicious empty history for internal (non-external) clients.
             if raw_empty and attempt == 0 and self._external_client is None:
@@ -663,8 +983,10 @@ class RingNativeAdapter(VideoRecorderPort):
             confidence=0.0,
             duration_seconds=float(payload.get("duration_seconds") or 0.0),
         )
-        metadata = dict(payload.get("metadata") or {})
+        raw_metadata = _sanitise_metadata_value(dict(payload.get("metadata") or {}))
+        metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
         metadata.setdefault("provider", "ring")
+        media_uri = _local_media_uri(payload.get("media_uri"))
         return CameraEvent(
             id=f"ring-{event_id}",
             camera_id=camera_id,
@@ -675,6 +997,7 @@ class RingNativeAdapter(VideoRecorderPort):
             else ThreatLevel.LOW,
             summary=summary,
             metrics=metrics,
+            media_uri=media_uri,
             metadata=metadata,
         )
 

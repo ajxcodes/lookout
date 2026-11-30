@@ -444,6 +444,13 @@ class RingConfig(BaseModel):
             "and snapshot fallback remain the default"
         ),
     )
+    evm_history: bool = Field(
+        default=False,
+        description=(
+            "Opt in to Ring EVM history and cloud media clips; async_history plus "
+            "go2rtc remain the fallback"
+        ),
+    )
     native_device_ids: list[str] = Field(
         default_factory=list, description="Discovered native Ring device ids"
     )
