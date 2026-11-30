@@ -64,6 +64,7 @@ from lookout.adapters.wyze_motion_tag_router import WyzeMotionTagRouter
 from lookout.adapters.wyze_native import WyzeNativeAdapter, build_wyze_ptz_adapter
 from lookout.adapters.wyze_pan_scan import WyzePanScanAdapter
 from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
+from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, RingConfig, StorageConfig, WyzeConfig
@@ -719,6 +720,7 @@ def create_app(
     app.state.vision_adapter = active_vision
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
+    app.state.sd_coverage = None
 
     audit_db = ":memory:"
     if (
@@ -813,6 +815,24 @@ def create_app(
         )
     except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
         logger.warning("Wyze push-settings adapter unavailable: %s", exc)
+
+    # Read-only SD coverage over its own dedicated cloud instance: the cached
+    # capability map is per-instance, so sharing it could pin ``sd-card`` as
+    # known-absent for the sibling lanes (#70/#85 lesson).
+    sd_coverage_adapter: Any = None
+    try:
+        sd_coverage_adapter = WyzeSdCoverageAdapter(
+            iot_cloud=WyzeIotCloudAdapter(
+                config=wyze_native_config,
+                native_adapter=app.state.wyze_native,
+            ),
+            cameras=lambda: active_config.cameras if active_config is not None else [],
+            native_adapter=app.state.wyze_native,
+            model_allowlist=set(wyze_native_config.sd_coverage_models),
+        )
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Wyze SD coverage adapter unavailable: %s", exc)
+    app.state.sd_coverage = sd_coverage_adapter
 
     # Pre-populate embedded go2rtc streams for all enabled cameras (no process start).
     if active_config is not None and native_manager is not None:

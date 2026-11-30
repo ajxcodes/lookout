@@ -252,3 +252,25 @@ class PushSettingsWriteResult:
     key: str | None = None
     enabled: bool | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SdCoverageInterval:
+    """One merged SD recording interval (UTC, half-open)."""
+
+    start: datetime
+    end: datetime
+
+
+@dataclass(frozen=True)
+class SdCoverageResult:
+    """Outcome of a read-only per-camera SD coverage query.
+
+    ``supported`` is False when coverage is disabled, the camera is a
+    non-V3 model, the ``sd-card`` capability is absent, or no transport is
+    configured. ``reason`` is a machine-readable marker in that case.
+    """
+
+    supported: bool
+    intervals: list[SdCoverageInterval] = field(default_factory=list)
+    reason: str | None = None

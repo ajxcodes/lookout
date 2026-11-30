@@ -1270,6 +1270,38 @@ body {
   filter: brightness(1.2);
 }
 
+/* Read-only SD recording coverage lane (derived, non-interactive) */
+.sd-coverage-lane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  position: relative;
+}
+
+.sd-coverage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.sd-coverage-track {
+  position: relative;
+  height: 10px;
+  background-color: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  display: flex;
+}
+
+.sd-coverage-segment {
+  flex: 1;
+  height: 100%;
+  background-color: var(--accent-secondary, #22c55e);
+  pointer-events: none;
+}
+
 .scrubber-playhead {
   position: absolute;
   top: 0;

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         PanScanWriteResult,
         PushSettingsState,
         PushSettingsWriteResult,
+        SdCoverageResult,
         StorageStatus,
         ThreatLevel,
     )
@@ -262,6 +263,17 @@ class PanScanPort(Protocol):
 
     async def set_pan_scan(self, camera_id: str, enabled: bool) -> PanScanWriteResult:
         """Write the Pan Scan toggle; returns an explicit unsupported result when absent."""
+        ...
+
+
+@runtime_checkable
+class SdCoveragePort(Protocol):
+    """Port for read-only per-camera SD recording coverage."""
+
+    async def get_sd_coverage(
+        self, camera_id: str, start: datetime, end: datetime
+    ) -> SdCoverageResult:
+        """Return merged recording intervals intersecting [start, end)."""
         ...
 
 

@@ -4,15 +4,17 @@ import inspect
 import logging
 import os
 import secrets
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.domain.models import PUSH_SETTING_KEYS
+from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
 
 atomic_write_config = config_io.atomic_write_config
@@ -872,6 +874,116 @@ async def camera_pan_scan_set(
         "supported": True,
         "enabled": getattr(result, "enabled", None),
         "result": getattr(result, "raw", {}),
+    }
+
+
+@router.get("/cameras/{camera_id}/sd_coverage")
+@router.get("/v1/cameras/{camera_id}/sd_coverage")
+async def camera_sd_coverage(
+    camera_id: str,
+    request: Request,
+    start: str | None = Query(None),
+    end: str | None = Query(None),
+) -> dict[str, Any]:
+    """Return read-only SD recording intervals intersecting ``[start, end)``.
+
+    The endpoint never mutates config and never requests media. Unsupported
+    cameras answer ``200`` with ``supported: false`` and a machine-readable
+    reason; malformed/oversized ranges are ``400`` and a typed adapter failure
+    maps to its ``status_code`` (``502``).
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+
+    now = datetime.now(tz=UTC)
+    end_dt = _parse_sd_coverage_datetime(end, "end") if end is not None else now
+    start_dt = (
+        _parse_sd_coverage_datetime(start, "start")
+        if start is not None
+        else end_dt - timedelta(hours=24)
+    )
+    if start_dt >= end_dt:
+        raise HTTPException(status_code=400, detail="'start' must be before 'end'") from None
+    if end_dt - start_dt > timedelta(hours=24):
+        raise HTTPException(status_code=400, detail="range exceeds 24 hours") from None
+    start_epoch = int(start_dt.timestamp())
+    end_epoch = int(end_dt.timestamp())
+    if start_epoch < 0 or end_epoch > MAX_EPOCH_SECONDS:
+        raise HTTPException(
+            status_code=400, detail="range is outside the 32-bit epoch window"
+        ) from None
+
+    adapter: Any = getattr(request.app.state, "sd_coverage", None)
+    if adapter is None or not hasattr(adapter, "get_sd_coverage"):
+        return _sd_coverage_payload(
+            camera_id,
+            supported=False,
+            reason="unavailable",
+            start=start_dt,
+            end=end_dt,
+            intervals=[],
+        )
+    try:
+        result = await adapter.get_sd_coverage(camera_id, start_dt, end_dt)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+
+    return _sd_coverage_payload(
+        camera_id,
+        supported=bool(getattr(result, "supported", False)),
+        reason=getattr(result, "reason", None),
+        start=start_dt,
+        end=end_dt,
+        intervals=list(getattr(result, "intervals", None) or []),
+    )
+
+
+def _parse_sd_coverage_datetime(value: str, field: str) -> datetime:
+    """Parse an ISO-8601 query timestamp into UTC; naive values are UTC."""
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid '{field}' timestamp") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _sd_coverage_payload(
+    camera_id: str,
+    *,
+    supported: bool,
+    reason: str | None,
+    start: datetime,
+    end: datetime,
+    intervals: list[Any],
+) -> dict[str, Any]:
+    return {
+        "camera_id": camera_id,
+        "supported": supported,
+        "reason": reason,
+        "start": start.astimezone(UTC).isoformat(),
+        "end": end.astimezone(UTC).isoformat(),
+        "intervals": [
+            {
+                "start": interval.start.astimezone(UTC).isoformat(),
+                "end": interval.end.astimezone(UTC).isoformat(),
+            }
+            for interval in intervals
+        ],
     }
 
 

@@ -422,3 +422,16 @@ def test_abstain_and_sound_mapping_config_defaults() -> None:
     example_path = Path(__file__).parent.parent / "config.example.yaml"
     config = load_config(example_path)
     assert config.cascade.fallback_category == EventCategory.ABSTAINED
+
+
+def test_camera_sd_coverage_defaults_off_and_round_trips() -> None:
+    """TR-28 (AC6): SD coverage is opt-in and round-trips through the schema."""
+    default = CameraConfig(id="c", name="c", stream_url="rtsp://x/y")
+    assert default.sd_coverage_enabled is False
+    enabled = CameraConfig(id="c", name="c", stream_url="rtsp://x/y", sd_coverage_enabled=True)
+    assert enabled.model_dump()["sd_coverage_enabled"] is True
+
+
+def test_wyze_sd_coverage_model_defaults() -> None:
+    """TR-29 (AC6): V3-class models are the shipped coverage default."""
+    assert WyzeConfig().sd_coverage_models == ["WYZE_CAKP2JFUS", "HL_PAN3"]

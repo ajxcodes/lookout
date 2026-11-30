@@ -1368,6 +1368,7 @@ class LookoutApp {
     this.acousticVis.stop();
     this.suspendEventAudio();
     this.setPlayerMode("live");
+    this.hideSdCoverage();
     this.fetchEvents();
     // The Display popover is now header-anchored and available in Grid too, so
     // mirror the persisted view-state into it on every Grid entry.
@@ -1419,12 +1420,56 @@ class LookoutApp {
         this.fetchEvents();
       }
     }
+    // Coverage is a read-only snapshot for the focused camera; a null target
+    // clears the lane. Switching to grid hides it again.
+    this.loadSdCoverage(targetCam || null);
     // Mirror the effective per-camera pause state onto the focus player.
     this.applyLivePauseState();
     this.setControlsVisible(true);
     // Re-apply saved layout preferences each time focus view is entered.
     this.applyFocusPreferences();
     this.fitFocusStage();
+  }
+
+  async loadSdCoverage(cam) {
+    if (!this.scrubber) return;
+    if (!cam || cam.sd_coverage_enabled !== true) {
+      this.hideSdCoverage();
+      return;
+    }
+    const seq = (this._sdCoverageSeq || 0) + 1;
+    this._sdCoverageSeq = seq;
+    const end = new Date();
+    const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+    const params = new URLSearchParams({
+      start: start.toISOString(),
+      end: end.toISOString(),
+    });
+    try {
+      const response = await fetch(
+        `/api/cameras/${encodeURIComponent(cam.id)}/sd_coverage?${params.toString()}`,
+      );
+      if (!response.ok) {
+        this.hideSdCoverage();
+        return;
+      }
+      const data = await response.json();
+      if (this._sdCoverageSeq !== seq) return;
+      if (!data || !data.supported) {
+        this.scrubber.setCoverage(null);
+        return;
+      }
+      this.scrubber.setCoverage({ ...data, cameraName: cam.name || cam.id });
+    } catch (err) {
+      if (this._sdCoverageSeq === seq) {
+        this.hideSdCoverage();
+      }
+    }
+  }
+
+  hideSdCoverage() {
+    this._sdCoverageSeq = (this._sdCoverageSeq || 0) + 1;
+    if (this.scrubber) this.scrubber.setCoverage(null);
   }
 
   async playEvent(eventItem) {
