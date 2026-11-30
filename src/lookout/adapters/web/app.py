@@ -7,6 +7,7 @@ import os
 import re
 from collections.abc import AsyncGenerator, MutableMapping
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -34,9 +35,15 @@ from lookout.adapters.native_stream_manager import (
     MediaCaptureError,
     NativeAwareRecorder,
     NativeStreamManager,
+    redact_error,
 )
 from lookout.adapters.ntfy import NtfyDispatcher
 from lookout.adapters.ring_native import RingNativeAdapter
+from lookout.adapters.runtime_health import (
+    RuntimeHealthConfig,
+    RuntimeHealthMonitor,
+    RuntimeHealthProbe,
+)
 from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
@@ -392,6 +399,7 @@ def create_app(
             is_configured = False
 
     active_repo: EventRepositoryPort
+    repository_fallback_error: str | None = None
     if repository is not None:
         active_repo = repository
     elif (
@@ -408,6 +416,7 @@ def create_app(
                 active_config.storage.database_path,
                 exc,
             )
+            repository_fallback_error = redact_error(exc)
             active_repo = InMemoryEventRepository()
     else:
         active_repo = InMemoryEventRepository()
@@ -545,6 +554,7 @@ def create_app(
                     clip_duration=10.0,
                     storage_base_path=media_dir,
                     failure_backoff_seconds=60.0,
+                    max_concurrent_clips=runtime_health_config.max_concurrent_clips,
                 )
                 app.state.native_event_poller = native_poller
                 native_poller.start()
@@ -576,8 +586,22 @@ def create_app(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Continuous recorder failed to start: %s", exc)
 
+        # Start the deep-health monitor only once the native poller exists so the
+        # first snapshot cannot report a transient ``native_event_poller_missing``.
+        runtime_monitor = getattr(app.state, "runtime_health_monitor", None)
+        if (
+            runtime_monitor is not None
+            and active_config is not None
+            and active_config.runtime_health.enabled
+        ):
+            runtime_monitor.start()
+
         yield
         logger.info("Lookout web application shutting down")
+        shutdown_monitor = getattr(app.state, "runtime_health_monitor", None)
+        if shutdown_monitor is not None:
+            with suppress(Exception):
+                await shutdown_monitor.stop()
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is not None:
             with suppress(Exception):
@@ -721,6 +745,23 @@ def create_app(
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
     app.state.sd_coverage = None
+
+    runtime_health_config = (
+        getattr(active_config, "runtime_health", None) if active_config is not None else None
+    ) or RuntimeHealthConfig()
+    app.state.repository_fallback_error = repository_fallback_error
+    app.state.started_at = datetime.now(UTC)
+    app.state.runtime_health_probe = RuntimeHealthProbe(
+        config=runtime_health_config,
+        state=app.state,
+        repository=active_repo,
+    )
+    app.state.runtime_health_monitor = RuntimeHealthMonitor(
+        app.state.runtime_health_probe,
+        state=app.state,
+        check_interval_seconds=runtime_health_config.check_interval_seconds,
+        alert_interval_seconds=runtime_health_config.alert_interval_seconds,
+    )
 
     audit_db = ":memory:"
     if (
@@ -930,9 +971,21 @@ def create_app(
     # Home Assistant sync manager.
     from lookout.adapters.home_assistant_sync import HomeAssistantSyncManager
 
+    ha_state_path: Path | None = None
+    if (
+        active_config is not None
+        and getattr(active_config, "storage", None) is not None
+        and active_config.storage.database_path
+        and active_config.storage.database_path != ":memory:"
+    ):
+        ha_state_path = Path(active_config.storage.database_path).parent / "ha_sync_state.json"
+    else:
+        ha_state_path = media_dir / "ha_sync_state.json"
+
     ha_sync = HomeAssistantSyncManager(
         config=active_config,
         storage_base_path=str(media_dir),
+        state_path=ha_state_path,
         cameras=(active_config.cameras if active_config is not None else []),
     )
     app.state.ha_sync = ha_sync
@@ -1106,13 +1159,25 @@ def create_app(
         )
 
     @app.get("/health")
-    async def health_check() -> dict[str, Any]:
-        """Health check endpoint for container probes and ingress verification."""
-        return {
-            "status": "ok",
-            "configured": app.state.is_configured,
-            "version": __version__,
-        }
+    async def health_check() -> Any:
+        """Deep health check: 503 when runtime/ingestion checks fail."""
+        probe = getattr(app.state, "runtime_health_probe", None)
+        if probe is None:
+            return {
+                "status": "ok",
+                "configured": app.state.is_configured,
+                "version": __version__,
+            }
+        # The monitor probes in the background (interval = check_interval_seconds),
+        # so serving its cached snapshot keeps this endpoint well inside the
+        # container HEALTHCHECK timeout. Fall back to a live probe before the
+        # first snapshot exists.
+        payload = getattr(app.state, "runtime_health_snapshot", None)
+        if not isinstance(payload, dict):
+            payload = await probe.collect()
+        if payload.get("status") != "ok":
+            return JSONResponse(status_code=503, content=payload)
+        return payload
 
     @app.get("/api/config/public")
     async def public_viewer_config() -> dict[str, Any]:

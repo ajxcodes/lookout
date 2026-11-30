@@ -87,6 +87,8 @@ class HomeAssistantSyncManager:
         base_path: Any = None,
         data_dir: Any = None,
         data_path: Any = None,
+        state_path: Any = None,
+        state_dir: Any = None,
         mqtt_client: Any = None,
         mqtt: Any = None,
         paho_client: Any = None,
@@ -267,6 +269,16 @@ class HomeAssistantSyncManager:
             self.storage_base_path = str(resolved_storage)
             self.state_path = Path(self.storage_base_path) / "ha_sync_state.json"
 
+        # A caller-supplied state path/dir wins over the legacy storage-base
+        # derivation. This lets the app keep HA state next to the database
+        # instead of in a media directory that may be read-only in production.
+        resolved_state_path = state_path or kwargs.get("state_path")
+        resolved_state_dir = state_dir or kwargs.get("state_dir")
+        if resolved_state_path:
+            self.state_path = Path(resolved_state_path)
+        elif resolved_state_dir:
+            self.state_path = Path(resolved_state_dir) / "ha_sync_state.json"
+
         # Cameras
         if cameras is None:
             cameras = kwargs.get("cameras")
@@ -360,6 +372,11 @@ class HomeAssistantSyncManager:
                     }
                     self._last_sync = data.get("last_sync")
                     self._last_error = data.get("last_error")
+        except PermissionError as exc:
+            logger.info("Disabling HA sync state at %s: %s", self.state_path, exc)
+            self.state_path = None
+        except OSError as exc:
+            logger.warning("Failed to load HA sync state: %s", exc)
         except Exception as exc:
             logger.warning("Failed to load HA sync state: %s", exc)
 
@@ -375,6 +392,11 @@ class HomeAssistantSyncManager:
                 "last_error": self._last_error,
             }
             self.state_path.write_text(json.dumps(payload), encoding="utf-8")
+        except PermissionError as exc:
+            logger.info("Disabling HA sync state at %s: %s", self.state_path, exc)
+            self.state_path = None
+        except OSError as exc:
+            logger.warning("Failed to save HA sync state: %s", exc)
         except Exception as exc:
             logger.warning("Failed to save HA sync state: %s", exc)
 

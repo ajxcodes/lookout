@@ -63,7 +63,7 @@ def test_all_generated_consumers_match_package_json() -> None:
 def test_runtime_and_http_version_surfaces_match_package_json() -> None:
     """TR-12: runtime, FastAPI/OpenAPI and /health all report the canonical version."""
     canonical = _canonical()
-    app = create_app()
+    app = create_app(config_path=REPO_ROOT / "tests" / "does-not-exist-config.yaml")
     assert lookout.__version__ == canonical
     assert app.version == canonical
     assert app.openapi()["info"]["version"] == canonical

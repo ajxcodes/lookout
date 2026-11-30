@@ -89,6 +89,31 @@ class SqliteConnectionManager:
 
             return await asyncio.to_thread(_write_worker)
 
+    async def probe_writable(self) -> None:
+        """Verify the database accepts a write transaction without mutating rows.
+
+        Acquires the existing write lock and runs ``BEGIN IMMEDIATE`` followed by
+        ``ROLLBACK`` in a worker thread. Raises :class:`sqlite3.OperationalError`
+        when the database (or its journal/WAL directory) is not writable.
+        """
+        async with self._write_lock:
+
+            def _probe_worker() -> None:
+                try:
+                    self._write_conn.execute("BEGIN IMMEDIATE")
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        self._write_conn.rollback()
+                    raise sqlite3.OperationalError("database is not writable") from exc
+                try:
+                    self._write_conn.execute("ROLLBACK")
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        self._write_conn.rollback()
+                    raise sqlite3.OperationalError("database is not writable") from exc
+
+            await asyncio.to_thread(_probe_worker)
+
     def close(self) -> None:
         """Close the write connection."""
         if self._write_conn:

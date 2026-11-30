@@ -456,3 +456,49 @@ async def test_poller_metadata_fallback_when_snapshot_fails() -> None:
     assert len(ingested) == 2
     assert ingested[0][1]["metadata"]["kind"] == "ding"
     assert "image" not in ingested[0][1]
+
+
+async def test_stop_cancels_pending_clip_tasks() -> None:
+    """TR-17: stop() cancels and clears every tracked background clip task."""
+    blocker = asyncio.Event()
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=FakeAdapter(),
+        ingest=lambda camera_id, payload: asyncio.sleep(0, result={"id": "x"}),
+    )
+
+    async def slow_clip(*_args: Any, **_kwargs: Any) -> None:
+        await blocker.wait()
+
+    poller._record_clip_background = slow_clip  # type: ignore[method-assign]
+    poller._start_clip_task("door", "ring", {"id": "evt"})
+    assert len(poller._clip_tasks) == 1
+
+    await poller.stop()
+
+    assert poller._clip_tasks == set()
+
+
+async def test_health_last_poll_reports_failed_attempts() -> None:
+    """TR-22: a failed poll updates the attempt timestamp without a success."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="ring:?camera_id=1&device_id=abc",
+                native_provider="ring",
+            )
+        ]
+    )
+    adapter = FakeAdapter(error=RuntimeError("boom"))
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "x"}
+
+    poller = NativeEventPoller(config=cfg, wyze=FakeAdapter(), ring=adapter, ingest=ingest)
+    await poller._tick()
+
+    assert poller.health["last_poll"] is not None and poller.health["last_success"] is None

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.config.schema import ContinuousRecordingConfig, TranscodeConfig, resolve_record_audio
 
 logger = logging.getLogger(__name__)
@@ -261,6 +262,7 @@ class ContinuousRecorderService:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 preexec_fn=_prenice,
+                start_new_session=True,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to spawn ffmpeg for %s: %s", camera_id, exc)
@@ -283,45 +285,37 @@ class ContinuousRecorderService:
         backoff = 1
         while not self._stop_event.is_set():
             state["running"] = False
-            proc = None
+            proc: Any | None = None
             try:
-                proc = await self._spawn(cid)
+                # Shield the spawn so a cancellation that lands mid-spawn still
+                # lets us recover (and reap) the process that was created.
+                spawn_task = asyncio.ensure_future(self._spawn(cid))
+                try:
+                    proc = await asyncio.shield(spawn_task)
+                except asyncio.CancelledError:
+                    with contextlib.suppress(Exception):
+                        proc = await spawn_task
+                    raise
                 self._processes[cid] = proc
                 state["running"] = True
                 state["last_segment"] = str(self._segment_path(cid))
                 state["last_error"] = None
+                if proc is None:
+                    raise RuntimeError(f"ffmpeg spawn for {cid} returned no process")
                 if hasattr(proc, "wait"):
                     await proc.wait()
                 else:
                     await asyncio.sleep(1)
             except asyncio.CancelledError:
-                # Ensure the spawned subprocess is terminated and awaited so
-                # external cancellation does not leave zombie processes.
-                if proc is not None:
-                    with contextlib.suppress(Exception):
-                        if hasattr(proc, "terminate"):
-                            proc.terminate()
-                    if hasattr(proc, "wait"):
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=5.0)
-                        except TimeoutError:
-                            # wait_for timed out: kill and reap, no leaked proc.
-                            with contextlib.suppress(Exception):
-                                if hasattr(proc, "kill"):
-                                    proc.kill()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await proc.wait()
-                        except (asyncio.CancelledError, Exception):
-                            with contextlib.suppress(Exception):
-                                if hasattr(proc, "kill"):
-                                    proc.kill()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await proc.wait()
+                await terminate_and_reap(proc, cleanup_group=True)
+                proc = None
                 self._processes.pop(cid, None)
                 raise
             except Exception as exc:  # noqa: BLE001
                 state["last_error"] = str(exc)
             finally:
+                await terminate_and_reap(proc, cleanup_group=True)
+                self._processes.pop(cid, None)
                 state["running"] = False
 
             if self._stop_event.is_set():
@@ -333,30 +327,7 @@ class ContinuousRecorderService:
             state["backoff_seconds"] = backoff
             self.backoff_seconds = backoff
 
-            try:
-                await asyncio.sleep(backoff)
-            except asyncio.CancelledError:
-                if proc is not None:
-                    with contextlib.suppress(Exception):
-                        if hasattr(proc, "terminate"):
-                            proc.terminate()
-                    if hasattr(proc, "wait"):
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=5.0)
-                        except TimeoutError:
-                            with contextlib.suppress(Exception):
-                                if hasattr(proc, "kill"):
-                                    proc.kill()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await proc.wait()
-                        except (asyncio.CancelledError, Exception):
-                            with contextlib.suppress(Exception):
-                                if hasattr(proc, "kill"):
-                                    proc.kill()
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await proc.wait()
-                self._processes.pop(cid, None)
-                raise
+            await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
 
     # ------------------------------------------------------------------
@@ -409,39 +380,10 @@ class ContinuousRecorderService:
 
     async def stop(self, *args: Any, **kwargs: Any) -> None:
         self._stop_event.set()
-        # Terminate processes first (while supervise tasks are still alive).
+        # Terminate and reap every tracked child first (while supervise tasks
+        # are still alive).
         for _cid, proc in list(self._processes.items()):
-            if proc is None:
-                continue
-            with contextlib.suppress(Exception):
-                if hasattr(proc, "terminate"):
-                    proc.terminate()
-        # Give them a brief grace period.
-        for _cid, proc in list(self._processes.items()):
-            if proc is None:
-                continue
-            if hasattr(proc, "wait"):
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except TimeoutError:
-                    # Timed out: kill and reap, no leaked process.
-                    with contextlib.suppress(Exception):
-                        if hasattr(proc, "kill"):
-                            proc.kill()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await proc.wait()
-                except (asyncio.CancelledError, Exception):
-                    with contextlib.suppress(Exception):
-                        if hasattr(proc, "kill"):
-                            proc.kill()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await proc.wait()
-            # Fallback kill if still alive.
-            with contextlib.suppress(Exception):
-                if hasattr(proc, "kill") and getattr(proc, "returncode", None) is None:
-                    proc.kill()
-                    if hasattr(proc, "wait"):
-                        await proc.wait()
+            await terminate_and_reap(proc, cleanup_group=True)
         # Now cancel supervise tasks.
         for task in list(self._tasks.values()):
             task.cancel()

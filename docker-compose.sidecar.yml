@@ -6,6 +6,7 @@ services:
     image: lookout:latest
     container_name: lookout
     restart: unless-stopped
+    init: true
     ports:
       - "8000:8000"
     environment:
@@ -15,11 +16,11 @@ services:
       - ./data:/data
       - ./media:/media:rw
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 60s
     networks:
       - home_net
 

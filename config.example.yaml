@@ -166,3 +166,20 @@ audio_classifier:
     - "cat_meow"
   enabled: true
 
+
+# Deep runtime health (/health) thresholds and the no-event watchdog.
+# A configured deployment returns 503 from /health when any check trips.
+# Set enabled: false to fall back to the shallow liveness probe. Note that
+# max_event_age_seconds must be greater than zero; disable the check with
+# enabled: false instead of setting it to 0.
+runtime_health:
+  enabled: true
+  max_pid_percent: 0.85
+  max_zombie_processes: 25
+  max_poll_age_seconds: 120.0
+  max_event_age_seconds: 43200.0  # 12 hours
+  max_consecutive_failures: 3
+  max_concurrent_clips: 2
+  db_check_timeout_seconds: 2.0
+  check_interval_seconds: 30.0
+  alert_interval_seconds: 3600.0

@@ -22,6 +22,7 @@ services:
     image: ghcr.io/ajxcodes/lookout:v0.7.0
     container_name: lookout
     restart: unless-stopped
+    init: true
     ports:
       - "8000:8000"
     environment:
@@ -42,6 +43,45 @@ services:
     volumes:
       - /opt/lookout/go2rtc.yaml:/config/go2rtc.yaml:ro
 ```
+
+---
+
+## 1a. Runtime Health, Init and Autostart
+
+The image installs `tini` and uses it as the entrypoint, so the container has a
+real reaper even when it is started with a bare `podman run`. Compose adds
+`init: true` as belt-and-braces, and `--init` does the same for a manual run:
+
+```bash
+docker run -d --init --restart unless-stopped --name lookout \
+  -p 8000:8000 -v /opt/lookout/data:/data ghcr.io/ajxcodes/lookout:v0.7.0
+```
+
+`GET /health` returns `503` when a configured deployment has a missing or
+stalled native event poller, stale polls, a camera in backoff, an unwritable
+database, high PID usage, zombie processes, or no ingested event for
+`runtime_health.max_event_age_seconds`. The payload carries non-secret
+per-camera ages plus PID/zombie counts. Inspect the baked healthcheck and the
+running status:
+
+```bash
+podman inspect lookout --format '{{json .Config.Healthcheck}}'
+podman inspect lookout --format '{{.State.Health.Status}}'
+```
+
+For a rootless Podman deployment that must come back after a host reboot,
+install the tracked quadlet unit:
+
+```bash
+./scripts/install_quadlet.sh
+systemctl --user status lookout.service
+```
+
+Boot autostart comes from the unit's `[Install] WantedBy=default.target`, which
+the Quadlet generator applies on `daemon-reload`; `systemctl --user enable` is
+not needed and fails on Quadlet-generated units (podman 4.9.x).
+
+The unit uses `Restart=always` and `PodmanArgs=--init`.
 
 ---
 

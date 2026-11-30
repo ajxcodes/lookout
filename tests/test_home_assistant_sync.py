@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -416,3 +418,26 @@ async def test_remove_camera_rest_failure_does_not_break_removal() -> None:
     assert result["ok"] is True
     # The MQTT retained-config clearing still happened.
     assert any(payload in ("", None, b"") for (_, payload, _) in mqtt.published)
+
+
+@pytest.mark.asyncio
+async def test_permission_denied_disables_state_persistence_without_repeated_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TR-16: a permission error disables state persistence silently."""
+    manager = HomeAssistantSyncManager(storage_base_path=str(tmp_path))
+    assert manager.state_path is not None
+
+    def deny(_self: Path, *_args: Any, **_kwargs: Any) -> int:
+        raise PermissionError(13, "Permission denied", str(_self))
+
+    monkeypatch.setattr(Path, "write_text", deny)
+
+    with caplog.at_level(logging.INFO):
+        manager._save_state()
+        manager._save_state()
+
+    assert "Failed to save HA sync state" not in caplog.text
+    assert manager.state_path is None

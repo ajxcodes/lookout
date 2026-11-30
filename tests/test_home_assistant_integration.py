@@ -69,9 +69,12 @@ def test_ha_panel_ingress_template_validity() -> None:
     assert "panel_iframe" in panel_data and "lookout" in panel_data["panel_iframe"]
 
 
-def test_web_app_health_endpoint() -> None:
+def test_web_app_health_endpoint(tmp_path) -> None:
     """TR-12: Verify GET /health endpoint returns HTTP 200 with ok status."""
-    app = create_app(repository=InMemoryEventRepository())
+    app = create_app(
+        repository=InMemoryEventRepository(),
+        config_path=tmp_path / "does-not-exist-config.yaml",
+    )
     client = TestClient(app)
     response = client.get("/health")
     assert response.status_code == 200 and response.json()["status"] == "ok"

@@ -785,6 +785,44 @@ class HomeAssistantConfig(BaseModel):
     mqtt_password: str | None = Field(default=None, description="Optional MQTT password override")
 
 
+class RuntimeHealthConfig(BaseModel):
+    """Runtime health probe and watchdog thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether deep runtime health checks run")
+    max_pid_percent: float = Field(
+        default=0.85,
+        gt=0.0,
+        le=1.0,
+        description="Maximum cgroup PID usage before /health reports unhealthy",
+    )
+    max_zombie_processes: int = Field(
+        default=25, ge=0, description="Maximum zombie children before /health reports unhealthy"
+    )
+    max_poll_age_seconds: float = Field(
+        default=120.0, gt=0.0, description="Maximum age of a successful/attempted native poll"
+    )
+    max_event_age_seconds: float = Field(
+        default=43200.0, gt=0.0, description="Alert when no event has been ingested for this long"
+    )
+    max_consecutive_failures: int = Field(
+        default=3, ge=1, description="Consecutive camera failures before /health reports unhealthy"
+    )
+    max_concurrent_clips: int = Field(
+        default=2, ge=1, description="Hard cap on concurrent background clip recordings"
+    )
+    db_check_timeout_seconds: float = Field(
+        default=2.0, gt=0.0, description="Timeout for the SQLite write probe and event lookups"
+    )
+    check_interval_seconds: float = Field(
+        default=30.0, gt=0.0, description="How often the runtime health monitor collects a snapshot"
+    )
+    alert_interval_seconds: float = Field(
+        default=3600.0, gt=0.0, description="Minimum interval between watchdog alert log lines"
+    )
+
+
 class LookoutConfig(BaseModel):
     """Top-level configuration schema for Lookout."""
 
@@ -825,6 +863,10 @@ class LookoutConfig(BaseModel):
     continuous_recording: ContinuousRecordingConfig = Field(
         default_factory=ContinuousRecordingConfig,
         description="Always-on continuous recording policy",
+    )
+    runtime_health: RuntimeHealthConfig = Field(
+        default_factory=RuntimeHealthConfig,
+        description="Runtime health probe and watchdog thresholds",
     )
     public_url: str | None = Field(
         default=None, description="Public base URL of Lookout (used for notification links/media)"
