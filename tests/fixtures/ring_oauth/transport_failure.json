@@ -1,0 +1,6 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "expectation": "timeout",
+  "kind": "network_error"
+}

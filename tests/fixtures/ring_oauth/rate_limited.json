@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 429,
+  "retry_after": 7,
+  "response": {
+    "error": "too_many_requests",
+    "error_description": "synthetic rate limit description"
+  }
+}

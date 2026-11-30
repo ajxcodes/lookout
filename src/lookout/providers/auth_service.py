@@ -173,7 +173,8 @@ def apply_credentials(
     """
     pid = str(provider_id).lower()
     if pid == "ring":
-        from lookout.adapters.ring_native import RingAuthError, decode_ring_token, encode_ring_token
+        from lookout.adapters.ring_auth import merge_ring_token
+        from lookout.adapters.ring_native import RingAuthError, decode_ring_token
 
     if pid == "ring":
         section = getattr(config, "ring", None)
@@ -183,28 +184,19 @@ def apply_credentials(
         raw = refresh_token or auth_token
         if not raw:
             raise ValueError("Ring issuer did not return a token")
-        try:
-            inner = decode_ring_token(str(section.refresh_token or section.auth_token or ""))
-        except RingAuthError as exc:
-            logger.warning(
-                "Could not decode existing Ring token envelope; "
-                "starting from empty push-credential state: %s",
-                exc,
-            )
-            inner = {}
-        try:
-            new_inner = decode_ring_token(str(raw))
-        except RingAuthError:
-            new_inner = {}
-        merged = dict(inner)
-        merged["rt"] = new_inner.get("rt", str(raw))
-        new_hid = new_inner.get("hid") or inner.get("hid")
-        if new_hid:
-            merged["hid"] = new_hid
-        else:
-            merged.pop("hid", None)
-        # ``pnc`` (and any other existing fields) are intentionally untouched.
-        new_raw = encode_ring_token(merged)
+        existing_raw = str(section.refresh_token or section.auth_token or "")
+        if existing_raw:
+            try:
+                decode_ring_token(existing_raw)
+            except RingAuthError as exc:
+                logger.warning(
+                    "Could not decode existing Ring token envelope; "
+                    "starting from empty push-credential state: %s",
+                    exc,
+                )
+        # ``pnc`` (and any other existing fields) are intentionally untouched;
+        # the merge helper is shared with the native Python issuer.
+        new_raw = merge_ring_token(existing_raw, str(raw))
         section.auth_token = new_raw
         section.refresh_token = new_raw
         if email:

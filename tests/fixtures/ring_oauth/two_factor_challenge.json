@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 412,
+  "response": {
+    "error": "verification_code_required",
+    "tsv_state": "pending",
+    "error_description": "synthetic verification description"
+  }
+}
