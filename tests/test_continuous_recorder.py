@@ -109,3 +109,57 @@ async def test_status_reports_running_and_last_segment() -> None:
     status = recorder.status()
     assert status["cam1"]["running"] is True and status["cam1"]["last_segment"] is not None
     await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_accelerated_restart_loop_reaps_every_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TR-27: an accelerated restart loop leaves no unreaped children behind."""
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(*_args, **_kwargs):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    class _FastProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.wait_calls = 0
+
+        async def wait(self) -> int:
+            self.wait_calls += 1
+            self.returncode = 0
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = 0
+
+    proc = _FastProc()
+    spawns = 0
+
+    async def factory(*a, **k):
+        nonlocal spawns
+        if spawns >= 20:
+            raise RuntimeError("restart budget exhausted")
+        spawns += 1
+        return proc
+
+    recorder = ContinuousRecorderService(
+        config=LookoutConfig(),
+        cameras=[_Cam("cam1")],
+        storage_base_path="/tmp/scratchpad",
+        process_factory=factory,
+    )
+    await recorder.start()
+    for _ in range(10_000):
+        if spawns >= 20 and proc.wait_calls >= 20:
+            break
+        await real_sleep(0)
+    await recorder.stop()
+
+    assert proc.wait_calls == 20 and recorder._processes == {}

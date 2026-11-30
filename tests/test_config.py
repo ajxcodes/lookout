@@ -15,6 +15,7 @@ from lookout.config.schema import (
     CameraConfig,
     CascadeConfig,
     NotificationTargetConfig,
+    RuntimeHealthConfig,
     WyzeConfig,
 )
 from lookout.domain.models import EventCategory, ThreatLevel
@@ -435,3 +436,21 @@ def test_camera_sd_coverage_defaults_off_and_round_trips() -> None:
 def test_wyze_sd_coverage_model_defaults() -> None:
     """TR-29 (AC6): V3-class models are the shipped coverage default."""
     assert WyzeConfig().sd_coverage_models == ["WYZE_CAKP2JFUS", "HL_PAN3"]
+
+
+def test_runtime_health_config_defaults_and_nonzero_event_age() -> None:
+    """Runtime health thresholds are configurable and reject a zero event age."""
+    defaults = RuntimeHealthConfig()
+    assert defaults.enabled is True
+    assert defaults.max_pid_percent == 0.85
+    assert defaults.max_zombie_processes == 25
+    assert defaults.max_event_age_seconds == 43200.0
+    assert defaults.max_concurrent_clips == 2
+
+    example_path = Path(__file__).parent.parent / "config.example.yaml"
+    config = load_config(example_path)
+    assert config.runtime_health.enabled is True
+    assert config.runtime_health.max_event_age_seconds > 0
+
+    with pytest.raises(ValidationError):
+        RuntimeHealthConfig(max_event_age_seconds=0)

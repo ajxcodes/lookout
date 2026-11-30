@@ -1,0 +1,29 @@
+# systemd/quadlet unit for Lookout.
+#
+# Install with scripts/install_quadlet.sh (or copy this file to
+# ${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd/ and run
+# `systemctl --user daemon-reload`).
+#
+# PodmanArgs=--init gives the container a real init/reaper as PID 1 so orphaned
+# ffmpeg children cannot accumulate as zombies. Restart=always makes the dev
+# container come back after a host reboot.
+
+[Unit]
+Description=Lookout smart camera intelligence viewer
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=localhost/lookout:latest
+ContainerName=lookout
+PublishPort=8000:8000
+Environment=LOOKOUT_CONFIG=/data/config.yaml
+Environment=PYTHONUNBUFFERED=1
+Volume=%h/lookout/data:/data:Z
+PodmanArgs=--init
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
