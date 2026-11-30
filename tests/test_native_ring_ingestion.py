@@ -902,6 +902,80 @@ async def test_ingest_event_sanitises_url_bearing_metadata() -> None:
     assert event.media_uri is None
 
 
+async def test_poll_events_redacts_legacy_snapshot_url() -> None:
+    """TR-18: a signed legacy snapshot URL is redacted at payload build time."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    device = FakeRingDevice(
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "cv_properties": {},
+                "snapshot_url": "https://media.example.invalid/snap.jpg?sig=SECRET",
+            }
+        ]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert payloads[0]["metadata"]["snapshot_url"] == "https://media.example.invalid/snap.jpg"
+    assert payloads[0]["metadata"]["snapshot_available"] is True
+    assert "SECRET" not in str(payloads)
+
+
+def test_map_evm_event_exposes_redacted_visualization_url() -> None:
+    """TR-19: an EVM visualization URL is exposed only in redacted form."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    event = RingEvmEvent(
+        event_id="555001",
+        source_id="410964110",
+        event_type="motion",
+        start_time=created.isoformat(),
+        visualizations=[
+            {
+                "thumbnailUrl": "https://media.example.invalid/thumb.jpg?sig=SECRET",
+            }
+        ],
+    )
+    adapter = RingNativeAdapter(config=RingConfig(refresh_token=RAW_TOKEN))
+
+    payload = adapter._map_evm_event("front_door", event)
+
+    assert payload is not None
+    assert payload["metadata"]["snapshot_url"] == "https://media.example.invalid/thumb.jpg"
+    assert "SECRET" not in str(payload)
+
+
+async def test_ingest_event_keeps_only_local_snapshot_uri() -> None:
+    """TR-20: only an already-local media/ path can become a persisted snapshot_uri."""
+    adapter = RingNativeAdapter(config=RingConfig(refresh_token=RAW_TOKEN))
+    payload = {
+        "event_id": "987654",
+        "camera_id": "front_door",
+        "timestamp": datetime.now(UTC).isoformat(),
+        "kind": "motion",
+        "snapshot_uri": "/media/events/front_door_motion_1.jpg",
+    }
+
+    event = await adapter.ingest_event(payload)
+
+    assert event.snapshot_uri == "/media/events/front_door_motion_1.jpg"
+
+    remote = await adapter.ingest_event(
+        {
+            **payload,
+            "snapshot_uri": "https://media.example.invalid/snap.jpg?sig=SECRET",
+        }
+    )
+    assert remote.snapshot_uri is None
+
+
 async def test_record_event_clip_prefers_validated_cloud_mp4() -> None:
     """TR-26: cached EVM media is downloaded and written without go2rtc."""
     created = datetime.now(UTC) - timedelta(minutes=1)

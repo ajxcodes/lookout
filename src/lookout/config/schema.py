@@ -451,6 +451,13 @@ class RingConfig(BaseModel):
             "go2rtc remain the fallback"
         ),
     )
+    snapshot_rest: bool = Field(
+        default=False,
+        description=(
+            "Opt in to the Ring REST snapshot lane (clients_api/next/{device_id}); "
+            "the go2rtc bridge frame and snapshot polling remain the fallback"
+        ),
+    )
     native_device_ids: list[str] = Field(
         default_factory=list, description="Discovered native Ring device ids"
     )

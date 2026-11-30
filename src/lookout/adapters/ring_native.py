@@ -35,6 +35,7 @@ from lookout.adapters.ring_evm import (
     is_mp4_payload,
     redact_url,
 )
+from lookout.adapters.ring_snapshot import RingSnapshotClient
 from lookout.config.schema import RingConfig
 from lookout.domain.models import CameraEvent, DetectionMetrics, EventCategory, ThreatLevel
 from lookout.ports.egress import VideoRecorderPort
@@ -235,6 +236,7 @@ class RingNativeAdapter(VideoRecorderPort):
         client: Any | None = None,
         cameras: list[Any] | None = None,
         evm_client: Any | None = None,
+        snapshot_client: Any | None = None,
         **kwargs: Any,
     ) -> None:
         self.config = config or RingConfig()
@@ -246,6 +248,8 @@ class RingNativeAdapter(VideoRecorderPort):
         self._auth: Any | None = None
         self._evm_client: Any | None = evm_client
         self._owns_evm_client = False
+        self._snapshot_client: Any | None = snapshot_client
+        self._owns_snapshot_client = False
         self._evm_media_cache: OrderedDict[str, RingCloudMedia] = OrderedDict()
         self._lock = asyncio.Lock()
         self._devices_cache: list[dict[str, Any]] = []
@@ -378,6 +382,37 @@ class RingNativeAdapter(VideoRecorderPort):
             self._owns_evm_client = True
         return self._evm_client
 
+    def _snapshot_client_or_none(self) -> Any | None:
+        """Return the REST snapshot client only when the opt-in flag is enabled."""
+        if not getattr(self.config, "snapshot_rest", False):
+            return None
+        if self._snapshot_client is None:
+            self._snapshot_client = RingSnapshotClient(
+                self.config, token_provider=self._evm_access_token
+            )
+            self._owns_snapshot_client = True
+        return self._snapshot_client
+
+    def _snapshot_device_id(self, camera_id: str) -> str | None:
+        """Resolve the device id for the REST snapshot lane without a network call."""
+        camera = self._camera_config(camera_id)
+        if camera is not None:
+            native_id = getattr(camera, "native_device_id", None)
+            if native_id:
+                return str(native_id)
+        device = self._find_cached(str(camera_id))
+        if device is None and camera is not None:
+            native_id = getattr(camera, "native_device_id", None)
+            if native_id:
+                device = self._find_cached(str(native_id))
+        if device is None:
+            return None
+        for key in ("device_api_id", "device_id", "id"):
+            value = device.get(key)
+            if value:
+                return str(value)
+        return None
+
     def _cache_evm_media(self, event_id: str, media: RingCloudMedia) -> None:
         self._evm_media_cache[event_id] = media
         self._evm_media_cache.move_to_end(event_id)
@@ -388,7 +423,7 @@ class RingNativeAdapter(VideoRecorderPort):
         return self._evm_media_cache.get(event_id)
 
     async def close(self) -> None:
-        """Close the underlying Ring auth session and any owned EVM client."""
+        """Close the underlying Ring auth session and any owned clients."""
         auth, self._auth = self._auth, None
         self._ring_client = None
         if self._owns_evm_client and self._evm_client is not None:
@@ -398,6 +433,13 @@ class RingNativeAdapter(VideoRecorderPort):
                     await close_client()
             self._evm_client = None
             self._owns_evm_client = False
+        if self._owns_snapshot_client and self._snapshot_client is not None:
+            close_snapshot = getattr(self._snapshot_client, "close", None)
+            if close_snapshot is not None:
+                with contextlib.suppress(Exception):
+                    await close_snapshot()
+            self._snapshot_client = None
+            self._owns_snapshot_client = False
         if auth is not None:
             async_close = getattr(auth, "async_close", None)
             if async_close is not None:
@@ -581,14 +623,39 @@ class RingNativeAdapter(VideoRecorderPort):
             handle.write(content)
         return temp_name
 
+    async def _capture_rest_snapshot(self, camera_id: str) -> bytes | None:
+        """Try the opt-in REST snapshot lane, returning ``None`` on any failure."""
+        client = self._snapshot_client_or_none()
+        if client is None:
+            return None
+        device_id = self._snapshot_device_id(camera_id)
+        if not device_id:
+            return None
+        try:
+            content: bytes = await client.capture(device_id)
+        except Exception as exc:  # noqa: BLE001 - the go2rtc lane is the fallback
+            logger.info(
+                "Ring REST snapshot unavailable for '%s': %s",
+                camera_id,
+                redact_error(str(exc)),
+            )
+            return None
+        if not content.startswith(_JPEG_MAGIC):
+            return None
+        return content
+
     async def capture_snapshot(self, camera_id: str) -> str:
-        """Capture a real JPEG frame from the camera's live H.264 bridge stream.
+        """Capture a real JPEG frame, preferring the opt-in REST snapshot lane.
 
         The old ``ring:...&snapshot`` producer re-ran Ring's 406-prone
-        ``clients_api/session`` bootstrap inside go2rtc. Snapshots now come from
-        the working ``exec:`` bridge stream registered under the base camera id.
+        ``clients_api/session`` bootstrap inside go2rtc. The documented fallback
+        chain is REST snapshot → go2rtc bridge frame → snapshot polling; with
+        ``RingConfig.snapshot_rest`` off the REST lane is never constructed.
         """
         camera_id = str(camera_id)
+        rest = await self._capture_rest_snapshot(camera_id)
+        if rest is not None:
+            return self._write_temp(".jpg", rest)
         manager = self._require_stream_manager()
         # Best-effort cleanup of a stale snapshot stream left by an older build,
         # so it stops reconnecting and logging 406 from go2rtc.
@@ -747,7 +814,7 @@ class RingNativeAdapter(VideoRecorderPort):
     def _map_evm_event(
         self, camera_id: str, event: RingEvmEvent, *, since: datetime | None = None
     ) -> dict[str, Any] | None:
-        """Map a typed EVM event onto the legacy payload shape, URL-free."""
+        """Map a typed EVM event onto the legacy payload shape, URL-safe."""
         started = event.started_at
         if since is not None and started is not None and started < _as_utc(since):
             return None
@@ -766,6 +833,16 @@ class RingNativeAdapter(VideoRecorderPort):
             "person_detected": cv.person_detected if cv is not None else None,
             "other_motion": cv.other_motion if cv is not None else None,
         }
+        metadata: dict[str, Any] = {
+            "provider": "ring",
+            "sources": ["evm"],
+            "media": descriptor,
+            "cv_properties": cv_properties,
+            "cv": cv.model_dump() if cv is not None else None,
+        }
+        snapshot_url = _sanitise_metadata_value(event.snapshot_url())
+        if snapshot_url:
+            metadata["snapshot_url"] = snapshot_url
         return {
             "event_id": event_id,
             "camera_id": camera_id,
@@ -773,13 +850,7 @@ class RingNativeAdapter(VideoRecorderPort):
             "kind": event.event_type,
             "answered": None,
             "detection_type": cv.detection_type if cv is not None else None,
-            "metadata": {
-                "provider": "ring",
-                "sources": ["evm"],
-                "media": descriptor,
-                "cv_properties": cv_properties,
-                "cv": cv.model_dump() if cv is not None else None,
-            },
+            "metadata": metadata,
         }
 
     async def _poll_evm(
@@ -877,6 +948,15 @@ class RingNativeAdapter(VideoRecorderPort):
                 )
                 kind = item.get("kind")
                 event_id = str(item.get("id") or item.get("ding_id") or "")
+                snapshot_url = _sanitise_metadata_value(item.get("snapshot_url"))
+                metadata: dict[str, Any] = {
+                    "provider": "ring",
+                    "recording": item.get("recording"),
+                    "snapshot_url": snapshot_url,
+                    "cv_properties": cv_properties,
+                }
+                if snapshot_url:
+                    metadata["snapshot_available"] = True
                 payloads.append(
                     {
                         "event_id": event_id,
@@ -885,12 +965,7 @@ class RingNativeAdapter(VideoRecorderPort):
                         "kind": kind,
                         "answered": item.get("answered"),
                         "detection_type": detection_type,
-                        "metadata": {
-                            "provider": "ring",
-                            "recording": item.get("recording"),
-                            "snapshot_url": item.get("snapshot_url"),
-                            "cv_properties": cv_properties,
-                        },
+                        "metadata": metadata,
                     }
                 )
             # Track raw emptiness for caller's retry decision.
@@ -987,6 +1062,7 @@ class RingNativeAdapter(VideoRecorderPort):
         metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
         metadata.setdefault("provider", "ring")
         media_uri = _local_media_uri(payload.get("media_uri"))
+        snapshot_uri = _local_media_uri(payload.get("snapshot_uri"))
         return CameraEvent(
             id=f"ring-{event_id}",
             camera_id=camera_id,
@@ -998,6 +1074,7 @@ class RingNativeAdapter(VideoRecorderPort):
             summary=summary,
             metrics=metrics,
             media_uri=media_uri,
+            snapshot_uri=snapshot_uri,
             metadata=metadata,
         )
 
