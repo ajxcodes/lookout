@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic client close frame.",
+  "message": {
+    "type": "close",
+    "body": {
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

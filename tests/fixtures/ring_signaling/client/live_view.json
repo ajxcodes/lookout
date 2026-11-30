@@ -1,0 +1,16 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic live_view shape only; no captured account data.",
+  "message": {
+    "type": "live_view",
+    "body": {
+      "doorbot_id": 100000001,
+      "dialog_id": "synthetic-dialog-0001",
+      "entry_point": "SYNTHETIC_ENTRY_POINT",
+      "stream_options": {
+        "videoEnabled": true,
+        "audioEnabled": false
+      }
+    }
+  }
+}

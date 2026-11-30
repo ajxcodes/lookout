@@ -1,0 +1,17 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push event shape only; never subscribed.",
+  "message": {
+    "type": "push_event",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001",
+      "event": {
+        "eventId": "synthetic-event-0001"
+      },
+      "device_data": {
+        "deviceId": "synthetic-device-0001"
+      },
+      "ingestion_time_ms": 1700000000000
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push subscription shape only; never subscribed.",
+  "message": {
+    "type": "push_subscribe",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001",
+      "filter_identifiers": [
+        "synthetic-filter-1"
+      ],
+      "requested_notifications": [
+        "synthetic-notification-1"
+      ]
+    }
+  }
+}

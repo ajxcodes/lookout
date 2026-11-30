@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic heartbeat reply shape only.",
+  "message": {
+    "type": "pong",
+    "body": {
+      "pong": 1
+    }
+  }
+}

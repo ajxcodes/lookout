@@ -65,6 +65,7 @@ ring:
   auth_token: null
   api_url: "https://api.ring.com"
   timeout_seconds: 15.0
+  webrtc_live: false
 
 transcode:
   ffmpeg_path: "ffmpeg"

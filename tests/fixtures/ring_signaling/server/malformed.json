@@ -1,0 +1,8 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic malformed frame; body is intentionally empty.",
+  "message": {
+    "type": "malformed",
+    "body": {}
+  }
+}

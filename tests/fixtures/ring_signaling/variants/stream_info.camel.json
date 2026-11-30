@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic camelCase variant of server/stream_info.json from notes §4.4.",
+  "message": {
+    "type": "stream_info",
+    "body": {
+      "sessionId": "synthetic-session-0001",
+      "url": "https://synthetic.invalid/live/synthetic-session-0001",
+      "isTranscoding": false,
+      "transcodingReason": null
+    }
+  }
+}

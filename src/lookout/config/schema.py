@@ -437,6 +437,13 @@ class RingConfig(BaseModel):
     native_ingestion: bool = Field(
         default=False, description="Whether native Ring ingestion is enabled"
     )
+    webrtc_live: bool = Field(
+        default=False,
+        description=(
+            "Opt in to the native SignalR/WebRTC live path; the ring: go2rtc source "
+            "and snapshot fallback remain the default"
+        ),
+    )
     native_device_ids: list[str] = Field(
         default_factory=list, description="Discovered native Ring device ids"
     )

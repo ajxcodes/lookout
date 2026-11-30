@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic playback shape only; entry point literal comes from notes §5.2.",
+  "message": {
+    "type": "playback",
+    "body": {
+      "doorbot_id": 100000001,
+      "session_id": "synthetic-session-0001",
+      "entry_point": "TIMELINE"
+    }
+  }
+}

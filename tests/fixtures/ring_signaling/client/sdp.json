@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic SDP offer; loopback-only fake body.",
+  "message": {
+    "type": "sdp",
+    "body": {
+      "sdp": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=synthetic\r\nt=0 0\r\n",
+      "session_id": "synthetic-session-0001",
+      "type": "offer"
+    }
+  }
+}

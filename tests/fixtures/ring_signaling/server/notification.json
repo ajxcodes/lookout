@@ -1,0 +1,14 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic server notification shape only.",
+  "message": {
+    "type": "notification",
+    "body": {
+      "notification": {
+        "title": "Synthetic notification"
+      },
+      "notification_scope": "synthetic-scope",
+      "notification_type": "synthetic-type"
+    }
+  }
+}

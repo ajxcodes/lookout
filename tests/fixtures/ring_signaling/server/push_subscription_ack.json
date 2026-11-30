@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push subscription acknowledgement shape only.",
+  "message": {
+    "type": "push_subscription_ack",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push heartbeat shape only.",
+  "message": {
+    "type": "push_heartbeat",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001"
+    }
+  }
+}
