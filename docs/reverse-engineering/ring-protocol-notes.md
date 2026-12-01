@@ -98,6 +98,20 @@ Legacy/clients ding APIs (`com.ringapp.net.api.ClientsApi`, `com.ringapp.orchest
 
 Other relevant: `GET next/{device_id}` (`SnapshotsApi`), `POST /api/v1/rs/history` (`HistoryApi`), `GET doorbots/{deviceId}/motion_sensitivity_profile` / `POST doorbots/{id}/motions_subscribe` / `motions_unsubscribe` (`MotionClientsApi`), `DELETE recordings/public/footages/{deviceId}` (`FootageApi`).
 
+Chime / siren / light families (research-only, #84): `DeviceModelClientsApi` declares
+`POST clients_api/chimes/{device_id}/play_sound` and
+`POST clients_api/chimes/{device_id}/do_not_disturb`, plus the chime-linking paths
+`clients_api/chimes/{chimeId}/doorbots/{doorbellId}/chime_doorbot_link`,
+`clients_api/chimes/{chimeId}/linked_doorbots` and
+`clients_api/doorbots/{chimeId}/linked_chimes`; the related settings surface is
+`notification_settings/v1/doorbots/{device_id}/ding_call` and the already-consumed
+`clients_api/doorbots/{deviceId}/event_types`. The three link verbs were not recovered, and no
+request body or response envelope was recovered for any of these paths — no body shape is
+recorded here. No siren or light control endpoint was recovered: `SmartLighting` is only an
+Android notification channel (§11.3), and `honeycomb/api/v1/` (§3.3) is a base URL with no
+recovered siren or light pathname. See
+`docs/reverse-engineering/ring-chimes-siren-lights-status.md` for the go/no-go record.
+
 ---
 
 ## 4. Live stream (WebRTC + SignalR signaling) — confidence: high
@@ -265,6 +279,7 @@ complement that plan, not duplicate it.
 | Rendering-control proto (§7) | `DetectionMetrics.bounding_boxes` exists but is populated by Lookout's own inference | Optionally map `AztBoundingBox` → `BoundingBox(label="person", confidence, x_min/y_min/x_max/y_max)` and record `InferenceProvenance(provider="ring", model_name="cv_person_detection")`. |
 | Cerulean E2EE (§8) | No E2EE handling | Gate with `isE2ee`: initially skip media download / prefer live-only; key delivery is a separate project. |
 | FCM/ADM push payloads (§11) | `NativeEventPoller` polls EVM; no FCM consumer | Typed, offline parser for captured payloads + channel/category mapping (#86); keep EVM polling as the authoritative event source; no FCM SDK dependency. |
+| Chime / siren / light control (§3.4) | No command path; RingNativeAdapter._video_devices() maps only video_devices, so chimes are not cameras | Research-only (#84): NO-GO until a capture confirms bodies; then a typed DeviceControlPort + audited PtzControlService route, feature-flagged off by default. |
 
 ### 10.3 Suggested staging
 
