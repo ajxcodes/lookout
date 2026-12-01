@@ -264,7 +264,7 @@ complement that plan, not duplicate it.
 | Data-channel commands (§5.2) | No playback control | Map event-player seek/pause/speed to `seek`, `pause`, `play`, `set_playback_speed`, `switch_feed`; `share_keys` for E2EE. |
 | Rendering-control proto (§7) | `DetectionMetrics.bounding_boxes` exists but is populated by Lookout's own inference | Optionally map `AztBoundingBox` → `BoundingBox(label="person", confidence, x_min/y_min/x_max/y_max)` and record `InferenceProvenance(provider="ring", model_name="cv_person_detection")`. |
 | Cerulean E2EE (§8) | No E2EE handling | Gate with `isE2ee`: initially skip media download / prefer live-only; key delivery is a separate project. |
-| FCM/ADM push payloads (§11) | `NativeEventPoller` polls EVM; no FCM consumer | Typed, offline parser for captured payloads + channel/category mapping (#85); keep EVM polling as the authoritative event source; no FCM SDK dependency. |
+| FCM/ADM push payloads (§11) | `NativeEventPoller` polls EVM; no FCM consumer | Typed, offline parser for captured payloads + channel/category mapping (#86); keep EVM polling as the authoritative event source; no FCM SDK dependency. |
 
 ### 10.3 Suggested staging
 
@@ -482,7 +482,7 @@ these are telemetry, not protocol surface.
 
 ### 11.6 Lookout integration notes
 
-- A dedicated parser issue is filed as **#85** (`Ring push notifications — FCM/ADM payload parser + channel/category mapping + token-registration notes`). It is research + typed-fixture mapping: **do not add an FCM SDK dependency** to Lookout.
+- A dedicated parser issue is filed as **#86** (`Ring push notifications — FCM/ADM payload parser + channel/category mapping + token-registration notes`). It is research + typed-fixture mapping: **do not add an FCM SDK dependency** to Lookout.
 - Useful mapping when a captured payload exists: `img:snapshot_url` → `CameraEvent.snapshot_uri`, `video:animation_url` → a media attachment, `analytics:server_id` → dedup/reference id, `android_config:category` → `EventCategory` hint. All values stay in `CameraEvent.metadata` until independently confirmed.
 - Channels/categories are UI concerns; Lookout should map them to its existing notification/egress configuration (ntfy/Home Assistant), not recreate Android channels.
 - Keep the EVM polling path (#77) as the authoritative event source; FCM notes are for parity/debugging only.
