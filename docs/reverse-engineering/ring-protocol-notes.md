@@ -143,6 +143,10 @@ Other confirmed wire keys: `session_id`, `sdp`, `ice`, `ice_removed`, `entry_poi
 
 **Server → client:** `session_created`, `session_started`, `stream_info`, `stream_duration_warning`, `sdp`, `ice`, `ice_restart`, `ice_removed`, `pong`, `preroll_response`, `rpc`, `notification`, `mic_overridden`, `push_event`, `push_error`, `push_subscription_ack`, `push_update_ack`, `telemetry_metadata`, `timed_metadata`, `close`, `malformed`, `unknown`.
 
+Live-session control verdicts (#132): the live-view data channel carries `rpc`, `camera_options` and `stream_options`, and the signaling session carries `mic_enable` / `mic_overridden`; no PTZ command payload and no talk start/stop sequence were captured. Both capabilities are NO-GO until an operator capture confirms them — see `docs/reverse-engineering/ring-live-session-controls-status.md`.
+
+The §5.2 playback verbs (`seek`, `pause`, `play`, `set_playback_speed`, `switch_feed`) are playback control, not PTZ, and `mic_overridden` field names beyond `mic_overridden` itself are unconfirmed.
+
 ### 4.4 Session setup
 
 1. App opens the WS with the headers above.
@@ -281,6 +285,7 @@ complement that plan, not duplicate it.
 | Cerulean E2EE (§8) | `isE2ee` is detected and skipped before download; no key handling exists | Detection is shipped in `ring_evm.py`/`ring_webrtc.py`; Cerulean key delivery and decryption are a NO-GO project. See `docs/reverse-engineering/ring-e2ee-status.md` (#79). |
 | FCM/ADM push payloads (§11) | `NativeEventPoller` polls EVM; no FCM consumer | Typed, offline parser for captured payloads + channel/category mapping (#86); keep EVM polling as the authoritative event source; no FCM SDK dependency. |
 | Chime / siren / light control (§3.4) | No command path; RingNativeAdapter._video_devices() maps only video_devices, so chimes are not cameras | Research-only (#84): NO-GO until a capture confirms bodies; then a typed DeviceControlPort + audited PtzControlService route, feature-flagged off by default. |
+| Live-session control surfaces — PTZ and two-way talk (§4.2–§4.3) | No PTZ or talk command path; `RingNativeAdapter._map_device()` surfaces `model`/`kind`/`family` but advertises no control capability, and `CameraConfig.ptz_protocol` has no ring value | Research-only (#132): both capabilities NO-GO pending an operator capture; then Ring joins `PtzControlPort`/`PtzControlService`, and talk adds a typed port driven by the live-view signaling session — feature-flagged off by default. See `docs/reverse-engineering/ring-live-session-controls-status.md`. |
 
 ### 10.3 Suggested staging
 
