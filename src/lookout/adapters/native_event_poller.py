@@ -353,6 +353,9 @@ class NativeEventPoller:
                     continue
                 event_id = str(event.get("event_id") or "")
                 if not event_id:
+                    # Push-shaped payloads carry the native id under metadata.
+                    event_id = str(self._native_event_id(event) or "")
+                if not event_id:
                     event_id = str(
                         uuid.uuid5(
                             uuid.NAMESPACE_URL,

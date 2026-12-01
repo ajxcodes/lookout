@@ -164,6 +164,62 @@ def _category_from(kind: Any, detection_type: Any) -> EventCategory:
     return EventCategory.ABSTAINED
 
 
+def _stable_event_type(kind: Any, detection_type: Any) -> str:
+    """Return the stable transport trigger for an event.
+
+    This vocabulary remains ``ding``/``package``/``vehicle``/``animal``/
+    ``person``/``motion``/``unknown`` and is the transport trigger, **not** a
+    replacement for ``EventCategory``.
+    """
+    text = f"{kind or ''} {detection_type or ''}".lower()
+    if "ding" in text or "doorbell" in text:
+        return "ding"
+    if "package" in text:
+        return "package"
+    if "vehicle" in text or "car" in text:
+        return "vehicle"
+    if "animal" in text or "pet" in text or "dog" in text or "cat" in text:
+        return "animal"
+    if "person" in text or "human" in text:
+        return "person"
+    if "motion" in text or "shadow" in text or "wind" in text or "leaves" in text:
+        return "motion"
+    return "unknown"
+
+
+def _cv_properties(cv: Any) -> dict[str, Any]:
+    """Normalise a CV block (mapping or typed object) onto payload keys.
+
+    The three historical snake_case keys are always present; ``detection_details``
+    is added only when the response carried a value. ``cv.profiles`` stays in
+    the raw ``metadata["cv"]`` dump.
+    """
+
+    def read(*names: str) -> Any:
+        if cv is None:
+            return None
+        if isinstance(cv, dict):
+            for name in names:
+                if name in cv and cv[name] is not None:
+                    return cv[name]
+            return None
+        for name in names:
+            value = getattr(cv, name, None)
+            if value is not None:
+                return value
+        return None
+
+    properties: dict[str, Any] = {
+        "detection_type": read("detectionType", "detection_type"),
+        "person_detected": read("personDetected", "person_detected"),
+        "other_motion": read("otherMotion", "other_motion"),
+    }
+    detection_details = read("detectionDetails", "detection_details")
+    if detection_details is not None:
+        properties["detection_details"] = detection_details
+    return properties
+
+
 def _access_token_from(source: Any) -> str | None:
     """Extract a usable bearer token from a ring_doorbell auth/client object."""
     if source is None:
@@ -828,11 +884,7 @@ class RingNativeAdapter(VideoRecorderPort):
             logger.info("Ring EVM media skipped for event %s: e2ee_unsupported", event_id)
         descriptor = media.public_descriptor() if media is not None else {"available": False}
         cv = event.cv
-        cv_properties = {
-            "detection_type": cv.detection_type if cv is not None else None,
-            "person_detected": cv.person_detected if cv is not None else None,
-            "other_motion": cv.other_motion if cv is not None else None,
-        }
+        cv_properties = _cv_properties(cv)
         metadata: dict[str, Any] = {
             "provider": "ring",
             "sources": ["evm"],
@@ -850,41 +902,102 @@ class RingNativeAdapter(VideoRecorderPort):
             "kind": event.event_type,
             "answered": None,
             "detection_type": cv.detection_type if cv is not None else None,
+            "event_type": _stable_event_type(
+                event.event_type, cv.detection_type if cv is not None else None
+            ),
             "metadata": metadata,
         }
 
     async def _poll_evm(
-        self, camera_id: str, device: Any, since: datetime | None
+        self, camera_id: str, device: Any | None, since: datetime | None
     ) -> list[dict[str, Any]]:
-        """Fetch up to ``_EVM_MAX_PAGES`` EVM history pages and map them."""
+        """Fetch EVM history, falling back to the activity feed, and dedupe.
+
+        A failed device resolution must not block the EVM lane: ``_evm_device_id``
+        already falls back to the camera config and then the camera id.
+        """
         client = self._evm_client_or_none()
         if client is None:
             return []
         device_id = self._evm_device_id(camera_id, device)
         payloads: list[dict[str, Any]] = []
-        page: int | None = 0
-        fetched = 0
-        while page is not None and fetched < _EVM_MAX_PAGES:
-            result = await client.get_events(device_id, since=since, page=page)
-            for event in getattr(result, "events", ()):
-                payload = self._map_evm_event(camera_id, event, since=since)
-                if payload is not None:
-                    payloads.append(payload)
-            page = getattr(result, "next_page", None)
-            fetched += 1
+        try:
+            page: int | None = 0
+            fetched = 0
+            while page is not None and fetched < _EVM_MAX_PAGES:
+                result = await client.get_events(device_id, since=since, page=page)
+                for event in getattr(result, "events", ()):
+                    payload = self._map_evm_event(camera_id, event, since=since)
+                    if payload is not None:
+                        payloads.append(payload)
+                page = getattr(result, "next_page", None)
+                fetched += 1
+        except Exception as exc:  # noqa: BLE001 - the activity feed is the fallback
+            logger.info("Ring EVM history unavailable for '%s': %s", camera_id, type(exc).__name__)
+            payloads = []
+        if not payloads:
+            payloads = await self._poll_activity_feed(client, device_id, since, camera_id)
+        return self._dedupe_payloads(payloads)
+
+    async def _poll_activity_feed(
+        self,
+        client: Any,
+        device_id: str,
+        since: datetime | None,
+        camera_id: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch the EVM activity feed as the second EVM source, best-effort."""
+        fetch = getattr(client, "get_activity_feed", None)
+        if not callable(fetch):
+            return []
+        try:
+            result = await fetch(device_id, since=since, page=0)
+        except Exception as exc:  # noqa: BLE001 - the feed is best-effort
+            logger.info(
+                "Ring EVM activity feed unavailable for '%s': %s",
+                camera_id,
+                type(exc).__name__,
+            )
+            return []
+        payloads: list[dict[str, Any]] = []
+        for event in getattr(result, "events", ()):
+            payload = self._map_evm_event(camera_id, event, since=since)
+            if payload is not None:
+                payloads.append(payload)
         return payloads
 
     @staticmethod
+    def _dedupe_payloads(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep the first payload per non-empty ``event_id``."""
+        seen: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for payload in payloads:
+            event_id = str(payload.get("event_id") or "")
+            if event_id:
+                if event_id in seen:
+                    continue
+                seen.add(event_id)
+            deduped.append(payload)
+        return deduped
+
+    @staticmethod
     def _combine_payloads(legacy: dict[str, Any], evm: dict[str, Any]) -> dict[str, Any]:
-        """Enrich a legacy payload with EVM metadata without adding any URL."""
+        """Enrich a legacy payload with EVM metadata; never erase a legacy value."""
         combined = dict(legacy)
         metadata = dict(legacy.get("metadata") or {})
         evm_metadata = evm.get("metadata") or {}
         metadata["provider"] = "ring"
         metadata["sources"] = ["ring_history", "evm"]
-        for key in ("media", "cv_properties", "cv"):
+        for key in ("media", "cv"):
             if key in evm_metadata:
                 metadata[key] = evm_metadata[key]
+        legacy_cv = metadata.get("cv_properties")
+        merged_cv = dict(legacy_cv) if isinstance(legacy_cv, dict) else {}
+        evm_cv = evm_metadata.get("cv_properties")
+        if isinstance(evm_cv, dict):
+            merged_cv.update({key: value for key, value in evm_cv.items() if value is not None})
+        if merged_cv:
+            metadata["cv_properties"] = merged_cv
         metadata = _sanitise_metadata_value(metadata)
         combined["metadata"] = metadata
         if combined.get("detection_type") is None:
@@ -942,10 +1055,8 @@ class RingNativeAdapter(VideoRecorderPort):
                 created = _parse_datetime(item.get("created_at"))
                 if since is not None and created is not None and created < _as_utc(since):
                     continue
-                cv_properties = item.get("cv_properties")
-                detection_type = (
-                    cv_properties.get("detection_type") if isinstance(cv_properties, dict) else None
-                )
+                cv_properties = _cv_properties(item.get("cv_properties"))
+                detection_type = cv_properties["detection_type"]
                 kind = item.get("kind")
                 event_id = str(item.get("id") or item.get("ding_id") or "")
                 snapshot_url = _sanitise_metadata_value(item.get("snapshot_url"))
@@ -965,6 +1076,7 @@ class RingNativeAdapter(VideoRecorderPort):
                         "kind": kind,
                         "answered": item.get("answered"),
                         "detection_type": detection_type,
+                        "event_type": _stable_event_type(kind, detection_type),
                         "metadata": metadata,
                     }
                 )
@@ -972,6 +1084,8 @@ class RingNativeAdapter(VideoRecorderPort):
             self._last_ring_raw_empty = raw_empty
             return payloads
 
+        payloads: list[dict[str, Any]] = []
+        legacy_error: Exception | None = None
         max_attempts = max(2, len(self._profile_state.profiles) + 1)
         denials = 0
         for attempt in range(max_attempts):
@@ -983,53 +1097,69 @@ class RingNativeAdapter(VideoRecorderPort):
                 if is_authz_denied(exc):
                     denials += 1
                     if denials >= len(self._profile_state.profiles):
-                        raise RingAuthError(
+                        auth_error = RingAuthError(
                             "ring_authz_denied: Ring rejected all available client profiles "
                             f"({denials} of {len(self._profile_state.profiles)} profile(s)) "
                             f"after {attempt + 1} attempt(s); check the refresh token "
                             "and retry later."
-                        ) from exc
+                        )
+                        if not getattr(self.config, "evm_history", False):
+                            raise auth_error from exc
+                        legacy_error = auth_error
+                        break
                     self._profile_state.rotate()
                     await self._invalidate_ring_client()
                     continue
+                if getattr(self.config, "evm_history", False):
+                    legacy_error = exc
+                    break
                 if attempt == 0:
                     await self._invalidate_ring_client()
                     continue
                 raise
-
-            if getattr(self.config, "evm_history", False) and resolved_device is not None:
-                try:
-                    evm_payloads = await self._poll_evm(camera_id, resolved_device, since)
-                except Exception as exc:  # noqa: BLE001 - EVM is best-effort only
-                    logger.info(
-                        "Ring EVM history unavailable for '%s': %s",
-                        camera_id,
-                        type(exc).__name__,
-                    )
-                    evm_payloads = []
-                if evm_payloads:
-                    payloads = self._merge_payloads(payloads, evm_payloads)
-                self._last_ring_raw_empty = not payloads
 
             raw_empty = getattr(self, "_last_ring_raw_empty", False)
             # Retry once on suspicious empty history for internal (non-external) clients.
             if raw_empty and attempt == 0 and self._external_client is None:
                 await self._invalidate_ring_client()
                 continue
+            break
 
-            # Persist rotated tokens after a successful fetch.
-            if self._auth is not None:
-                with contextlib.suppress(Exception):
-                    self._persist_refreshed_token(self._auth)
+        # The EVM lane fetches exactly once per tick, after the legacy retry
+        # decision, so a quiet camera no longer issues two EVM requests.
+        if getattr(self.config, "evm_history", False):
+            try:
+                evm_payloads = await self._poll_evm(camera_id, resolved_device, since)
+            except Exception as exc:  # noqa: BLE001 - EVM is best-effort only
+                logger.info(
+                    "Ring EVM history unavailable for '%s': %s",
+                    camera_id,
+                    type(exc).__name__,
+                )
+                evm_payloads = []
+            if evm_payloads:
+                payloads = self._merge_payloads(payloads, evm_payloads)
 
-            self._last_success = datetime.now(UTC)
-            self._last_event_count = len(payloads)
-            self._last_error = None
-            self.consecutive_failures = 0
-            return payloads
+        if legacy_error is not None and not payloads:
+            raise legacy_error
+        if legacy_error is not None:
+            logger.info(
+                "Ring legacy history unavailable for '%s': %s",
+                camera_id,
+                type(legacy_error).__name__,
+            )
 
-        # Should not reach here, but keep a safe fallback.
-        return []
+        self._last_ring_raw_empty = not payloads
+        # Persist rotated tokens after a successful fetch.
+        if self._auth is not None:
+            with contextlib.suppress(Exception):
+                self._persist_refreshed_token(self._auth)
+
+        self._last_success = datetime.now(UTC)
+        self._last_event_count = len(payloads)
+        self._last_error = None
+        self.consecutive_failures = 0
+        return payloads
 
     async def ingest_event(self, payload: dict[str, Any] | None = None) -> CameraEvent:
         """Build a CameraEvent from a real Ring event payload."""
@@ -1051,6 +1181,7 @@ class RingNativeAdapter(VideoRecorderPort):
         kind = payload.get("kind")
         detection_type = payload.get("detection_type")
         category = _category_from(kind, detection_type)
+        event_type = str(payload.get("event_type") or _stable_event_type(kind, detection_type))
         summary = f"Ring {kind or 'event'}"
         if detection_type:
             summary += f" ({detection_type})"
@@ -1061,6 +1192,7 @@ class RingNativeAdapter(VideoRecorderPort):
         raw_metadata = _sanitise_metadata_value(dict(payload.get("metadata") or {}))
         metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
         metadata.setdefault("provider", "ring")
+        metadata.setdefault("event_type", event_type)
         media_uri = _local_media_uri(payload.get("media_uri"))
         snapshot_uri = _local_media_uri(payload.get("snapshot_uri"))
         return CameraEvent(

@@ -582,3 +582,75 @@ async def test_health_last_poll_reports_failed_attempts() -> None:
     await poller._tick()
 
     assert poller.health["last_poll"] is not None and poller.health["last_success"] is None
+
+
+async def test_poller_dedupes_evm_and_legacy_ring_history_into_one_event() -> None:
+    """TR-14: one ingest per ``event_id`` when EVM and legacy return the same id."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "987654",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "event_id": "987654",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "event_id": "555001",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:01:00+00:00",
+                },
+            ]
+        }
+    )
+    ingested_ids: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested_ids.append(str(payload["metadata"].get("event_id")))
+        return {"id": f"event-{len(ingested_ids)}"}
+
+    poller = NativeEventPoller(config=_config(), wyze=FakeAdapter(), ring=adapter, ingest=ingest)
+
+    await poller._tick()
+
+    assert ingested_ids == ["987654", "555001"]
+
+
+async def test_poller_uses_metadata_event_id_for_dedup() -> None:
+    """TR-15: a push-shaped payload dedupes on ``metadata.event_id``."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {
+                    "metadata": {"event_id": "push-shape-1", "provider": "ring"},
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "metadata": {"event_id": "push-shape-1", "provider": "ring"},
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        }
+    )
+    ingested: list[dict[str, Any]] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload)
+        return {"id": "x"}
+
+    poller = NativeEventPoller(config=_config(), wyze=FakeAdapter(), ring=adapter, ingest=ingest)
+
+    await poller._tick()
+
+    assert len(ingested) == 1
