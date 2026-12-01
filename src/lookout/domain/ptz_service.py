@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 from lookout.domain.models import (
     PUSH_SETTING_KEYS,
+    DeviceSettingsSnapshot,
+    MotionProfileWriteResult,
     MotionTagState,
     MotionTagWriteResult,
     PanScanState,
@@ -18,6 +20,7 @@ from lookout.domain.models import (
 
 if TYPE_CHECKING:
     from lookout.ports.egress import (
+        DeviceSettingsPort,
         MotionTagPort,
         PanScanPort,
         PtzControlPort,
@@ -79,6 +82,9 @@ class PtzControlService:
         self.push_settings_adapter: WyzePushSettingsPort | None = kwargs.get(
             "push_settings_adapter"
         )
+        self.device_settings_adapter: DeviceSettingsPort | None = kwargs.get(
+            "device_settings_adapter"
+        )
 
     @staticmethod
     def _reraise(exc: Exception) -> None:
@@ -132,18 +138,24 @@ class PtzControlService:
     ) -> None:
         if self.audit_logger is None:
             return
+        details: dict[str, Any] = {
+            "camera_id": camera_id,
+            "action": action,
+            "payload": payload,
+            "result": result,
+            "source": "api",
+        }
+        # Surface the write payload at the top level too (the capability audit
+        # contract, e.g. ``details["motion_sensitivity_profile"]``) while
+        # keeping the historical nested ``payload`` shape intact.
+        for key, value in payload.items():
+            details.setdefault(key, value)
         with contextlib.suppress(Exception):
             await self.audit_logger.log(
                 action=action,
                 entity_type="camera",
                 entity_id=camera_id,
-                details={
-                    "camera_id": camera_id,
-                    "action": action,
-                    "payload": payload,
-                    "result": result,
-                    "source": "api",
-                },
+                details=details,
             )
 
     async def _ensure_enabled(self, camera: Any, camera_id: str) -> None:
@@ -408,6 +420,63 @@ class PtzControlService:
 
     async def patch_settings(self, *a: Any, **k: Any) -> Any:
         return await self.update_settings(*a, **k)
+
+    # Ring device settings and health (native provider capability)
+    @staticmethod
+    def _ring_device_key(camera: Any) -> str | None:
+        provider = (getattr(camera, "native_provider", None) or "").lower()
+        if provider != "ring":
+            return None
+        device_id = getattr(camera, "native_device_id", None) or getattr(camera, "id", None)
+        return str(device_id) if device_id else None
+
+    async def get_ring_settings(self, camera_id: str) -> DeviceSettingsSnapshot:
+        """Compose the typed Ring settings snapshot for one camera."""
+        camera = self._camera(camera_id)
+        key = self._ring_device_key(camera)
+        if key is None or self.device_settings_adapter is None:
+            return DeviceSettingsSnapshot(
+                camera_id=camera_id, supported=False, reason="unsupported"
+            )
+        device = await self.device_settings_adapter.get_device(key)
+        health = await self.device_settings_adapter.get_health(key, device=device)
+        motion_profile = await self.device_settings_adapter.get_motion_profile(key)
+        event_types = await self.device_settings_adapter.list_event_types(key)
+        return DeviceSettingsSnapshot(
+            camera_id=camera_id,
+            supported=True,
+            device=device,
+            health=health,
+            motion_profile=motion_profile,
+            event_types=event_types,
+        )
+
+    async def set_ring_motion_profile(
+        self, camera_id: str, profile: dict[str, Any]
+    ) -> MotionProfileWriteResult:
+        """Write the Ring motion-sensitivity profile, then audit the write."""
+        camera = self._camera(camera_id)
+        key = self._ring_device_key(camera)
+        if key is None or self.device_settings_adapter is None:
+            raise _http_exception(
+                501, f"Ring device settings not supported for camera '{camera_id}'"
+            )
+        if not profile:
+            raise _http_exception(
+                400, f"Motion sensitivity profile is required for camera '{camera_id}'"
+            )
+        result = await self.device_settings_adapter.set_motion_profile(key, dict(profile))
+        if not result.supported:
+            raise _http_exception(
+                501, f"Ring motion profile not supported for camera '{camera_id}'"
+            )
+        await self._audit(
+            "ring_motion_profile_set",
+            camera_id,
+            {"motion_sensitivity_profile": dict(profile)},
+            "ok",
+        )
+        return result
 
     # Motion tagging (Wyze cloud device-management capability)
     async def get_motion_tag(self, camera_id: str) -> MotionTagState:

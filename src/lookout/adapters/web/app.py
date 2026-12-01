@@ -79,6 +79,7 @@ from lookout.domain.models import ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService
 from lookout.ports.egress import EventRepositoryPort
+from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -613,6 +614,10 @@ def create_app(
         if ring_native is not None:
             with suppress(Exception):
                 await ring_native.close()
+        ring_device_settings = getattr(app.state, "ring_device_settings", None)
+        if ring_device_settings is not None:
+            with suppress(Exception):
+                await ring_device_settings.close()
         if native_manager is not None:
             with suppress(Exception):
                 await native_manager.stop()
@@ -790,6 +795,16 @@ def create_app(
         cameras=(active_config.cameras if active_config is not None else []),
     )
 
+    # Typed Ring device settings/health. Best-effort like the Wyze capability
+    # adapters: a missing token or import must not stop create_app.
+    app.state.ring_device_settings = None
+    try:
+        app.state.ring_device_settings = build_ring_device_settings_adapter(
+            ring_native_config, native=app.state.ring_native
+        )
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Ring device settings adapter unavailable: %s", type(exc).__name__)
+
     # Motion tagging over two lanes: the Wyze device-management cloud API first
     # (HL_CAM4-class) and the HL/Hualai camera-property lane second (cam v3 /
     # Pan v3). Construction is best-effort so a missing optional dependency
@@ -941,6 +956,7 @@ def create_app(
         motion_tag_adapter=motion_tag_adapter,
         pan_scan_adapter=pan_scan_adapter,
         push_settings_adapter=push_settings_adapter,
+        device_settings_adapter=app.state.ring_device_settings,
         config=active_config,
         config_path=resolved_config_path,
     )

@@ -10,9 +10,14 @@ if TYPE_CHECKING:
     from lookout.domain.models import (
         CameraEvent,
         DetectionMetrics,
+        DeviceEventTypes,
+        DeviceHealth,
+        DeviceInfo,
         EventCategory,
         EvictionResult,
         InferenceProvenance,
+        MotionProfile,
+        MotionProfileWriteResult,
         MotionTagState,
         MotionTagWriteResult,
         PanScanState,
@@ -302,4 +307,36 @@ class HlCameraPropertyPort(Protocol):
 
     async def set_property(self, camera_name: str, property_name: str, value: Any) -> Any:
         """Write a camera property and return the raw transport response."""
+        ...
+
+
+@runtime_checkable
+class DeviceSettingsPort(Protocol):
+    """Port for typed read/write of device settings and health.
+
+    Capability reads that the device does not expose degrade to an explicit
+    ``supported=False`` result; a missing device or failed write raises a typed
+    adapter error instead.
+    """
+
+    async def get_device(self, device_id: str) -> DeviceInfo:
+        """Read the typed device identity/connectivity record."""
+        ...
+
+    async def get_health(self, device_id: str, *, device: DeviceInfo | None = None) -> DeviceHealth:
+        """Derive reachability, reusing a supplied device read when given."""
+        ...
+
+    async def get_motion_profile(self, device_id: str) -> MotionProfile:
+        """Read the motion-sensitivity profile; absent capability is unsupported."""
+        ...
+
+    async def set_motion_profile(
+        self, device_id: str, profile: dict[str, Any]
+    ) -> MotionProfileWriteResult:
+        """Write the motion-sensitivity profile; returns the raw redacted response."""
+        ...
+
+    async def list_event_types(self, device_id: str) -> DeviceEventTypes:
+        """Read notification event types; absent capability is unsupported."""
         ...

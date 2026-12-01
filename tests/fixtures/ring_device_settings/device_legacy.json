@@ -1,0 +1,8 @@
+{
+  "device_id": "synthetic-device-hash",
+  "name": "Synthetic Doorbell",
+  "model": "doorbell_v4",
+  "kind": "doorbell",
+  "family": "doorbots",
+  "connection_status": "online"
+}

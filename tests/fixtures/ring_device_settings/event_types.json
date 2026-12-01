@@ -1,0 +1,7 @@
+{
+  "event_types": [
+    "motion",
+    "ding",
+    "person"
+  ]
+}
