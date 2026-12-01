@@ -9,6 +9,9 @@ copied here.
 - `server/<type>.json` — one server→client message per §4.3 type.
 - `variants/*.camel.json` — the §4.4 camelCase spelling of a server fixture.
 
+`server/push_event.json` also carries the §6 event-plane CV mapping fields
+(`eventType`, `startTime`, `cv`) and stays synthetic and URL-free.
+
 Each file is shaped `{"synthetic": true, "notes": "...", "message": {...}}`.
 Identifiers (`doorbot_id`, `session_id`, `dialog_id`) are fixed synthetic values;
 SDP bodies are loopback-only fakes and ICE candidates use `127.0.0.1`.

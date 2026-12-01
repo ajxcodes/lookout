@@ -377,3 +377,44 @@ def test_media_kind_for_normalises_parameters() -> None:
     assert media_kind_for("VIDEO/MP4; charset=binary") is MediaKind.MP4
     assert media_kind_for("application/vnd.apple.mpegurl") is MediaKind.HLS
     assert media_kind_for(None) is MediaKind.UNKNOWN
+
+
+async def test_evm_client_activity_feed_request_is_pinned_for_open_question() -> None:
+    """TR-1: the activity feed is a pinned GET candidate with query params."""
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"events": [], "total": 0})
+
+    client, _ = _mock_client(handler)
+    await client.get_activity_feed("100000001", since=datetime(2025, 12, 31, 23, 55, tzinfo=UTC))
+
+    assert len(calls) == 1
+    request = calls[0]
+    assert request.method == "GET"
+    assert request.url.path == "/evm/v2/activity_feed/events"
+    assert dict(request.url.params) == {
+        "limit": "50",
+        "offset": "0",
+        "sourceId": "100000001",
+        "startTime": "2025-12-31T23:55:00Z",
+    }
+
+
+async def test_evm_client_activity_feed_parses_events_and_drops_foreign_sources() -> None:
+    """TR-2: the feed drops rows whose ``sourceId`` names another device."""
+    payload = {
+        "events": [
+            {"eventId": "synthetic-event-0001", "sourceId": "100000001"},
+            {"eventId": "foreign-event-0002", "sourceId": "100000002"},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client, _ = _mock_client(handler)
+    page = await client.get_activity_feed("100000001")
+
+    assert [event.event_id for event in page.events] == ["synthetic-event-0001"]

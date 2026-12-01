@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 EVM_HISTORY_PATH = "evm/v3/history/events"
+EVM_ACTIVITY_FEED_PATH = "evm/v2/activity_feed/events"
 EVM_EVENT_PATH = "evm/v2/history/events/{event_id}"
 DEFAULT_EVM_USER_AGENT = "android:com.ringapp"
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
@@ -307,6 +308,41 @@ class RingEvmEvent(BaseModel):
         return min(candidates, key=lambda media: order[media.media_kind()])
 
 
+def event_from_push_body(body: dict[str, Any] | None) -> RingEvmEvent | None:
+    """Map a SignalR ``push_event`` body onto the typed EVM event model.
+
+    The push transport is **not** implemented; this inert mapper only pins the
+    event-plane parity described in
+    ``docs/reverse-engineering/ring-push-event-status.md``. It never logs and
+    never returns a payload dictionary.
+    """
+    if not isinstance(body, dict):
+        return None
+    raw_event = body.get("event")
+    if not isinstance(raw_event, dict):
+        return None
+    candidates = dict(raw_event)
+    if not candidates.get("sourceId") and not candidates.get("source_id"):
+        for device_key in ("deviceData", "device_data"):
+            device_data = body.get(device_key)
+            if not isinstance(device_data, dict):
+                continue
+            for id_key in ("deviceId", "device_id", "id"):
+                device_id = device_data.get(id_key)
+                if device_id:
+                    candidates["sourceId"] = str(device_id)
+                    break
+            if candidates.get("sourceId"):
+                break
+    try:
+        event = RingEvmEvent.model_validate(candidates)
+    except ValueError:
+        return None
+    if not event.event_id:
+        return None
+    return event
+
+
 @dataclass(frozen=True)
 class RingEvmHistoryPage:
     """One page of Ring EVM history events."""
@@ -394,6 +430,22 @@ def _next_page(body: Any, *, page: int, limit: int) -> int | None:
     if token:
         return page + 1
     return None
+
+
+def _parse_event_rows(payload: Any, *, device_id: str | None = None) -> list[RingEvmEvent]:
+    """Parse raw event rows, optionally dropping rows from a foreign source."""
+    events: list[RingEvmEvent] = []
+    for raw in _extract_event_dicts(payload):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            event = RingEvmEvent.model_validate(raw)
+        except ValueError:
+            continue
+        if device_id is not None and event.source_id and str(event.source_id) != str(device_id):
+            continue
+        events.append(event)
+    return events
 
 
 class RingEvmClient:
@@ -512,17 +564,47 @@ class RingEvmClient:
             payload = response.json()
         except ValueError as exc:
             raise RingEvmResponseError("Ring EVM history response was not valid JSON") from exc
-        raw_events = _extract_event_dicts(payload)
-        events: list[RingEvmEvent] = []
-        for raw in raw_events:
-            if not isinstance(raw, dict):
-                continue
-            try:
-                events.append(RingEvmEvent.model_validate(raw))
-            except ValueError:
-                continue
         return RingEvmHistoryPage(
-            events=tuple(events), next_page=_next_page(payload, page=page, limit=limit)
+            events=tuple(_parse_event_rows(payload)),
+            next_page=_next_page(payload, page=page, limit=limit),
+        )
+
+    async def get_activity_feed(
+        self,
+        device_id: str | None = None,
+        *,
+        since: datetime | None = None,
+        page: int = 0,
+        limit: int = 50,
+    ) -> RingEvmHistoryPage:
+        """Fetch one page of the Ring EVM activity feed (GET with query params)."""
+        page = max(0, int(page))
+        limit = max(1, int(limit))
+        params: dict[str, Any] = {"limit": limit, "offset": page * limit}
+        if device_id is not None:
+            params["sourceId"] = str(device_id)
+        if since is not None:
+            params["startTime"] = _format_evm_time(since)
+        url = f"{self.base_url}/{EVM_ACTIVITY_FEED_PATH}"
+        try:
+            response = await self._http().get(
+                url,
+                params=params,
+                headers=self._request_headers(json_body=False),
+                timeout=self.timeout,
+            )
+        except httpx.HTTPError as exc:
+            raise RingEvmError("Ring EVM activity feed request failed: network error") from exc
+        self._raise_for_status(response)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RingEvmResponseError(
+                "Ring EVM activity feed response was not valid JSON"
+            ) from exc
+        return RingEvmHistoryPage(
+            events=tuple(_parse_event_rows(payload, device_id=device_id)),
+            next_page=_next_page(payload, page=page, limit=limit),
         )
 
     async def get_event(self, event_id: str) -> RingEvmEvent | None:
