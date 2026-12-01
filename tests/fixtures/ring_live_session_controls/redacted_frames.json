@@ -1,0 +1,86 @@
+{
+  "synthetic": true,
+  "producer": "redact_frame",
+  "frames": [
+    {
+      "direction": "client_to_server",
+      "raw": {
+        "type": "mic_enable",
+        "body": {
+          "session_id": "synthetic-session"
+        }
+      },
+      "redacted": {
+        "body": {
+          "session_id": "<redacted:str:17>"
+        },
+        "type": "mic_enable"
+      }
+    },
+    {
+      "direction": "server_to_client",
+      "raw": {
+        "type": "mic_overridden",
+        "body": {
+          "mic_overridden": false,
+          "session_id": "synthetic-session",
+          "userId": "synthetic-user",
+          "timestamp": 1
+        }
+      },
+      "redacted": {
+        "body": {
+          "mic_overridden": false,
+          "session_id": "<redacted:str:17>",
+          "timestamp": "<redacted:number>",
+          "userId": "<redacted:str:14>"
+        },
+        "type": "mic_overridden"
+      }
+    },
+    {
+      "direction": "client_to_server",
+      "raw": {
+        "type": "rpc",
+        "body": {
+          "rpc": {
+            "verb": "SYNTHETIC-VERB",
+            "value": 1
+          },
+          "session_id": "synthetic-session"
+        }
+      },
+      "redacted": {
+        "body": {
+          "rpc": {
+            "value": "<redacted:number>",
+            "verb": "<redacted:str:14>"
+          },
+          "session_id": "<redacted:str:17>"
+        },
+        "type": "rpc"
+      }
+    },
+    {
+      "direction": "client_to_server",
+      "raw": {
+        "type": "camera_options",
+        "body": {
+          "camera_options": {
+            "mode": "SYNTHETIC-MODE"
+          },
+          "session_id": "synthetic-session"
+        }
+      },
+      "redacted": {
+        "body": {
+          "camera_options": {
+            "mode": "<redacted:str:14>"
+          },
+          "session_id": "<redacted:str:17>"
+        },
+        "type": "camera_options"
+      }
+    }
+  ]
+}
