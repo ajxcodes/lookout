@@ -1,0 +1,44 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic section 7 message with three invalid boxes: inverted corners, a box missing confidence, and a pixel box with no resolution. Every box must be dropped without raising. No on-device capture exists.",
+  "message": {
+    "message_type": "azt_state",
+    "show_radar_data": true,
+    "azt_state": {
+      "azt_bounding_box": [
+        {
+          "coordinate_top_left": {
+            "x": 0.8,
+            "y": 0.8
+          },
+          "coordinate_bottom_right": {
+            "x": 0.2,
+            "y": 0.2
+          },
+          "confidence": 0.5
+        },
+        {
+          "coordinate_top_left": {
+            "x": 0.1,
+            "y": 0.1
+          },
+          "coordinate_bottom_right": {
+            "x": 0.4,
+            "y": 0.4
+          }
+        },
+        {
+          "coordinate_top_left": {
+            "x": 480,
+            "y": 216
+          },
+          "coordinate_bottom_right": {
+            "x": 1440,
+            "y": 864
+          },
+          "confidence": 0.93
+        }
+      ]
+    }
+  }
+}
