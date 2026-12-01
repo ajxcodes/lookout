@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from lookout.config.schema import RingConfig
 
@@ -35,6 +35,14 @@ EVM_ACTIVITY_FEED_PATH = "evm/v2/activity_feed/events"
 EVM_EVENT_PATH = "evm/v2/history/events/{event_id}"
 DEFAULT_EVM_USER_AGENT = "android:com.ringapp"
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
+
+# Audit markers only: these record which probe candidate pinned the request
+# shape in ``docs/reverse-engineering/ring-evm-history-status.md``. They are
+# never read when building a request.
+# The measured history event-query candidates were all rejected, so no history
+# request is pinned. The activity feed was accepted with the shipped #77 GET.
+PINNED_HISTORY_PROBE_CANDIDATE: str | None = None
+PINNED_FEED_PROBE_CANDIDATE: str | None = "feed_repro"
 
 _SNAPSHOT_URL_KEYS = ("url", "snapshotUrl", "snapshot_url", "thumbnailUrl", "thumbnail_url")
 _MAX_SNAPSHOT_URL_DEPTH = 4
@@ -115,6 +123,20 @@ class MediaProbe:
 
 class RingEvmError(RuntimeError):
     """Raised when a Ring EVM request fails (message is always fixed text)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        status_code: int | None = None,
+        content_type: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        # Typed, non-sensitive diagnostics: never a URL, body, token or device id.
+        self.reason = reason
+        self.status_code = status_code
+        self.content_type = content_type
 
 
 class RingEvmAuthError(RingEvmError):
@@ -233,6 +255,36 @@ def _first_snapshot_url(value: Any, *, depth: int = 0) -> str | None:
     return None
 
 
+_MEASURED_MEDIA_VISUALIZATIONS = (
+    "cloud_media_visualization",
+    "local_media_visualization",
+)
+
+
+def _measured_visualization_media(container: Any) -> list[dict[str, Any]]:
+    """Return media rows under the measured visualization path.
+
+    The live activity feed nests media at
+    ``visualizations_with_context.visualizations.<kind>.media``. The walk is an
+    explicit, bounded path: no generic deep search, and nothing outside the two
+    named visualization kinds is read.
+    """
+    if not isinstance(container, dict):
+        return []
+    visualizations = container.get("visualizations")
+    if not isinstance(visualizations, dict):
+        return []
+    rows: list[dict[str, Any]] = []
+    for kind in _MEASURED_MEDIA_VISUALIZATIONS:
+        visualization = visualizations.get(kind)
+        if not isinstance(visualization, dict):
+            continue
+        media = visualization.get("media")
+        if isinstance(media, list):
+            rows.extend(item for item in media if isinstance(item, dict))
+    return rows
+
+
 class RingEvmEvent(BaseModel):
     """A Ring EVM history event, tolerating camelCase and snake-case fields."""
 
@@ -252,8 +304,10 @@ class RingEvmEvent(BaseModel):
         default=None, validation_alias=AliasChoices("sourceType", "source_type")
     )
     event_type: str | None = Field(
-        default=None, validation_alias=AliasChoices("eventType", "event_type")
+        default=None,
+        validation_alias=AliasChoices("eventType", "event_type", "type"),
     )
+    subtype: str | None = Field(default=None)
     start_time: str | int | float | None = Field(
         default=None, validation_alias=AliasChoices("startTime", "start_time")
     )
@@ -281,8 +335,24 @@ class RingEvmEvent(BaseModel):
         default_factory=list, validation_alias=AliasChoices("media", "medias")
     )
     visualizations: list[Any] | dict[str, Any] | None = Field(default=None, repr=False)
+    # The measured feed envelope carries signed media URLs inside this block;
+    # keep it typed and out of the repr so a raw URL can never be rendered.
+    visualizations_with_context: dict[str, Any] | None = Field(default=None, repr=False)
     device: dict[str, Any] | None = Field(default=None, repr=False)
     credentials: Any | None = Field(default=None, repr=False, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_measured_media(cls, data: Any) -> Any:
+        """Surface the measured nested media as the event's media list."""
+        if not isinstance(data, dict):
+            return data
+        if data.get("media") or data.get("medias"):
+            return data
+        measured = _measured_visualization_media(data.get("visualizations_with_context"))
+        if not measured:
+            return data
+        return {**data, "media": measured}
 
     @property
     def started_at(self) -> datetime | None:
@@ -388,7 +458,13 @@ def _format_evm_time(value: datetime) -> str:
 
 
 def _extract_event_dicts(body: Any) -> list[Any]:
-    """Return the raw event list from a bare array or a known envelope."""
+    """Return the raw event list from a measured envelope or the legacy shapes.
+
+    The measured activity-feed body is a JSON object whose ``events`` value is a
+    **mapping keyed by event id**. That one measured shape is accepted alongside
+    the bare list and the legacy ``events``/``items``/``data`` lists. No generic
+    recursive search is performed: any other shape stays ``unexpected_shape``.
+    """
     if isinstance(body, list):
         return body
     if isinstance(body, dict):
@@ -396,8 +472,15 @@ def _extract_event_dicts(body: Any) -> list[Any]:
             value = body.get(key)
             if isinstance(value, list):
                 return value
-        raise RingEvmResponseError("Ring EVM history response had no event list")
-    raise RingEvmResponseError("Ring EVM history response had an unexpected shape")
+        events = body.get("events")
+        if isinstance(events, dict) and all(isinstance(item, dict) for item in events.values()):
+            return list(events.values())
+        raise RingEvmResponseError(
+            "Ring EVM history response had no event list", reason="unexpected_shape"
+        )
+    raise RingEvmResponseError(
+        "Ring EVM history response had an unexpected shape", reason="unexpected_shape"
+    )
 
 
 def _extract_single_event(body: Any) -> dict[str, Any] | None:
@@ -460,6 +543,9 @@ class RingEvmClient:
         client: httpx.AsyncClient | None = None,
         base_url: str | None = None,
         timeout: float | None = None,
+        hardware_id: str | None = None,
+        user_agent: str | None = None,
+        client_api_version: int | str | None = None,
     ) -> None:
         self._config = config or RingConfig()
         self._access_token = access_token
@@ -468,7 +554,11 @@ class RingEvmClient:
         self._owns_client = client is None
         self.base_url = (base_url or self._config.api_url).rstrip("/")
         self.timeout = float(timeout if timeout is not None else self._config.timeout_seconds)
-        self._user_agent = self._config.api_user_agent or DEFAULT_EVM_USER_AGENT
+        self._hardware_id = str(hardware_id) if hardware_id else None
+        self._client_api_version = (
+            str(client_api_version) if client_api_version is not None else None
+        )
+        self._user_agent = self._config.api_user_agent or user_agent or DEFAULT_EVM_USER_AGENT
 
     def __repr__(self) -> str:
         return f"RingEvmClient(base_url={self.base_url!r})"
@@ -482,7 +572,7 @@ class RingEvmClient:
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.timeout), follow_redirects=True
+                timeout=httpx.Timeout(self.timeout), follow_redirects=False
             )
             self._owns_client = True
         return self._client
@@ -501,12 +591,18 @@ class RingEvmClient:
     def _request_headers(self, *, json_body: bool) -> dict[str, str]:
         token = self._resolve_token()
         if not token:
-            raise RingEvmAuthError("Ring EVM access token is unavailable")
+            raise RingEvmAuthError(
+                "Ring EVM access token is unavailable", reason="auth_unavailable"
+            )
         headers = {
             "accept": "application/json",
             "authorization": f"Bearer {token}",
             "user-agent": self._user_agent,
         }
+        if self._hardware_id:
+            headers["hardware_id"] = self._hardware_id
+        if self._client_api_version is not None:
+            headers["client-api-version"] = self._client_api_version
         if json_body:
             headers["content-type"] = "application/json"
         return headers
@@ -519,14 +615,42 @@ class RingEvmClient:
     @staticmethod
     def _raise_for_status(response: httpx.Response) -> None:
         status = response.status_code
+        content_type = response.headers.get("content-type")
         if status in (401, 403):
-            raise RingEvmAuthError(f"Ring EVM request was rejected (HTTP {status})")
+            raise RingEvmAuthError(
+                f"Ring EVM request was rejected (HTTP {status})",
+                reason="auth_rejected",
+                status_code=status,
+                content_type=content_type,
+            )
+        if 300 <= status < 400:
+            raise RingEvmResponseError(
+                f"Ring EVM request was redirected (HTTP {status})",
+                reason="redirected",
+                status_code=status,
+                content_type=content_type,
+            )
         if status == 429:
-            raise RingEvmResponseError(f"Ring EVM request was rate limited (HTTP {status})")
+            raise RingEvmResponseError(
+                f"Ring EVM request was rate limited (HTTP {status})",
+                reason="rate_limited",
+                status_code=status,
+                content_type=content_type,
+            )
         if status >= 500:
-            raise RingEvmResponseError(f"Ring EVM upstream failed (HTTP {status})")
+            raise RingEvmResponseError(
+                f"Ring EVM upstream failed (HTTP {status})",
+                reason="upstream_failed",
+                status_code=status,
+                content_type=content_type,
+            )
         if status >= 400:
-            raise RingEvmResponseError(f"Ring EVM request was rejected (HTTP {status})")
+            raise RingEvmResponseError(
+                f"Ring EVM request was rejected (HTTP {status})",
+                reason="http_rejected",
+                status_code=status,
+                content_type=content_type,
+            )
 
     async def get_events(
         self,
@@ -558,14 +682,20 @@ class RingEvmClient:
                 timeout=self.timeout,
             )
         except httpx.HTTPError as exc:
-            raise RingEvmError("Ring EVM history request failed: network error") from exc
+            raise RingEvmError(
+                "Ring EVM history request failed: network error", reason="network_error"
+            ) from exc
         self._raise_for_status(response)
         try:
             payload = response.json()
         except ValueError as exc:
-            raise RingEvmResponseError("Ring EVM history response was not valid JSON") from exc
+            raise RingEvmResponseError(
+                "Ring EVM history response was not valid JSON",
+                reason="non_json",
+                content_type=response.headers.get("content-type"),
+            ) from exc
         return RingEvmHistoryPage(
-            events=tuple(_parse_event_rows(payload)),
+            events=tuple(_parse_event_rows(payload, device_id=device_id)),
             next_page=_next_page(payload, page=page, limit=limit),
         )
 
@@ -594,13 +724,17 @@ class RingEvmClient:
                 timeout=self.timeout,
             )
         except httpx.HTTPError as exc:
-            raise RingEvmError("Ring EVM activity feed request failed: network error") from exc
+            raise RingEvmError(
+                "Ring EVM activity feed request failed: network error", reason="network_error"
+            ) from exc
         self._raise_for_status(response)
         try:
             payload = response.json()
         except ValueError as exc:
             raise RingEvmResponseError(
-                "Ring EVM activity feed response was not valid JSON"
+                "Ring EVM activity feed response was not valid JSON",
+                reason="non_json",
+                content_type=response.headers.get("content-type"),
             ) from exc
         return RingEvmHistoryPage(
             events=tuple(_parse_event_rows(payload, device_id=device_id)),
@@ -618,21 +752,31 @@ class RingEvmClient:
                 timeout=self.timeout,
             )
         except httpx.HTTPError as exc:
-            raise RingEvmError("Ring EVM event request failed: network error") from exc
+            raise RingEvmError(
+                "Ring EVM event request failed: network error", reason="network_error"
+            ) from exc
         if response.status_code == 404:
             return None
         self._raise_for_status(response)
         try:
             payload = response.json()
         except ValueError as exc:
-            raise RingEvmResponseError("Ring EVM event response was not valid JSON") from exc
+            raise RingEvmResponseError(
+                "Ring EVM event response was not valid JSON",
+                reason="non_json",
+                content_type=response.headers.get("content-type"),
+            ) from exc
         raw = _extract_single_event(payload)
         if raw is None:
-            raise RingEvmResponseError("Ring EVM event response had an unexpected shape")
+            raise RingEvmResponseError(
+                "Ring EVM event response had an unexpected shape", reason="unexpected_shape"
+            )
         try:
             return RingEvmEvent.model_validate(raw)
         except ValueError as exc:
-            raise RingEvmResponseError("Ring EVM event response was malformed") from exc
+            raise RingEvmResponseError(
+                "Ring EVM event response was malformed", reason="malformed_event"
+            ) from exc
 
     async def fetch_media(
         self, media: RingCloudMedia | None, *, max_bytes: int = MAX_MEDIA_BYTES
