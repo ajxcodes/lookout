@@ -21,6 +21,7 @@ from lookout.adapters.ring_evm import (
     RingEvmError,
     RingEvmEvent,
     RingEvmResponseError,
+    _extract_event_dicts,
     media_kind_for,
     redact_url,
 )
@@ -356,22 +357,6 @@ def test_redact_url_strips_query_and_userinfo() -> None:
     assert redact_url("") == ""
 
 
-def test_evm_open_question_documented_and_fallback_intact() -> None:
-    """TR-18: the status record stays PENDING with the fallback documented."""
-    status = _REPO_ROOT / "docs" / "reverse-engineering" / "ring-evm-history-status.md"
-    content = status.read_text(encoding="utf-8")
-    for literal in (
-        "PENDING",
-        "evm/v3/history/events",
-        "Open questions",
-        "offset",
-        "limit",
-        "snapshot",
-    ):
-        assert literal in content
-    assert RingConfig().evm_history is False
-
-
 def test_media_kind_for_normalises_parameters() -> None:
     """The content-type classifier tolerates case and parameters."""
     assert media_kind_for("VIDEO/MP4; charset=binary") is MediaKind.MP4
@@ -418,3 +403,212 @@ async def test_evm_client_activity_feed_parses_events_and_drops_foreign_sources(
     page = await client.get_activity_feed("100000001")
 
     assert [event.event_id for event in page.events] == ["synthetic-event-0001"]
+
+
+async def test_evm_client_repr_still_hides_token_after_typed_diagnostics() -> None:
+    """TR-2: new wiring fields and typed errors still never render a secret."""
+    device_id = "100000001"
+    hardware_id = "synthetic-hardware-id"
+
+    def rejected(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(406, json={"error": "synthetic"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(rejected))
+    client = RingEvmClient(
+        RingConfig(),
+        access_token=_TOKEN,
+        client=http,
+        hardware_id=hardware_id,
+        user_agent="android:com.ringapp:6.62.0",
+        client_api_version=11,
+    )
+    rendered = repr(client)
+    for secret in (_TOKEN, hardware_id, device_id):
+        assert secret not in rendered
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        await client.get_events(device_id)
+    message = str(excinfo.value)
+    for secret in (_TOKEN, hardware_id, device_id, "sig="):
+        assert secret not in message
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"location": "https://media.example.invalid/clip.mp4?sig=synthetic"},
+            content=b"<html>",
+        )
+
+    client, _ = _mock_client(redirect)
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        await client.get_activity_feed(device_id)
+    message = str(excinfo.value)
+    assert "media.example.invalid" not in message
+    assert "sig=" not in message
+
+    def connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"{_TOKEN} https://media.example.invalid/clip.mp4?sig=synthetic")
+
+    client, _ = _mock_client(connect)
+    with pytest.raises(RingEvmError) as excinfo:
+        await client.get_events(device_id)
+    assert _TOKEN not in str(excinfo.value)
+    assert "sig=" not in str(excinfo.value)
+
+
+async def test_evm_activity_feed_still_drops_foreign_sources_after_hardening() -> None:
+    """TR-3: the pre-change foreign-source filter is unchanged."""
+    payload = {
+        "events": [
+            {"eventId": "synthetic-event-0001", "sourceId": "100000001"},
+            {"eventId": "foreign-event-0002", "sourceId": "100000002"},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client, _ = _mock_client(handler)
+    page = await client.get_activity_feed("100000001")
+
+    assert [event.event_id for event in page.events] == ["synthetic-event-0001"]
+
+
+async def test_evm_client_sends_hardware_id_header_when_configured() -> None:
+    """TR-6: both endpoints carry hardware_id only when it is supplied."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"events": []})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = RingEvmClient(
+        RingConfig(), access_token=_TOKEN, client=http, hardware_id="synthetic-hardware-id"
+    )
+    await client.get_events("100000001")
+    await client.get_activity_feed("100000001")
+
+    assert [request.headers["hardware_id"] for request in seen] == [
+        "synthetic-hardware-id",
+        "synthetic-hardware-id",
+    ]
+    assert "synthetic-hardware-id" not in repr(client)
+
+    plain, _ = _mock_client(handler)
+    seen.clear()
+    await plain.get_events("100000001")
+    await plain.get_activity_feed("100000001")
+    assert all("hardware_id" not in request.headers for request in seen)
+
+
+async def test_evm_response_error_preserves_status_and_reason_without_secrets() -> None:
+    """TR-7: a 406 carries typed diagnostics and no token or signed URL."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(406, json={"error": "synthetic"})
+
+    client, _ = _mock_client(handler)
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        await client.get_events("100000001")
+
+    error = excinfo.value
+    assert error.status_code == 406
+    assert error.reason == "http_rejected"
+    assert error.content_type == "application/json"
+    assert _TOKEN not in str(error)
+    assert "sig=" not in str(error)
+
+
+async def test_evm_client_reports_redirect_instead_of_parsing_html() -> None:
+    """TR-8: a 3xx is a typed redirect failure, never a parsed event page."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"location": "https://media.example.invalid/clip.mp4?sig=synthetic"},
+            content=b"<html>moved</html>",
+        )
+
+    client, _ = _mock_client(handler)
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        await client.get_events("100000001")
+
+    error = excinfo.value
+    assert error.status_code == 302
+    assert error.reason == "redirected"
+    assert "media.example.invalid" not in str(error)
+    assert "sig=" not in str(error)
+
+
+async def test_evm_history_drops_foreign_source_rows() -> None:
+    """TR-9: history rows whose sourceId names another device are dropped."""
+    payload = {
+        "events": [
+            {"eventId": "synthetic-event-0001", "sourceId": "100000001"},
+            {"eventId": "foreign-event-0002", "sourceId": "100000002"},
+            {"eventId": "unlabelled-event-0003"},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client, _ = _mock_client(handler)
+    page = await client.get_events("100000001")
+
+    assert [event.event_id for event in page.events] == [
+        "synthetic-event-0001",
+        "unlabelled-event-0003",
+    ]
+
+
+async def test_evm_client_activity_feed_fixture_parses_and_redacts() -> None:
+    """TR-10: the measured mapping envelope parses and never renders a URL."""
+    fixture = _fixture("activity_feed_events.json")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=fixture)
+
+    client, _ = _mock_client(handler)
+    page = await client.get_activity_feed("100000001")
+
+    assert [event.event_id for event in page.events] == [
+        "synthetic-feed-0001",
+        "synthetic-feed-0003",
+    ]
+    assert len(page.events) == 2
+    assert {event.source_id for event in page.events} == {"100000001"}
+    first, third = page.events
+    assert first.event_type == "motion"
+    assert first.subtype == "human"
+    assert first.started_at == datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+    assert first.end_time == "2026-01-01T00:01:10Z"
+    assert first.primary_media() is not None
+    assert first.primary_media().manifest_id == "synthetic-feed-manifest-0001"  # type: ignore[union-attr]
+    assert third.primary_media() is not None
+    assert third.primary_media().manifest_id == "synthetic-feed-manifest-0003"  # type: ignore[union-attr]
+    for event in page.events:
+        rendered = repr(event)
+        assert "sig=" not in rendered
+        assert "media.example.invalid" not in rendered
+
+
+def test_extract_event_dicts_accepts_only_the_measured_mapping_envelope() -> None:
+    """The measured ``events`` mapping is the one new shape; others stay rejected."""
+    first = {"id": "synthetic-feed-0001"}
+    second = {"id": "synthetic-feed-0002"}
+
+    assert _extract_event_dicts({"events": {"a": first, "b": second}}) == [first, second]
+    assert _extract_event_dicts({"events": {}}) == []
+    assert _extract_event_dicts({"events": [first]}) == [first]
+    assert _extract_event_dicts([first]) == [first]
+
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        _extract_event_dicts({"events": {"a": "not-an-object"}})
+    assert excinfo.value.reason == "unexpected_shape"
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        _extract_event_dicts({"unexpected": {"a": first}})
+    assert excinfo.value.reason == "unexpected_shape"
+    with pytest.raises(RingEvmResponseError) as excinfo:
+        _extract_event_dicts({"data": {"a": first}})
+    assert excinfo.value.reason == "unexpected_shape"

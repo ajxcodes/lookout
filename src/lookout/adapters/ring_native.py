@@ -434,9 +434,33 @@ class RingNativeAdapter(VideoRecorderPort):
         if not getattr(self.config, "evm_history", False):
             return None
         if self._evm_client is None:
-            self._evm_client = RingEvmClient(self.config, token_provider=self._evm_access_token)
+            self._evm_client = RingEvmClient(
+                self.config,
+                token_provider=self._evm_access_token,
+                hardware_id=self._evm_hardware_id(),
+                user_agent=self.config.api_user_agent or self._profile_state.current().user_agent,
+            )
             self._owns_evm_client = True
         return self._evm_client
+
+    def _evm_hardware_id(self) -> str | None:
+        """Resolve the Ring hardware id for header parity (never logged).
+
+        An unconfigured token must not hide a hardware id the live auth state
+        already carries, so every source is tried before giving up.
+        """
+        try:
+            inner = decode_ring_token(self._token())
+        except RingAuthError:
+            inner = {}
+        hardware_id = inner.get("hid")
+        if hardware_id:
+            return str(hardware_id)
+        for source in (self._auth, getattr(self._external_client, "auth", None)):
+            hardware_id = getattr(source, "hardware_id", None)
+            if hardware_id:
+                return str(hardware_id)
+        return None
 
     def _snapshot_client_or_none(self) -> Any | None:
         """Return the REST snapshot client only when the opt-in flag is enabled."""
@@ -933,7 +957,13 @@ class RingNativeAdapter(VideoRecorderPort):
                 page = getattr(result, "next_page", None)
                 fetched += 1
         except Exception as exc:  # noqa: BLE001 - the activity feed is the fallback
-            logger.info("Ring EVM history unavailable for '%s': %s", camera_id, type(exc).__name__)
+            logger.info(
+                "Ring EVM history unavailable for '%s': %s (status=%s reason=%s)",
+                camera_id,
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+                getattr(exc, "reason", None),
+            )
             payloads = []
         if not payloads:
             payloads = await self._poll_activity_feed(client, device_id, since, camera_id)
@@ -954,9 +984,11 @@ class RingNativeAdapter(VideoRecorderPort):
             result = await fetch(device_id, since=since, page=0)
         except Exception as exc:  # noqa: BLE001 - the feed is best-effort
             logger.info(
-                "Ring EVM activity feed unavailable for '%s': %s",
+                "Ring EVM activity feed unavailable for '%s': %s (status=%s reason=%s)",
                 camera_id,
                 type(exc).__name__,
+                getattr(exc, "status_code", None),
+                getattr(exc, "reason", None),
             )
             return []
         payloads: list[dict[str, Any]] = []

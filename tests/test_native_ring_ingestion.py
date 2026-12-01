@@ -19,6 +19,7 @@ from lookout.adapters.ring_evm import (
     RingEvmError,
     RingEvmEvent,
     RingEvmHistoryPage,
+    RingEvmResponseError,
 )
 from lookout.adapters.ring_native import (
     RingAuthError,
@@ -724,6 +725,14 @@ def _evm_adapter(
     return adapter, device
 
 
+def test_evm_hardware_id_falls_back_to_auth_when_token_unconfigured() -> None:
+    """An unconfigured token must not hide the live auth hardware id."""
+    adapter = RingNativeAdapter(config=RingConfig())
+    adapter._auth = SimpleNamespace(hardware_id="synthetic-hardware-id")
+
+    assert adapter._evm_hardware_id() == "synthetic-hardware-id"
+
+
 async def test_poll_events_merges_evm_and_legacy_history_deduplicated() -> None:
     """TR-19: EVM events merge with legacy history and dedupe on event_id."""
     created = datetime.now(UTC) - timedelta(minutes=2)
@@ -1377,3 +1386,62 @@ async def test_ingest_event_carries_stable_event_type_into_metadata() -> None:
 
     assert event.metadata["event_type"] == "person"
     assert derived.metadata["event_type"] == "motion"
+
+
+async def test_poll_events_falls_back_to_activity_feed_when_history_rejected() -> None:
+    """TR-4: a typed history rejection still yields the activity-feed ids."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        error=RingEvmResponseError(
+            "synthetic history rejected", status_code=406, reason="http_rejected"
+        ),
+        activity_events=[_evm_event("feed-event-1", start=created)],
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["feed-event-1"]
+    assert adapter.consecutive_failures == 0
+
+
+async def test_poll_events_merges_evm_and_legacy_history_without_duplicates() -> None:
+    """TR-5: an overlapping EVM page keeps the legacy-first deduplicated list."""
+    created = datetime.now(UTC) - timedelta(minutes=2)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("987654", start=created),
+            _evm_event("555001", start=created + timedelta(seconds=30)),
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[{"id": 987654, "created_at": created, "kind": "motion", "cv_properties": {}}],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+    event_ids = [payload["event_id"] for payload in payloads]
+
+    assert event_ids == ["987654", "555001"]
+    assert len(event_ids) == len(set(event_ids))
+
+
+async def test_poll_evm_logs_safe_status_fields(caplog: pytest.LogCaptureFixture) -> None:
+    """TR-11: the EVM log carries typed status fields and no credential text."""
+    import logging
+
+    error = RingEvmResponseError(
+        f"{SYNTHETIC_TOKEN} {SYNTHETIC_MEDIA_URL} 410964110",
+        status_code=406,
+        reason="http_rejected",
+    )
+    evm = FakeEvmClient(error=error, activity_error=error)
+    adapter, _ = _evm_adapter(evm)
+    caplog.set_level(logging.INFO)
+
+    await adapter.poll_events("front_door")
+
+    assert "status=406" in caplog.text
+    assert "reason=http_rejected" in caplog.text
+    for secret in (SYNTHETIC_TOKEN, "sig=", "media.example.invalid", "410964110"):
+        assert secret not in caplog.text
