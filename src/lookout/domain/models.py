@@ -274,3 +274,85 @@ class SdCoverageResult:
     supported: bool
     intervals: list[SdCoverageInterval] = field(default_factory=list)
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """Typed identity and connectivity read for one Ring device.
+
+    ``device_api_id`` is the stable upstream path key. Response fields whose
+    shape or casing is not yet verified live stay in ``metadata``; they are
+    never promoted to a typed property.
+    """
+
+    device_api_id: str
+    device_id: str | None = None
+    name: str | None = None
+    model: str | None = None
+    kind: str | None = None
+    family: str | None = None
+    connection_status: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DeviceHealth:
+    """Derived device reachability with the redacted read metadata."""
+
+    device_api_id: str
+    reachable: bool
+    connection_status: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MotionProfile:
+    """Read outcome for a device motion-sensitivity profile.
+
+    ``supported`` is False when the capability endpoint answers 404/405.
+    ``profile`` holds the untouched, redacted ``motion_sensitivity_profile``
+    object; every other response key stays in ``metadata``.
+    """
+
+    device_api_id: str
+    supported: bool
+    profile: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class MotionProfileWriteResult:
+    """Outcome of a motion-sensitivity profile write."""
+
+    device_api_id: str
+    supported: bool = True
+    profile: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DeviceEventTypes:
+    """Read outcome for the device notification event types.
+
+    ``supported`` is False when the capability endpoint answers 404/405.
+    """
+
+    device_api_id: str
+    supported: bool
+    event_types: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DeviceSettingsSnapshot:
+    """Composed typed snapshot for one camera's Ring device settings."""
+
+    camera_id: str
+    supported: bool
+    device: DeviceInfo | None = None
+    health: DeviceHealth | None = None
+    motion_profile: MotionProfile | None = None
+    event_types: DeviceEventTypes | None = None
+    reason: str | None = None

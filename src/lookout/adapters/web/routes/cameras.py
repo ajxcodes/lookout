@@ -4,6 +4,7 @@ import inspect
 import logging
 import os
 import secrets
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,11 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from lookout.adapters.ring_device_settings import (
+    RingDeviceSettingsAuthError,
+    RingDeviceSettingsError,
+    RingDeviceSettingsNotFoundError,
+)
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
@@ -473,6 +479,12 @@ class PanScanRequest(BaseModel):
 class PushSettingsRequest(BaseModel):
     key: str
     enabled: bool
+
+
+class RingMotionProfileRequest(BaseModel):
+    """The only writable Ring setting: the motion-sensitivity profile object."""
+
+    motion_sensitivity_profile: dict[str, Any] = Field(..., min_length=1)
 
 
 def _require_api_key(request: Request) -> None:
@@ -1082,6 +1094,74 @@ async def camera_wyze_push_settings_set(
         "settings": dict(getattr(camera, "wyze_push_settings", None) or {}),
         "result": getattr(result, "raw", {}),
     }
+
+
+def _ring_settings_http_exception(exc: Exception) -> HTTPException:
+    """Map typed adapter errors to their safe HTTP status."""
+    if isinstance(exc, RingDeviceSettingsAuthError):
+        return HTTPException(status_code=401, detail=str(exc))
+    if isinstance(exc, RingDeviceSettingsNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, RingDeviceSettingsError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=502, detail="Ring device settings request failed")
+
+
+@router.get("/cameras/{camera_id}/ring_settings")
+@router.get("/v1/cameras/{camera_id}/ring_settings")
+async def camera_ring_settings(camera_id: str, request: Request) -> dict[str, Any]:
+    """Read the composed typed Ring device settings and health snapshot."""
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "get_ring_settings"):
+        return {
+            "status": "ok",
+            "camera_id": camera_id,
+            "supported": False,
+            "reason": "unsupported",
+        }
+    try:
+        snapshot = await service.get_ring_settings(camera_id)
+    except HTTPException:
+        raise
+    except RingDeviceSettingsError as exc:
+        raise _ring_settings_http_exception(exc) from None
+    payload = asdict(snapshot)
+    payload["status"] = "ok"
+    return payload
+
+
+@router.patch("/cameras/{camera_id}/ring_settings")
+@router.patch("/v1/cameras/{camera_id}/ring_settings")
+async def camera_ring_settings_patch(
+    camera_id: str, payload: RingMotionProfileRequest, request: Request
+) -> dict[str, Any]:
+    """Write the motion-sensitivity profile through the audited domain service."""
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "set_ring_motion_profile"):
+        raise HTTPException(
+            status_code=501,
+            detail=f"Ring device settings not supported for camera '{camera_id}'",
+        ) from None
+    try:
+        result = await service.set_ring_motion_profile(
+            camera_id, dict(payload.motion_sensitivity_profile)
+        )
+    except HTTPException:
+        raise
+    except RingDeviceSettingsError as exc:
+        raise _ring_settings_http_exception(exc) from None
+    body = asdict(result)
+    body["status"] = "ok"
+    body["camera_id"] = camera_id
+    return body
 
 
 @router.post("/cameras/{camera_id}/stream/restart")

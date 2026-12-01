@@ -429,6 +429,10 @@ class RingNativeAdapter(VideoRecorderPort):
             return token
         return _access_token_from(getattr(self._external_client, "auth", None))
 
+    def access_token(self) -> str | None:
+        """Public additive accessor for the current Ring bearer, or ``None``."""
+        return self._evm_access_token()
+
     def _evm_client_or_none(self) -> Any | None:
         """Return the EVM client only when the opt-in flag is enabled."""
         if not getattr(self.config, "evm_history", False):
