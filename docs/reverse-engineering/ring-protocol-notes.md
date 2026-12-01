@@ -220,6 +220,7 @@ Media formats seen in strings: `video/mp4`, `application/x-mpegURL` (HLS `m3u8`)
 - Content-encryption keys: `auth/mobile/encryptionkey`, `account/e2ee/`, `account_settings/e2ee`, `/auth/mobile/encryptionkey`, `CredentialRequestProvider`, `EncryptionCekManagerImpl`, `KeyDelivery` APIs.
 - Media responses carry `isE2ee`; encrypted playback uses `WebRtcEncrypted` / `CloudWebRtcEncrypted` session types and the `share_keys` data-channel command.
 - Local device setup exposes an AP-mode HTTP surface at `http://192.168.240.1/ring/...` and `/gainspan/...`: `system/config/app_info`, `system/config/network`, `system/config/reg_domain`, `system/prov/ap_list`, `e2ee/status`, `e2ee/certificate`, `e2ee/enrollment`.
+- **Go/no-go record (#79):** `docs/reverse-engineering/ring-e2ee-status.md` — **NO-GO** for Cerulean key delivery, media decryption and `share_keys`; `isE2ee` media and sessions are detected and skipped with `e2ee_unsupported`.
 
 ---
 
@@ -277,7 +278,7 @@ complement that plan, not duplicate it.
 | WebRTC/SignalR signaling (§4) | go2rtc `ring:` source (bridge) | Optional native live path: SignalR WS + `live_view`/`playback` messages, SDP/ICE, feed media into go2rtc; keep `ring:` source and snapshot polling as fallbacks. |
 | Data-channel commands (§5.2) | No playback control | Map event-player seek/pause/speed to `seek`, `pause`, `play`, `set_playback_speed`, `switch_feed`; `share_keys` for E2EE. |
 | Rendering-control proto (§7) | `DetectionMetrics.bounding_boxes` exists but is populated by Lookout's own inference | Optionally map `AztBoundingBox` → `BoundingBox(label="person", confidence, x_min/y_min/x_max/y_max)` and record `InferenceProvenance(provider="ring", model_name="cv_person_detection")`. |
-| Cerulean E2EE (§8) | No E2EE handling | Gate with `isE2ee`: initially skip media download / prefer live-only; key delivery is a separate project. |
+| Cerulean E2EE (§8) | `isE2ee` is detected and skipped before download; no key handling exists | Detection is shipped in `ring_evm.py`/`ring_webrtc.py`; Cerulean key delivery and decryption are a NO-GO project. See `docs/reverse-engineering/ring-e2ee-status.md` (#79). |
 | FCM/ADM push payloads (§11) | `NativeEventPoller` polls EVM; no FCM consumer | Typed, offline parser for captured payloads + channel/category mapping (#86); keep EVM polling as the authoritative event source; no FCM SDK dependency. |
 | Chime / siren / light control (§3.4) | No command path; RingNativeAdapter._video_devices() maps only video_devices, so chimes are not cameras | Research-only (#84): NO-GO until a capture confirms bodies; then a typed DeviceControlPort + audited PtzControlService route, feature-flagged off by default. |
 
@@ -365,6 +366,7 @@ already uses them, so no poller change is required for Stage A. `CameraEvent` al
 - E2EE: `OrchestratorCloudMediaResponse.isE2ee` is the cheap signal to skip cloud media download;
   Cerulean/CKMS key delivery is a distinct subsystem and should remain out of scope for the first
   integration increment.
+- **Decision (#79):** Cerulean key delivery and E2EE decryption are **NO-GO**; see `docs/reverse-engineering/ring-e2ee-status.md`.
 
 ### 10.7 Tests and quality gates
 
