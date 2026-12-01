@@ -35,6 +35,7 @@ from lookout.adapters.ring_evm import (
     is_mp4_payload,
     redact_url,
 )
+from lookout.adapters.ring_rendering_control import RING_CV_MODEL_NAME, extract_rendering_control
 from lookout.adapters.ring_snapshot import RingSnapshotClient
 from lookout.config.schema import RingConfig
 from lookout.domain.models import CameraEvent, DetectionMetrics, EventCategory, ThreatLevel
@@ -1221,12 +1222,17 @@ class RingNativeAdapter(VideoRecorderPort):
         summary = f"Ring {kind or 'event'}"
         if detection_type:
             summary += f" ({detection_type})"
+        boxes, ring_provenance = extract_rendering_control(payload)
         metrics = DetectionMetrics(
             confidence=0.0,
+            bounding_boxes=boxes,
             duration_seconds=float(payload.get("duration_seconds") or 0.0),
         )
         raw_metadata = _sanitise_metadata_value(dict(payload.get("metadata") or {}))
         metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
+        metadata.pop("rendering_control", None)
+        if boxes:
+            metadata["motion_tagging"] = {"source": RING_CV_MODEL_NAME, "boxes": len(boxes)}
         metadata.setdefault("provider", "ring")
         metadata.setdefault("event_type", event_type)
         media_uri = _local_media_uri(payload.get("media_uri"))
@@ -1241,6 +1247,7 @@ class RingNativeAdapter(VideoRecorderPort):
             else ThreatLevel.LOW,
             summary=summary,
             metrics=metrics,
+            provenance=[ring_provenance] if ring_provenance is not None else [],
             media_uri=media_uri,
             snapshot_uri=snapshot_uri,
             metadata=metadata,

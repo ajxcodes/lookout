@@ -1,0 +1,25 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic section 7 AztState message with one normalized person box. Shaped from recovered field names only; no on-device capture exists and no protobuf field number is implied.",
+  "message": {
+    "message_type": "azt_state",
+    "show_radar_data": true,
+    "client_device_settings": {
+      "show_radar_data": true
+    },
+    "person_detected": true,
+    "azt_state": {
+      "azt_bounding_box": {
+        "coordinate_top_left": {
+          "x": 0.25,
+          "y": 0.2
+        },
+        "coordinate_bottom_right": {
+          "x": 0.75,
+          "y": 0.8
+        },
+        "confidence": 0.93
+      }
+    }
+  }
+}
