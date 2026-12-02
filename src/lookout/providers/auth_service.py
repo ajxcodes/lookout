@@ -22,7 +22,12 @@ from typing import Any
 
 from lookout.config.schema import RingConfig, WyzeConfig
 from lookout.providers.base import AuthResult
-from lookout.providers.config_io import atomic_write_config, rollback_config
+from lookout.providers.config_io import (
+    ConfigWriteError,
+    atomic_write_config,
+    merge_missing_provider_credentials,
+    rollback_config,
+)
 from lookout.providers.credential_probe import DEFAULT_SIDECAR_DIR, credentials_present
 from lookout.providers.credential_store import clear_provider_credentials
 
@@ -172,6 +177,12 @@ def apply_credentials(
     so callers can roll back if post-success verification fails.
     """
     pid = str(provider_id).lower()
+    if config_path is not None:
+        # Carry on-disk credentials (and Ring ``pnc``) onto the live object
+        # before computing the rotation patch.
+        merge_missing_provider_credentials(config, config_path)
+
+    patch: dict[str, Any] = {}
     if pid == "ring":
         from lookout.adapters.ring_auth import merge_ring_token
         from lookout.adapters.ring_native import RingAuthError, decode_ring_token
@@ -197,25 +208,32 @@ def apply_credentials(
         # ``pnc`` (and any other existing fields) are intentionally untouched;
         # the merge helper is shared with the native Python issuer.
         new_raw = merge_ring_token(existing_raw, str(raw))
-        section.auth_token = new_raw
-        section.refresh_token = new_raw
+        patch = {
+            "auth_token": new_raw,
+            "refresh_token": new_raw,
+            "logged_out": False,
+            "session_id": None,
+            "two_factor_auth_required": False,
+        }
         if email:
-            section.email = email
-        section.logged_out = False
-        section.session_id = None
-        section.two_factor_auth_required = False
+            patch["email"] = email
     elif pid == "wyze":
         section = getattr(config, "wyze", None)
         if section is None:
             section = WyzeConfig()
             config.wyze = section
-        section.auth_token = auth_token
-        section.refresh_token = refresh_token
-        if email:
-            section.email = email
-        section.logged_out = False
+        patch = {"logged_out": False}
+        if auth_token is not None:
+            patch["auth_token"] = auth_token
+        if refresh_token is not None:
+            patch["refresh_token"] = refresh_token
+        if email is not None:
+            patch["email"] = email
     else:
         raise ValueError(f"Unsupported authentication provider '{provider_id}'")
+
+    for field, value in patch.items():
+        setattr(section, field, value)
 
     _sync_live_config(request_state, pid, section)
 
@@ -223,7 +241,7 @@ def apply_credentials(
         _resync_sidecar_env(config, pid, sidecar_dir)
 
     if config_path is not None:
-        return atomic_write_config(config, config_path)
+        return atomic_write_config(config, config_path, provider_patch={pid: patch})
     return None
 
 
@@ -304,11 +322,31 @@ async def _finalize_authenticated(
                 provider=pid,
                 message="Authentication succeeded but no configuration is available",
             )
-        from lookout.config.schema import LookoutConfig
+        if config_path is not None and Path(config_path).exists():
+            try:
+                from lookout.config.loader import load_config
 
-        config = LookoutConfig()
+                config = load_config(config_path)
+            except Exception as exc:  # noqa: BLE001 - fall back to a bare model
+                logger.warning("Could not load existing configuration at %s: %s", config_path, exc)
+                config = None
+        if config is None:
+            from lookout.config.schema import LookoutConfig
+
+            config = LookoutConfig()
         with contextlib.suppress(Exception):
             request_state.config = config
+
+    if config_path is not None:
+        try:
+            merge_missing_provider_credentials(config, config_path)
+        except ConfigWriteError as exc:
+            logger.warning("Could not read existing credentials for %s: %s", pid, exc)
+            return AuthResult(
+                status="error",
+                provider=pid,
+                message="Existing configuration could not be read; no changes were written",
+            )
 
     section = getattr(config, pid, None)
     snapshot = section.model_dump() if section is not None else None
@@ -408,7 +446,15 @@ def logout(
         else:
             active_driver._sessions.pop(session_id, None)
 
-    clear_provider_credentials(config, pid, sidecar_dir, config_path)
+    try:
+        clear_provider_credentials(config, pid, sidecar_dir, config_path)
+    except ConfigWriteError as exc:
+        logger.warning("Could not persist local credential clear for %s: %s", pid, exc)
+        return AuthResult(
+            status="error",
+            provider=pid,
+            message=("Local credentials could not be persisted; configuration was left unchanged"),
+        )
 
     poller = getattr(request_state, "native_event_poller", None)
     if poller is not None and hasattr(poller, "pause"):
