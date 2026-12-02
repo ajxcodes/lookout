@@ -19,7 +19,7 @@ Deploy Lookout and `go2rtc` alongside Home Assistant:
 ```yaml
 services:
   lookout:
-    image: ghcr.io/ajxcodes/lookout:v0.7.0
+    image: ghcr.io/ajxcodes/lookout:latest
     container_name: lookout
     restart: unless-stopped
     init: true
@@ -44,6 +44,9 @@ services:
       - /opt/lookout/go2rtc.yaml:/config/go2rtc.yaml:ro
 ```
 
+`latest` tracks the newest CI-published release; operators who need
+reproducibility may pin a release tag such as `vX.Y.Z` instead.
+
 ---
 
 ## 1a. Runtime Health, Init and Autostart
@@ -54,7 +57,7 @@ real reaper even when it is started with a bare `podman run`. Compose adds
 
 ```bash
 docker run -d --init --restart unless-stopped --name lookout \
-  -p 8000:8000 -v /opt/lookout/data:/data ghcr.io/ajxcodes/lookout:v0.7.0
+  -p 8000:8000 -v /opt/lookout/data:/data ghcr.io/ajxcodes/lookout:latest
 ```
 
 `GET /health` returns `503` when a configured deployment has a missing or
