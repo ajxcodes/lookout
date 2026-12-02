@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic timed metadata shape only.",
+  "message": {
+    "type": "timed_metadata",
+    "body": {
+      "timed_metadata": {
+        "synthetic": true
+      }
+    }
+  }
+}

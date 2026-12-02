@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic camera options shape only.",
+  "message": {
+    "type": "camera_options",
+    "body": {
+      "camera_options": {
+        "syntheticOption": true
+      }
+    }
+  }
+}

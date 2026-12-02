@@ -1,0 +1,29 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic push event shape only; never subscribed. Carries the §6 event-plane CV mapping fields and stays URL-free.",
+  "message": {
+    "type": "push_event",
+    "body": {
+      "subscription_id": "synthetic-subscription-0001",
+      "event": {
+        "eventId": "synthetic-push-event-0001",
+        "sourceId": "100000001",
+        "sourceType": "doorbot",
+        "eventType": "cv_motion_detection",
+        "startTime": "2025-12-31T23:58:00Z",
+        "cv": {
+          "personDetected": true,
+          "otherMotion": true,
+          "detectionType": "human",
+          "profiles": ["synthetic-profile"],
+          "detectionDetails": [{"kind": "person", "confidence": 0.93}]
+        }
+      },
+      "device_data": {
+        "deviceId": "100000001",
+        "kind": "doorbot"
+      },
+      "ingestion_time_ms": 1700000000000
+    }
+  }
+}

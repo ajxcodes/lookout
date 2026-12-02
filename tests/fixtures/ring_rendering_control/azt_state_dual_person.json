@@ -1,0 +1,34 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic section 7 AztState message with two person boxes in frame order. Shaped from recovered field names only; no on-device capture exists.",
+  "message": {
+    "message_type": "azt_state",
+    "show_radar_data": true,
+    "azt_state": {
+      "azt_bounding_box": [
+        {
+          "coordinate_top_left": {
+            "x": 0.1,
+            "y": 0.1
+          },
+          "coordinate_bottom_right": {
+            "x": 0.4,
+            "y": 0.5
+          },
+          "confidence": 0.93
+        },
+        {
+          "coordinate_top_left": {
+            "x": 0.55,
+            "y": 0.15
+          },
+          "coordinate_bottom_right": {
+            "x": 0.9,
+            "y": 0.85
+          },
+          "confidence": 0.41
+        }
+      ]
+    }
+  }
+}

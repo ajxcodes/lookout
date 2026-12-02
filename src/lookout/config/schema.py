@@ -200,6 +200,13 @@ class CameraConfig(BaseModel):
     native_device_id: str | None = Field(
         default=None, description="Native provider device id for this camera"
     )
+    native_model: str | None = Field(
+        default=None,
+        description=(
+            "Native provider product model backfilled by discovery; preferred over the "
+            "stream-URL model query for identity resolution"
+        ),
+    )
     ha_enabled: bool = Field(
         default=True, description="Whether this camera is published to Home Assistant"
     )
@@ -220,6 +227,27 @@ class CameraConfig(BaseModel):
         description=(
             "Whether this camera records continuously (None inherits the global "
             "continuous_recording.enabled setting)"
+        ),
+    )
+    motion_tag_enabled: bool | None = Field(
+        default=None,
+        description=(
+            "Tri-state motion-tag toggle for Wyze ascent/cam4-class devices (None = unknown/hidden)"
+        ),
+    )
+    pan_scan_enabled: bool | None = Field(
+        default=None,
+        description="Tri-state Pan Scan toggle for Wyze pan-class devices (None = unknown/hidden)",
+    )
+    sd_coverage_enabled: bool = Field(
+        default=False,
+        description=("Whether the read-only SD coverage panel queries this camera's SD card"),
+    )
+    wyze_push_settings: dict[str, bool] | None = Field(
+        default=None,
+        description=(
+            "Last confirmed Wyze cloud push toggles keyed by capability "
+            "(None = never synced/hidden)"
         ),
     )
 
@@ -284,6 +312,9 @@ class Go2RtcConfig(BaseModel):
     )
 
 
+_LEGACY_WYZE_AUTH_FIELDS = frozenset({"totp_key", "key_id", "api_key", "api_id"})
+
+
 class WyzeConfig(BaseModel):
     """Configuration for Wyze cloud and bridge adapter."""
 
@@ -291,11 +322,12 @@ class WyzeConfig(BaseModel):
 
     email: str | None = Field(default=None, description="Wyze account email")
     password: str | None = Field(default=None, description="Wyze account password")
-    key_id: str | None = Field(default=None, description="Wyze API Key ID")
-    api_key: str | None = Field(default=None, description="Wyze API Key")
-    totp_key: str | None = Field(default=None, description="Wyze TOTP secret key for automatic 2FA")
     auth_token: str | None = Field(default=None, description="Wyze API access token")
     refresh_token: str | None = Field(default=None, description="Wyze API refresh token")
+    user_id: str | None = Field(
+        default=None,
+        description="Wyze account user id override; defaults to the access-token JWT claim",
+    )
     enabled: bool = Field(default=True, description="Whether Wyze bridge integration is active")
     native_ingestion: bool = Field(
         default=False, description="Whether native Wyze ingestion is enabled"
@@ -327,6 +359,57 @@ class WyzeConfig(BaseModel):
         gt=0.0,
         description="Base seconds for exponential reconnect backoff on stream failures",
     )
+    wcsa_base_url: str = Field(
+        default="https://app.wyzecam.com", description="Wyze wcsa cloud base URL"
+    )
+    device_management_base_url: str = Field(
+        default="https://devicemgmt-service.wyze.com",
+        description="Wyze device-management REST base URL",
+    )
+    wcsa_timeout_seconds: float = Field(
+        default=30.0, gt=0.0, description="Timeout for wcsa/device-management REST calls"
+    )
+    motion_tag_models: list[str] = Field(
+        default_factory=lambda: ["HL_CAM4"],
+        description="Product model strings that support the motion-detection capability",
+    )
+    hl_motion_tag_models: list[str] = Field(
+        default_factory=lambda: ["WYZE_CAKP2JFUS", "HL_PAN3"],
+        description=(
+            "Product model strings that support the HL/Hualai camera-property motion_tagging lane"
+        ),
+    )
+    sd_coverage_models: list[str] = Field(
+        default_factory=lambda: ["WYZE_CAKP2JFUS", "HL_PAN3"],
+        description=("Product models that support sd-card::query-playback-info (V3-class only)"),
+    )
+    hl_control_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        description="Timeout for HL bridge camera-property control requests",
+    )
+    device_capability_path: str | None = Field(
+        default=None,
+        description="Device-management path that returns iotIidMaps (unset until captured)",
+    )
+    device_management_signature_scheme: Literal["signature2", "legacy"] = Field(
+        default="signature2",
+        description="Device-management request signing scheme",
+    )
+    agora_ptz: bool = Field(
+        default=False,
+        description=(
+            "Use the camera-position::* Lane-B PTZ adapter (cloud set_property transport) "
+            "instead of the rotary_* cloud lane"
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_auth_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if k not in _LEGACY_WYZE_AUTH_FIELDS}
+        return data
 
 
 class RingConfig(BaseModel):
@@ -353,6 +436,27 @@ class RingConfig(BaseModel):
     enabled: bool = Field(default=True, description="Whether Ring bridge integration is active")
     native_ingestion: bool = Field(
         default=False, description="Whether native Ring ingestion is enabled"
+    )
+    webrtc_live: bool = Field(
+        default=False,
+        description=(
+            "Opt in to the native SignalR/WebRTC live path; the ring: go2rtc source "
+            "and snapshot fallback remain the default"
+        ),
+    )
+    evm_history: bool = Field(
+        default=False,
+        description=(
+            "Opt in to Ring EVM history and cloud media clips; async_history plus "
+            "go2rtc remain the fallback"
+        ),
+    )
+    snapshot_rest: bool = Field(
+        default=False,
+        description=(
+            "Opt in to the Ring REST snapshot lane (clients_api/next/{device_id}); "
+            "the go2rtc bridge frame and snapshot polling remain the fallback"
+        ),
     )
     native_device_ids: list[str] = Field(
         default_factory=list, description="Discovered native Ring device ids"
@@ -702,6 +806,44 @@ class HomeAssistantConfig(BaseModel):
     mqtt_password: str | None = Field(default=None, description="Optional MQTT password override")
 
 
+class RuntimeHealthConfig(BaseModel):
+    """Runtime health probe and watchdog thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether deep runtime health checks run")
+    max_pid_percent: float = Field(
+        default=0.85,
+        gt=0.0,
+        le=1.0,
+        description="Maximum cgroup PID usage before /health reports unhealthy",
+    )
+    max_zombie_processes: int = Field(
+        default=25, ge=0, description="Maximum zombie children before /health reports unhealthy"
+    )
+    max_poll_age_seconds: float = Field(
+        default=120.0, gt=0.0, description="Maximum age of a successful/attempted native poll"
+    )
+    max_event_age_seconds: float = Field(
+        default=43200.0, gt=0.0, description="Alert when no event has been ingested for this long"
+    )
+    max_consecutive_failures: int = Field(
+        default=3, ge=1, description="Consecutive camera failures before /health reports unhealthy"
+    )
+    max_concurrent_clips: int = Field(
+        default=2, ge=1, description="Hard cap on concurrent background clip recordings"
+    )
+    db_check_timeout_seconds: float = Field(
+        default=2.0, gt=0.0, description="Timeout for the SQLite write probe and event lookups"
+    )
+    check_interval_seconds: float = Field(
+        default=30.0, gt=0.0, description="How often the runtime health monitor collects a snapshot"
+    )
+    alert_interval_seconds: float = Field(
+        default=3600.0, gt=0.0, description="Minimum interval between watchdog alert log lines"
+    )
+
+
 class LookoutConfig(BaseModel):
     """Top-level configuration schema for Lookout."""
 
@@ -742,6 +884,10 @@ class LookoutConfig(BaseModel):
     continuous_recording: ContinuousRecordingConfig = Field(
         default_factory=ContinuousRecordingConfig,
         description="Always-on continuous recording policy",
+    )
+    runtime_health: RuntimeHealthConfig = Field(
+        default_factory=RuntimeHealthConfig,
+        description="Runtime health probe and watchdog thresholds",
     )
     public_url: str | None = Field(
         default=None, description="Public base URL of Lookout (used for notification links/media)"
@@ -838,7 +984,6 @@ SENSITIVE_KEYS: set[str] = {
     "auth_token",
     "refresh_token",
     "api_key",
-    "totp_key",
     "key_id",
     "client_secret",
     "home_assistant_access_token",
@@ -846,6 +991,7 @@ SENSITIVE_KEYS: set[str] = {
     "ha_access_token",
     "access_token",
     "mqtt_password",
+    "user_id",
 }
 
 

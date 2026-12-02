@@ -4,14 +4,23 @@ import inspect
 import logging
 import os
 import secrets
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from lookout.adapters.ring_device_settings import (
+    RingDeviceSettingsAuthError,
+    RingDeviceSettingsError,
+    RingDeviceSettingsNotFoundError,
+)
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
+from lookout.domain.models import PUSH_SETTING_KEYS
+from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
 
 atomic_write_config = config_io.atomic_write_config
@@ -459,6 +468,25 @@ class CameraSettingsRequest(BaseModel):
     continuous_recording: bool | None = None
 
 
+class MotionTagRequest(BaseModel):
+    enabled: bool
+
+
+class PanScanRequest(BaseModel):
+    enabled: bool
+
+
+class PushSettingsRequest(BaseModel):
+    key: str
+    enabled: bool
+
+
+class RingMotionProfileRequest(BaseModel):
+    """The only writable Ring setting: the motion-sensitivity profile object."""
+
+    motion_sensitivity_profile: dict[str, Any] = Field(..., min_length=1)
+
+
 def _require_api_key(request: Request) -> None:
     auth = request.headers.get("authorization") or request.headers.get("x-api-key")
     token = None
@@ -686,6 +714,454 @@ async def camera_settings(
             "ha_enabled": getattr(cam, "ha_enabled", None),
         },
     }
+
+
+@router.get("/cameras/{camera_id}/motion_tag")
+@router.get("/v1/cameras/{camera_id}/motion_tag")
+async def camera_motion_tag(camera_id: str, request: Request) -> dict[str, Any]:
+    """Read the Wyze cloud motion-tag toggle for a camera.
+
+    A device that does not advertise the ``motion-detection`` capability (or a
+    camera with no injected adapter) reports ``supported: false`` with a
+    ``null`` value rather than failing the request.
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "get_motion_tag"):
+        return {"supported": False, "enabled": None}
+    try:
+        state = await service.get_motion_tag(camera_id)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    return {
+        "supported": bool(getattr(state, "supported", False)),
+        "enabled": getattr(state, "enabled", None),
+    }
+
+
+@router.post("/cameras/{camera_id}/motion_tag")
+@router.post("/v1/cameras/{camera_id}/motion_tag")
+async def camera_motion_tag_set(
+    camera_id: str, payload: MotionTagRequest, request: Request
+) -> dict[str, Any]:
+    """Write the Wyze cloud motion-tag toggle and persist the confirmed value.
+
+    Unsupported devices return ``501`` and never mutate the stored config.
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "set_motion_tag"):
+        raise HTTPException(
+            status_code=501, detail=f"Motion tagging not supported for camera '{camera_id}'"
+        ) from None
+    try:
+        result = await service.set_motion_tag(camera_id, bool(payload.enabled))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    if not getattr(result, "supported", False):
+        raise HTTPException(
+            status_code=501, detail=f"Motion tagging not supported for camera '{camera_id}'"
+        ) from None
+
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path and config is not None:
+        try:
+            from lookout.providers.config_io import atomic_write_config as _atomic_write_config
+
+            _atomic_write_config(config, config_path)
+        except Exception:  # noqa: BLE001 - cloud write already succeeded; best effort
+            pass
+
+    return {
+        "status": "ok",
+        "supported": True,
+        "enabled": getattr(result, "enabled", None),
+        "result": getattr(result, "raw", {}),
+    }
+
+
+@router.get("/cameras/{camera_id}/pan_scan")
+@router.get("/v1/cameras/{camera_id}/pan_scan")
+async def camera_pan_scan(camera_id: str, request: Request) -> dict[str, Any]:
+    """Read the Wyze cloud Pan Scan toggle for a camera.
+
+    A device that does not advertise the ``camera-pnt`` capability (for example
+    a fixed camera) or a camera with no injected adapter reports
+    ``supported: false`` with ``null`` values rather than failing the request.
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "get_pan_scan"):
+        return {"supported": False, "enabled": None, "tracking": None}
+    try:
+        state = await service.get_pan_scan(camera_id)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    return {
+        "supported": bool(getattr(state, "supported", False)),
+        "enabled": getattr(state, "enabled", None),
+        "tracking": getattr(state, "tracking", None),
+    }
+
+
+@router.post("/cameras/{camera_id}/pan_scan")
+@router.post("/v1/cameras/{camera_id}/pan_scan")
+async def camera_pan_scan_set(
+    camera_id: str, payload: PanScanRequest, request: Request
+) -> dict[str, Any]:
+    """Write the Wyze cloud Pan Scan toggle and persist the confirmed value.
+
+    Unsupported devices return ``501`` and never mutate the stored config.
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "set_pan_scan"):
+        raise HTTPException(
+            status_code=501, detail=f"Pan Scan not supported for camera '{camera_id}'"
+        ) from None
+    try:
+        result = await service.set_pan_scan(camera_id, bool(payload.enabled))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    if not getattr(result, "supported", False):
+        raise HTTPException(
+            status_code=501, detail=f"Pan Scan not supported for camera '{camera_id}'"
+        ) from None
+
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path and config is not None:
+        try:
+            from lookout.providers.config_io import atomic_write_config as _atomic_write_config
+
+            _atomic_write_config(config, config_path)
+        except Exception:  # noqa: BLE001 - cloud write already succeeded; best effort
+            pass
+
+    return {
+        "status": "ok",
+        "supported": True,
+        "enabled": getattr(result, "enabled", None),
+        "result": getattr(result, "raw", {}),
+    }
+
+
+@router.get("/cameras/{camera_id}/sd_coverage")
+@router.get("/v1/cameras/{camera_id}/sd_coverage")
+async def camera_sd_coverage(
+    camera_id: str,
+    request: Request,
+    start: str | None = Query(None),
+    end: str | None = Query(None),
+) -> dict[str, Any]:
+    """Return read-only SD recording intervals intersecting ``[start, end)``.
+
+    The endpoint never mutates config and never requests media. Unsupported
+    cameras answer ``200`` with ``supported: false`` and a machine-readable
+    reason; malformed/oversized ranges are ``400`` and a typed adapter failure
+    maps to its ``status_code`` (``502``).
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+
+    now = datetime.now(tz=UTC)
+    end_dt = _parse_sd_coverage_datetime(end, "end") if end is not None else now
+    start_dt = (
+        _parse_sd_coverage_datetime(start, "start")
+        if start is not None
+        else end_dt - timedelta(hours=24)
+    )
+    if start_dt >= end_dt:
+        raise HTTPException(status_code=400, detail="'start' must be before 'end'") from None
+    if end_dt - start_dt > timedelta(hours=24):
+        raise HTTPException(status_code=400, detail="range exceeds 24 hours") from None
+    start_epoch = int(start_dt.timestamp())
+    end_epoch = int(end_dt.timestamp())
+    if start_epoch < 0 or end_epoch > MAX_EPOCH_SECONDS:
+        raise HTTPException(
+            status_code=400, detail="range is outside the 32-bit epoch window"
+        ) from None
+
+    adapter: Any = getattr(request.app.state, "sd_coverage", None)
+    if adapter is None or not hasattr(adapter, "get_sd_coverage"):
+        return _sd_coverage_payload(
+            camera_id,
+            supported=False,
+            reason="unavailable",
+            start=start_dt,
+            end=end_dt,
+            intervals=[],
+        )
+    try:
+        result = await adapter.get_sd_coverage(camera_id, start_dt, end_dt)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+
+    return _sd_coverage_payload(
+        camera_id,
+        supported=bool(getattr(result, "supported", False)),
+        reason=getattr(result, "reason", None),
+        start=start_dt,
+        end=end_dt,
+        intervals=list(getattr(result, "intervals", None) or []),
+    )
+
+
+def _parse_sd_coverage_datetime(value: str, field: str) -> datetime:
+    """Parse an ISO-8601 query timestamp into UTC; naive values are UTC."""
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid '{field}' timestamp") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _sd_coverage_payload(
+    camera_id: str,
+    *,
+    supported: bool,
+    reason: str | None,
+    start: datetime,
+    end: datetime,
+    intervals: list[Any],
+) -> dict[str, Any]:
+    return {
+        "camera_id": camera_id,
+        "supported": supported,
+        "reason": reason,
+        "start": start.astimezone(UTC).isoformat(),
+        "end": end.astimezone(UTC).isoformat(),
+        "intervals": [
+            {
+                "start": interval.start.astimezone(UTC).isoformat(),
+                "end": interval.end.astimezone(UTC).isoformat(),
+            }
+            for interval in intervals
+        ],
+    }
+
+
+@router.get("/cameras/{camera_id}/wyze_push_settings")
+@router.get("/v1/cameras/{camera_id}/wyze_push_settings")
+async def camera_wyze_push_settings(camera_id: str, request: Request) -> dict[str, Any]:
+    """Read the Wyze cloud push-notification toggles for a camera.
+
+    Settings the device does not advertise (or whose value cannot be read
+    unambiguously) are reported in ``unsupported`` and omitted from ``settings``
+    so the UI can keep those rows hidden.
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "get_push_settings"):
+        return {
+            "supported": False,
+            "settings": {},
+            "unsupported": list(PUSH_SETTING_KEYS),
+        }
+    try:
+        state = await service.get_push_settings(camera_id)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    return {
+        "supported": bool(getattr(state, "supported", False)),
+        "settings": dict(getattr(state, "settings", None) or {}),
+        "unsupported": list(getattr(state, "unsupported", None) or []),
+    }
+
+
+@router.post("/cameras/{camera_id}/wyze_push_settings")
+@router.post("/v1/cameras/{camera_id}/wyze_push_settings")
+async def camera_wyze_push_settings_set(
+    camera_id: str, payload: PushSettingsRequest, request: Request
+) -> dict[str, Any]:
+    """Write one Wyze cloud push setting and persist the confirmed value.
+
+    Unknown keys return ``400``; unsupported capabilities return ``501`` and
+    never mutate the stored config.
+    """
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "set_push_setting"):
+        raise HTTPException(
+            status_code=501,
+            detail=f"Wyze push settings not supported for camera '{camera_id}'",
+        ) from None
+    try:
+        result = await service.set_push_setting(camera_id, payload.key, bool(payload.enabled))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            raise HTTPException(status_code=int(status), detail=str(exc)) from None
+        resp = getattr(exc, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) is not None:
+            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    if not getattr(result, "supported", False):
+        raise HTTPException(
+            status_code=501,
+            detail=f"Wyze push setting '{payload.key}' not supported for camera '{camera_id}'",
+        ) from None
+
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path and config is not None:
+        try:
+            from lookout.providers.config_io import atomic_write_config as _atomic_write_config
+
+            _atomic_write_config(config, config_path)
+        except Exception:  # noqa: BLE001 - cloud write already succeeded; best effort
+            pass
+
+    camera = _get_camera(config, camera_id)
+    return {
+        "status": "ok",
+        "supported": True,
+        "key": payload.key,
+        "enabled": getattr(result, "enabled", None),
+        "settings": dict(getattr(camera, "wyze_push_settings", None) or {}),
+        "result": getattr(result, "raw", {}),
+    }
+
+
+def _ring_settings_http_exception(exc: Exception) -> HTTPException:
+    """Map typed adapter errors to their safe HTTP status."""
+    if isinstance(exc, RingDeviceSettingsAuthError):
+        return HTTPException(status_code=401, detail=str(exc))
+    if isinstance(exc, RingDeviceSettingsNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, RingDeviceSettingsError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=502, detail="Ring device settings request failed")
+
+
+@router.get("/cameras/{camera_id}/ring_settings")
+@router.get("/v1/cameras/{camera_id}/ring_settings")
+async def camera_ring_settings(camera_id: str, request: Request) -> dict[str, Any]:
+    """Read the composed typed Ring device settings and health snapshot."""
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "get_ring_settings"):
+        return {
+            "status": "ok",
+            "camera_id": camera_id,
+            "supported": False,
+            "reason": "unsupported",
+        }
+    try:
+        snapshot = await service.get_ring_settings(camera_id)
+    except HTTPException:
+        raise
+    except RingDeviceSettingsError as exc:
+        raise _ring_settings_http_exception(exc) from None
+    payload = asdict(snapshot)
+    payload["status"] = "ok"
+    return payload
+
+
+@router.patch("/cameras/{camera_id}/ring_settings")
+@router.patch("/v1/cameras/{camera_id}/ring_settings")
+async def camera_ring_settings_patch(
+    camera_id: str, payload: RingMotionProfileRequest, request: Request
+) -> dict[str, Any]:
+    """Write the motion-sensitivity profile through the audited domain service."""
+    _require_optional_api_key(request)
+    config = request.app.state.config
+    if not _camera_exists(config, camera_id):
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    service: Any = getattr(request.app.state, "ptz_service", None)
+    if service is None or not hasattr(service, "set_ring_motion_profile"):
+        raise HTTPException(
+            status_code=501,
+            detail=f"Ring device settings not supported for camera '{camera_id}'",
+        ) from None
+    try:
+        result = await service.set_ring_motion_profile(
+            camera_id, dict(payload.motion_sensitivity_profile)
+        )
+    except HTTPException:
+        raise
+    except RingDeviceSettingsError as exc:
+        raise _ring_settings_http_exception(exc) from None
+    body = asdict(result)
+    body["status"] = "ok"
+    body["camera_id"] = camera_id
+    return body
 
 
 @router.post("/cameras/{camera_id}/stream/restart")

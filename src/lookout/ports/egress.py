@@ -10,9 +10,21 @@ if TYPE_CHECKING:
     from lookout.domain.models import (
         CameraEvent,
         DetectionMetrics,
+        DeviceEventTypes,
+        DeviceHealth,
+        DeviceInfo,
         EventCategory,
         EvictionResult,
         InferenceProvenance,
+        MotionProfile,
+        MotionProfileWriteResult,
+        MotionTagState,
+        MotionTagWriteResult,
+        PanScanState,
+        PanScanWriteResult,
+        PushSettingsState,
+        PushSettingsWriteResult,
+        SdCoverageResult,
         StorageStatus,
         ThreatLevel,
     )
@@ -213,4 +225,118 @@ class PtzControlPort(Protocol):
 
     async def get_position(self, camera_id: str) -> Any:
         """Get current pan/tilt/zoom position."""
+        ...
+
+
+@runtime_checkable
+class IotCapabilityPort(Protocol):
+    """Port for Wyze device-management IoT capability reads/writes."""
+
+    async def get_iot_prop(
+        self, device_id: str, product_model: str, *, user_id: str | None = None
+    ) -> Any:
+        """Read IoT capability properties for a device."""
+        ...
+
+    async def run_action(
+        self, device_id: str, product_model: str, *, user_id: str | None = None
+    ) -> dict[str, Any]:
+        """Run a device-management action and return the raw response."""
+        ...
+
+
+@runtime_checkable
+class MotionTagPort(Protocol):
+    """Wyze motion-tag toggle (cloud device-management lane or HL camera-property lane)."""
+
+    async def get_motion_tag(self, camera_id: str) -> MotionTagState:
+        """Read the motion-tag toggle; returns an explicit unsupported state when absent."""
+        ...
+
+    async def set_motion_tag(self, camera_id: str, enabled: bool) -> MotionTagWriteResult:
+        """Write the motion-tag toggle; returns an explicit unsupported result when absent."""
+        ...
+
+
+@runtime_checkable
+class PanScanPort(Protocol):
+    """Wyze Pan Scan toggle over the cloud device-management lane."""
+
+    async def get_pan_scan(self, camera_id: str) -> PanScanState:
+        """Read the Pan Scan toggle; returns an explicit unsupported state when absent."""
+        ...
+
+    async def set_pan_scan(self, camera_id: str, enabled: bool) -> PanScanWriteResult:
+        """Write the Pan Scan toggle; returns an explicit unsupported result when absent."""
+        ...
+
+
+@runtime_checkable
+class SdCoveragePort(Protocol):
+    """Port for read-only per-camera SD recording coverage."""
+
+    async def get_sd_coverage(
+        self, camera_id: str, start: datetime, end: datetime
+    ) -> SdCoverageResult:
+        """Return merged recording intervals intersecting [start, end)."""
+        ...
+
+
+@runtime_checkable
+class WyzePushSettingsPort(Protocol):
+    """Wyze cloud push-notification settings over the device-management lane."""
+
+    async def get_push_settings(self, camera_id: str) -> PushSettingsState:
+        """Read every advertised push setting; unsupported keys are reported explicitly."""
+        ...
+
+    async def set_push_setting(
+        self, camera_id: str, key: str, enabled: bool
+    ) -> PushSettingsWriteResult:
+        """Write one push setting; an unobserved/absent capability degrades to unsupported."""
+        ...
+
+
+@runtime_checkable
+class HlCameraPropertyPort(Protocol):
+    """Port for HL/Hualai camera-property reads and writes over a control transport."""
+
+    async def get_property(self, camera_name: str, property_name: str) -> Any:
+        """Read a camera property and return the raw transport value."""
+        ...
+
+    async def set_property(self, camera_name: str, property_name: str, value: Any) -> Any:
+        """Write a camera property and return the raw transport response."""
+        ...
+
+
+@runtime_checkable
+class DeviceSettingsPort(Protocol):
+    """Port for typed read/write of device settings and health.
+
+    Capability reads that the device does not expose degrade to an explicit
+    ``supported=False`` result; a missing device or failed write raises a typed
+    adapter error instead.
+    """
+
+    async def get_device(self, device_id: str) -> DeviceInfo:
+        """Read the typed device identity/connectivity record."""
+        ...
+
+    async def get_health(self, device_id: str, *, device: DeviceInfo | None = None) -> DeviceHealth:
+        """Derive reachability, reusing a supplied device read when given."""
+        ...
+
+    async def get_motion_profile(self, device_id: str) -> MotionProfile:
+        """Read the motion-sensitivity profile; absent capability is unsupported."""
+        ...
+
+    async def set_motion_profile(
+        self, device_id: str, profile: dict[str, Any]
+    ) -> MotionProfileWriteResult:
+        """Write the motion-sensitivity profile; returns the raw redacted response."""
+        ...
+
+    async def list_event_types(self, device_id: str) -> DeviceEventTypes:
+        """Read notification event types; absent capability is unsupported."""
         ...

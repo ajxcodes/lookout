@@ -1,0 +1,8 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic unknown frame for forward compatibility; body is intentionally empty.",
+  "message": {
+    "type": "unknown",
+    "body": {}
+  }
+}

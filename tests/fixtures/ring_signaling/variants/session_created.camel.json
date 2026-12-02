@@ -1,0 +1,16 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic camelCase variant of server/session_created.json from notes §4.4.",
+  "message": {
+    "type": "session_created",
+    "body": {
+      "sessionId": "synthetic-session-0001",
+      "sessionInfo": {
+        "createdAt": "2026-01-01T00:00:00Z",
+        "authType": "synthetic-auth-type"
+      },
+      "eventId": "synthetic-event-0001",
+      "eventKind": "synthetic-kind"
+    }
+  }
+}

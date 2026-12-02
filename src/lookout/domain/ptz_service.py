@@ -6,8 +6,27 @@ import contextlib
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from lookout.domain.models import (
+    PUSH_SETTING_KEYS,
+    DeviceSettingsSnapshot,
+    MotionProfileWriteResult,
+    MotionTagState,
+    MotionTagWriteResult,
+    PanScanState,
+    PanScanWriteResult,
+    PushSettingsState,
+    PushSettingsWriteResult,
+)
+
 if TYPE_CHECKING:
-    from lookout.ports.egress import PtzControlPort, VideoRecorderPort
+    from lookout.ports.egress import (
+        DeviceSettingsPort,
+        MotionTagPort,
+        PanScanPort,
+        PtzControlPort,
+        VideoRecorderPort,
+        WyzePushSettingsPort,
+    )
 
 
 def _http_exception(status_code: int, detail: str) -> Exception:
@@ -54,6 +73,18 @@ class PtzControlService:
         self.config: Any = kwargs.get("config")
         self.config_path: Any = kwargs.get("config_path")
         self.ptz_adapters: dict[str, PtzControlPort] = kwargs.get("ptz_adapters") or {}
+        self.motion_tag_adapter: MotionTagPort | None = kwargs.get(
+            "motion_tag_adapter"
+        ) or kwargs.get("motion_tag")
+        self.pan_scan_adapter: PanScanPort | None = kwargs.get("pan_scan_adapter") or kwargs.get(
+            "pan_scan"
+        )
+        self.push_settings_adapter: WyzePushSettingsPort | None = kwargs.get(
+            "push_settings_adapter"
+        )
+        self.device_settings_adapter: DeviceSettingsPort | None = kwargs.get(
+            "device_settings_adapter"
+        )
 
     @staticmethod
     def _reraise(exc: Exception) -> None:
@@ -107,23 +138,49 @@ class PtzControlService:
     ) -> None:
         if self.audit_logger is None:
             return
+        details: dict[str, Any] = {
+            "camera_id": camera_id,
+            "action": action,
+            "payload": payload,
+            "result": result,
+            "source": "api",
+        }
+        # Surface the write payload at the top level too (the capability audit
+        # contract, e.g. ``details["motion_sensitivity_profile"]``) while
+        # keeping the historical nested ``payload`` shape intact.
+        for key, value in payload.items():
+            details.setdefault(key, value)
         with contextlib.suppress(Exception):
             await self.audit_logger.log(
                 action=action,
                 entity_type="camera",
                 entity_id=camera_id,
-                details={
-                    "camera_id": camera_id,
-                    "action": action,
-                    "payload": payload,
-                    "result": result,
-                    "source": "api",
-                },
+                details=details,
             )
 
     async def _ensure_enabled(self, camera: Any, camera_id: str) -> None:
         if not getattr(camera, "ptz_enabled", False):
             raise _http_exception(403, f"PTZ disabled for camera '{camera_id}'")
+
+    def _persist_config(self) -> None:
+        """Persist the in-memory config to the configured path.
+
+        Preserves the historical ``update_settings`` behavior: only writes when
+        the target file already exists. Route handlers perform the atomic
+        create-or-replace write for their own flows.
+        """
+        if not self.config_path:
+            return
+        try:
+            from pathlib import Path
+
+            import yaml
+
+            p = Path(self.config_path)
+            if p.exists() and self.config is not None:
+                p.write_text(yaml.safe_dump(self.config.model_dump(mode="json"), sort_keys=False))
+        except Exception:  # noqa: BLE001
+            pass
 
     # PTZ operations
     async def move(
@@ -357,21 +414,140 @@ class PtzControlService:
             camera.stream_mode = settings["stream_mode"]
         if "continuous_recording" in settings:
             camera.continuous_recording = settings["continuous_recording"]  # persist config
-        if self.config_path:
-            try:
-                from pathlib import Path
-
-                import yaml
-
-                p = Path(self.config_path)
-                if p.exists() and self.config is not None:
-                    p.write_text(
-                        yaml.safe_dump(self.config.model_dump(mode="json"), sort_keys=False)
-                    )
-            except Exception:  # noqa: BLE001
-                pass
+        self._persist_config()
         await self._audit("manual_update_settings", camera_id, settings, "ok")
         return camera
 
     async def patch_settings(self, *a: Any, **k: Any) -> Any:
         return await self.update_settings(*a, **k)
+
+    # Ring device settings and health (native provider capability)
+    @staticmethod
+    def _ring_device_key(camera: Any) -> str | None:
+        provider = (getattr(camera, "native_provider", None) or "").lower()
+        if provider != "ring":
+            return None
+        device_id = getattr(camera, "native_device_id", None) or getattr(camera, "id", None)
+        return str(device_id) if device_id else None
+
+    async def get_ring_settings(self, camera_id: str) -> DeviceSettingsSnapshot:
+        """Compose the typed Ring settings snapshot for one camera."""
+        camera = self._camera(camera_id)
+        key = self._ring_device_key(camera)
+        if key is None or self.device_settings_adapter is None:
+            return DeviceSettingsSnapshot(
+                camera_id=camera_id, supported=False, reason="unsupported"
+            )
+        device = await self.device_settings_adapter.get_device(key)
+        health = await self.device_settings_adapter.get_health(key, device=device)
+        motion_profile = await self.device_settings_adapter.get_motion_profile(key)
+        event_types = await self.device_settings_adapter.list_event_types(key)
+        return DeviceSettingsSnapshot(
+            camera_id=camera_id,
+            supported=True,
+            device=device,
+            health=health,
+            motion_profile=motion_profile,
+            event_types=event_types,
+        )
+
+    async def set_ring_motion_profile(
+        self, camera_id: str, profile: dict[str, Any]
+    ) -> MotionProfileWriteResult:
+        """Write the Ring motion-sensitivity profile, then audit the write."""
+        camera = self._camera(camera_id)
+        key = self._ring_device_key(camera)
+        if key is None or self.device_settings_adapter is None:
+            raise _http_exception(
+                501, f"Ring device settings not supported for camera '{camera_id}'"
+            )
+        if not profile:
+            raise _http_exception(
+                400, f"Motion sensitivity profile is required for camera '{camera_id}'"
+            )
+        result = await self.device_settings_adapter.set_motion_profile(key, dict(profile))
+        if not result.supported:
+            raise _http_exception(
+                501, f"Ring motion profile not supported for camera '{camera_id}'"
+            )
+        await self._audit(
+            "ring_motion_profile_set",
+            camera_id,
+            {"motion_sensitivity_profile": dict(profile)},
+            "ok",
+        )
+        return result
+
+    # Motion tagging (Wyze cloud device-management capability)
+    async def get_motion_tag(self, camera_id: str) -> MotionTagState:
+        self._camera(camera_id)
+        if self.motion_tag_adapter is None:
+            return MotionTagState(supported=False, enabled=None)
+        return await self.motion_tag_adapter.get_motion_tag(camera_id)
+
+    async def set_motion_tag(self, camera_id: str, enabled: bool) -> MotionTagWriteResult:
+        camera = self._camera(camera_id)
+        if self.motion_tag_adapter is None:
+            raise _http_exception(501, f"Motion tagging not supported for camera '{camera_id}'")
+        result = await self.motion_tag_adapter.set_motion_tag(camera_id, bool(enabled))
+        if not result.supported:
+            raise _http_exception(501, f"Motion tagging not supported for camera '{camera_id}'")
+        camera.motion_tag_enabled = bool(enabled)
+        self._persist_config()
+        await self._audit("motion_tag_set", camera_id, {"enabled": bool(enabled)}, "ok")
+        return result
+
+    # Pan Scan (Wyze cloud device-management capability)
+    async def get_pan_scan(self, camera_id: str) -> PanScanState:
+        self._camera(camera_id)
+        if self.pan_scan_adapter is None:
+            return PanScanState(supported=False, enabled=None, tracking=None)
+        return await self.pan_scan_adapter.get_pan_scan(camera_id)
+
+    async def set_pan_scan(self, camera_id: str, enabled: bool) -> PanScanWriteResult:
+        camera = self._camera(camera_id)
+        if self.pan_scan_adapter is None:
+            raise _http_exception(501, f"Pan Scan not supported for camera '{camera_id}'")
+        result = await self.pan_scan_adapter.set_pan_scan(camera_id, bool(enabled))
+        if not result.supported:
+            raise _http_exception(501, f"Pan Scan not supported for camera '{camera_id}'")
+        camera.pan_scan_enabled = bool(enabled)
+        self._persist_config()
+        await self._audit("pan_scan_set", camera_id, {"enabled": bool(enabled)}, "ok")
+        return result
+
+    # Wyze cloud push-notification settings (device-management capabilities)
+    async def get_push_settings(self, camera_id: str) -> PushSettingsState:
+        self._camera(camera_id)
+        if self.push_settings_adapter is None:
+            return PushSettingsState(
+                supported=False,
+                settings={},
+                unsupported=list(PUSH_SETTING_KEYS),
+            )
+        return await self.push_settings_adapter.get_push_settings(camera_id)
+
+    async def set_push_setting(
+        self, camera_id: str, key: str, enabled: bool
+    ) -> PushSettingsWriteResult:
+        camera = self._camera(camera_id)
+        if key not in PUSH_SETTING_KEYS:
+            raise _http_exception(400, f"Unknown Wyze push setting '{key}'")
+        if self.push_settings_adapter is None:
+            raise _http_exception(501, f"Wyze push settings not supported for camera '{camera_id}'")
+        result = await self.push_settings_adapter.set_push_setting(camera_id, key, bool(enabled))
+        if not result.supported:
+            raise _http_exception(
+                501, f"Wyze push setting '{key}' not supported for camera '{camera_id}'"
+            )
+        current = dict(getattr(camera, "wyze_push_settings", None) or {})
+        current[key] = bool(enabled)
+        camera.wyze_push_settings = current
+        self._persist_config()
+        await self._audit(
+            "wyze_push_settings_set",
+            camera_id,
+            {"key": key, "enabled": bool(enabled)},
+            "ok",
+        )
+        return result

@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic mic override shape only.",
+  "message": {
+    "type": "mic_overridden",
+    "body": {
+      "mic_overridden": false,
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

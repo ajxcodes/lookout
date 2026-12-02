@@ -1,0 +1,466 @@
+"""Tests for the deep runtime health probe, watchdog and /health route."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from lookout.adapters.memory import InMemoryEventRepository
+from lookout.adapters.runtime_health import (
+    RuntimeHealthConfig,
+    RuntimeHealthMonitor,
+    RuntimeHealthProbe,
+    read_process_metrics,
+)
+from lookout.adapters.web.app import create_app
+from lookout.config.schema import CameraConfig, LookoutConfig
+
+
+def _camera(camera_id: str = "door", provider: str = "ring") -> SimpleNamespace:
+    return SimpleNamespace(id=camera_id, enabled=True, native_provider=provider)
+
+
+def _config(cameras: list[Any] | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        cameras=cameras if cameras is not None else [_camera()],
+        wyze=SimpleNamespace(native_ingestion=False),
+        ring=SimpleNamespace(native_ingestion=True),
+        runtime_health=RuntimeHealthConfig(),
+    )
+
+
+class _Repo:
+    def __init__(
+        self,
+        events: list[Any] | None = None,
+        *,
+        probe_error: Exception | None = None,
+    ) -> None:
+        self.events = events or []
+        self.probe_error = probe_error
+
+    async def find(self, **_kwargs: Any) -> list[Any]:
+        return list(self.events)
+
+    async def probe_writable(self) -> None:
+        if self.probe_error is not None:
+            raise self.probe_error
+
+
+def _healthy_metrics() -> dict[str, Any]:
+    return {
+        "pid_count": 10,
+        "pid_max": 2048,
+        "pid_percent": 10 / 2048,
+        "zombie_count": 0,
+        "zombies_by_comm": {},
+    }
+
+
+def _running_poller(
+    *,
+    last_poll: datetime,
+    last_success: datetime | None,
+    cameras: dict[str, Any] | None = None,
+    running: bool = True,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        running=running,
+        health={
+            "running": running,
+            "last_poll": last_poll.isoformat(),
+            "last_success": last_success.isoformat() if last_success else None,
+            "consecutive_failures": 0,
+            "cameras": cameras or {},
+        },
+    )
+
+
+def _state(
+    *,
+    poller: Any = None,
+    now: datetime | None = None,
+    config: Any = None,
+    manager: Any = None,
+) -> SimpleNamespace:
+    now = now or datetime.now(UTC)
+    return SimpleNamespace(
+        config=config or _config(),
+        is_configured=True,
+        native_event_poller=poller,
+        native_stream_manager=manager,
+        started_at=now,
+    )
+
+
+async def _collect(
+    state: SimpleNamespace,
+    *,
+    repository: Any = None,
+    config: RuntimeHealthConfig | None = None,
+    metrics: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    now = now or datetime.now(UTC)
+    probe = RuntimeHealthProbe(
+        config=config
+        or (state.config.runtime_health if state.config is not None else RuntimeHealthConfig()),
+        state=state,
+        repository=repository or _Repo(),
+        clock=lambda: now,
+        process_reader=lambda: metrics or _healthy_metrics(),
+    )
+    return await probe.collect()
+
+
+def test_process_metrics_reads_cgroup_and_proc_zombies(tmp_path: Path) -> None:
+    """TR-3: cgroup PID counts and zombie comm names are parsed safely."""
+    proc_root = tmp_path / "proc"
+    (proc_root / "101").mkdir(parents=True)
+    (proc_root / "102").mkdir(parents=True)
+    (proc_root / "103").mkdir(parents=True)
+    (proc_root / "self").mkdir()
+    (proc_root / "101" / "stat").write_text(
+        "101 (ffmpeg) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n", encoding="utf-8"
+    )
+    (proc_root / "102" / "stat").write_text(
+        "102 (ffmpeg) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n", encoding="utf-8"
+    )
+    (proc_root / "103" / "stat").write_text(
+        "103 (ffmpeg worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n", encoding="utf-8"
+    )
+
+    cgroup_root = tmp_path / "cgroup"
+    cgroup_root.mkdir()
+    (cgroup_root / "pids.current").write_text("42\n", encoding="utf-8")
+    (cgroup_root / "pids.max").write_text("2048\n", encoding="utf-8")
+
+    metrics = read_process_metrics(proc_root=proc_root, cgroup_root=cgroup_root)
+
+    assert metrics["zombie_count"] == 2 and metrics["zombies_by_comm"]["ffmpeg"] == 2
+    assert metrics["pid_count"] == 42
+    assert metrics["pid_max"] == 2048
+
+
+async def test_health_503_when_native_poller_not_running() -> None:
+    """TR-4: a stopped poller makes /health unhealthy."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now, last_success=now, running=False)
+    state = _state(poller=poller, now=now)
+    payload = await _collect(state, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
+
+    assert (
+        payload["status"] == "unhealthy" and "native_event_poller_not_running" in payload["reasons"]
+    )
+
+
+async def test_health_503_when_native_poller_missing() -> None:
+    """A missing poller is reported even when the poller was never created."""
+    now = datetime.now(UTC)
+    payload = await _collect(
+        _state(poller=None, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "native_event_poller_missing" in payload["reasons"]
+
+
+async def test_configured_non_native_deployment_reports_healthy() -> None:
+    """AC5/AC11: RTSP-only deployments have no poller to age-check."""
+    now = datetime.now(UTC)
+    camera = SimpleNamespace(id="door", enabled=True, native_provider=None)
+    config = SimpleNamespace(
+        cameras=[camera],
+        wyze=SimpleNamespace(native_ingestion=False),
+        ring=SimpleNamespace(native_ingestion=False),
+        runtime_health=RuntimeHealthConfig(),
+    )
+    state = SimpleNamespace(
+        config=config,
+        is_configured=True,
+        native_event_poller=None,
+        native_stream_manager=None,
+        started_at=now - timedelta(seconds=300),
+    )
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert payload["status"] == "ok", payload
+    assert "last_poll_stale" not in payload["reasons"]
+    assert "last_success_stale" not in payload["reasons"]
+    assert payload["checks"]["poller"]["required"] is False
+
+
+async def test_health_503_when_last_poll_is_stale() -> None:
+    """TR-5: a running-but-stalled poller is detected by attempt age."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now - timedelta(seconds=1000), last_success=now)
+    payload = await _collect(
+        _state(poller=poller, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "last_poll_stale" in payload["reasons"]
+
+
+async def test_health_503_when_last_success_is_stale() -> None:
+    """TR-26: a fresh attempt with an old success is still unhealthy."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now, last_success=now - timedelta(seconds=1000))
+    payload = await _collect(
+        _state(poller=poller, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "last_success_stale" in payload["reasons"]
+
+
+async def test_health_503_when_camera_is_in_backoff() -> None:
+    """TR-6: camera-level backoff is surfaced as a per-camera reason."""
+    now = datetime.now(UTC)
+    poller = _running_poller(
+        last_poll=now,
+        last_success=now,
+        cameras={
+            "door": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "consecutive_failures": 3,
+                "next_retry_at": (now + timedelta(seconds=60)).isoformat(),
+                "retry_after_seconds": 60.0,
+            }
+        },
+    )
+    payload = await _collect(
+        _state(poller=poller, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "camera_backoff:door" in payload["reasons"]
+
+
+async def test_health_503_when_database_probe_fails() -> None:
+    """TR-7: an unwritable SQLite database fails the probe."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now, last_success=now)
+    payload = await _collect(
+        _state(poller=poller, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)], probe_error=OSError("read-only")),
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "database_unwritable" in payload["reasons"]
+
+
+async def test_health_503_when_sqlite_fell_back_to_memory() -> None:
+    """TR-24: a repository fallback is visible instead of hidden."""
+    now = datetime.now(UTC)
+    state = _state(poller=_running_poller(last_poll=now, last_success=now), now=now)
+    state.repository_fallback_error = "unable to open database file"
+    payload = await _collect(state, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
+    assert payload["status"] == "unhealthy" and "database_unwritable" in payload["reasons"]
+
+
+async def test_health_503_when_pid_usage_exceeds_threshold() -> None:
+    """TR-8: cgroup PID pressure trips the pid_limit reason."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now, last_success=now)
+    metrics = _healthy_metrics()
+    metrics["pid_percent"] = 0.95
+    payload = await _collect(
+        _state(poller=poller, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        metrics=metrics,
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "pid_limit" in payload["reasons"]
+
+
+async def test_health_503_when_zombie_count_exceeds_threshold() -> None:
+    """TR-9: zombie accumulation trips the zombie_limit reason."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now, last_success=now)
+    metrics = _healthy_metrics()
+    metrics["zombie_count"] = 99
+    metrics["zombies_by_comm"] = {"ffmpeg": 99}
+    payload = await _collect(
+        _state(poller=poller, now=now),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        metrics=metrics,
+        now=now,
+    )
+    assert payload["status"] == "unhealthy" and "zombie_limit" in payload["reasons"]
+
+
+async def test_health_503_when_no_event_ingested_past_threshold() -> None:
+    """TR-10: no events past the configured age trips the watchdog."""
+    now = datetime.now(UTC)
+    poller = _running_poller(last_poll=now, last_success=now)
+    state = _state(poller=poller, now=now - timedelta(seconds=43201))
+    payload = await _collect(state, repository=_Repo([]), now=now)
+    assert payload["status"] == "unhealthy" and "no_events_ingested" in payload["reasons"]
+
+
+async def test_health_payload_reports_camera_ages_without_secrets() -> None:
+    """TR-11: per-camera ages are exposed and error text is redacted."""
+    now = datetime.now(UTC)
+    poller = _running_poller(
+        last_poll=now,
+        last_success=now,
+        cameras={
+            "door": {
+                "last_poll_at": (now - timedelta(seconds=5)).isoformat(),
+                "last_success_at": (now - timedelta(seconds=6)).isoformat(),
+                "consecutive_failures": 0,
+                "retry_after_seconds": 0.0,
+            }
+        },
+    )
+    manager = SimpleNamespace(
+        stream_health=lambda _camera_id: {
+            "status": "degraded",
+            "classification": "unreachable",
+            "error": "connect failed token=SECRET uid=SECRET",
+            "consecutive_failures": 0,
+            "retry_after_seconds": 0.0,
+        }
+    )
+    payload = await _collect(
+        _state(poller=poller, now=now, manager=manager),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert "SECRET" not in json.dumps(payload)
+    assert payload["cameras"]["door"]["last_poll_age_seconds"] >= 0
+
+
+async def test_unconfigured_state_returns_shallow_contract() -> None:
+    """An unconfigured deployment keeps the exact legacy three-key payload."""
+    state = SimpleNamespace(
+        config=None,
+        is_configured=False,
+        native_event_poller=None,
+        native_stream_manager=None,
+        started_at=datetime.now(UTC),
+    )
+    payload = await _collect(state, repository=_Repo())
+    assert set(payload) == {"status", "configured", "version"}
+    assert payload["status"] == "ok" and payload["configured"] is False
+
+
+async def test_monitor_logs_no_event_watchdog_once_per_alert_interval(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TR-25: the watchdog is rate-limited to one alert per interval."""
+    now = datetime.now(UTC)
+
+    class _Probe:
+        clock = staticmethod(lambda: now)
+
+        async def collect(self) -> dict[str, Any]:
+            return {
+                "status": "unhealthy",
+                "watchdog": {
+                    "no_events": True,
+                    "alert": True,
+                    "message": "Lookout watchdog: no events ingested for 50000s",
+                },
+            }
+
+    monitor = RuntimeHealthMonitor(
+        _Probe(),  # type: ignore[arg-type]
+        check_interval_seconds=30.0,
+        alert_interval_seconds=3600.0,
+        clock=lambda: now,
+    )
+    with caplog.at_level(logging.ERROR):
+        await monitor.check_once()
+        await monitor.check_once()
+
+    assert "no events ingested" in caplog.text.lower()
+    assert caplog.text.lower().count("no events ingested") == 1
+
+
+def test_health_route_returns_200_for_configured_non_native_deployment() -> None:
+    """AC5/AC11: the route stays 200 for a healthy RTSP-only deployment."""
+    now = datetime.now(UTC)
+    config = LookoutConfig(
+        cameras=[CameraConfig(id="door", name="Door", stream_url="rtsp://example/door")]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    app.state.started_at = now - timedelta(seconds=300)
+    app.state.runtime_health_probe = RuntimeHealthProbe(
+        config=config.runtime_health,
+        state=app.state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        clock=lambda: now,
+        process_reader=_healthy_metrics,
+    )
+    response = TestClient(app).get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_health_route_returns_503_for_unhealthy_probe() -> None:
+    """TR-28: the HTTP route propagates the probe's unhealthy status."""
+    config = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="rtsp://example/door",
+                native_provider="ring",
+            )
+        ]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+
+    class _UnhealthyProbe:
+        async def collect(self) -> dict[str, Any]:
+            return {"status": "unhealthy", "configured": True, "reasons": ["pid_limit"]}
+
+    app.state.runtime_health_probe = _UnhealthyProbe()
+    response = TestClient(app).get("/health")
+
+    assert response.status_code == 503
+
+
+def test_health_route_serves_cached_monitor_snapshot() -> None:
+    """The route serves the monitor's snapshot so it never blocks on a probe."""
+    config = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="rtsp://example/door",
+                native_provider="ring",
+            )
+        ]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+
+    class _ExplodingProbe:
+        async def collect(self) -> dict[str, Any]:
+            raise AssertionError("the live probe must not run when a snapshot is cached")
+
+    app.state.runtime_health_probe = _ExplodingProbe()
+    app.state.runtime_health_snapshot = {
+        "status": "unhealthy",
+        "configured": True,
+        "reasons": ["pid_limit"],
+    }
+    response = TestClient(app).get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["reasons"] == ["pid_limit"]

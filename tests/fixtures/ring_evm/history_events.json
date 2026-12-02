@@ -1,0 +1,104 @@
+{
+  "synthetic": true,
+  "hasMore": false,
+  "total": 3,
+  "events": [
+    {
+      "synthetic": true,
+      "eventId": "synthetic-event-0001",
+      "sourceId": "100000001",
+      "sourceType": "doorbot",
+      "eventType": "motion",
+      "startTime": "2025-12-31T23:56:00Z",
+      "endTime": "2025-12-31T23:56:12Z",
+      "durationMs": 12000,
+      "state": "completed",
+      "isFavorite": false,
+      "isWatched": false,
+      "cv": {
+        "personDetected": true,
+        "otherMotion": false,
+        "detectionType": "human",
+        "profiles": ["synthetic-profile"],
+        "detectionDetails": []
+      },
+      "media": [
+        {
+          "startTime": "2025-12-31T23:56:00Z",
+          "endTime": "2025-12-31T23:56:12Z",
+          "url": "https://media.example.invalid/clips/synthetic-event-0001.mp4?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+          "manifestId": "synthetic-manifest-0001",
+          "fileType": "video/mp4",
+          "fileFamily": "cloud",
+          "customMetadata": {"synthetic": true},
+          "isE2ee": false,
+          "preRollDuration": 1.5,
+          "playbackDuration": 12.0
+        }
+      ],
+      "visualizations": [
+        {"url": "https://media.example.invalid/thumbs/synthetic-event-0001.jpg?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE"}
+      ],
+      "device": {"id": "100000001", "name": "Synthetic Doorbell"},
+      "credentials": {"token": "synthetic-credential-not-a-real-token"}
+    },
+    {
+      "synthetic": true,
+      "eventId": "synthetic-event-0002",
+      "sourceId": "100000001",
+      "sourceType": "doorbot",
+      "eventType": "motion",
+      "startTime": "2025-12-31T23:57:00Z",
+      "endTime": "2025-12-31T23:57:08Z",
+      "durationMs": 8000,
+      "state": "completed",
+      "cv": {
+        "personDetected": false,
+        "otherMotion": true,
+        "detectionType": "motion"
+      },
+      "media": [
+        {
+          "startTime": "2025-12-31T23:57:00Z",
+          "endTime": "2025-12-31T23:57:08Z",
+          "url": "https://media.example.invalid/clips/synthetic-event-0002.mp4?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+          "manifestId": "synthetic-manifest-0002",
+          "fileType": "video/mp4",
+          "fileFamily": "cloud",
+          "isE2ee": true,
+          "preRollDuration": 0.0,
+          "playbackDuration": 8.0
+        }
+      ]
+    },
+    {
+      "synthetic": true,
+      "eventId": "synthetic-event-0003",
+      "sourceId": "100000001",
+      "sourceType": "doorbot",
+      "eventType": "ding",
+      "startTime": "2025-12-31T23:58:00Z",
+      "endTime": "2025-12-31T23:58:10Z",
+      "durationMs": 10000,
+      "state": "completed",
+      "cv": {
+        "personDetected": true,
+        "otherMotion": false,
+        "detectionType": "human"
+      },
+      "media": [
+        {
+          "startTime": "2025-12-31T23:58:00Z",
+          "endTime": "2025-12-31T23:58:10Z",
+          "url": "https://media.example.invalid/clips/synthetic-event-0003.m3u8?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+          "manifestId": "synthetic-manifest-0003",
+          "fileType": "application/x-mpegURL",
+          "fileFamily": "cloud",
+          "isE2ee": false,
+          "preRollDuration": 0.0,
+          "playbackDuration": 10.0
+        }
+      ]
+    }
+  ]
+}

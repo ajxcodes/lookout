@@ -1,0 +1,566 @@
+"""Deep runtime health probe, process metrics, and the no-event watchdog."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import logging
+from collections import Counter
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from lookout import __version__
+from lookout.adapters.native_stream_manager import redact_error
+from lookout.config.schema import RuntimeHealthConfig
+
+logger = logging.getLogger(__name__)
+
+WATCHDOG_MESSAGE_PREFIX = "Lookout watchdog: no events ingested for"
+
+REASON_PID_LIMIT = "pid_limit"
+REASON_ZOMBIE_LIMIT = "zombie_limit"
+REASON_DATABASE_UNWRITABLE = "database_unwritable"
+REASON_DATABASE_PROBE_TIMEOUT = "database_probe_timeout"
+REASON_NO_EVENTS_INGESTED = "no_events_ingested"
+
+Clock = Callable[[], datetime]
+ProcessReader = Callable[[], Any]
+
+
+def _as_utc(value: Any) -> datetime | None:
+    """Normalize a datetime or ISO string to timezone-aware UTC."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _age_seconds(value: Any, now: datetime) -> float | None:
+    moment = _as_utc(value)
+    if moment is None:
+        return None
+    return max(0.0, (now - moment).total_seconds())
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _read_int(path: Path) -> int | None:
+    text = _read_text(path)
+    if text is None:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _parse_pid_max(text: str | None) -> int | None:
+    if text is None or text == "" or text == "max":
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _count_proc_entries(proc_root: Path) -> int:
+    try:
+        return sum(1 for entry in proc_root.iterdir() if entry.name.isdigit())
+    except OSError:
+        return 0
+
+
+def _scan_zombies(proc_root: Path) -> Counter[str]:
+    zombies: Counter[str] = Counter()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return zombies
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        text = _read_text(entry / "stat")
+        if not text:
+            continue
+        # ``comm`` may contain spaces and parentheses; split on the last ")".
+        left = text.find("(")
+        right = text.rfind(")")
+        if left < 0 or right < left:
+            continue
+        comm = text[left + 1 : right]
+        rest = text[right + 1 :].strip().split()
+        if rest and rest[0] == "Z":
+            zombies[comm] += 1
+    return zombies
+
+
+def read_process_metrics(
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> dict[str, Any]:
+    """Read PID and zombie metrics from cgroup v2/v1 with a ``/proc`` fallback."""
+    pid_count = _read_int(cgroup_root / "pids.current")
+    if pid_count is None:
+        pid_count = _read_int(cgroup_root / "pids" / "pids.current")
+    if pid_count is None:
+        pid_count = _count_proc_entries(proc_root)
+
+    pid_max = _parse_pid_max(_read_text(cgroup_root / "pids.max"))
+    if pid_max is None:
+        pid_max = _parse_pid_max(_read_text(cgroup_root / "pids" / "pids.max"))
+
+    pid_percent = (pid_count / pid_max) if pid_max else None
+    zombies = _scan_zombies(proc_root)
+    return {
+        "pid_count": pid_count,
+        "pid_max": pid_max,
+        "pid_percent": pid_percent,
+        "zombie_count": sum(zombies.values()),
+        "zombies_by_comm": dict(zombies),
+    }
+
+
+class RuntimeHealthProbe:
+    """Collect the deep ``GET /health`` payload for a configured deployment."""
+
+    def __init__(
+        self,
+        *,
+        config: RuntimeHealthConfig | None,
+        state: Any,
+        repository: Any,
+        clock: Clock | None = None,
+        process_reader: ProcessReader | None = None,
+    ) -> None:
+        self.config = config or RuntimeHealthConfig()
+        self.state = state
+        self.repository = repository
+        self.clock: Clock = clock or (lambda: datetime.now(UTC))
+        self.process_reader: ProcessReader = process_reader or read_process_metrics
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _shallow(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "configured": bool(getattr(self.state, "is_configured", False)),
+            "version": __version__,
+        }
+
+    def _cameras(self) -> list[Any]:
+        config = getattr(self.state, "config", None)
+        cameras = getattr(config, "cameras", None) or []
+        return [camera for camera in cameras if getattr(camera, "enabled", True)]
+
+    def _native_required(self, cameras: list[Any]) -> bool:
+        if any(
+            str(getattr(camera, "native_provider", "") or "").lower() in ("wyze", "ring")
+            for camera in cameras
+        ):
+            return True
+        config = getattr(self.state, "config", None)
+        for section in ("wyze", "ring"):
+            if bool(getattr(getattr(config, section, None), "native_ingestion", False)):
+                return True
+        return False
+
+    def _poller_health(self, poller: Any) -> dict[str, Any]:
+        health = getattr(poller, "health", None)
+        if isinstance(health, dict):
+            return health
+        return {}
+
+    def _camera_health(self, poller_health: dict[str, Any]) -> dict[str, Any]:
+        cameras = poller_health.get("cameras")
+        if isinstance(cameras, dict):
+            return {str(key): value for key, value in cameras.items() if isinstance(value, dict)}
+        return {}
+
+    def _stream_manager(self) -> Any:
+        return getattr(self.state, "native_stream_manager", None)
+
+    def _stream_health(self, camera_id: str) -> dict[str, Any]:
+        manager = self._stream_manager()
+        if manager is None:
+            return {}
+        getter = getattr(manager, "stream_health", None)
+        if not callable(getter):
+            return {}
+        try:
+            value = getter(camera_id)
+        except Exception:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    async def _read_process_metrics(self) -> dict[str, Any]:
+        try:
+            value = self.process_reader()
+            if inspect.isawaitable(value):
+                value = await value
+        except Exception as exc:  # noqa: BLE001 - metrics must never break /health
+            logger.debug("Process metrics unavailable: %s", exc)
+            return {
+                "pid_count": 0,
+                "pid_max": None,
+                "pid_percent": None,
+                "zombie_count": 0,
+                "zombies_by_comm": {},
+            }
+        return value if isinstance(value, dict) else {}
+
+    async def _probe_database(self) -> dict[str, Any]:
+        fallback_error = getattr(self.state, "repository_fallback_error", None)
+        if fallback_error:
+            return {"ok": False, "error": redact_error(fallback_error)}
+
+        probe = getattr(self.repository, "probe_writable", None)
+        if probe is None:
+            manager = getattr(self.repository, "manager", None)
+            probe = getattr(manager, "probe_writable", None)
+        if not callable(probe):
+            return {"ok": True, "error": None}
+
+        try:
+            result = probe()
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(result, timeout=self.config.db_check_timeout_seconds)
+        except TimeoutError:
+            return {"ok": False, "error": REASON_DATABASE_PROBE_TIMEOUT}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalized into a health reason
+            return {"ok": False, "error": redact_error(str(exc)) or "database is not writable"}
+        return {"ok": True, "error": None}
+
+    async def _latest_event(self, camera_id: str | None) -> Any:
+        finder = getattr(self.repository, "find", None)
+        if not callable(finder):
+            return None
+        kwargs: dict[str, Any] = {"limit": 1}
+        if camera_id is not None:
+            kwargs["camera_id"] = camera_id
+        try:
+            result = finder(**kwargs)
+            if inspect.isawaitable(result):
+                events = await asyncio.wait_for(
+                    result, timeout=self.config.db_check_timeout_seconds
+                )
+            else:
+                events = result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - per-camera lookup is best effort
+            logger.debug("Event lookup failed for %s: %s", camera_id, exc)
+            return None
+        if not events:
+            return None
+        event = events[0]
+        return getattr(event, "timestamp", None) or (
+            event.get("timestamp") if isinstance(event, dict) else None
+        )
+
+    @staticmethod
+    def _camera_entry(
+        camera_id: str,
+        poller_health: dict[str, Any],
+        stream_health: dict[str, Any],
+        last_event_at: Any,
+        now: datetime,
+    ) -> dict[str, Any]:
+        last_poll = _as_utc(poller_health.get("last_poll_at"))
+        last_success = _as_utc(poller_health.get("last_success_at"))
+        event_moment = _as_utc(last_event_at)
+        merged_failures = max(
+            int(poller_health.get("consecutive_failures") or 0),
+            int(stream_health.get("consecutive_failures") or 0),
+        )
+        next_retry = _as_utc(poller_health.get("next_retry_at"))
+        poller_retry = float(poller_health.get("retry_after_seconds") or 0.0)
+        if next_retry is not None and next_retry > now:
+            poller_retry = max(poller_retry, (next_retry - now).total_seconds())
+        retry_after = float(stream_health.get("retry_after_seconds") or poller_retry or 0.0)
+        backoff_active = retry_after > 0.0 or (next_retry is not None and next_retry > now)
+        raw_error = stream_health.get("error")
+        return {
+            "camera_id": camera_id,
+            "last_poll_at": last_poll.isoformat() if last_poll is not None else None,
+            "last_poll_age_seconds": _age_seconds(last_poll, now),
+            "last_success_at": last_success.isoformat() if last_success is not None else None,
+            "last_success_age_seconds": _age_seconds(last_success, now),
+            "last_event_at": event_moment.isoformat() if event_moment is not None else None,
+            "last_event_age_seconds": _age_seconds(event_moment, now),
+            "consecutive_failures": merged_failures,
+            "retry_after_seconds": retry_after,
+            "backoff_active": backoff_active,
+            "status": stream_health.get("status") or "ok",
+            "classification": stream_health.get("classification") or "unknown",
+            "error": redact_error(raw_error) if raw_error else None,
+        }
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    async def collect(self) -> dict[str, Any]:
+        config = getattr(self.state, "config", None)
+        cameras = self._cameras()
+        if config is None or not self.config.enabled or not cameras:
+            return self._shallow()
+
+        now = _as_utc(self.clock()) or datetime.now(UTC)
+        reasons: list[str] = []
+
+        metrics = await self._read_process_metrics()
+        pid_count = int(metrics.get("pid_count") or 0)
+        pid_max = metrics.get("pid_max")
+        pid_percent = metrics.get("pid_percent")
+        zombie_count = int(metrics.get("zombie_count") or 0)
+        zombies_by_comm = metrics.get("zombies_by_comm") or {}
+        process_ok = True
+        if isinstance(pid_percent, (int, float)) and pid_percent > self.config.max_pid_percent:
+            process_ok = False
+            reasons.append(REASON_PID_LIMIT)
+        if zombie_count > self.config.max_zombie_processes:
+            process_ok = False
+            reasons.append(REASON_ZOMBIE_LIMIT)
+
+        database = await self._probe_database()
+        if not database["ok"]:
+            reasons.append(
+                REASON_DATABASE_PROBE_TIMEOUT
+                if database.get("error") == REASON_DATABASE_PROBE_TIMEOUT
+                else REASON_DATABASE_UNWRITABLE
+            )
+
+        poller = getattr(self.state, "native_event_poller", None)
+        poller_health = self._poller_health(poller)
+        poller_running = bool(getattr(poller, "running", poller_health.get("running", False)))
+        native_required = self._native_required(cameras)
+        started_at = (
+            _as_utc(getattr(self.state, "started_at", None))
+            or _as_utc(poller_health.get("started_at"))
+            or now
+        )
+
+        if native_required and poller is None:
+            reasons.append("native_event_poller_missing")
+        elif native_required and not poller_running:
+            reasons.append("native_event_poller_not_running")
+
+        last_poll = poller_health.get("last_poll")
+        last_success = poller_health.get("last_success")
+        last_poll_moment = _as_utc(last_poll)
+        last_success_moment = _as_utc(last_success)
+        poller_missing = native_required and poller is None
+        # Poll-age checks only apply when a native poller is expected or one is
+        # actually present. An RTSP-only/sidecar deployment has neither, so its
+        # absent poll timestamps are not staleness.
+        poller_expected = native_required or poller is not None
+        if poller_expected and not poller_missing:
+            poll_age = _age_seconds(last_poll, now)
+            if last_poll is None:
+                if (now - started_at).total_seconds() > self.config.max_poll_age_seconds:
+                    reasons.append("last_poll_stale")
+            elif poll_age is not None and poll_age > self.config.max_poll_age_seconds:
+                reasons.append("last_poll_stale")
+
+            success_age = _age_seconds(last_success, now)
+            if last_success is None:
+                if (now - started_at).total_seconds() > self.config.max_poll_age_seconds:
+                    reasons.append("last_success_stale")
+            elif success_age is not None and success_age > self.config.max_poll_age_seconds:
+                reasons.append("last_success_stale")
+
+        poller_cameras = self._camera_health(poller_health)
+        camera_payload: dict[str, Any] = {}
+        latest_event: datetime | None = None
+        for camera in cameras:
+            camera_id = str(getattr(camera, "id", camera))
+            camera_poller = poller_cameras.get(camera_id, {})
+            stream = self._stream_health(camera_id)
+            event_at = await self._latest_event(camera_id)
+            event_moment = _as_utc(event_at)
+            if event_moment is not None and (latest_event is None or event_moment > latest_event):
+                latest_event = event_moment
+            entry = self._camera_entry(camera_id, camera_poller, stream, event_at, now)
+            camera_payload[camera_id] = entry
+            if (
+                entry["consecutive_failures"] >= self.config.max_consecutive_failures
+                or entry["backoff_active"]
+            ):
+                reasons.append(f"camera_backoff:{camera_id}")
+
+        if latest_event is None:
+            latest_event = _as_utc(await self._latest_event(None))
+        event_age = _age_seconds(latest_event, now)
+        no_events = False
+        if latest_event is None:
+            no_events = (now - started_at).total_seconds() > self.config.max_event_age_seconds
+        elif event_age is not None and event_age > self.config.max_event_age_seconds:
+            no_events = True
+        if no_events:
+            reasons.append(REASON_NO_EVENTS_INGESTED)
+
+        ingest_ok = not no_events
+        watchdog_message = None
+        if no_events:
+            measured = int(event_age) if event_age is not None else "unknown"
+            watchdog_message = (
+                f"{WATCHDOG_MESSAGE_PREFIX} {measured}s "
+                f"(threshold {self.config.max_event_age_seconds:.0f}s)"
+            )
+
+        payload: dict[str, Any] = {
+            "status": "unhealthy" if reasons else "ok",
+            "configured": bool(getattr(self.state, "is_configured", False)),
+            "version": __version__,
+            "checks": {
+                "processes": {
+                    "ok": process_ok,
+                    "pid_count": pid_count,
+                    "pid_max": pid_max,
+                    "pid_percent": pid_percent,
+                    "zombie_count": zombie_count,
+                    "zombies_by_comm": zombies_by_comm,
+                },
+                "database": {"ok": bool(database["ok"]), "error": database.get("error")},
+                "poller": {
+                    "ok": (not native_required) or (poller_running and not poller_missing),
+                    "required": native_required,
+                    "running": poller_running,
+                    "last_poll": last_poll_moment.isoformat()
+                    if last_poll_moment is not None
+                    else None,
+                    "last_poll_age_seconds": _age_seconds(last_poll, now),
+                    "last_success": last_success_moment.isoformat()
+                    if last_success_moment is not None
+                    else None,
+                    "last_success_age_seconds": _age_seconds(last_success, now),
+                    "consecutive_failures": int(poller_health.get("consecutive_failures") or 0),
+                },
+                "ingest": {
+                    "ok": ingest_ok,
+                    "last_event_at": latest_event.isoformat() if latest_event is not None else None,
+                    "last_event_age_seconds": event_age,
+                    "threshold_seconds": self.config.max_event_age_seconds,
+                },
+            },
+            "cameras": camera_payload,
+            "watchdog": {
+                "no_events": no_events,
+                "alert": no_events,
+                "threshold_seconds": self.config.max_event_age_seconds,
+                "message": watchdog_message,
+            },
+            "reasons": reasons,
+        }
+        return payload
+
+
+class RuntimeHealthMonitor:
+    """Periodically collect runtime health, cache it, and rate-limit watchdog alerts."""
+
+    def __init__(
+        self,
+        probe: RuntimeHealthProbe,
+        *,
+        state: Any = None,
+        check_interval_seconds: float = 30.0,
+        alert_interval_seconds: float = 3600.0,
+        clock: Clock | None = None,
+    ) -> None:
+        self.probe = probe
+        self.state = state
+        self.check_interval_seconds = max(0.1, float(check_interval_seconds))
+        self.alert_interval_seconds = max(0.0, float(alert_interval_seconds))
+        self.clock: Clock = clock or probe.clock
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._last_status: str | None = None
+        self._last_alert_at: datetime | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def _run(self) -> None:
+        while not self._stop_event.is_set():
+            await self.check_once()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.check_interval_seconds)
+
+    async def check_once(self) -> dict[str, Any] | None:
+        """Collect one snapshot, cache it, and emit transition/watchdog logs."""
+        try:
+            payload = await self.probe.collect()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a probe bug must not kill the monitor
+            logger.warning("Runtime health probe failed: %s", exc)
+            return None
+
+        if self.state is not None:
+            with contextlib.suppress(Exception):
+                self.state.runtime_health_snapshot = payload
+
+        status = str(payload.get("status") or "ok")
+        if status == "unhealthy" and self._last_status != "unhealthy":
+            logger.warning("Lookout runtime health degraded: %s", payload.get("reasons"))
+        self._last_status = status
+
+        watchdog = payload.get("watchdog")
+        if isinstance(watchdog, dict) and watchdog.get("no_events"):
+            now = _as_utc(self.clock()) or datetime.now(UTC)
+            if (
+                self._last_alert_at is None
+                or (now - self._last_alert_at).total_seconds() >= self.alert_interval_seconds
+            ):
+                message = watchdog.get("message") or WATCHDOG_MESSAGE_PREFIX
+                logger.error("%s", message)
+                self._last_alert_at = now
+        return payload
+
+
+__all__ = [
+    "RuntimeHealthConfig",
+    "RuntimeHealthMonitor",
+    "RuntimeHealthProbe",
+    "WATCHDOG_MESSAGE_PREFIX",
+    "read_process_metrics",
+]

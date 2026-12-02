@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic telemetry metadata shape only.",
+  "message": {
+    "type": "telemetry_metadata",
+    "body": {
+      "telemetry_metadata": {
+        "synthetic": true
+      }
+    }
+  }
+}

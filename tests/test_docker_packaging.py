@@ -75,3 +75,37 @@ def test_docker_compose_sidecar_env_files() -> None:
     services = sidecar_data.get("services", {})
     for name in ("wyze-bridge", "ring-mqtt", "go2rtc"):
         assert name not in services
+
+
+def test_dockerfile_uses_tini_and_deep_healthcheck() -> None:
+    """TR-14: the image runs under tini and probes the deep health endpoint."""
+    for path in (Path("Dockerfile"), Path("ha-addon/Dockerfile")):
+        content = path.read_text(encoding="utf-8")
+        assert "tini" in content and "ENTRYPOINT" in content
+        assert "HEALTHCHECK" in content
+        assert "http://localhost:8000/health" in content
+
+
+def test_compose_enables_init_and_restart_policy() -> None:
+    """TR-15: both compose files run under an init reaper and restart."""
+    for path in (Path("docker-compose.yml"), Path("docker-compose.sidecar.yml")):
+        with path.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+        assert data["services"]["lookout"]["init"] is True
+        assert data["services"]["lookout"]["restart"] == "unless-stopped"
+
+
+def test_quadlet_unit_enables_restart_and_init() -> None:
+    """TR-23: the tracked quadlet unit restarts always and runs under init."""
+    unit_path = Path("deploy/quadlet/lookout.container")
+    assert unit_path.is_file()
+    unit = unit_path.read_text(encoding="utf-8")
+    assert "Restart=always" in unit and "PodmanArgs=--init" in unit
+    installer = Path("scripts/install_quadlet.sh")
+    assert installer.is_file()
+    installer_text = installer.read_text(encoding="utf-8")
+    # Quadlet units are generated: `enable` fails, so the installer only starts
+    # the unit and boot autostart comes from [Install] WantedBy=default.target.
+    assert "systemctl --user daemon-reload" in installer_text
+    assert "systemctl --user start lookout.service" in installer_text
+    assert "enable --now" not in installer_text

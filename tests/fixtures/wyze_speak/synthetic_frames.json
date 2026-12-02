@@ -1,0 +1,41 @@
+{
+  "synthetic": true,
+  "issue": 73,
+  "producer": "hand-written protocol shape; no capture",
+  "frames": [
+    {
+      "label": "speak-enable",
+      "direction": "client-to-camera",
+      "channel": "agora-data",
+      "fields": {
+        "command": "str:speech_control",
+        "params.uid": "int",
+        "params.status": "str:ENABLED"
+      },
+      "evidence": "§3, §6",
+      "status": "UNVERIFIED"
+    },
+    {
+      "label": "speak-ack",
+      "direction": "camera-to-client",
+      "channel": "agora-data",
+      "fields": {
+        "command": "str:speech_control",
+        "result": "int:UNVERIFIED"
+      },
+      "evidence": "§6",
+      "status": "UNVERIFIED"
+    },
+    {
+      "label": "speaker-state",
+      "direction": "camera-to-client",
+      "channel": "ui",
+      "fields": {
+        "event": "str:SPEAKER_CONTROL_STATE",
+        "status": "enum:SpeakerStatus"
+      },
+      "evidence": "§6, §13",
+      "status": "UNVERIFIED"
+    }
+  ]
+}

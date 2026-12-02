@@ -171,3 +171,188 @@ class EvictionResult:
     files_deleted: int = 0
     bytes_freed: int = 0
     events_pruned: int = 0
+
+
+@dataclass(frozen=True)
+class MotionTagState:
+    """Tri-state outcome of a motion-tag capability read.
+
+    ``supported`` is False when the device does not advertise the cloud
+    ``motion-detection`` capability (for example cam v3's HL stack).
+    """
+
+    supported: bool
+    enabled: bool | None = None
+
+
+@dataclass(frozen=True)
+class MotionTagWriteResult:
+    """Outcome of a motion-tag write, including the raw transport response."""
+
+    supported: bool
+    enabled: bool | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PanScanState:
+    """Tri-state outcome of a Wyze Pan Scan capability read.
+
+    ``supported`` is False when the device does not advertise the cloud
+    ``camera-pnt`` capability (for example a fixed, non-pan camera).
+    ``tracking`` reports the smart-tracking state for the UI warning only.
+    """
+
+    supported: bool
+    enabled: bool | None = None
+    tracking: bool | None = None
+
+
+@dataclass(frozen=True)
+class PanScanWriteResult:
+    """Outcome of a Pan Scan write, including the raw transport response."""
+
+    supported: bool
+    enabled: bool | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+# The six boolean push-notification capabilities readable and writable over the
+# Wyze device-management cloud lane. ``PushNotificationAction`` is deliberately
+# excluded: it is an action/enum in the APK, not a boolean toggle.
+PUSH_SETTING_KEYS: tuple[str, ...] = (
+    "MotionPush",
+    "SoundPush",
+    "SmartDetectionPush",
+    "LowBatteryPush",
+    "AiPush",
+    "PushSwitch",
+)
+
+
+@dataclass(frozen=True)
+class PushSettingsState:
+    """Outcome of a Wyze cloud push-settings read.
+
+    ``settings`` holds the confirmed boolean per capability; capabilities the
+    device does not advertise (or whose value could not be read unambiguously)
+    are listed in ``unsupported`` and omitted from ``settings``.
+    """
+
+    supported: bool
+    settings: dict[str, bool] = field(default_factory=dict)
+    unsupported: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PushSettingsWriteResult:
+    """Outcome of a single push-setting write, including the raw response."""
+
+    supported: bool
+    key: str | None = None
+    enabled: bool | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SdCoverageInterval:
+    """One merged SD recording interval (UTC, half-open)."""
+
+    start: datetime
+    end: datetime
+
+
+@dataclass(frozen=True)
+class SdCoverageResult:
+    """Outcome of a read-only per-camera SD coverage query.
+
+    ``supported`` is False when coverage is disabled, the camera is a
+    non-V3 model, the ``sd-card`` capability is absent, or no transport is
+    configured. ``reason`` is a machine-readable marker in that case.
+    """
+
+    supported: bool
+    intervals: list[SdCoverageInterval] = field(default_factory=list)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """Typed identity and connectivity read for one Ring device.
+
+    ``device_api_id`` is the stable upstream path key. Response fields whose
+    shape or casing is not yet verified live stay in ``metadata``; they are
+    never promoted to a typed property.
+    """
+
+    device_api_id: str
+    device_id: str | None = None
+    name: str | None = None
+    model: str | None = None
+    kind: str | None = None
+    family: str | None = None
+    connection_status: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DeviceHealth:
+    """Derived device reachability with the redacted read metadata."""
+
+    device_api_id: str
+    reachable: bool
+    connection_status: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MotionProfile:
+    """Read outcome for a device motion-sensitivity profile.
+
+    ``supported`` is False when the capability endpoint answers 404/405.
+    ``profile`` holds the untouched, redacted ``motion_sensitivity_profile``
+    object; every other response key stays in ``metadata``.
+    """
+
+    device_api_id: str
+    supported: bool
+    profile: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class MotionProfileWriteResult:
+    """Outcome of a motion-sensitivity profile write."""
+
+    device_api_id: str
+    supported: bool = True
+    profile: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DeviceEventTypes:
+    """Read outcome for the device notification event types.
+
+    ``supported`` is False when the capability endpoint answers 404/405.
+    """
+
+    device_api_id: str
+    supported: bool
+    event_types: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DeviceSettingsSnapshot:
+    """Composed typed snapshot for one camera's Ring device settings."""
+
+    camera_id: str
+    supported: bool
+    device: DeviceInfo | None = None
+    health: DeviceHealth | None = None
+    motion_profile: MotionProfile | None = None
+    event_types: DeviceEventTypes | None = None
+    reason: str | None = None

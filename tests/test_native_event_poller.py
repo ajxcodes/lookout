@@ -330,6 +330,86 @@ async def test_poller_two_pass_records_10s_clip_and_invokes_on_clip_ready(
     assert saved_mp4.read_bytes() == mp4_bytes
 
 
+async def test_poller_uses_event_scoped_clip_and_persists_snapshot_fallback(
+    tmp_path: Any,
+) -> None:
+    """TR-30: the poller prefers record_event_clip and stores a .jpg as snapshot."""
+    import json
+    from pathlib import Path
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"poller-snapshot" * 32
+
+    class EventScopedAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    "door": [
+                        {
+                            "event_id": "evt-1",
+                            "camera_id": "door",
+                            "kind": "motion",
+                            "timestamp": "2026-01-01T00:00:00+00:00",
+                        }
+                    ]
+                }
+            )
+            self.event_calls: list[tuple[str, str, float]] = []
+
+        async def record_event_clip(
+            self, camera_id: str, event_id: str, duration_seconds: float = 10.0
+        ) -> str:
+            self.event_calls.append((camera_id, event_id, duration_seconds))
+            clip_file = Path(tmp_path) / f"temp_{event_id}.jpg"
+            clip_file.write_bytes(jpeg_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = EventScopedAdapter()
+    manager = FakeFrameManager()
+    manager.streams["door"] = "ring:?camera_id=1&device_id=abc&snapshot"
+
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "ring-evt-1",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+            "metadata": {"event_id": "evt-1", "provider": "ring"},
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_clip_ready=on_clip_ready,
+        stream_manager=manager,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert adapter.event_calls == [("door", "evt-1", 10.0)]
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] is None
+    assert updated["snapshot_uri"] == "/media/events/door_evt-1.jpg"
+    saved_jpg = Path(tmp_path) / "events" / "door_evt-1.jpg"
+    assert saved_jpg.is_file()
+    assert saved_jpg.read_bytes() == jpeg_bytes
+    assert "://" not in json.dumps(updated["metadata"])
+
+
 async def test_poller_persists_snapshots_to_media_and_updates_latest_camera_snapshot(
     tmp_path: Any,
 ) -> None:
@@ -456,3 +536,121 @@ async def test_poller_metadata_fallback_when_snapshot_fails() -> None:
     assert len(ingested) == 2
     assert ingested[0][1]["metadata"]["kind"] == "ding"
     assert "image" not in ingested[0][1]
+
+
+async def test_stop_cancels_pending_clip_tasks() -> None:
+    """TR-17: stop() cancels and clears every tracked background clip task."""
+    blocker = asyncio.Event()
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=FakeAdapter(),
+        ingest=lambda camera_id, payload: asyncio.sleep(0, result={"id": "x"}),
+    )
+
+    async def slow_clip(*_args: Any, **_kwargs: Any) -> None:
+        await blocker.wait()
+
+    poller._record_clip_background = slow_clip  # type: ignore[method-assign]
+    poller._start_clip_task("door", "ring", {"id": "evt"})
+    assert len(poller._clip_tasks) == 1
+
+    await poller.stop()
+
+    assert poller._clip_tasks == set()
+
+
+async def test_health_last_poll_reports_failed_attempts() -> None:
+    """TR-22: a failed poll updates the attempt timestamp without a success."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="ring:?camera_id=1&device_id=abc",
+                native_provider="ring",
+            )
+        ]
+    )
+    adapter = FakeAdapter(error=RuntimeError("boom"))
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "x"}
+
+    poller = NativeEventPoller(config=cfg, wyze=FakeAdapter(), ring=adapter, ingest=ingest)
+    await poller._tick()
+
+    assert poller.health["last_poll"] is not None and poller.health["last_success"] is None
+
+
+async def test_poller_dedupes_evm_and_legacy_ring_history_into_one_event() -> None:
+    """TR-14: one ingest per ``event_id`` when EVM and legacy return the same id."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "987654",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "event_id": "987654",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "event_id": "555001",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:01:00+00:00",
+                },
+            ]
+        }
+    )
+    ingested_ids: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested_ids.append(str(payload["metadata"].get("event_id")))
+        return {"id": f"event-{len(ingested_ids)}"}
+
+    poller = NativeEventPoller(config=_config(), wyze=FakeAdapter(), ring=adapter, ingest=ingest)
+
+    await poller._tick()
+
+    assert ingested_ids == ["987654", "555001"]
+
+
+async def test_poller_uses_metadata_event_id_for_dedup() -> None:
+    """TR-15: a push-shaped payload dedupes on ``metadata.event_id``."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {
+                    "metadata": {"event_id": "push-shape-1", "provider": "ring"},
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+                {
+                    "metadata": {"event_id": "push-shape-1", "provider": "ring"},
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        }
+    )
+    ingested: list[dict[str, Any]] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload)
+        return {"id": "x"}
+
+    poller = NativeEventPoller(config=_config(), wyze=FakeAdapter(), ring=adapter, ingest=ingest)
+
+    await poller._tick()
+
+    assert len(ingested) == 1

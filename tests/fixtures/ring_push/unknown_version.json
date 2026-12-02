@@ -1,0 +1,7 @@
+{
+  "version": "9.9.9",
+  "android_config:title": "Synthetic motion at the front door",
+  "android_config:body": "Synthetic future-version body",
+  "android_config:channel": "RING_MOTION_NOTIFICATION_CHANNEL",
+  "android_config:category": "motion"
+}

@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 400,
+  "response": {
+    "error": "verification_code_invalid",
+    "tsv_state": "synthetic-unknown-state",
+    "error_description": "synthetic invalid code description"
+  }
+}

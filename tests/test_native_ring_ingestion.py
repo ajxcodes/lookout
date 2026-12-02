@@ -12,6 +12,15 @@ from urllib.parse import quote
 import pytest
 
 from lookout.adapters.native_stream_manager import MediaCaptureError
+from lookout.adapters.ring_evm import (
+    MediaKind,
+    MediaProbe,
+    RingCloudMedia,
+    RingEvmError,
+    RingEvmEvent,
+    RingEvmHistoryPage,
+    RingEvmResponseError,
+)
 from lookout.adapters.ring_native import (
     RingAuthError,
     RingNativeAdapter,
@@ -22,6 +31,7 @@ from lookout.adapters.ring_native import (
 from lookout.adapters.ring_native import (
     _parse_datetime as _ring_parse_datetime,
 )
+from lookout.adapters.web.serialization import serialize_event
 from lookout.config.schema import CameraConfig, RingConfig
 from lookout.domain.models import EventCategory
 from lookout.ports.egress import VideoRecorderPort
@@ -47,6 +57,7 @@ class FakeStreamManager:
         self.clip_error = clip_error
         self.ensured: list[tuple[str, str | None]] = []
         self.frame_calls: list[str] = []
+        self.clip_calls: list[tuple[str, float]] = []
         self.removed: list[str] = []
         self.streams: dict[str, str] = {}
 
@@ -66,6 +77,7 @@ class FakeStreamManager:
         return self.frame_bytes
 
     async def clip(self, camera_id: str, duration_seconds: float) -> bytes:
+        self.clip_calls.append((camera_id, duration_seconds))
         if self.clip_error is not None:
             raise self.clip_error
         return self.clip_bytes
@@ -589,3 +601,847 @@ async def test_ring_ding_doorbell_event_capture() -> None:
     assert event.category == EventCategory.ABSTAINED
     assert "ding" in event.summary.lower()
     assert len(notifier.sent_notifications) == 0
+
+
+# ----------------------------------------------------------------------
+# Ring EVM history lane (issue #76)
+# ----------------------------------------------------------------------
+SYNTHETIC_TOKEN = "synthetic-access-token"
+SYNTHETIC_MEDIA_URL = "https://media.example.invalid/clip.mp4?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE"
+
+
+def _evm_media(
+    manifest_id: str = "synthetic-manifest-0001",
+    *,
+    file_type: str = "video/mp4",
+    is_e2ee: bool = False,
+    url: str = SYNTHETIC_MEDIA_URL,
+) -> RingCloudMedia:
+    return RingCloudMedia(
+        url=url,
+        manifest_id=manifest_id,
+        file_type=file_type,
+        file_family="cloud",
+        is_e2ee=is_e2ee,
+    )
+
+
+def _evm_event(
+    event_id: str,
+    *,
+    start: datetime,
+    event_type: str = "motion",
+    detection_type: str = "human",
+    media: list[RingCloudMedia] | None = None,
+) -> RingEvmEvent:
+    return RingEvmEvent(
+        event_id=event_id,
+        source_id="410964110",
+        event_type=event_type,
+        start_time=start.isoformat(),
+        cv={
+            "detectionType": detection_type,
+            "personDetected": True,
+            "otherMotion": False,
+        },
+        media=media or [],
+    )
+
+
+class FakeEvmClient:
+    def __init__(
+        self,
+        events: list[RingEvmEvent] | None = None,
+        *,
+        error: Exception | None = None,
+        single: RingEvmEvent | None = None,
+        probes: dict[str, MediaProbe] | None = None,
+        activity_events: list[RingEvmEvent] | None = None,
+        activity_error: Exception | None = None,
+    ) -> None:
+        self.events = list(events or [])
+        self.error = error
+        self.single = single
+        self.probes = probes or {}
+        self.calls: list[dict[str, Any]] = []
+        self.activity_events = list(activity_events or [])
+        self.activity_error = activity_error
+        self.activity_calls: list[dict[str, Any]] = []
+
+    async def get_events(
+        self,
+        device_id: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        page: int = 0,
+        limit: int = 50,
+    ) -> RingEvmHistoryPage:
+        self.calls.append({"device_id": device_id, "since": since, "page": page, "limit": limit})
+        if self.error is not None:
+            raise self.error
+        events = self.events if page == 0 else []
+        return RingEvmHistoryPage(events=tuple(events), next_page=None)
+
+    async def get_activity_feed(
+        self,
+        device_id: str | None = None,
+        *,
+        since: datetime | None = None,
+        page: int = 0,
+        limit: int = 50,
+    ) -> RingEvmHistoryPage:
+        self.activity_calls.append(
+            {"device_id": device_id, "since": since, "page": page, "limit": limit}
+        )
+        if self.activity_error is not None:
+            raise self.activity_error
+        events = self.activity_events if page == 0 else []
+        return RingEvmHistoryPage(events=tuple(events), next_page=None)
+
+    async def get_event(self, event_id: str) -> RingEvmEvent | None:
+        return self.single
+
+    async def fetch_media(self, media: RingCloudMedia, **kwargs: Any) -> MediaProbe:
+        if media.manifest_id in self.probes:
+            return self.probes[media.manifest_id]
+        return MediaProbe(kind=MediaKind.UNKNOWN, reason="unsupported_content_type")
+
+
+def _evm_adapter(
+    evm: FakeEvmClient,
+    *,
+    history: list[dict[str, Any]] | None = None,
+    manager: FakeStreamManager | None = None,
+) -> tuple[RingNativeAdapter, FakeRingDevice]:
+    device = FakeRingDevice(history=history or [])
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN, evm_history=True),
+        client=FakeRingClient([device]),
+        stream_manager=manager,
+        cameras=[_camera()],
+        evm_client=evm,
+    )
+    return adapter, device
+
+
+def test_evm_hardware_id_falls_back_to_auth_when_token_unconfigured() -> None:
+    """An unconfigured token must not hide the live auth hardware id."""
+    adapter = RingNativeAdapter(config=RingConfig())
+    adapter._auth = SimpleNamespace(hardware_id="synthetic-hardware-id")
+
+    assert adapter._evm_hardware_id() == "synthetic-hardware-id"
+
+
+async def test_poll_events_merges_evm_and_legacy_history_deduplicated() -> None:
+    """TR-19: EVM events merge with legacy history and dedupe on event_id."""
+    created = datetime.now(UTC) - timedelta(minutes=2)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("987654", start=created, media=[_evm_media()]),
+            _evm_event("555001", start=created + timedelta(seconds=30)),
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "answered": True,
+                "cv_properties": {"detection_type": None},
+                "recording": {"status": "ready"},
+                "snapshot_url": "",
+            }
+        ],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["987654", "555001"]
+    duplicate = payloads[0]
+    assert duplicate["answered"] is True
+    assert duplicate["metadata"]["sources"] == ["ring_history", "evm"]
+    assert duplicate["metadata"]["media"]["kind"] == "mp4"
+
+
+async def test_poll_events_maps_evm_fields_to_existing_payload_keys() -> None:
+    """TR-20: EVM fields map onto the pinned legacy payload keys."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(events=[_evm_event("synthetic-event-0001", start=created)])
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert payload["event_id"] == "synthetic-event-0001"
+    assert payload["camera_id"] == "front_door"
+    assert payload["timestamp"] == created.isoformat()
+    assert payload["kind"] == "motion"
+    assert payload["detection_type"] == "human"
+    assert payload["metadata"]["cv_properties"] == {
+        "detection_type": "human",
+        "person_detected": True,
+        "other_motion": False,
+    }
+    assert payload["metadata"]["provider"] == "ring"
+    assert payload["metadata"]["sources"] == ["evm"]
+
+
+async def test_poll_events_filters_evm_events_by_since() -> None:
+    """TR-21: EVM and legacy events share the same since filter."""
+    now = datetime.now(UTC)
+    old = now - timedelta(hours=2)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("evm-old", start=old),
+            _evm_event("evm-new", start=now - timedelta(seconds=10)),
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[
+            {"id": 111, "created_at": old, "kind": "motion", "cv_properties": {}},
+            {
+                "id": 222,
+                "created_at": now - timedelta(seconds=5),
+                "kind": "motion",
+                "cv_properties": {},
+            },
+        ],
+    )
+
+    payloads = await adapter.poll_events("front_door", since=now - timedelta(minutes=1))
+
+    assert [payload["event_id"] for payload in payloads] == ["222", "evm-new"]
+
+
+async def test_poll_events_does_not_call_evm_when_flag_disabled() -> None:
+    """TR-22: the default flag leaves the legacy path untouched."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(events=[_evm_event("evm-only", start=created)])
+    device = FakeRingDevice(
+        history=[{"id": 987654, "created_at": created, "kind": "motion", "cv_properties": {}}]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+        evm_client=evm,
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["987654"]
+    assert evm.calls == []
+    assert "sources" not in payloads[0]["metadata"]
+
+
+async def test_poll_events_skips_e2ee_media_with_clear_log(
+    caplog: Any,
+) -> None:
+    """TR-23: E2EE-only media is a skip signal, not a download."""
+    import logging
+
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event(
+                "synthetic-e2ee-0001",
+                start=created,
+                media=[_evm_media(is_e2ee=True)],
+            )
+        ]
+    )
+    adapter, _ = _evm_adapter(evm)
+    caplog.set_level(logging.INFO)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert payloads[0]["metadata"]["media"]["available"] is False
+    assert adapter._evm_media_cache == {}
+    assert "synthetic-e2ee-0001" in caplog.text
+    assert "e2ee_unsupported" in caplog.text
+    assert "sig=" not in caplog.text
+    assert SYNTHETIC_TOKEN not in caplog.text
+
+
+def _collect_strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        collected: list[str] = []
+        for key, item in value.items():
+            collected.append(str(key))
+            collected.extend(_collect_strings(item))
+        return collected
+    if isinstance(value, (list, tuple)):
+        collected = []
+        for item in value:
+            collected.extend(_collect_strings(item))
+        return collected
+    return []
+
+
+async def test_poll_events_never_puts_signed_media_url_in_metadata() -> None:
+    """TR-24: no signed URL reaches metadata, media_uri or the HTTP event."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[_evm_event("synthetic-event-0001", start=created, media=[_evm_media()])]
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+    payload = payloads[0]
+    joined = "\n".join(_collect_strings(payload))
+    assert "sig=" not in joined
+    assert "http://" not in joined
+    assert "https://" not in joined
+
+    event = await adapter.ingest_event(payload)
+    serialized = serialize_event(event)
+    serialized_text = "\n".join(_collect_strings(serialized))
+    assert "sig=" not in serialized_text
+    assert "Bearer" not in serialized_text
+    assert SYNTHETIC_TOKEN not in serialized_text
+    assert event.media_uri is None
+
+
+async def test_ingest_event_sanitises_url_bearing_metadata() -> None:
+    """TR-25: ingest strips URL-bearing keys and rejects external media_uri."""
+    adapter = RingNativeAdapter(config=RingConfig(refresh_token=RAW_TOKEN))
+    payload = {
+        "event_id": "987654",
+        "camera_id": "front_door",
+        "timestamp": datetime.now(UTC).isoformat(),
+        "kind": "motion",
+        "metadata": {
+            "provider": "ring",
+            "media_url": SYNTHETIC_MEDIA_URL,
+            "snapshot_url": "https://media.example.invalid/snap.jpg?sig=SECRET",
+        },
+        "media_uri": SYNTHETIC_MEDIA_URL,
+    }
+
+    event = await adapter.ingest_event(payload)
+
+    assert "media_url" not in event.metadata
+    assert event.metadata["snapshot_url"] == "https://media.example.invalid/snap.jpg"
+    assert event.media_uri is None
+
+
+async def test_poll_events_redacts_legacy_snapshot_url() -> None:
+    """TR-18: a signed legacy snapshot URL is redacted at payload build time."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    device = FakeRingDevice(
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "cv_properties": {},
+                "snapshot_url": "https://media.example.invalid/snap.jpg?sig=SECRET",
+            }
+        ]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert payloads[0]["metadata"]["snapshot_url"] == "https://media.example.invalid/snap.jpg"
+    assert payloads[0]["metadata"]["snapshot_available"] is True
+    assert "SECRET" not in str(payloads)
+
+
+def test_map_evm_event_exposes_redacted_visualization_url() -> None:
+    """TR-19: an EVM visualization URL is exposed only in redacted form."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    event = RingEvmEvent(
+        event_id="555001",
+        source_id="410964110",
+        event_type="motion",
+        start_time=created.isoformat(),
+        visualizations=[
+            {
+                "thumbnailUrl": "https://media.example.invalid/thumb.jpg?sig=SECRET",
+            }
+        ],
+    )
+    adapter = RingNativeAdapter(config=RingConfig(refresh_token=RAW_TOKEN))
+
+    payload = adapter._map_evm_event("front_door", event)
+
+    assert payload is not None
+    assert payload["metadata"]["snapshot_url"] == "https://media.example.invalid/thumb.jpg"
+    assert "SECRET" not in str(payload)
+
+
+async def test_ingest_event_keeps_only_local_snapshot_uri() -> None:
+    """TR-20: only an already-local media/ path can become a persisted snapshot_uri."""
+    adapter = RingNativeAdapter(config=RingConfig(refresh_token=RAW_TOKEN))
+    payload = {
+        "event_id": "987654",
+        "camera_id": "front_door",
+        "timestamp": datetime.now(UTC).isoformat(),
+        "kind": "motion",
+        "snapshot_uri": "/media/events/front_door_motion_1.jpg",
+    }
+
+    event = await adapter.ingest_event(payload)
+
+    assert event.snapshot_uri == "/media/events/front_door_motion_1.jpg"
+
+    remote = await adapter.ingest_event(
+        {
+            **payload,
+            "snapshot_uri": "https://media.example.invalid/snap.jpg?sig=SECRET",
+        }
+    )
+    assert remote.snapshot_uri is None
+
+
+async def test_record_event_clip_prefers_validated_cloud_mp4() -> None:
+    """TR-26: cached EVM media is downloaded and written without go2rtc."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[_evm_event("987654", start=created, media=[_evm_media()])],
+        probes={
+            "synthetic-manifest-0001": MediaProbe(
+                kind=MediaKind.MP4, content_type="video/mp4", content=MP4
+            )
+        },
+    )
+    manager = FakeStreamManager()
+    adapter, _ = _evm_adapter(evm, manager=manager)
+    await adapter.poll_events("front_door")
+
+    path = await adapter.record_event_clip("front_door", "987654")
+
+    assert path.endswith(".mp4")
+    assert Path(path).read_bytes() == MP4
+    assert manager.clip_calls == []
+
+
+async def test_record_event_clip_falls_back_to_go2rtc_for_hls_media() -> None:
+    """TR-27: HLS media falls back to the live go2rtc clip."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event(
+                "987654",
+                start=created,
+                media=[_evm_media(file_type="application/x-mpegURL")],
+            )
+        ],
+        probes={
+            "synthetic-manifest-0001": MediaProbe(kind=MediaKind.HLS, reason="hls_not_downloadable")
+        },
+    )
+    manager = FakeStreamManager()
+    adapter, _ = _evm_adapter(evm, manager=manager)
+    await adapter.poll_events("front_door")
+
+    path = await adapter.record_event_clip("front_door", "987654")
+
+    assert path.endswith(".mp4")
+    assert Path(path).read_bytes() == MP4
+    assert manager.clip_calls == [("front_door", 10.0)]
+
+
+async def test_record_event_clip_falls_back_to_snapshot_when_clip_sources_fail(
+    tmp_path: Any, monkeypatch: Any, caplog: Any
+) -> None:
+    """TR-28: an unusable media and a failing live clip end in a snapshot."""
+    import logging
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[_evm_event("987654", start=created, media=[_evm_media()])],
+        probes={
+            "synthetic-manifest-0001": MediaProbe(
+                kind=MediaKind.UNKNOWN, reason="unsupported_content_type"
+            )
+        },
+    )
+    manager = FakeStreamManager(clip_error=MediaCaptureError("no mp4"))
+    adapter, _ = _evm_adapter(evm, manager=manager)
+    await adapter.poll_events("front_door")
+    caplog.set_level(logging.INFO)
+
+    path = await adapter.record_event_clip("front_door", "987654")
+
+    assert path.endswith(".jpg")
+    assert Path(path).read_bytes() == JPEG
+    assert "clip_fallback=snapshot" in caplog.text
+    assert "987654" in caplog.text
+    assert "sig=" not in caplog.text
+    assert "https://" not in caplog.text
+
+
+async def test_evm_history_failure_falls_back_to_legacy_history() -> None:
+    """TR-29: an EVM failure is isolated and leaves the legacy payload intact."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(error=RingEvmError(f"{SYNTHETIC_TOKEN} {SYNTHETIC_MEDIA_URL}"))
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[{"id": 987654, "created_at": created, "kind": "motion", "cv_properties": {}}],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["987654"]
+    assert adapter._last_error is None
+    assert adapter.consecutive_failures == 0
+
+
+async def test_poll_events_maps_evm_detection_details_into_cv_properties() -> None:
+    """TR-3: an EVM ``detectionDetails`` block reaches ``cv_properties``."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    details = [{"kind": "person", "confidence": 0.93}]
+    evm = FakeEvmClient(
+        events=[
+            RingEvmEvent(
+                event_id="synthetic-details-0001",
+                source_id="410964110",
+                event_type="person_detection",
+                start_time=created.isoformat(),
+                cv={
+                    "detectionType": "human",
+                    "personDetected": True,
+                    "otherMotion": False,
+                    "detectionDetails": details,
+                },
+            )
+        ]
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert payloads[0]["metadata"]["cv_properties"]["detection_details"] == details
+    bare = adapter._map_evm_event(
+        "front_door", RingEvmEvent(event_id="bare-1", event_type="motion")
+    )
+    assert bare is not None
+    assert "detection_details" not in bare["metadata"]["cv_properties"]
+
+
+async def test_poll_events_maps_legacy_cv_properties_detection_details() -> None:
+    """TR-4: legacy camelCase CV keys are normalised, details included."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    device = FakeRingDevice(
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "cv_properties": {
+                    "detectionType": "human",
+                    "personDetected": True,
+                    "otherMotion": False,
+                    "detectionDetails": [{"kind": "person"}],
+                },
+            }
+        ]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert payloads[0]["metadata"]["cv_properties"] == {
+        "detection_type": "human",
+        "person_detected": True,
+        "other_motion": False,
+        "detection_details": [{"kind": "person"}],
+    }
+
+
+async def test_poll_events_maps_evm_event_types_to_stable_vocabulary() -> None:
+    """TR-5: every §6 ``eventType`` spelling maps onto the stable vocabulary."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    cases = [
+        ("person_detection", "human"),
+        ("cv_motion_detection", None),
+        ("ding", None),
+        ("package_delivery", None),
+        ("vehicle_detection", None),
+        ("animal_detection", None),
+    ]
+    evm = FakeEvmClient(
+        events=[
+            _evm_event(
+                f"evt-{index}",
+                start=created + timedelta(seconds=index),
+                event_type=kind,
+                detection_type=detection_type,
+            )
+            for index, (kind, detection_type) in enumerate(cases)
+        ]
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_type"] for payload in payloads] == [
+        "person",
+        "motion",
+        "ding",
+        "package",
+        "vehicle",
+        "animal",
+    ]
+    assert [payload["kind"] for payload in payloads] == [
+        "person_detection",
+        "cv_motion_detection",
+        "ding",
+        "package_delivery",
+        "vehicle_detection",
+        "animal_detection",
+    ]
+
+
+async def test_poll_events_dedupes_activity_feed_and_legacy_history_on_event_id() -> None:
+    """TR-6: the feed repeats a legacy id and adds one feed-only id."""
+    created = datetime.now(UTC) - timedelta(minutes=2)
+    evm = FakeEvmClient(
+        activity_events=[
+            _evm_event("987654", start=created),
+            _evm_event("555001", start=created + timedelta(seconds=30)),
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "cv_properties": {"detection_type": "human", "personDetected": False},
+            }
+        ],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["987654", "555001"]
+    assert payloads[0]["metadata"]["cv_properties"]["person_detected"] is True
+
+
+async def test_poll_events_prefers_history_and_skips_activity_feed_when_history_has_events() -> (
+    None
+):
+    """TR-7: the feed is a fallback, not a second request per tick."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[_evm_event("history-event-1", start=created)],
+        activity_events=[_evm_event("feed-event-1", start=created)],
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    await adapter.poll_events("front_door")
+
+    assert evm.activity_calls == []
+
+
+async def test_poll_events_uses_activity_feed_when_evm_history_raises() -> None:
+    """TR-8: a history failure still falls through to the activity feed."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        error=RingEvmError("history down"),
+        activity_events=[_evm_event("feed-event-1", start=created)],
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["feed-event-1"]
+
+
+async def test_poll_events_uses_evm_when_legacy_history_fails() -> None:
+    """TR-9: the EVM lane runs independently of ``device.async_history()``."""
+
+    class FailingHistoryDevice(FakeRingDevice):
+        async def async_history(self, **kwargs: Any) -> list[dict[str, Any]]:
+            raise RuntimeError("upstream database connection lost")
+
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(events=[_evm_event("evm-only-1", start=created)])
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN, evm_history=True),
+        client=FakeRingClient([FailingHistoryDevice()]),
+        cameras=[_camera()],
+        evm_client=evm,
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["evm-only-1"]
+
+
+async def test_poll_events_uses_evm_when_authz_profiles_are_exhausted(tmp_path: Any) -> None:
+    """TR-10: profile exhaustion no longer blocks the EVM lane."""
+
+    class AlwaysDeniedDevice(FakeRingDevice):
+        async def async_history(self, **kwargs: Any) -> list[dict[str, Any]]:
+            raise RuntimeError(
+                "HTTP error with status code 406 during query of url "
+                "https://api.ring.com/clients_api/session: ext_authz_denied "
+                "refresh_token=SECRET"
+            )
+
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(events=[_evm_event("evm-only-1", start=created)])
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN, evm_history=True),
+        client=FakeRingClient([AlwaysDeniedDevice()]),
+        cameras=[_camera()],
+        evm_client=evm,
+        runtime_dir=str(tmp_path),
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["evm-only-1"]
+    assert adapter.consecutive_failures == 0
+
+
+async def test_poll_events_merges_cv_without_nulling_legacy_values() -> None:
+    """TR-11: an EVM duplicate with no CV block cannot erase legacy CV values."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[
+            RingEvmEvent(
+                event_id="987654",
+                source_id="410964110",
+                event_type="motion",
+                start_time=created.isoformat(),
+            )
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "cv_properties": {
+                    "detection_type": "human",
+                    "person_detected": True,
+                    "other_motion": False,
+                },
+            }
+        ],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert payloads[0]["metadata"]["cv_properties"] == {
+        "detection_type": "human",
+        "person_detected": True,
+        "other_motion": False,
+    }
+
+
+def test_category_from_maps_ring_event_type_variants() -> None:
+    """TR-12: new ``eventType`` spellings need tests, not new branches."""
+    from lookout.adapters.ring_native import _category_from
+
+    assert _category_from("person_detection", None) is EventCategory.UNKNOWN_VISITOR
+    assert _category_from("cv_motion_detection", None) is EventCategory.ABSTAINED
+
+
+async def test_ingest_event_carries_stable_event_type_into_metadata() -> None:
+    """TR-13: ``ingest_event`` records the stable trigger in metadata."""
+    adapter = RingNativeAdapter(config=RingConfig(refresh_token=RAW_TOKEN))
+    timestamp = datetime.now(UTC).isoformat()
+
+    event = await adapter.ingest_event(
+        {
+            "event_id": "987654",
+            "camera_id": "front_door",
+            "timestamp": timestamp,
+            "kind": "person_detection",
+        }
+    )
+    derived = await adapter.ingest_event(
+        {
+            "event_id": "555001",
+            "camera_id": "front_door",
+            "timestamp": timestamp,
+            "kind": "cv_motion_detection",
+        }
+    )
+
+    assert event.metadata["event_type"] == "person"
+    assert derived.metadata["event_type"] == "motion"
+
+
+async def test_poll_events_falls_back_to_activity_feed_when_history_rejected() -> None:
+    """TR-4: a typed history rejection still yields the activity-feed ids."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        error=RingEvmResponseError(
+            "synthetic history rejected", status_code=406, reason="http_rejected"
+        ),
+        activity_events=[_evm_event("feed-event-1", start=created)],
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["feed-event-1"]
+    assert adapter.consecutive_failures == 0
+
+
+async def test_poll_events_merges_evm_and_legacy_history_without_duplicates() -> None:
+    """TR-5: an overlapping EVM page keeps the legacy-first deduplicated list."""
+    created = datetime.now(UTC) - timedelta(minutes=2)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("987654", start=created),
+            _evm_event("555001", start=created + timedelta(seconds=30)),
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[{"id": 987654, "created_at": created, "kind": "motion", "cv_properties": {}}],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+    event_ids = [payload["event_id"] for payload in payloads]
+
+    assert event_ids == ["987654", "555001"]
+    assert len(event_ids) == len(set(event_ids))
+
+
+async def test_poll_evm_logs_safe_status_fields(caplog: pytest.LogCaptureFixture) -> None:
+    """TR-11: the EVM log carries typed status fields and no credential text."""
+    import logging
+
+    error = RingEvmResponseError(
+        f"{SYNTHETIC_TOKEN} {SYNTHETIC_MEDIA_URL} 410964110",
+        status_code=406,
+        reason="http_rejected",
+    )
+    evm = FakeEvmClient(error=error, activity_error=error)
+    adapter, _ = _evm_adapter(evm)
+    caplog.set_level(logging.INFO)
+
+    await adapter.poll_events("front_door")
+
+    assert "status=406" in caplog.text
+    assert "reason=http_rejected" in caplog.text
+    for secret in (SYNTHETIC_TOKEN, "sig=", "media.example.invalid", "410964110"):
+        assert secret not in caplog.text

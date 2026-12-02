@@ -146,6 +146,16 @@ class LookoutApp {
     this.csCamEventTypes = document.getElementById("cs-cam-event-types");
     this.csCamNotifyPass1 = document.getElementById("cs-cam-notify-pass1");
     this.csCamNotifyPass2 = document.getElementById("cs-cam-notify-pass2");
+    this.csMotionTagGroup = document.getElementById("cs-motion-tag-group");
+    this.csCamMotionTag = document.getElementById("cs-cam-motion-tag");
+    this.csMotionTagStatus = document.getElementById("cs-motion-tag-status");
+    this.csPanScanGroup = document.getElementById("cs-pan-scan-group");
+    this.csCamPanScan = document.getElementById("cs-cam-pan-scan");
+    this.csPanScanStatus = document.getElementById("cs-pan-scan-status");
+    this.csWyzePushGroup = document.getElementById("cs-wyze-push-group");
+    this.csWyzePushRows = Array.from(
+      document.querySelectorAll("#cs-wyze-push-group [data-push-key]")
+    );
     this.csAuthGroup = document.getElementById("cs-auth-group");
     this.csReauthBtn = document.getElementById("cs-reauth-btn");
     this.csRemoveBtn = document.getElementById("cs-remove-btn");
@@ -1358,6 +1368,7 @@ class LookoutApp {
     this.acousticVis.stop();
     this.suspendEventAudio();
     this.setPlayerMode("live");
+    this.hideSdCoverage();
     this.fetchEvents();
     // The Display popover is now header-anchored and available in Grid too, so
     // mirror the persisted view-state into it on every Grid entry.
@@ -1409,12 +1420,56 @@ class LookoutApp {
         this.fetchEvents();
       }
     }
+    // Coverage is a read-only snapshot for the focused camera; a null target
+    // clears the lane. Switching to grid hides it again.
+    this.loadSdCoverage(targetCam || null);
     // Mirror the effective per-camera pause state onto the focus player.
     this.applyLivePauseState();
     this.setControlsVisible(true);
     // Re-apply saved layout preferences each time focus view is entered.
     this.applyFocusPreferences();
     this.fitFocusStage();
+  }
+
+  async loadSdCoverage(cam) {
+    if (!this.scrubber) return;
+    if (!cam || cam.sd_coverage_enabled !== true) {
+      this.hideSdCoverage();
+      return;
+    }
+    const seq = (this._sdCoverageSeq || 0) + 1;
+    this._sdCoverageSeq = seq;
+    const end = new Date();
+    const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+    const params = new URLSearchParams({
+      start: start.toISOString(),
+      end: end.toISOString(),
+    });
+    try {
+      const response = await fetch(
+        `/api/cameras/${encodeURIComponent(cam.id)}/sd_coverage?${params.toString()}`,
+      );
+      if (!response.ok) {
+        this.hideSdCoverage();
+        return;
+      }
+      const data = await response.json();
+      if (this._sdCoverageSeq !== seq) return;
+      if (!data || !data.supported) {
+        this.scrubber.setCoverage(null);
+        return;
+      }
+      this.scrubber.setCoverage({ ...data, cameraName: cam.name || cam.id });
+    } catch (err) {
+      if (this._sdCoverageSeq === seq) {
+        this.hideSdCoverage();
+      }
+    }
+  }
+
+  hideSdCoverage() {
+    this._sdCoverageSeq = (this._sdCoverageSeq || 0) + 1;
+    if (this.scrubber) this.scrubber.setCoverage(null);
   }
 
   async playEvent(eventItem) {
@@ -1574,6 +1629,28 @@ class LookoutApp {
       if (this.csCamNotifyPass1) this.csCamNotifyPass1.checked = cam.notify_pass1 !== false;
       if (this.csCamNotifyPass2) this.csCamNotifyPass2.checked = cam.notify_pass2 !== false;
     }
+    if (this.csMotionTagGroup) {
+      this.csMotionTagGroup.style.display = "none";
+      if (this.csMotionTagStatus) this.csMotionTagStatus.textContent = "";
+    }
+    this._motionTagBaseline = null;
+    if (this.csPanScanGroup) {
+      this.csPanScanGroup.style.display = "none";
+      if (this.csPanScanStatus) this.csPanScanStatus.textContent = "";
+    }
+    this._panScanBaseline = null;
+    if (this.csWyzePushGroup) {
+      this.csWyzePushGroup.style.display = "none";
+      this.csWyzePushRows.forEach((row) => {
+        row.style.display = "none";
+      });
+    }
+    this._pushSettingsBaseline = null;
+    if (cam && (cam.native_provider === "wyze" || cam.provider_badge === "wyze")) {
+      this.loadMotionTagSupport(cam);
+      this.loadPanScanSupport(cam);
+      this.loadPushSettingsSupport(cam);
+    }
     if (this.csAuthGroup) {
       this.csAuthGroup.style.display = cam && cam.auth_required ? "" : "none";
     }
@@ -1586,6 +1663,91 @@ class LookoutApp {
     this.cameraSettingsModal.classList.remove("open");
     this.cameraSettingsModal.style.display = "none";
     this.currentSettingsCamera = null;
+  }
+
+  async loadMotionTagSupport(cam) {
+    if (!this.csMotionTagGroup) return;
+    this.csMotionTagGroup.style.display = "none";
+    this._motionTagBaseline = null;
+    if (!cam || !cam.id) return;
+    try {
+      const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/motion_tag`));
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.supported) {
+        if (this.csMotionTagStatus && data && data.enabled === null) {
+          this.csMotionTagStatus.textContent = "Not supported on this camera";
+        }
+        return;
+      }
+      this.csMotionTagGroup.style.display = "";
+      if (this.csCamMotionTag) this.csCamMotionTag.checked = data.enabled === true;
+      this._motionTagBaseline = data.enabled === true;
+      if (this.csMotionTagStatus) this.csMotionTagStatus.textContent = "";
+    } catch (err) {
+      console.warn("Motion tag probe failed:", err);
+    }
+  }
+
+  async loadPanScanSupport(cam) {
+    if (!this.csPanScanGroup) return;
+    this.csPanScanGroup.style.display = "none";
+    this._panScanBaseline = null;
+    if (!cam || !cam.id) return;
+    try {
+      const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/pan_scan`));
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.supported) {
+        if (this.csPanScanStatus && data && data.enabled === null) {
+          this.csPanScanStatus.textContent = "Not supported on this camera";
+        }
+        return;
+      }
+      this.csPanScanGroup.style.display = "";
+      if (this.csCamPanScan) this.csCamPanScan.checked = data.enabled === true;
+      this._panScanBaseline = data.enabled === true;
+      if (this.csPanScanStatus) {
+        this.csPanScanStatus.textContent =
+          data.tracking === true ? "Smart tracking is on; Pan Scan may be paused." : "";
+      }
+    } catch (err) {
+      console.warn("Pan Scan probe failed:", err);
+    }
+  }
+
+  async loadPushSettingsSupport(cam) {
+    if (!this.csWyzePushGroup) return;
+    this.csWyzePushGroup.style.display = "none";
+    this.csWyzePushRows.forEach((row) => {
+      row.style.display = "none";
+    });
+    this._pushSettingsBaseline = null;
+    if (!cam || !cam.id) return;
+    try {
+      const res = await fetch(
+        resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/wyze_push_settings`)
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.supported) return;
+      const settings = data.settings || {};
+      const unsupported = new Set(data.unsupported || []);
+      const baseline = {};
+      this.csWyzePushRows.forEach((row) => {
+        const key = row.getAttribute("data-push-key");
+        if (!key || unsupported.has(key)) return;
+        if (!Object.prototype.hasOwnProperty.call(settings, key)) return;
+        row.style.display = "flex";
+        const input = row.querySelector("input[type=checkbox]");
+        if (input) input.checked = settings[key] === true;
+        baseline[key] = settings[key] === true;
+      });
+      this.csWyzePushGroup.style.display = "";
+      this._pushSettingsBaseline = baseline;
+    } catch (err) {
+      console.warn("Wyze push settings probe failed:", err);
+    }
   }
 
   async saveCameraSettings() {
@@ -1612,6 +1774,82 @@ class LookoutApp {
       if (res.ok) await this.fetchCameras();
     } catch (err) {
       console.warn("Camera settings save failed:", err);
+    }
+    if (
+      this.csMotionTagGroup &&
+      this.csMotionTagGroup.style.display !== "none" &&
+      this.csCamMotionTag &&
+      this.csCamMotionTag.checked !== this._motionTagBaseline
+    ) {
+      try {
+        const mtRes = await fetch(
+          resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/motion_tag`),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: this.csCamMotionTag.checked }),
+          }
+        );
+        if (mtRes.ok) {
+          const mtData = await mtRes.json();
+          cam.motion_tag_enabled = mtData.enabled === true;
+          this._motionTagBaseline = cam.motion_tag_enabled;
+        }
+      } catch (err) {
+        console.warn("Motion tag save failed:", err);
+      }
+    }
+    if (
+      this.csPanScanGroup &&
+      this.csPanScanGroup.style.display !== "none" &&
+      this.csCamPanScan &&
+      this.csCamPanScan.checked !== this._panScanBaseline
+    ) {
+      try {
+        const psRes = await fetch(
+          resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/pan_scan`),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: this.csCamPanScan.checked }),
+          }
+        );
+        if (psRes.ok) {
+          const psData = await psRes.json();
+          cam.pan_scan_enabled = psData.enabled === true;
+          this._panScanBaseline = cam.pan_scan_enabled;
+        }
+      } catch (err) {
+        console.warn("Pan Scan save failed:", err);
+      }
+    }
+    if (this.csWyzePushGroup && this.csWyzePushGroup.style.display !== "none") {
+      const baseline = this._pushSettingsBaseline || {};
+      for (const row of this.csWyzePushRows) {
+        const key = row.getAttribute("data-push-key");
+        const input = row.querySelector("input[type=checkbox]");
+        if (!key || !input) continue;
+        if (!Object.prototype.hasOwnProperty.call(baseline, key)) continue;
+        if (input.checked === baseline[key]) continue;
+        try {
+          const pushRes = await fetch(
+            resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/wyze_push_settings`),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ key, enabled: input.checked }),
+            }
+          );
+          if (pushRes.ok) {
+            const pushData = await pushRes.json();
+            cam.wyze_push_settings = (pushData && pushData.settings) || {};
+            baseline[key] = input.checked;
+          }
+        } catch (err) {
+          console.warn("Wyze push settings save failed:", err);
+        }
+      }
+      this._pushSettingsBaseline = baseline;
     }
     this.closeCameraSettings();
   }

@@ -1,0 +1,20 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 200,
+  "request": {
+    "grant_type": "REFRESH_TOKEN",
+    "refresh_token": "synthetic-refresh-token",
+    "scope": "client",
+    "hardware_id": "synthetic-hardware-id",
+    "user_agent": "android:com.ringapp"
+  },
+  "response": {
+    "access_token": "synthetic-rotated-access-token",
+    "refresh_token": "synthetic-rotated-refresh-token",
+    "token_type": "Bearer",
+    "expires_in": 3600,
+    "created_at": 1700003600,
+    "scope": "client"
+  }
+}

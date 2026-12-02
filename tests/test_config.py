@@ -15,6 +15,8 @@ from lookout.config.schema import (
     CameraConfig,
     CascadeConfig,
     NotificationTargetConfig,
+    RuntimeHealthConfig,
+    WyzeConfig,
 )
 from lookout.domain.models import EventCategory, ThreatLevel
 
@@ -324,6 +326,52 @@ def test_wyze_config_schema_validation() -> None:
     assert config.wyze.email == "user@wyze.com" and config.wyze.enabled is True
 
 
+def test_wyze_device_management_defaults() -> None:
+    """TR-24: Device-management lane defaults stay conservative."""
+    cfg = WyzeConfig()
+    assert cfg.motion_tag_models == ["HL_CAM4"]
+    assert cfg.device_management_signature_scheme == "signature2"
+    assert cfg.device_capability_path is None
+    assert cfg.user_id is None
+
+
+def test_hl_motion_tag_defaults_and_disjoint_routing() -> None:
+    """TR-24: HL lane defaults are disjoint from the cloud lane."""
+    config = WyzeConfig()
+    assert config.hl_motion_tag_models == ["WYZE_CAKP2JFUS", "HL_PAN3"]
+    assert config.hl_control_timeout_seconds == 10.0
+    assert set(config.motion_tag_models).isdisjoint(set(config.hl_motion_tag_models)) is True
+
+
+def test_camera_native_model_defaults_to_none_and_round_trips() -> None:
+    """TR-25: native_model is optional and survives a model dump."""
+    default_camera = CameraConfig(id="c", name="c", stream_url="rtsp://x/y")
+    assert default_camera.native_model is None
+
+    camera = CameraConfig(id="c", name="c", stream_url="rtsp://x/y", native_model="HL_PAN3")
+    assert camera.model_dump()["native_model"] == "HL_PAN3"
+
+
+def test_legacy_wyze_auth_fields_are_dropped_on_load() -> None:
+    """TR-12 (AC4): legacy TOTP/API key fields load safely and are not retained."""
+    config = load_config_from_yaml(
+        """
+        wyze:
+          email: "user@wyze.com"
+          password: "pw"
+          key_id: "legacy-id"
+          api_key: "legacy-key"
+          totp_key: "JBSWY3DPEHPK3PXP"
+          api_id: "legacy-api-id"
+        """
+    )
+    assert not hasattr(config.wyze, "totp_key")
+    assert not hasattr(config.wyze, "api_key")
+    assert not hasattr(config.wyze, "key_id")
+    assert not hasattr(config.wyze, "api_id")
+    assert config.wyze.email == "user@wyze.com"
+
+
 def test_ring_config_extended_schema_validation() -> None:
     """TR-15: Validate RingConfig extended schema with refresh token and oauth_url."""
     yaml_content = """
@@ -375,3 +423,34 @@ def test_abstain_and_sound_mapping_config_defaults() -> None:
     example_path = Path(__file__).parent.parent / "config.example.yaml"
     config = load_config(example_path)
     assert config.cascade.fallback_category == EventCategory.ABSTAINED
+
+
+def test_camera_sd_coverage_defaults_off_and_round_trips() -> None:
+    """TR-28 (AC6): SD coverage is opt-in and round-trips through the schema."""
+    default = CameraConfig(id="c", name="c", stream_url="rtsp://x/y")
+    assert default.sd_coverage_enabled is False
+    enabled = CameraConfig(id="c", name="c", stream_url="rtsp://x/y", sd_coverage_enabled=True)
+    assert enabled.model_dump()["sd_coverage_enabled"] is True
+
+
+def test_wyze_sd_coverage_model_defaults() -> None:
+    """TR-29 (AC6): V3-class models are the shipped coverage default."""
+    assert WyzeConfig().sd_coverage_models == ["WYZE_CAKP2JFUS", "HL_PAN3"]
+
+
+def test_runtime_health_config_defaults_and_nonzero_event_age() -> None:
+    """Runtime health thresholds are configurable and reject a zero event age."""
+    defaults = RuntimeHealthConfig()
+    assert defaults.enabled is True
+    assert defaults.max_pid_percent == 0.85
+    assert defaults.max_zombie_processes == 25
+    assert defaults.max_event_age_seconds == 43200.0
+    assert defaults.max_concurrent_clips == 2
+
+    example_path = Path(__file__).parent.parent / "config.example.yaml"
+    config = load_config(example_path)
+    assert config.runtime_health.enabled is True
+    assert config.runtime_health.max_event_age_seconds > 0
+
+    with pytest.raises(ValidationError):
+        RuntimeHealthConfig(max_event_age_seconds=0)

@@ -1,0 +1,97 @@
+{
+  "synthetic": true,
+  "hasMore": false,
+  "total": 3,
+  "events": {
+    "synthetic-feed-0001": {
+      "synthetic": true,
+      "id": "synthetic-feed-0001",
+      "sourceId": "100000001",
+      "start_time": "2026-01-01T00:01:00Z",
+      "end_time": "2026-01-01T00:01:10Z",
+      "type": "motion",
+      "subtype": "human",
+      "deletion_status": "none",
+      "favorite_status": "none",
+      "affected_entities": [],
+      "visualizations_with_context": {
+        "synthetic": true,
+        "visualizations": {
+          "cloud_media_visualization": {
+            "schema": "synthetic",
+            "media": [
+              {
+                "url": "https://media.example.invalid/feed/synthetic-feed-0001.mp4?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+                "manifestId": "synthetic-feed-manifest-0001",
+                "fileType": "video/mp4",
+                "fileFamily": "cloud",
+                "isE2ee": false,
+                "playbackDuration": 10.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    "synthetic-feed-0002": {
+      "synthetic": true,
+      "id": "synthetic-feed-0002",
+      "sourceId": "100000002",
+      "start_time": "2026-01-01T00:02:00Z",
+      "end_time": "2026-01-01T00:02:06Z",
+      "type": "ding",
+      "subtype": "doorbell",
+      "deletion_status": "none",
+      "favorite_status": "none",
+      "affected_entities": [],
+      "visualizations_with_context": {
+        "synthetic": true,
+        "visualizations": {
+          "cloud_media_visualization": {
+            "schema": "synthetic",
+            "media": [
+              {
+                "url": "https://media.example.invalid/feed/synthetic-feed-0002.mp4?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+                "manifestId": "synthetic-feed-manifest-0002",
+                "fileType": "video/mp4",
+                "fileFamily": "cloud",
+                "isE2ee": false,
+                "playbackDuration": 6.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    "synthetic-feed-0003": {
+      "synthetic": true,
+      "id": "synthetic-feed-0003",
+      "sourceId": "100000001",
+      "start_time": "2026-01-01T00:03:00Z",
+      "end_time": "2026-01-01T00:03:12Z",
+      "type": "motion",
+      "subtype": "other",
+      "deletion_status": "none",
+      "favorite_status": "none",
+      "affected_entities": [],
+      "visualizations_with_context": {
+        "synthetic": true,
+        "visualizations": {
+          "local_media_visualization": {
+            "schema": "synthetic",
+            "media": [
+              {
+                "url": "https://media.example.invalid/feed/synthetic-feed-0003.mp4?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+                "manifestId": "synthetic-feed-manifest-0003",
+                "fileType": "video/mp4",
+                "fileFamily": "local",
+                "isE2ee": false,
+                "playbackDuration": 12.0
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

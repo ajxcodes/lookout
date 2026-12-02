@@ -7,6 +7,7 @@ import os
 import re
 from collections.abc import AsyncGenerator, MutableMapping
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -34,9 +35,15 @@ from lookout.adapters.native_stream_manager import (
     MediaCaptureError,
     NativeAwareRecorder,
     NativeStreamManager,
+    redact_error,
 )
 from lookout.adapters.ntfy import NtfyDispatcher
 from lookout.adapters.ring_native import RingNativeAdapter
+from lookout.adapters.runtime_health import (
+    RuntimeHealthConfig,
+    RuntimeHealthMonitor,
+    RuntimeHealthProbe,
+)
 from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
@@ -58,7 +65,13 @@ from lookout.adapters.web.routes import (
     storage_router,
     system_router,
 )
-from lookout.adapters.wyze_native import WyzeNativeAdapter, WyzeTutkPtzAdapter
+from lookout.adapters.wyze_hl import HualaiBridgePropertyTransport, WyzeHlMotionTagAdapter
+from lookout.adapters.wyze_iot_cloud import WyzeIotCloudAdapter, WyzeMotionTagAdapter
+from lookout.adapters.wyze_motion_tag_router import WyzeMotionTagRouter
+from lookout.adapters.wyze_native import WyzeNativeAdapter, build_wyze_ptz_adapter
+from lookout.adapters.wyze_pan_scan import WyzePanScanAdapter
+from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
+from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, RingConfig, StorageConfig, WyzeConfig
@@ -66,6 +79,7 @@ from lookout.domain.models import ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService
 from lookout.ports.egress import EventRepositoryPort
+from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -386,6 +400,7 @@ def create_app(
             is_configured = False
 
     active_repo: EventRepositoryPort
+    repository_fallback_error: str | None = None
     if repository is not None:
         active_repo = repository
     elif (
@@ -402,6 +417,7 @@ def create_app(
                 active_config.storage.database_path,
                 exc,
             )
+            repository_fallback_error = redact_error(exc)
             active_repo = InMemoryEventRepository()
     else:
         active_repo = InMemoryEventRepository()
@@ -539,6 +555,7 @@ def create_app(
                     clip_duration=10.0,
                     storage_base_path=media_dir,
                     failure_backoff_seconds=60.0,
+                    max_concurrent_clips=runtime_health_config.max_concurrent_clips,
                 )
                 app.state.native_event_poller = native_poller
                 native_poller.start()
@@ -570,8 +587,22 @@ def create_app(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Continuous recorder failed to start: %s", exc)
 
+        # Start the deep-health monitor only once the native poller exists so the
+        # first snapshot cannot report a transient ``native_event_poller_missing``.
+        runtime_monitor = getattr(app.state, "runtime_health_monitor", None)
+        if (
+            runtime_monitor is not None
+            and active_config is not None
+            and active_config.runtime_health.enabled
+        ):
+            runtime_monitor.start()
+
         yield
         logger.info("Lookout web application shutting down")
+        shutdown_monitor = getattr(app.state, "runtime_health_monitor", None)
+        if shutdown_monitor is not None:
+            with suppress(Exception):
+                await shutdown_monitor.stop()
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is not None:
             with suppress(Exception):
@@ -583,6 +614,10 @@ def create_app(
         if ring_native is not None:
             with suppress(Exception):
                 await ring_native.close()
+        ring_device_settings = getattr(app.state, "ring_device_settings", None)
+        if ring_device_settings is not None:
+            with suppress(Exception):
+                await ring_device_settings.close()
         if native_manager is not None:
             with suppress(Exception):
                 await native_manager.stop()
@@ -714,6 +749,24 @@ def create_app(
     app.state.vision_adapter = active_vision
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
+    app.state.sd_coverage = None
+
+    runtime_health_config = (
+        getattr(active_config, "runtime_health", None) if active_config is not None else None
+    ) or RuntimeHealthConfig()
+    app.state.repository_fallback_error = repository_fallback_error
+    app.state.started_at = datetime.now(UTC)
+    app.state.runtime_health_probe = RuntimeHealthProbe(
+        config=runtime_health_config,
+        state=app.state,
+        repository=active_repo,
+    )
+    app.state.runtime_health_monitor = RuntimeHealthMonitor(
+        app.state.runtime_health_probe,
+        state=app.state,
+        check_interval_seconds=runtime_health_config.check_interval_seconds,
+        alert_interval_seconds=runtime_health_config.alert_interval_seconds,
+    )
 
     audit_db = ":memory:"
     if (
@@ -741,6 +794,101 @@ def create_app(
         stream_manager=native_manager,
         cameras=(active_config.cameras if active_config is not None else []),
     )
+
+    # Typed Ring device settings/health. Best-effort like the Wyze capability
+    # adapters: a missing token or import must not stop create_app.
+    app.state.ring_device_settings = None
+    try:
+        app.state.ring_device_settings = build_ring_device_settings_adapter(
+            ring_native_config, native=app.state.ring_native
+        )
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Ring device settings adapter unavailable: %s", type(exc).__name__)
+
+    # Motion tagging over two lanes: the Wyze device-management cloud API first
+    # (HL_CAM4-class) and the HL/Hualai camera-property lane second (cam v3 /
+    # Pan v3). Construction is best-effort so a missing optional dependency
+    # cannot break app startup.
+    motion_tag_adapter: Any = None
+    try:
+        cloud_adapter = WyzeMotionTagAdapter(
+            iot_cloud=WyzeIotCloudAdapter(
+                config=wyze_native_config,
+                native_adapter=app.state.wyze_native,
+            ),
+            cameras=lambda: active_config.cameras if active_config is not None else [],
+            native_adapter=app.state.wyze_native,
+            model_allowlist=set(wyze_native_config.motion_tag_models),
+        )
+        hl_transport = (
+            HualaiBridgePropertyTransport(
+                base_url=wyze_native_config.external_bridge_url,
+                timeout=wyze_native_config.hl_control_timeout_seconds,
+            )
+            if wyze_native_config.external_bridge_url
+            else None
+        )
+        hl_adapter = WyzeHlMotionTagAdapter(
+            transport=hl_transport,
+            cameras=lambda: active_config.cameras if active_config is not None else [],
+            native_adapter=app.state.wyze_native,
+            model_allowlist=set(wyze_native_config.hl_motion_tag_models),
+        )
+        motion_tag_adapter = WyzeMotionTagRouter(cloud=cloud_adapter, hl=hl_adapter)
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Wyze motion-tag adapter unavailable: %s", exc)
+
+    # Pan Scan over the cloud device-management lane. A dedicated cloud instance
+    # keeps the cached capability map isolated from the motion-tag probe: the
+    # map is replaced on each probe, so sharing one instance could pin
+    # ``camera-pnt`` as known-absent. Its own try/except keeps the two features'
+    # failures independent.
+    pan_scan_adapter: Any = None
+    try:
+        pan_scan_adapter = WyzePanScanAdapter(
+            iot_cloud=WyzeIotCloudAdapter(
+                config=wyze_native_config,
+                native_adapter=app.state.wyze_native,
+            ),
+            cameras=lambda: active_config.cameras if active_config is not None else [],
+            native_adapter=app.state.wyze_native,
+        )
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Wyze pan-scan adapter unavailable: %s", exc)
+
+    # Push-notification settings over the same cloud lane. Like Pan Scan it owns
+    # a dedicated cloud instance: the capability map is replaced on each probe,
+    # so a shared instance could pin sibling push capabilities as known-absent.
+    push_settings_adapter: Any = None
+    try:
+        push_settings_adapter = WyzePushSettingsAdapter(
+            iot_cloud=WyzeIotCloudAdapter(
+                config=wyze_native_config,
+                native_adapter=app.state.wyze_native,
+            ),
+            cameras=lambda: active_config.cameras if active_config is not None else [],
+            native_adapter=app.state.wyze_native,
+        )
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Wyze push-settings adapter unavailable: %s", exc)
+
+    # Read-only SD coverage over its own dedicated cloud instance: the cached
+    # capability map is per-instance, so sharing it could pin ``sd-card`` as
+    # known-absent for the sibling lanes (#70/#85 lesson).
+    sd_coverage_adapter: Any = None
+    try:
+        sd_coverage_adapter = WyzeSdCoverageAdapter(
+            iot_cloud=WyzeIotCloudAdapter(
+                config=wyze_native_config,
+                native_adapter=app.state.wyze_native,
+            ),
+            cameras=lambda: active_config.cameras if active_config is not None else [],
+            native_adapter=app.state.wyze_native,
+            model_allowlist=set(wyze_native_config.sd_coverage_models),
+        )
+    except Exception as exc:  # noqa: BLE001 - feature degrades to unsupported
+        logger.warning("Wyze SD coverage adapter unavailable: %s", exc)
+    app.state.sd_coverage = sd_coverage_adapter
 
     # Pre-populate embedded go2rtc streams for all enabled cameras (no process start).
     if active_config is not None and native_manager is not None:
@@ -780,10 +928,12 @@ def create_app(
             bridge_name = getattr(cam, "ptz_cam_name", None) or cam.id
             cam_name_map[cam.id] = bridge_name
             if proto == "native-wyze" or getattr(cam, "native_provider", None) == "wyze":
-                ptz_adapters[cam.id] = WyzeTutkPtzAdapter(
+                ptz_adapters[cam.id] = build_wyze_ptz_adapter(
                     config=wyze_native_config,
                     client=app.state.wyze_native,
                     stream_manager=native_manager,
+                    cameras=lambda: active_config.cameras if active_config is not None else [],
+                    native_adapter=app.state.wyze_native,
                 )
             elif proto in ("go2rtc-wyze", "go2rtc-onvif"):
                 ptz_adapters[cam.id] = Go2RtcPtzAdapter(
@@ -803,6 +953,10 @@ def create_app(
                 lookout_config=active_config,
             ),
         ),
+        motion_tag_adapter=motion_tag_adapter,
+        pan_scan_adapter=pan_scan_adapter,
+        push_settings_adapter=push_settings_adapter,
+        device_settings_adapter=app.state.ring_device_settings,
         config=active_config,
         config_path=resolved_config_path,
     )
@@ -833,9 +987,21 @@ def create_app(
     # Home Assistant sync manager.
     from lookout.adapters.home_assistant_sync import HomeAssistantSyncManager
 
+    ha_state_path: Path | None = None
+    if (
+        active_config is not None
+        and getattr(active_config, "storage", None) is not None
+        and active_config.storage.database_path
+        and active_config.storage.database_path != ":memory:"
+    ):
+        ha_state_path = Path(active_config.storage.database_path).parent / "ha_sync_state.json"
+    else:
+        ha_state_path = media_dir / "ha_sync_state.json"
+
     ha_sync = HomeAssistantSyncManager(
         config=active_config,
         storage_base_path=str(media_dir),
+        state_path=ha_state_path,
         cameras=(active_config.cameras if active_config is not None else []),
     )
     app.state.ha_sync = ha_sync
@@ -1009,13 +1175,25 @@ def create_app(
         )
 
     @app.get("/health")
-    async def health_check() -> dict[str, Any]:
-        """Health check endpoint for container probes and ingress verification."""
-        return {
-            "status": "ok",
-            "configured": app.state.is_configured,
-            "version": __version__,
-        }
+    async def health_check() -> Any:
+        """Deep health check: 503 when runtime/ingestion checks fail."""
+        probe = getattr(app.state, "runtime_health_probe", None)
+        if probe is None:
+            return {
+                "status": "ok",
+                "configured": app.state.is_configured,
+                "version": __version__,
+            }
+        # The monitor probes in the background (interval = check_interval_seconds),
+        # so serving its cached snapshot keeps this endpoint well inside the
+        # container HEALTHCHECK timeout. Fall back to a live probe before the
+        # first snapshot exists.
+        payload = getattr(app.state, "runtime_health_snapshot", None)
+        if not isinstance(payload, dict):
+            payload = await probe.collect()
+        if payload.get("status") != "ok":
+            return JSONResponse(status_code=503, content=payload)
+        return payload
 
     @app.get("/api/config/public")
     async def public_viewer_config() -> dict[str, Any]:

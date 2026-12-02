@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.adapters.tempfile import TempMediaManager
 from lookout.config.schema import TranscodeConfig
 from lookout.ports.egress import MediaTranscoderPort
@@ -45,13 +46,21 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
+            "start_new_session": True,
         }
         if hasattr(os, "nice") and os.name == "posix" and self.config.nice_level != 0:
             kwargs["preexec_fn"] = lambda: os.nice(self.config.nice_level)
 
         try:
             proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
-            stdout, stderr = await proc.communicate()
+            try:
+                stdout, stderr = await proc.communicate()
+            except asyncio.CancelledError:
+                await terminate_and_reap(proc, cleanup_group=True)
+                raise
+            except BaseException:
+                await terminate_and_reap(proc, cleanup_group=True)
+                raise
             return proc.returncode or 0, stdout, stderr
         except FileNotFoundError as err:
             raise FFmpegNotFoundError(

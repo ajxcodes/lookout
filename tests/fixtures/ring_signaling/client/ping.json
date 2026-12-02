@@ -1,0 +1,8 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic heartbeat frame; body is intentionally empty.",
+  "message": {
+    "type": "ping",
+    "body": {}
+  }
+}

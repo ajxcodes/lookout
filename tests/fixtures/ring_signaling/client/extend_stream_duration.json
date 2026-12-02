@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic extend_stream_duration shape only.",
+  "message": {
+    "type": "extend_stream_duration",
+    "body": {
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

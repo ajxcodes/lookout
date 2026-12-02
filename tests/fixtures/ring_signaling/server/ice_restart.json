@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic ICE restart shape only; loopback-only address.",
+  "message": {
+    "type": "ice_restart",
+    "body": {
+      "ice": "candidate:0 1 UDP 1 127.0.0.1 9 typ host",
+      "session_id": "synthetic-session-0001"
+    }
+  }
+}

@@ -143,6 +143,7 @@ async def test_default_process_factory_captures_stdout_and_stderr(
         log_stat = log_path.stat()
         assert (handle_stat.st_dev, handle_stat.st_ino) == (log_stat.st_dev, log_stat.st_ino)
         assert kwargs["stdin"] is asyncio.subprocess.DEVNULL
+        assert kwargs["start_new_session"] is True
         if os.name == "posix":
             assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
     finally:
@@ -150,6 +151,36 @@ async def test_default_process_factory_captures_stdout_and_stderr(
             manager._log_handle.close()
             manager._log_handle = None
         await client.aclose()
+
+
+async def test_stop_process_sweeps_exited_leader_process_group(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopping go2rtc group-kills descendants even after the leader exited."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    killed_groups: list[int] = []
+
+    class _ExitedLeader:
+        pid = 424243
+        returncode = 0
+
+    def fake_killpg(pid: int, _sig: int) -> None:
+        killed_groups.append(pid)
+
+    monkeypatch.setattr("lookout.adapters.subprocess_utils.os.killpg", fake_killpg)
+    manager._process = _ExitedLeader()
+    manager._started = True
+    try:
+        await manager._stop_process_locked(clear_streams=False)
+    finally:
+        if manager._log_handle is not None:
+            manager._log_handle.close()
+            manager._log_handle = None
+        await client.aclose()
+
+    assert 424243 in killed_groups
+    assert manager._process is None
 
 
 async def test_runtime_files_are_owner_only(tmp_path: Any) -> None:

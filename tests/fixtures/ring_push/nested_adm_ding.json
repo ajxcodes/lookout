@@ -1,0 +1,56 @@
+{
+  "version": "2.0.0",
+  "androidConfig": {
+    "title": "Synthetic ding at the front door",
+    "body": "Synthetic nested notification body",
+    "tag": "SYNTHETIC-NOT-A-REAL-TAG",
+    "notificationChannel": "RING_DING_NOTIFICATION_CHANNEL",
+    "category": "ding",
+    "groupKey": "SYNTHETIC-NOT-A-REAL-GROUP",
+    "expandable": "yes",
+    "expandableText": "Synthetic expandable text",
+    "notificationCount": 1,
+    "uiStyle": "fullscreen"
+  },
+  "analyticsData": {
+    "serverId": "SYNTHETIC-NOT-A-REAL-SERVER-ID",
+    "serverCorrelationId": "SYNTHETIC-NOT-A-REAL-CORRELATION-ID",
+    "subcategory": "synthetic-subcategory",
+    "miniCategory": "synthetic-mini",
+    "sentAt": "2026-01-01T00:00:00Z",
+    "triggeredAt": "2026-01-01T00:00:01Z",
+    "referringItemType": "synthetic-item-type",
+    "referringItemId": "SYNTHETIC-NOT-A-REAL-REFERRING-ID"
+  },
+  "imgData": {
+    "url": "https://media.example.invalid/thumbnail.jpg?signature=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+    "snapshotUrl": "https://media.example.invalid/snapshot.jpg?signature=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+    "snapshotUuid": "SYNTHETIC-NOT-A-REAL-SNAPSHOT-UUID"
+  },
+  "video": {
+    "animationUrl": "https://media.example.invalid/animation.mp4?signature=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+    "animationBaseUrl": "https://media.example.invalid/animations"
+  },
+  "navigation": {
+    "deeplink": "https://app.example.invalid/synthetic/deeplink",
+    "external": true,
+    "web": "https://app.example.invalid/synthetic/web"
+  },
+  "data": {
+    "id": "SYNTHETIC-NOT-A-REAL-PUSH-EVENT-2",
+    "kind": "ding",
+    "name": "Synthetic Front Door",
+    "product_name": "Synthetic Doorbell",
+    "url": "https://app.example.invalid/synthetic/device",
+    "url_title": "Synthetic device URL",
+    "zid": "SYNTHETIC-NOT-A-REAL-ZID",
+    "device": {
+      "id": "SYNTHETIC-NOT-A-REAL-DEVICE",
+      "kind": "doorbell"
+    },
+    "location": {
+      "id": "SYNTHETIC-NOT-A-REAL-LOCATION",
+      "name": "Synthetic Porch"
+    }
+  }
+}

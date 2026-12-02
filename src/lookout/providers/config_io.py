@@ -65,6 +65,31 @@ def atomic_write_config(config: Any, config_path: str | Path) -> Path | None:
     return backup
 
 
+def atomic_write_text(path: str | Path, text: str, mode: int = 0o600) -> Path:
+    """Atomically replace ``path`` with ``text``, owner-only by default.
+
+    Uses a same-directory temporary file so ``os.replace`` is atomic.  On any
+    failure the temporary file is removed and the previous file is left intact.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
 def rollback_config(backup: str | Path | None, config_path: str | Path) -> bool:
     """Restore ``config_path`` from ``backup`` (best effort)."""
     path = Path(config_path)

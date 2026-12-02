@@ -57,6 +57,7 @@ class NativeEventPoller:
         storage_base_path: str | Path | None = None,
         failure_backoff_seconds: float = 0.0,
         max_backoff_seconds: float = 900.0,
+        max_concurrent_clips: int = 2,
     ) -> None:
         self.config = config
         self.wyze = wyze
@@ -76,6 +77,10 @@ class NativeEventPoller:
         self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._dedup_size = max(1, int(dedup_size))
         self._last_poll: dict[str, datetime] = {}
+        self._last_attempt: dict[str, datetime] = {}
+        self._started_at: datetime | None = None
+        self._clip_tasks: set[asyncio.Task[Any]] = set()
+        self.max_concurrent_clips = max(1, int(max_concurrent_clips))
         # #64: global failure counter + per-provider pause control (logout flow).
         self.consecutive_failures = 0
         self.paused_providers: set[str] = set()
@@ -90,17 +95,23 @@ class NativeEventPoller:
         if self._task is not None and not self._task.done():
             return
         self._stop_event.clear()
+        self._started_at = datetime.now(UTC)
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
-        """Cancel the polling loop and wait for it to finish."""
+        """Cancel the polling loop and every pending clip task."""
         self._stop_event.set()
         task, self._task = self._task, None
-        if task is None:
-            return
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        clip_tasks = list(self._clip_tasks)
+        for clip_task in clip_tasks:
+            clip_task.cancel()
+        if clip_tasks:
+            await asyncio.gather(*clip_tasks, return_exceptions=True)
+        self._clip_tasks.clear()
 
     @property
     def running(self) -> bool:
@@ -112,12 +123,17 @@ class NativeEventPoller:
     @property
     def health(self) -> dict[str, Any]:
         """Read-only poller health snapshot (no credential material)."""
-        last_poll = max(self._last_poll.values()) if self._last_poll else None
+        attempts = self._last_attempt or self._last_poll
+        last_poll = max(attempts.values()) if attempts else None
+        last_success = self.last_success
         return {
             "running": self.running,
             "consecutive_failures": self.consecutive_failures,
             "last_poll": last_poll.isoformat() if last_poll is not None else None,
+            "last_success": last_success.isoformat() if last_success is not None else None,
+            "started_at": self._started_at.isoformat() if self._started_at is not None else None,
             "paused_providers": sorted(self.paused_providers),
+            "cameras": self._serialize_health(),
         }
 
     def pause(self, provider: str) -> None:
@@ -279,6 +295,7 @@ class NativeEventPoller:
                 # Inside the per-camera cooldown: skip without another log line.
                 continue
             health["last_poll_at"] = now
+            self._last_attempt[camera_id] = now
             since = self._last_poll.get(camera_id)
             if since is not None:
                 since = since - timedelta(seconds=2)
@@ -336,6 +353,9 @@ class NativeEventPoller:
                     continue
                 event_id = str(event.get("event_id") or "")
                 if not event_id:
+                    # Push-shaped payloads carry the native id under metadata.
+                    event_id = str(self._native_event_id(event) or "")
+                if not event_id:
                     event_id = str(
                         uuid.uuid5(
                             uuid.NAMESPACE_URL,
@@ -384,11 +404,23 @@ class NativeEventPoller:
             except Exception as exc:  # noqa: BLE001 - broadcast is best-effort
                 logger.warning("Native event broadcast failed for '%s': %s", camera_id, exc)
         if result is not None and self.record_clip and self.on_clip_ready is not None:
-            asyncio.create_task(
-                self._record_clip_background(
-                    camera_id, provider, result, duration=self.clip_duration
-                )
+            self._start_clip_task(camera_id, provider, result)
+
+    def _start_clip_task(self, camera_id: str, provider: str, event: Any) -> None:
+        """Track a background clip task under a hard concurrency cap."""
+        if len(self._clip_tasks) >= self.max_concurrent_clips:
+            logger.warning(
+                "Skipping background clip for '%s' (%s): %d clip task(s) already active",
+                camera_id,
+                provider,
+                len(self._clip_tasks),
             )
+            return
+        task = asyncio.create_task(
+            self._record_clip_background(camera_id, provider, event, duration=self.clip_duration)
+        )
+        self._clip_tasks.add(task)
+        task.add_done_callback(self._clip_tasks.discard)
 
     async def _capture_image(
         self, camera_id: str, provider: str, *, kind: str = "motion"
@@ -423,6 +455,25 @@ class NativeEventPoller:
                 return None, str(path)
         return None, None
 
+    @staticmethod
+    def _native_event_id(event: Any) -> str | None:
+        """Extract the provider-native event id from an event or payload dict."""
+        metadata = (
+            event.get("metadata") if isinstance(event, dict) else getattr(event, "metadata", None)
+        )
+        if isinstance(metadata, dict):
+            native = metadata.get("event_id")
+            if native:
+                return str(native)
+        raw_id = event.get("id") if isinstance(event, dict) else getattr(event, "id", None)
+        if not raw_id:
+            return None
+        text = str(raw_id)
+        prefix = "ring-"
+        if text.startswith(prefix) and len(text) > len(prefix):
+            return text[len(prefix) :]
+        return text
+
     async def _record_clip_background(
         self, camera_id: str, provider: str, event: Any, duration: float = 10.0
     ) -> None:
@@ -430,6 +481,7 @@ class NativeEventPoller:
         event_id = (
             event.get("id") if isinstance(event, dict) else getattr(event, "id", None)
         ) or str(uuid.uuid4())
+        native_event_id = self._native_event_id(event)
         clip_bytes: bytes | None = None
         temp_clip_path: Path | None = None
         clip_path: Path | None = None
@@ -438,7 +490,15 @@ class NativeEventPoller:
             manager = self._manager_for(provider)
             adapter = self._adapter_for(provider)
 
-            if adapter is not None and hasattr(adapter, "record_clip"):
+            record_event_clip = (
+                getattr(adapter, "record_event_clip", None) if adapter is not None else None
+            )
+            if callable(record_event_clip) and native_event_id:
+                path_str = await record_event_clip(camera_id, native_event_id, duration)
+                temp_clip_path = Path(path_str)
+                if temp_clip_path.is_file():
+                    clip_bytes = temp_clip_path.read_bytes()
+            elif adapter is not None and hasattr(adapter, "record_clip"):
                 path_str = await adapter.record_clip(camera_id, duration)
                 temp_clip_path = Path(path_str)
                 if temp_clip_path.is_file():
@@ -457,15 +517,24 @@ class NativeEventPoller:
             base_path = self._storage_base_path() or Path("./data")
             events_dir = base_path / "events"
             events_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{camera_id}_{event_id}.mp4"
+            raw_suffix = temp_clip_path.suffix.lower() if temp_clip_path is not None else ""
+            suffix = ".jpg" if raw_suffix in (".jpg", ".jpeg") else ".mp4"
+            stored_id = native_event_id or event_id
+            name = f"{camera_id}_{stored_id}{suffix}"
             clip_path = events_dir / name
             clip_path.write_bytes(clip_bytes)
 
             media_uri = f"/media/events/{name}"
-            if isinstance(event, dict):
-                event["media_uri"] = media_uri
+            if suffix == ".mp4":
+                if isinstance(event, dict):
+                    event["media_uri"] = media_uri
+                else:
+                    event.media_uri = media_uri
             else:
-                event.media_uri = media_uri
+                if isinstance(event, dict):
+                    event["snapshot_uri"] = media_uri
+                else:
+                    event.snapshot_uri = media_uri
 
             if self.on_clip_ready is not None:
                 await self.on_clip_ready(event)

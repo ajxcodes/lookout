@@ -14,6 +14,7 @@ import pytest
 from lookout.adapters.native_stream_manager import MediaCaptureError
 from lookout.adapters.wyze_native import (
     WyzeApiError,
+    WyzeAuthError,
     WyzeNativeAdapter,
     WyzeStreamSourceError,
     WyzeTutkPtzAdapter,
@@ -137,6 +138,33 @@ def test_wyze_adapter_implements_ports() -> None:
     assert isinstance(WyzeTutkPtzAdapter(config=WyzeConfig()), PtzControlPort)
 
 
+def test_build_client_uses_tokens_only(monkeypatch) -> None:
+    """TR-21 (AC4): the native lane builds a token-only client."""
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+
+    import wyze_sdk
+
+    monkeypatch.setattr(wyze_sdk, "Client", _FakeClient)
+    adapter = WyzeNativeAdapter(config=WyzeConfig(auth_token="ACCESS_A", refresh_token="REFRESH_A"))
+    adapter._build_client()
+    assert captured_kwargs["token"] == "ACCESS_A"
+    assert captured_kwargs["refresh_token"] == "REFRESH_A"
+    assert "email" not in captured_kwargs
+    assert "totp_key" not in captured_kwargs
+
+
+def test_build_client_requires_tokens_without_interactive_login() -> None:
+    """TR-27 (AC5): no token means a clear error, never an interactive login."""
+    adapter = WyzeNativeAdapter(config=WyzeConfig(email="u@example.com", password="pw"))
+    with pytest.raises(WyzeAuthError) as excinfo:
+        adapter._build_client()
+    assert "auth_token" in str(excinfo.value)
+
+
 def test_build_stream_source_uses_validated_wyze_url() -> None:
     adapter = WyzeNativeAdapter(config=WyzeConfig())
     source = adapter.build_stream_source(
@@ -216,6 +244,23 @@ async def test_capture_snapshot_uses_configured_hd_source(tmp_path: Any, monkeyp
     assert manager.ensured[0][0] == "office_cam"
     assert manager.ensured[0][1] is not None
     assert "subtype=hd" in manager.ensured[0][1]
+
+
+async def test_capture_snapshot_reuses_registered_sd_stream(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """A snapshot must not clobber the grid's registered sd stream with hd."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    manager = FakeStreamManager()
+    sd_source = _camera().stream_url.replace("subtype=hd", "subtype=sd")
+    manager.streams = {"office_cam": sd_source}  # type: ignore[attr-defined]
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), stream_manager=manager, cameras=[_camera()])
+
+    await adapter.capture_snapshot("office_cam")
+
+    assert manager.ensured[0] == ("office_cam", sd_source)
+    assert "subtype=sd" in manager.ensured[0][1]
+    assert "subtype=hd" not in manager.ensured[0][1]
 
 
 async def test_capture_snapshot_writes_real_jpeg(tmp_path: Any, monkeypatch: Any) -> None:
@@ -425,6 +470,45 @@ async def test_poll_events_handles_epoch_ms_time() -> None:
     payloads = await adapter.poll_events("office_cam", since=None)
 
     assert payloads[0]["timestamp"] == datetime.fromtimestamp(1700000000, tz=UTC).isoformat()
+
+
+async def test_discover_devices_includes_model_missing_from_sdk_catalog() -> None:
+    """TR-26: raw product models absent from the SDK catalog stay discoverable."""
+    from wyze_sdk.models.devices import DeviceModels
+
+    assert "HL_PAN3" not in DeviceModels.CAMERA
+    raw_device = {
+        "mac": "AA:BB:CC:DD:EE:FF",
+        "product_model": "HL_PAN3",
+        "nickname": "Mochi Pan",
+        "ip": "192.168.1.60",
+        "p2p_id": "UPE2UNBNWDFAKE02AB",
+        "enr": "mnfNV14qMEFPrcnS/pan3",
+    }
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), client=FakeWyzeRawClient([raw_device]))
+
+    devices = await adapter.discover_devices()
+
+    assert devices[0]["model"] == "HL_PAN3"
+    assert devices[0]["id"] == "AA:BB:CC:DD:EE:FF"
+
+
+def test_resolve_device_identity_uses_native_model_without_discovery() -> None:
+    """TR-27: identity resolves from native_model with an empty discovery cache."""
+    camera = CameraConfig(
+        id="mochi_pan_cam",
+        name="Mochi Pan",
+        stream_url="wyze://?mac=AA:BB:CC:DD:EE:FF&subtype=hd",
+        native_provider="wyze",
+        native_device_id="AA:BB:CC:DD:EE:FF",
+        native_model="HL_PAN3",
+    )
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), cameras=[camera])
+
+    assert adapter.resolve_device_identity("mochi_pan_cam") == (
+        "AA:BB:CC:DD:EE:FF",
+        "HL_PAN3",
+    )
 
 
 def test_build_stream_source_honors_dtls_and_subtype_config() -> None:

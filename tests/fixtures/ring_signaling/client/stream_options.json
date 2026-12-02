@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "notes": "Synthetic stream options shape only.",
+  "message": {
+    "type": "stream_options",
+    "body": {
+      "stream_options": {
+        "videoEnabled": true,
+        "audioEnabled": false
+      }
+    }
+  }
+}

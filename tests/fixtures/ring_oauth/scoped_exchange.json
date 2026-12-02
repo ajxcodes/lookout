@@ -1,0 +1,23 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 200,
+  "response_type": "code",
+  "scope": "device.read",
+  "redirect_uri": "https://app.example.invalid/oauth/callback",
+  "authorize_location": "https://app.example.invalid/oauth/callback?code=synthetic-authorization-code&state=synthetic-state",
+  "request": {
+    "grant_type": "authorization_code",
+    "code": "synthetic-authorization-code",
+    "code_verifier": "synthetic-code-verifier",
+    "scope": "device.read",
+    "redirect_uri": "https://app.example.invalid/oauth/callback"
+  },
+  "response": {
+    "access_token": "synthetic-scoped-access-token",
+    "token_type": "Bearer",
+    "expires_in": 3600,
+    "created_at": 1700007200,
+    "scope": "device.read"
+  }
+}

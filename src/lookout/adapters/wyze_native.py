@@ -15,7 +15,7 @@ import re
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from lookout.adapters.native_stream_manager import MediaCaptureError, NativeStreamManager
@@ -23,6 +23,14 @@ from lookout.config.schema import WyzeConfig
 from lookout.ports.egress import PtzControlPort, VideoRecorderPort
 
 logger = logging.getLogger(__name__)
+
+try:
+    from lookout.adapters.wyze_signing import WyzeSigningError as WyzeSigningError
+except Exception:  # pragma: no cover - optional import guard
+
+    class WyzeSigningError(RuntimeError):  # type: ignore[no-redef]
+        """Raised when Wyze dynamic signing fails."""
+
 
 _JPEG_MAGIC = b"\xff\xd8"
 _MP4_FTYP = b"ftyp"
@@ -80,6 +88,7 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         stream_manager: NativeStreamManager | None = None,
         client: Any | None = None,
         cameras: list[Any] | None = None,
+        iot_cloud: Any | None = None,
         **kwargs: Any,
     ) -> None:
         self.config = config or WyzeConfig()
@@ -91,8 +100,15 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         self._last_error: str | None = None
         self._last_success: Any | None = None
         self._last_event_count: int = 0
-        self._ptz = WyzeTutkPtzAdapter(
-            config=self.config, client=self, stream_manager=stream_manager
+        self.iot_cloud = iot_cloud
+        self._ptz: _PtzAdapterWithStatus = build_wyze_ptz_adapter(
+            self.config,
+            client=self,
+            stream_manager=stream_manager,
+            iot_cloud=iot_cloud,
+            cameras=self.cameras,
+            native_adapter=self,
+            data_channel_sender=kwargs.get("agora_data_channel_sender"),
         )
 
     # ------------------------------------------------------------------
@@ -138,11 +154,12 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         cfg = self.config
         token = getattr(cfg, "auth_token", None)
         refresh_token = getattr(cfg, "refresh_token", None)
-        email = getattr(cfg, "email", None)
-        password = getattr(cfg, "password", None)
-        key_id = getattr(cfg, "key_id", None)
-        api_key = getattr(cfg, "api_key", None)
-        totp_key = getattr(cfg, "totp_key", None)
+
+        if not (token or refresh_token):
+            raise WyzeAuthError(
+                "Wyze credentials are not configured. Authenticate through setup so "
+                "wyze.auth_token/refresh_token are persisted."
+            )
 
         try:
             # wyze-sdk ships no py.typed marker; its public surface is untyped.
@@ -152,24 +169,10 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
                 "wyze-sdk is not installed; install 'wyze-sdk>=2.3.16' to use native Wyze ingestion"
             ) from exc
 
-        if token or refresh_token:
-            return Client(
-                token=token,
-                refresh_token=refresh_token,
-                timeout=int(getattr(cfg, "timeout_seconds", 30) or 30),
-            )
-        if email and password and key_id and api_key:
-            return Client(
-                email=email,
-                password=password,
-                key_id=key_id,
-                api_key=api_key,
-                totp_key=totp_key,
-                timeout=int(getattr(cfg, "timeout_seconds", 30) or 30),
-            )
-        raise WyzeAuthError(
-            "Wyze credentials are not configured. Set wyze.auth_token/refresh_token "
-            "or wyze.email/password/key_id/api_key."
+        return Client(
+            token=token,
+            refresh_token=refresh_token,
+            timeout=int(getattr(cfg, "timeout_seconds", 30) or 30),
         )
 
     def _client(self, force: bool = False) -> Any:
@@ -238,6 +241,9 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         cameras_client = getattr(client, "cameras", None)
         if cameras_client is None or not hasattr(cameras_client, "_list_cameras"):
             raise WyzeApiError("Wyze client does not expose camera listing")
+        # The raw list is intentionally unfiltered: unknown product models (for
+        # example ``HL_PAN3``) are missing from ``DeviceModels.CAMERA`` in the
+        # pinned SDK but must still be discoverable.
         raw = cameras_client._list_cameras()
         return [dict(item) for item in raw if isinstance(item, dict)]
 
@@ -453,6 +459,8 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
             mac = getattr(camera, "native_device_id", None)
         if mac is None:
             mac = str(camera_id)
+        if not model and camera is not None:
+            model = getattr(camera, "native_model", None)
         if not model:
             raise WyzeStreamSourceError(f"No Wyze product model resolved for camera '{camera_id}'")
         return str(mac), str(model)
@@ -468,6 +476,18 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         if camera is not None and getattr(camera, "native_device_id", None):
             return str(camera.native_device_id)
         return str(camera_id)
+
+    def resolve_device_identity(self, camera_id: str) -> tuple[str, str] | None:
+        """Resolve a camera id to ``(mac, product_model)`` or ``None`` when unknown."""
+        try:
+            return self._resolve_mac_model(camera_id)
+        except WyzeStreamSourceError:
+            return None
+
+    @property
+    def user_id(self) -> str | None:
+        """Return the logged-in Wyze user id without forcing client creation."""
+        return getattr(self._client_instance, "_user_id", None)
 
     # ------------------------------------------------------------------
     # Media capture
@@ -487,10 +507,28 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
             handle.write(content)
         return temp_name
 
+    def _active_stream_source(self, camera_id: str) -> str | None:
+        """Return the source already registered for ``camera_id``, if any."""
+        manager = self._require_stream_manager()
+        streams = getattr(manager, "streams", None) or {}
+        return streams.get(str(camera_id))
+
+    def _stream_source_for(self, camera_id: str) -> str:
+        """Pick the source for a media call without clobbering the grid stream.
+
+        Reuse whatever variant is already registered, so a snapshot/recording
+        never flips the grid's ``sd`` stream back to the configured one. Only
+        resolve a fresh source when nothing is registered yet.
+        """
+        registered = self._active_stream_source(camera_id)
+        if registered:
+            return registered
+        return self._resolve_source(camera_id)
+
     async def capture_snapshot(self, camera_id: str) -> str:
         """Capture a real JPEG frame for a native Wyze camera."""
         camera_id = str(camera_id)
-        source = self._resolve_source(camera_id)
+        source = self._stream_source_for(camera_id)
         manager = self._require_stream_manager()
         await manager.ensure_stream(camera_id, source)
         content = await manager.frame(camera_id)
@@ -503,7 +541,7 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
     async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
         """Record a real MP4 clip for a native Wyze camera."""
         camera_id = str(camera_id)
-        source = self._resolve_source(camera_id)
+        source = self._stream_source_for(camera_id)
         manager = self._require_stream_manager()
         await manager.ensure_stream(camera_id, source)
         # Prime the TUTK consumer best-effort so the first MP4 request carries
@@ -818,3 +856,56 @@ class WyzeTutkPtzAdapter(PtzControlPort):
             **self._last_position,
             "source": "last_command",
         }
+
+
+class _PtzAdapterWithStatus(PtzControlPort, Protocol):
+    """A PTZ adapter that also exposes the last command and speed."""
+
+    last_command: str | None
+    last_speed: float | None
+
+
+def build_wyze_ptz_adapter(
+    config: WyzeConfig | None = None,
+    *,
+    client: Any,
+    stream_manager: NativeStreamManager | None = None,
+    iot_cloud: Any | None = None,
+    cameras: Any = (),
+    native_adapter: Any = None,
+    data_channel_sender: Any | None = None,
+) -> _PtzAdapterWithStatus:
+    """Build the configured Wyze PTZ lane.
+
+    The default (``wyze.agora_ptz`` false) is the cloud ``rotary_*`` lane,
+    constructed byte-for-byte as before. When the flag is true the Lane-B
+    ``camera-position::*`` adapter is used: the data-channel transport when a
+    sender was injected, otherwise the cloud ``run_action`` transport. The
+    Lane-B import stays inside this function so ``wyze_agora_ptz`` can be
+    imported first without a cycle.
+    """
+    if not getattr(config, "agora_ptz", False):
+        return WyzeTutkPtzAdapter(config=config, client=client, stream_manager=stream_manager)
+
+    from lookout.adapters.wyze_agora_ptz import (
+        CloudCameraPositionTransport,
+        DataChannelCameraPositionTransport,
+        WyzeAgoraPtzAdapter,
+    )
+
+    if data_channel_sender is not None:
+        return WyzeAgoraPtzAdapter(
+            transport=DataChannelCameraPositionTransport(send=data_channel_sender)
+        )
+
+    if iot_cloud is None:
+        from lookout.adapters.wyze_iot_cloud import WyzeIotCloudAdapter
+
+        iot_cloud = WyzeIotCloudAdapter(config=config, native_adapter=native_adapter)
+    return WyzeAgoraPtzAdapter(
+        transport=CloudCameraPositionTransport(
+            iot_cloud=iot_cloud,
+            cameras=cameras,
+            native_adapter=native_adapter,
+        )
+    )

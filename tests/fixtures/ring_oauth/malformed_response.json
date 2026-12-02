@@ -1,0 +1,6 @@
+{
+  "synthetic": true,
+  "account": "ring@example.invalid",
+  "status": 200,
+  "raw_body": "synthetic-not-json"
+}

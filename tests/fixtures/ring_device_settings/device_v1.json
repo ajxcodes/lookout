@@ -1,0 +1,12 @@
+{
+  "device_id": "synthetic-device-hash",
+  "name": "Synthetic Doorbell",
+  "model": "doorbell_v4",
+  "kind": "doorbell",
+  "family": "doorbots",
+  "connection_status": "online",
+  "wifi_signal_strength": -42,
+  "firmware": "SYNTHETIC-NOT-A-REAL-FIRMWARE",
+  "refresh_token": "SYNTHETIC-NOT-A-REAL-TOKEN",
+  "signed_url": "https://media.example.invalid/device/0001.jpg?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE"
+}

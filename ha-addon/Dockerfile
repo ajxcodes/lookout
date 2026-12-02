@@ -3,7 +3,7 @@ FROM ${BUILD_FROM}
 
 ARG RELEASE_VERSION=""
 # BEGIN LOOKOUT VERSION FALLBACK (managed by scripts/sync_version.py)
-ENV RELEASE_VERSION="${RELEASE_VERSION:-0.7.0}"
+ENV RELEASE_VERSION="${RELEASE_VERSION:-0.8.0}"
 # END LOOKOUT VERSION FALLBACK
 LABEL org.opencontainers.image.source="https://github.com/ajxcodes/lookout"
 LABEL org.opencontainers.image.version="${RELEASE_VERSION}"
@@ -13,6 +13,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    tini \
     libsm6 \
     libxext6 \
     libgl1 \
@@ -29,7 +30,9 @@ RUN uv pip install --system --no-cache /app
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -fsS http://localhost:8000/health || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
 
 CMD ["uvicorn", "lookout.adapters.web.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

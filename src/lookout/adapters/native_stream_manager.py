@@ -18,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.config.schema import resolve_record_audio
 from lookout.ports.egress import VideoRecorderPort
 
@@ -274,6 +275,7 @@ class NativeStreamManager(VideoRecorderPort):
             stdin=asyncio.subprocess.DEVNULL,
             stdout=self._log_handle,
             stderr=self._log_handle,
+            start_new_session=True,
         )
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -305,15 +307,23 @@ class NativeStreamManager(VideoRecorderPort):
         if self.running:
             return
         binary = self._resolve_binary()
+        if self._process is not None:
+            await self._stop_process_locked(clear_streams=False)
         self.api_port = self._pick_port()
         self._api_url = f"http://127.0.0.1:{self.api_port}"
         self._write_config()
         config_path = self.runtime_dir / "go2rtc.yaml"
         factory = self._process_factory or self._default_process_factory
-        self._process = await factory(binary, config_path)
-        self._started = True
-        self.last_error = None
-        await self._wait_ready()
+        try:
+            self._process = await factory(binary, config_path)
+            self._started = True
+            self.last_error = None
+            await self._wait_ready()
+        except BaseException:
+            # A failed or cancelled start must not leave a half-open process,
+            # HTTP client or log handle behind.
+            await self._stop_process_locked(clear_streams=False)
+            raise
         logger.info("Embedded go2rtc listening on %s (binary=%s)", self._api_url, binary)
 
     async def start(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -345,15 +355,7 @@ class NativeStreamManager(VideoRecorderPort):
         if clear_streams:
             self.streams.clear()
         if process is not None:
-            with contextlib.suppress(ProcessLookupError):
-                process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                with contextlib.suppress(Exception):
-                    await process.wait()
+            await terminate_and_reap(process, grace_seconds=5.0, cleanup_group=True)
         if self._external_client is None and self._client is not None:
             await self._client.aclose()
             self._client = None

@@ -1,0 +1,8 @@
+{
+  "snapshot": {
+    "id": "synthetic-snapshot-0001",
+    "snapshotUrl": "https://media.example.invalid/snapshot/0001.jpg?sig=SYNTHETIC-NOT-A-REAL-SIGNATURE",
+    "contentType": "image/jpeg",
+    "expiresIn": 300
+  }
+}
