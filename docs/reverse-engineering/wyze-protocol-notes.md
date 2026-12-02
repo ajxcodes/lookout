@@ -151,6 +151,12 @@ PTZ property serializers (`PanTiltIotCameraPropertySerializer` / `PanTiltByDegre
 
 Wire summary: **speak = `speech_control` ENABLED + publish mic on the existing Agora channel**; no separate REST call, no separate stream URL.
 
+Speak go/no-go (#73): `speech_control` with `{uid, status: "ENABLED"|"DISABLED"}` plus a published
+local RTC audio track is confirmed at the command layer, and `SpeakerControlCameraProperty.SpeakerStatus`
+(`NO_EXISTENCE`/`OCCUPIED`/`SUCCESS`/`STOP`/`FAILED`/`UNKNOWN`) is confirmed as the status enum; no
+capture was performed and, because Lookout owns no publish-capable media plane, speak is NO-GO for both
+the Agora and the legacy HLApi lane — see `docs/reverse-engineering/wyze-speak-status.md`.
+
 ---
 
 ## 7. Take photo (snapshot) — §8c
@@ -396,6 +402,10 @@ Add `WyzeAgoraPtzAdapter(PtzControlPort)` (new file, e.g. `adapters/wyze_agora_p
 - App flow: `speech_control {uid: <rtc_client_uid>, status: ENABLED|DISABLED}` (hualai JSON, data channel) then publish local mic as voice-communication RTC audio; camera speaker plays it. Legacy HL cams: native "talking channel" (HLApi). Both need an Agora/HL session Lookout doesn't have and a **playback/publish** go2rtc path (it is ingest-only today).
 - Note for future: if Agora Linux SDK is ever adopted for SD media, speak falls out of the same stack: `PtzControlService`-style new `AudioTalkService` + `AudioTalkPort` + `WyzeAgoraTalkAdapter` implementing "hold to talk" (push-to-talk semantics; `SPEAKER_CONTROL_STATE` events map to `SpeakerControlCameraProperty` statuses `OCCUPIED/SUCCESS/STOP/FAILED/NO_EXISTENCE`).
 - Do not attempt now; a half-baked one-way path is worse than none.
+- **Decision (#73).** NO-GO for both lanes, media stack `none`: the command layer is confirmed but
+  Lookout has no publish-capable RTC media plane, and the HL bridge exposes `motion_tagging` only.
+  `AudioTalkPort` / `AudioTalkService` / `WyzeAgoraTalkAdapter` stay unwritten until the media gate
+  clears. See `docs/reverse-engineering/wyze-speak-status.md`.
 
 ### 15.5 PanScan — reuse the IoT-capabilities pattern (spike)
 
