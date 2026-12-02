@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -99,7 +101,7 @@ jobs:
 
       - name: Validate Home Assistant Core configuration schema
         run: |
-          docker run --rm -v $(pwd)/tests/fixtures/ha_config:/config:ro ghcr.io/home-assistant/home-assistant:stable python -m homeassistant --config /config --script check_config
+          docker run --rm -v "$(pwd)/tests/fixtures/ha_config":/config:ro ghcr.io/home-assistant/home-assistant:stable python -m homeassistant --config /config --script check_config
 
       - name: Test end-to-end container network trigger
         run: |
