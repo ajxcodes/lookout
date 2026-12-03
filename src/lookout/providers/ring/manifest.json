@@ -17,6 +17,10 @@
     "email",
     "totp"
   ],
+  "auth_guidance": [
+    "Ring sends a one-time verification code by SMS or email after your password.",
+    "Enter that one-time code in the 2FA dialog; it is not your Ring password."
+  ],
   "auth_fields": [
     {
       "key": "email",

@@ -17,6 +17,10 @@
     "sms",
     "email"
   ],
+  "auth_guidance": [
+    "Wyze requires the Developer API Key ID and API Key from the Wyze Developer Console; login fails without them.",
+    "If your Wyze account uses SSO, set a Wyze password in the Wyze app first."
+  ],
   "auth_fields": [
     {
       "key": "email",

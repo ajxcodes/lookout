@@ -84,6 +84,23 @@ async def get_auth_status(request: Request) -> dict[str, Any]:
     return status_report
 
 
+@router.get("/{provider}/status")
+async def get_provider_status(provider: str, request: Request) -> dict[str, Any]:
+    """Return the auth status for a single provider via ``probe_existing()``."""
+    try:
+        adapter = registry.get_provider(provider)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    active_config = getattr(request.app.state, "config", None)
+    try:
+        result = adapter.probe_existing(active_config)
+        dumped = result.model_dump() if hasattr(result, "model_dump") else dict(result)
+        return {"provider": provider, **dumped}
+    except Exception as exc:  # noqa: BLE001 - one broken provider must not blank the card
+        return {"provider": provider, "status": "error", "message": str(exc)}
+
+
 def _persist_path(request: Request) -> Path | None:
     """Return the config path only when a real file is already present."""
     config_path = getattr(request.app.state, "config_path", None)
@@ -238,6 +255,22 @@ async def test_provider_connection(
     provider: str, payload: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Test connection for a specific provider."""
+    try:
+        adapter = registry.get_provider(provider)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    endpoint = payload.get("endpoint") if payload else None
+    res = adapter.test_connection(endpoint)
+    dumped = res.model_dump() if hasattr(res, "model_dump") else res
+    return cast(dict[str, Any], dumped)
+
+
+@router.post("/{provider}/test-connection")
+async def test_provider_connection_alias(
+    provider: str, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Per-provider alias for ``POST /{provider}/test`` (same response shape)."""
     try:
         adapter = registry.get_provider(provider)
     except KeyError as exc:

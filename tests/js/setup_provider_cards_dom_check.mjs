@@ -1,9 +1,10 @@
 // Minimal DOM shim + SetupWizard render used by the provider-card regression test.
-// Renders the manifest-driven provider cards, exercises Adopt / Rotate / credential
+// Renders the shared ProviderAuthPanel cards, exercises Adopt / Rotate / credential
 // submission, and re-renders to prove the cards are idempotent. Invoked as:
 //   node setup_provider_cards_dom_check.mjs <absolute-path-to-static/js>
 
 import { pathToFileURL } from "node:url";
+import { createDom, El } from "./dom_shim.mjs";
 
 const jsDir = process.argv[2];
 if (!jsDir) {
@@ -11,169 +12,7 @@ if (!jsDir) {
   process.exit(2);
 }
 
-class El {
-  constructor(tag) {
-    this.tagName = String(tag).toUpperCase();
-    this.children = [];
-    this.parentNode = null;
-    this.id = "";
-    this.dataset = {};
-    this.style = {};
-    this._class = "";
-    this._text = "";
-    this._html = "";
-    this.listeners = {};
-    this.disabled = false;
-    this.value = "";
-    this.type = "";
-  }
-  get className() {
-    return this._class;
-  }
-  set className(v) {
-    this._class = String(v ?? "");
-  }
-  get classList() {
-    const self = this;
-    const parts = () => new Set(self._class.split(/\s+/).filter(Boolean));
-    return {
-      add(...c) {
-        const s = parts();
-        c.forEach((x) => s.add(x));
-        self._class = [...s].join(" ");
-      },
-      remove(...c) {
-        const s = parts();
-        c.forEach((x) => s.delete(x));
-        self._class = [...s].join(" ");
-      },
-      toggle(c, force) {
-        const s = parts();
-        const on = force === undefined ? !s.has(c) : Boolean(force);
-        on ? s.add(c) : s.delete(c);
-        self._class = [...s].join(" ");
-        return on;
-      },
-      contains(c) {
-        return parts().has(c);
-      },
-    };
-  }
-  get textContent() {
-    return this.children.map((c) => c.textContent).join("") + this._text;
-  }
-  set textContent(v) {
-    this.children = [];
-    this._text = String(v ?? "");
-  }
-  get innerHTML() {
-    return this._html;
-  }
-  set innerHTML(v) {
-    this.children = [];
-    this._text = "";
-    this._html = String(v ?? "");
-  }
-  appendChild(child) {
-    child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-  removeChild(child) {
-    const i = this.children.indexOf(child);
-    if (i >= 0) this.children.splice(i, 1);
-    child.parentNode = null;
-    return child;
-  }
-  remove() {
-    if (this.parentNode) this.parentNode.removeChild(this);
-  }
-  addEventListener(type, fn) {
-    (this.listeners[type] ||= []).push(fn);
-  }
-  removeEventListener(type, fn) {
-    const a = this.listeners[type] || [];
-    const i = a.indexOf(fn);
-    if (i >= 0) a.splice(i, 1);
-  }
-  dispatch(type) {
-    const e = {
-      type,
-      target: this,
-      stopPropagation() {
-        e._stopped = true;
-      },
-      preventDefault() {},
-    };
-    (this.listeners[type] || []).forEach((fn) => fn(e));
-    return e;
-  }
-  setAttribute(name, val) {
-    this[name] = String(val);
-  }
-  getAttribute(name) {
-    return this[name] ?? null;
-  }
-  matches(sel) {
-    if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
-    if (sel.startsWith("#")) return this.id === sel.slice(1);
-    if (sel.startsWith("[")) {
-      const m = sel.match(/^\[data-([a-z-]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
-      if (m) {
-        const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-        if (!(key in this.dataset)) return false;
-        return m[2] === undefined || this.dataset[key] === m[2];
-      }
-      return false;
-    }
-    return this.tagName === sel.toUpperCase();
-  }
-  _walk(out = []) {
-    for (const c of this.children) {
-      out.push(c);
-      c._walk(out);
-    }
-    return out;
-  }
-  querySelector(sel) {
-    return this._walk().find((e) => e.matches(sel)) || null;
-  }
-  querySelectorAll(sel) {
-    return this._walk().filter((e) => e.matches(sel));
-  }
-}
-
-const body = new El("body");
-const detached = new Map();
-
-const documentShim = {
-  hidden: true,
-  body,
-  createElement(tag) {
-    return new El(tag);
-  },
-  querySelector() {
-    return null;
-  },
-  querySelectorAll() {
-    return [];
-  },
-  getElementById(id) {
-    const find = (root) => {
-      if (root.id === id) return root;
-      return root._walk().find((e) => e.id === id) || null;
-    };
-    const attached = find(body);
-    if (attached) return attached;
-    if (!detached.has(id)) {
-      const el = new El("div");
-      el.id = id;
-      detached.set(id, el);
-    }
-    return detached.get(id);
-  },
-  addEventListener() {},
-};
+const { body, documentShim } = createDom();
 
 globalThis.document = documentShim;
 globalThis.window = {
@@ -197,6 +36,16 @@ const providers = {
       description: "Native Wyze Cloud + embedded go2rtc",
       default_stream_url: "rtsp://localhost:8554/wyze_cam",
       default_camera_name: "Wyze Cam Bridge",
+      auth_fields: [
+        { key: "email", label: "Email", type: "email", required: true },
+        { key: "password", label: "Password", type: "password", required: true },
+        { key: "key_id", label: "Wyze Developer API Key ID", type: "text", required: true },
+        { key: "api_key", label: "Wyze Developer API Key", type: "password", required: true },
+      ],
+      auth_guidance: [
+        "Wyze requires the Developer API Key ID and API Key from the Wyze Developer Console; login fails without them.",
+        "If your Wyze account uses SSO, set a Wyze password in the Wyze app first.",
+      ],
     },
     {
       id: "ring",
@@ -204,10 +53,17 @@ const providers = {
       description: "Native Ring Cloud + embedded go2rtc",
       default_stream_url: "ring://doorbell_1",
       default_camera_name: "Ring Doorbell",
+      auth_fields: [
+        { key: "email", label: "Email", type: "email", required: true },
+        { key: "password", label: "Password", type: "password", required: true },
+      ],
+      auth_guidance: [
+        "Ring sends a one-time verification code by SMS or email after your password.",
+      ],
     },
   ],
 };
-const status = {
+const statuses = {
   wyze: { status: "authenticated" },
   ring: { status: "authenticated" },
 };
@@ -222,17 +78,18 @@ const makeResponse = (payload) => ({
 
 globalThis.fetch = async (url, options = {}) => {
   const method = options.method || "GET";
-  const body = options.body ? JSON.parse(options.body) : null;
-  calls.push({ url, method, body });
+  const bodyPayload = options.body ? JSON.parse(options.body) : null;
+  calls.push({ url, method, body: bodyPayload });
   if (url.endsWith("/api/providers")) return makeResponse(providers);
-  if (url.endsWith("/api/auth/status")) return makeResponse(status);
+  const statusMatch = url.match(/\/api\/auth\/([^/]+)\/status$/);
+  if (statusMatch) {
+    return makeResponse({ provider: statusMatch[1], status: statuses[statusMatch[1]] || "unknown" });
+  }
   if (url.endsWith("/api/auth/wyze/rotate")) return makeResponse({ status: "authenticated" });
   return makeResponse({});
 };
 
-const { SetupWizard } = await import(
-  pathToFileURL(`${jsDir}/setup-wizard.js`).href
-);
+const { SetupWizard } = await import(pathToFileURL(`${jsDir}/setup-wizard.js`).href);
 
 const wizard = new SetupWizard();
 await wizard.checkSidecars();
@@ -240,7 +97,7 @@ await wizard.checkSidecars();
 const container = documentShim.getElementById("sidecar-providers-list");
 
 function snapshot() {
-  const cards = container.querySelectorAll(".sidecar-card");
+  const cards = container.querySelectorAll(".provider-auth-card");
   const ids = container._walk().map((el) => el.id).filter(Boolean);
   const duplicateIds = ids.filter((id, idx) => ids.indexOf(id) !== idx);
   return {
@@ -261,7 +118,7 @@ documentShim.getElementById("btn-rotate-wyze").dispatch("click");
 const rotate = {
   display: documentShim.getElementById("modal-credentials").style.display,
   title: documentShim.getElementById("cred-title").textContent,
-  force: wizard.forceAuth,
+  force: wizard.providerAuthPanel.forceAuth,
 };
 
 // Adopt must prefill from the manifest, then click Add to List.
@@ -284,7 +141,7 @@ documentShim.getElementById("cred-email").value = "smoke@example.com";
 documentShim.getElementById("cred-password").value = "pw";
 documentShim.getElementById("cred-api-id").value = "smoke-key-id";
 documentShim.getElementById("cred-api-key").value = "smoke-api-key";
-await wizard.submitCredentials();
+await wizard.providerAuthPanel.submitCredentials();
 const rotateRequest = calls.find((c) => c.url.endsWith("/api/auth/wyze/rotate"));
 
 // Re-render: the cards must not duplicate.
