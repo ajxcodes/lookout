@@ -168,6 +168,9 @@ export class SetupWizard {
     this.credDesc = document.getElementById("cred-desc");
     this.credEmail = document.getElementById("cred-email");
     this.credPassword = document.getElementById("cred-password");
+    this.credDeveloperKeys = document.getElementById("cred-developer-keys");
+    this.credApiId = document.getElementById("cred-api-id");
+    this.credApiKey = document.getElementById("cred-api-key");
     this.credStatus = document.getElementById("cred-status");
     this.btnCredSubmit = document.getElementById("btn-cred-submit");
     this.btnCredCancel = document.getElementById("btn-cred-cancel");
@@ -645,6 +648,11 @@ export class SetupWizard {
     }
     if (this.credEmail) this.credEmail.value = "";
     if (this.credPassword) this.credPassword.value = "";
+    if (this.credApiId) this.credApiId.value = "";
+    if (this.credApiKey) this.credApiKey.value = "";
+    if (this.credDeveloperKeys) {
+      this.credDeveloperKeys.style.display = provider === "wyze" ? "block" : "none";
+    }
     if (this.credStatus) {
       this.credStatus.textContent = "";
       this.credStatus.style.color = "inherit";
@@ -655,6 +663,8 @@ export class SetupWizard {
   closeCredentialsModal() {
     if (this.modalCredentials) this.modalCredentials.style.display = "none";
     if (this.credPassword) this.credPassword.value = "";
+    if (this.credApiId) this.credApiId.value = "";
+    if (this.credApiKey) this.credApiKey.value = "";
   }
 
   async submitCredentials() {
@@ -671,6 +681,17 @@ export class SetupWizard {
         this.credStatus.style.color = "#ef4444";
       }
       return;
+    }
+    if (provider === "wyze") {
+      creds.api_id = (this.credApiId && this.credApiId.value.trim()) || "";
+      creds.api_key = (this.credApiKey && this.credApiKey.value.trim()) || "";
+      if (!creds.api_id || !creds.api_key) {
+        if (this.credStatus) {
+          this.credStatus.textContent = "Wyze Developer API Key ID and API Key are required.";
+          this.credStatus.style.color = "#ef4444";
+        }
+        return;
+      }
     }
     if (this.btnCredSubmit) {
       this.btnCredSubmit.disabled = true;

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -30,6 +31,86 @@ _LOGIN_ENDPOINT = "/api/user/login"
 
 _MAX_ATTEMPTS = 5
 
+_SSO_MARKERS = (
+    "sso",
+    "single sign",
+    "google",
+    "apple",
+    "facebook",
+    "passkey",
+    "passwordless",
+    "social",
+)
+
+_REDACT_FIELDS = (
+    "keyid",
+    "apikey",
+    "x-api-key",
+    "authorization",
+    "api_key",
+    "api_id",
+    "key_id",
+    "password",
+    "access_token",
+    "refresh_token",
+    "verification_code",
+)
+_REDACT_KEY = "|".join(re.escape(field) for field in _REDACT_FIELDS)
+_REDACTED = "***"
+_QUOTED_SECRET_RE = re.compile(rf"(?i)((?:{_REDACT_KEY})(?:['\"]?\s*[:=]\s*))(['\"])(.*?)\2")
+_UNQUOTED_SECRET_RE = re.compile(rf"(?i)((?:{_REDACT_KEY})(?:['\"]?\s*[:=]\s*))([^\s,'\"}}]+)")
+_BEARER_SECRET_RE = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._\-]+)")
+_SDK_LOGGER_NAMES = ("wyze_sdk.service.base", "wyze_sdk.service.wyze_response")
+
+
+class _WyzeSecretLogFilter(logging.Filter):
+    """Redact developer keys, tokens, passwords, and codes from SDK log records."""
+
+    _lookout_wyze_redaction = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.msg if isinstance(record.msg, str) else str(record.msg)
+            record.msg = _redact_wyze_log_text(message)
+            args = record.args
+            if isinstance(args, tuple):
+                record.args = tuple(_redact_wyze_log_text(str(arg)) for arg in args)
+            elif isinstance(args, dict):
+                record.args = {
+                    key: _redact_wyze_log_text(str(value)) for key, value in args.items()
+                }
+        except Exception:  # noqa: BLE001 - logging must never raise
+            return True
+        return True
+
+
+def _redact_wyze_log_text(text: str) -> str:
+    """Redact secret values from a Wyze SDK debug log message or argument."""
+    redacted = _QUOTED_SECRET_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{_REDACTED}{match.group(2)}",
+        text,
+    )
+    redacted = _UNQUOTED_SECRET_RE.sub(
+        lambda match: f"{match.group(1)}{_REDACTED}",
+        redacted,
+    )
+    return _BEARER_SECRET_RE.sub(
+        lambda match: f"{match.group(1)}{_REDACTED}",
+        redacted,
+    )
+
+
+def _ensure_sdk_log_redaction() -> None:
+    """Install the redaction filter on the SDK loggers exactly once."""
+    for name in _SDK_LOGGER_NAMES:
+        sdk_logger = logging.getLogger(name)
+        already_installed = any(
+            getattr(existing, "_lookout_wyze_redaction", False) for existing in sdk_logger.filters
+        )
+        if already_installed:
+            continue
+        sdk_logger.addFilter(_WyzeSecretLogFilter())
+
 
 class WyzeLoginError(RuntimeError):
     """Base error for the Lookout-owned Wyze login handshake."""
@@ -41,6 +122,23 @@ class WyzeLoginConfigurationError(WyzeLoginError):
 
 class WyzeLoginProtocolError(WyzeLoginError):
     """The Wyze response could not be mapped to a known 2FA method."""
+
+
+class WyzeLoginResponseError(WyzeLoginError):
+    """Wyze rejected the login request and returned a parseable error body."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Any | None = None,
+        error_code: Any | None = None,
+        description: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.description = description
 
 
 class WyzeVerificationError(WyzeLoginError):
@@ -137,6 +235,76 @@ def _mask_email(email: str) -> str:
     return f"{local[0]}***@{domain}"
 
 
+def _extract_login_error_details(
+    exc: Exception,
+) -> tuple[Any, Any, str | None] | None:
+    """Read ``status``/``errorCode``/``description`` from a failed login response.
+
+    Supports both ``requests``-style exceptions (``response.status_code`` plus
+    ``response.json()``) and the ``WyzeApiError.response`` data mapping.
+    """
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    status = getattr(response, "status_code", None)
+    payload: Any = None
+    json_getter = getattr(response, "json", None)
+    if callable(json_getter):
+        try:
+            payload = json_getter()
+        except Exception:  # noqa: BLE001 - malformed body is not parseable metadata
+            payload = None
+    if payload is None and isinstance(response, dict):
+        payload = response
+    if payload is None:
+        data = getattr(response, "data", None)
+        if isinstance(data, dict):
+            payload = data
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("errorCode")
+    if code is None:
+        code = payload.get("code")
+    description = payload.get("description") or payload.get("msg") or payload.get("message")
+    return status, code, str(description) if description is not None else None
+
+
+def _format_login_error(
+    status: Any,
+    code: Any,
+    description: str | None,
+    *,
+    keys_supplied: bool,
+) -> str:
+    """Build an actionable message naming the developer key pair and error body."""
+    detail = ", ".join(
+        part
+        for part in (
+            f"HTTP {status}" if status is not None else "",
+            f"errorCode {code}" if code is not None else "",
+        )
+        if part
+    )
+    prefix = f"Wyze rejected the login ({detail})" if detail else "Wyze rejected the login"
+    suffix = f": {description}" if description else ""
+    if not keys_supplied:
+        return (
+            f"{prefix}{suffix}. no Developer API Key ID or API Key was supplied. "
+            "Copy both from the Wyze Developer Console and enter them with your email and password."
+        )
+    lowered = (description or "").lower()
+    if any(marker in lowered for marker in _SSO_MARKERS):
+        return (
+            f"{prefix}{suffix}. this account appears to use SSO (single sign-on). "
+            "Set a Wyze password in the Wyze app, then retry."
+        )
+    return (
+        f"{prefix}{suffix}. Check the Wyze email/password and the Developer API Key ID and "
+        "API Key copied from the Wyze Developer Console; if this account uses SSO, "
+        "Set a Wyze password in the Wyze app and retry."
+    )
+
+
 class WyzeSdkIssuer:
     """Drive the Wyze login handshake over the ``wyze-sdk`` transport."""
 
@@ -156,6 +324,7 @@ class WyzeSdkIssuer:
     # Transport
     # ------------------------------------------------------------------
     def _get_transport(self) -> Any:
+        _ensure_sdk_log_redaction()
         if self._transport is None:
             factory = self._transport_factory or self._default_transport_factory
             try:
@@ -200,12 +369,30 @@ class WyzeSdkIssuer:
         }
         if extra:
             payload.update(extra)
-        return self._get_transport().api_call(
-            _LOGIN_ENDPOINT,
-            json=payload,
-            request_specific_headers=self._auth_headers(key_id, api_key),
-            nonce=_nonce(),
-        )
+        try:
+            return self._get_transport().api_call(
+                _LOGIN_ENDPOINT,
+                json=payload,
+                request_specific_headers=self._auth_headers(key_id, api_key),
+                nonce=_nonce(),
+            )
+        except Exception as exc:
+            details = _extract_login_error_details(exc)
+            if details is None:
+                raise
+            status, code, description = details
+            message = _format_login_error(
+                status,
+                code,
+                description,
+                keys_supplied=bool(key_id and api_key),
+            )
+            raise WyzeLoginResponseError(
+                message,
+                status_code=status,
+                error_code=code,
+                description=description,
+            ) from exc
 
     @staticmethod
     def _select_challenge(response: Any, email: str) -> WyzeChallenge:

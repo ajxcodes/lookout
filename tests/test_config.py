@@ -352,8 +352,8 @@ def test_camera_native_model_defaults_to_none_and_round_trips() -> None:
     assert camera.model_dump()["native_model"] == "HL_PAN3"
 
 
-def test_legacy_wyze_auth_fields_are_dropped_on_load() -> None:
-    """TR-12 (AC4): legacy TOTP/API key fields load safely and are not retained."""
+def test_legacy_wyze_developer_keys_preserved_but_totp_dropped() -> None:
+    """TR-10 (AC1): developer keys (and the api_id alias) survive; TOTP is dropped."""
     config = load_config_from_yaml(
         """
         wyze:
@@ -362,14 +362,22 @@ def test_legacy_wyze_auth_fields_are_dropped_on_load() -> None:
           key_id: "legacy-id"
           api_key: "legacy-key"
           totp_key: "JBSWY3DPEHPK3PXP"
+        """
+    )
+    assert config.wyze.key_id == "legacy-id"
+    assert config.wyze.api_key == "legacy-key"
+    assert not hasattr(config.wyze, "totp_key")
+    assert config.wyze.email == "user@wyze.com"
+
+    aliased = load_config_from_yaml(
+        """
+        wyze:
+          email: "user@wyze.com"
           api_id: "legacy-api-id"
         """
     )
-    assert not hasattr(config.wyze, "totp_key")
-    assert not hasattr(config.wyze, "api_key")
-    assert not hasattr(config.wyze, "key_id")
-    assert not hasattr(config.wyze, "api_id")
-    assert config.wyze.email == "user@wyze.com"
+    assert aliased.wyze.key_id == "legacy-api-id"
+    assert not hasattr(aliased.wyze, "api_id")
 
 
 def test_ring_config_extended_schema_validation() -> None:

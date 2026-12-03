@@ -87,14 +87,16 @@ def test_wizard_renders_four_auth_states_without_hardcoded_credentials() -> None
     assert "logout" in source.lower()
 
 
-def test_no_totp_secret_or_api_key_fields_in_wizard() -> None:
-    """TR-11 (AC4): the wizard never asks for a TOTP secret or API key/ID."""
+def test_wizard_collects_developer_keys_but_never_totp_secret() -> None:
+    """TR-11 (AC1/AC4): the wizard collects the developer pair, never a TOTP secret."""
     static = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
     html = (static / "setup.html").read_text(encoding="utf-8")
     script = (static / "js/setup-wizard.js").read_text(encoding="utf-8")
+    assert 'id="cred-api-id"' in html
+    assert 'id="cred-api-key"' in html
     assert "cred-totp" not in html
-    assert "cred-api-id" not in html
-    assert "cred-api-key" not in html
+    assert "api_id" in script
+    assert "api_key" in script
     combined = (html + script).lower()
     assert "authenticator" in combined
     assert "totp_key" not in combined
@@ -253,6 +255,38 @@ def test_first_run_no_2fa_token_survives_finalize(tmp_path: Path) -> None:
     saved = yaml.safe_load(target_path.read_text(encoding="utf-8"))
     assert saved["wyze"]["auth_token"] == "NO2FA_A"
     assert saved["wyze"]["refresh_token"] == "NO2FA_R"
+
+
+def test_first_run_developer_keys_survive_finalize(tmp_path: Path) -> None:
+    """TR-7 (AC1): step-2 developer keys reach config.yaml through finalize."""
+    issuer = FakeWyzeIssuer()
+    inject_fake_issuers(wyze=issuer)
+    client, app, target_path = _first_run_app(tmp_path)
+
+    login = client.post(
+        "/api/auth/wyze/login",
+        json={
+            "email": "u@example.com",
+            "password": "pw",
+            "api_id": "api-id-123",
+            "api_key": "api-key-456",
+        },
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["status"] == "2fa_required"
+
+    verify = client.post(
+        "/api/auth/wyze/verify",
+        json={"session_id": login.json()["session_id"], "code": "654321"},
+    )
+    assert verify.json()["status"] == "authenticated", verify.text
+
+    finalize = client.post("/api/setup/finalize", json=_wizard_payload())
+    assert finalize.status_code == 200, finalize.text
+
+    saved = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+    assert saved["wyze"]["key_id"] == "api-id-123"
+    assert saved["wyze"]["api_key"] == "api-key-456"
 
 
 def test_finalize_keeps_explicit_body_credentials(tmp_path: Path) -> None:

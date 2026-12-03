@@ -201,6 +201,17 @@
           <label class="form-label" for="cred-password" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Password</label>
           <input class="form-input" id="cred-password" type="password" autocomplete="current-password" style="width:100%;box-sizing:border-box;">
         </div>
+        <div id="cred-developer-keys" style="display:none;margin-bottom:12px;">
+          <div class="form-group" style="margin-bottom:12px;">
+            <label class="form-label" for="cred-api-id" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Wyze Developer API Key ID</label>
+            <input class="form-input" id="cred-api-id" type="text" autocomplete="off" style="width:100%;box-sizing:border-box;">
+          </div>
+          <div class="form-group" style="margin-bottom:8px;">
+            <label class="form-label" for="cred-api-key" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Wyze Developer API Key</label>
+            <input class="form-input" id="cred-api-key" type="password" autocomplete="off" style="width:100%;box-sizing:border-box;">
+          </div>
+          <p style="font-size:0.75rem;color:#94a3b8;margin:0;">Copy both values from the Wyze Developer Console. Wyze rejects login without them. If your account uses SSO, set a Wyze password in the Wyze app first.</p>
+        </div>
         <div id="cred-status" style="font-size:0.8125rem;margin-bottom:16px;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button class="btn" id="btn-cred-cancel" type="button">Cancel</button>

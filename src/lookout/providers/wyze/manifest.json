@@ -30,6 +30,20 @@
       "label": "Wyze Password",
       "type": "password",
       "required": true
+    },
+    {
+      "key": "key_id",
+      "label": "Wyze Developer API Key ID",
+      "type": "text",
+      "required": true,
+      "placeholder": "Developer Console Key ID"
+    },
+    {
+      "key": "api_key",
+      "label": "Wyze Developer API Key",
+      "type": "password",
+      "required": true,
+      "placeholder": "Developer Console API Key"
     }
   ],
   "docs_url": "https://github.com/mrlt8/docker-wyze-bridge"

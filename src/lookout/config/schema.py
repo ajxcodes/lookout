@@ -312,7 +312,7 @@ class Go2RtcConfig(BaseModel):
     )
 
 
-_LEGACY_WYZE_AUTH_FIELDS = frozenset({"totp_key", "key_id", "api_key", "api_id"})
+_LEGACY_WYZE_AUTH_FIELDS = frozenset({"totp_key", "api_id"})
 
 
 class WyzeConfig(BaseModel):
@@ -324,6 +324,14 @@ class WyzeConfig(BaseModel):
     password: str | None = Field(default=None, description="Wyze account password")
     auth_token: str | None = Field(default=None, description="Wyze API access token")
     refresh_token: str | None = Field(default=None, description="Wyze API refresh token")
+    key_id: str | None = Field(
+        default=None,
+        description="Wyze Developer API Key ID, sent as the 'keyid' login header",
+    )
+    api_key: str | None = Field(
+        default=None,
+        description="Wyze Developer API Key, sent as the 'apikey' login header",
+    )
     user_id: str | None = Field(
         default=None,
         description="Wyze account user id override; defaults to the access-token JWT claim",
@@ -408,7 +416,11 @@ class WyzeConfig(BaseModel):
     @classmethod
     def _drop_legacy_auth_fields(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            return {k: v for k, v in data.items() if k not in _LEGACY_WYZE_AUTH_FIELDS}
+            normalized = dict(data)
+            legacy_api_id = normalized.get("api_id")
+            if legacy_api_id and not normalized.get("key_id"):
+                normalized["key_id"] = legacy_api_id
+            return {k: v for k, v in normalized.items() if k not in _LEGACY_WYZE_AUTH_FIELDS}
         return data
 
 
@@ -984,6 +996,7 @@ SENSITIVE_KEYS: set[str] = {
     "auth_token",
     "refresh_token",
     "api_key",
+    "api_id",
     "key_id",
     "client_secret",
     "home_assistant_access_token",

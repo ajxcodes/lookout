@@ -21,7 +21,14 @@ router = APIRouter(tags=["setup"])
 # Provider credential fields that a prior authentication step attaches to the
 # live config.  The first-run wizard authenticates in step 2 and then posts a
 # configuration body with no ``wyze`` section, so these must be carried over.
-_PROVIDER_CREDENTIAL_FIELDS = ("auth_token", "refresh_token", "email", "logged_out")
+_PROVIDER_CREDENTIAL_FIELDS = (
+    "auth_token",
+    "refresh_token",
+    "email",
+    "logged_out",
+    "key_id",
+    "api_key",
+)
 
 
 def _merge_live_provider_credentials(body: dict[str, Any], live_config: Any) -> None:

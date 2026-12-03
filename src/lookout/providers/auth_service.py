@@ -38,6 +38,7 @@ _SENSITIVE_KEYS = {
     "refresh_token",
     "password",
     "api_key",
+    "api_id",
     "key_id",
     "client_secret",
     "access_token",
@@ -77,6 +78,29 @@ def _provider_email(config: Any | None, provider_id: str) -> str | None:
     return getattr(section, "email", None) if section is not None else None
 
 
+def _with_stored_developer_keys(
+    credentials: Mapping[str, Any], config: Any | None
+) -> dict[str, Any]:
+    """Return a copy of ``credentials`` with missing Wyze developer keys filled.
+
+    A rotate request may omit the pair that is already stored in ``config.yaml``;
+    the driver needs both to build the ``keyid``/``apikey`` login headers.
+    """
+    enriched = dict(credentials)
+    section = getattr(config, "wyze", None) if config is not None else None
+    if section is None:
+        return enriched
+    if not enriched.get("key_id") and not enriched.get("api_id"):
+        stored_key_id = getattr(section, "key_id", None)
+        if stored_key_id:
+            enriched["key_id"] = stored_key_id
+    if not enriched.get("api_key"):
+        stored_api_key = getattr(section, "api_key", None)
+        if stored_api_key:
+            enriched["api_key"] = stored_api_key
+    return enriched
+
+
 async def login(
     provider_id: str,
     credentials: dict[str, Any],
@@ -109,6 +133,18 @@ async def login(
                 message="Provider is already authenticated; use Rotate to re-authenticate",
             )
 
+    if pid == "wyze":
+        submitted = dict(credentials)
+        missing_pair = not (
+            submitted.get("key_id") or submitted.get("api_id")
+        ) or not submitted.get("api_key")
+        if missing_pair and config_path is not None and config is not None:
+            try:
+                merge_missing_provider_credentials(config, config_path)
+            except ConfigWriteError as exc:
+                logger.warning("Could not read stored Wyze developer keys: %s", exc)
+        credentials = _with_stored_developer_keys(credentials, config)
+
     active_driver = driver or _resolve_driver(pid, registry)
     result = await asyncio.to_thread(active_driver.authenticate, credentials)
     if not isinstance(result, AuthResult):
@@ -123,6 +159,7 @@ async def login(
             config_path=config_path,
             environ=environ,
             sync_env=sync_env,
+            credential_fields=credentials,
         )
     return result
 
@@ -169,6 +206,7 @@ def apply_credentials(
     config_path: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
     sync_env: bool = True,
+    credential_fields: Mapping[str, Any] | None = None,
 ) -> Path | None:
     """Apply issued credentials to ``config`` and persist atomically.
 
@@ -229,6 +267,12 @@ def apply_credentials(
             patch["refresh_token"] = refresh_token
         if email is not None:
             patch["email"] = email
+        submitted = credential_fields or {}
+        developer_key_id = submitted.get("key_id") or submitted.get("api_id")
+        if developer_key_id:
+            patch["key_id"] = developer_key_id
+        if submitted.get("api_key"):
+            patch["api_key"] = submitted["api_key"]
     else:
         raise ValueError(f"Unsupported authentication provider '{provider_id}'")
 
@@ -307,6 +351,7 @@ async def _finalize_authenticated(
     config_path: str | Path | None,
     environ: Mapping[str, str] | None,
     sync_env: bool,
+    credential_fields: Mapping[str, Any] | None = None,
 ) -> AuthResult:
     """Apply a fresh token, reset the native client, and health-verify it.
 
@@ -363,6 +408,7 @@ async def _finalize_authenticated(
             config_path=config_path,
             environ=environ,
             sync_env=sync_env,
+            credential_fields=credential_fields,
         )
         await _reset_native_client(_resolve_native_adapter(request_state, pid))
         if not await _verify_healthy(pid, request_state):
@@ -409,6 +455,15 @@ async def verify(
     """Complete issuance, apply credentials and verify before reporting success."""
     pid = str(provider_id).lower()
     active_driver = driver or _resolve_driver(pid, registry)
+    credential_fields: dict[str, Any] = {}
+    get_session = getattr(active_driver, "get_session", None)
+    if callable(get_session):
+        with contextlib.suppress(Exception):
+            session = get_session(session_id)
+            if isinstance(session, dict):
+                for field in ("key_id", "api_key"):
+                    if session.get(field):
+                        credential_fields[field] = session[field]
     result = await asyncio.to_thread(active_driver.verify_2fa, session_id, code)
     if not isinstance(result, AuthResult):
         result = AuthResult.model_validate(result)
@@ -423,6 +478,7 @@ async def verify(
         config_path=config_path,
         environ=environ,
         sync_env=sync_env,
+        credential_fields=credential_fields or None,
     )
 
 

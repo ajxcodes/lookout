@@ -79,6 +79,40 @@ def test_token_values_absent_from_login_verify_status_responses(tmp_path: Path) 
             assert token not in body
 
 
+def test_developer_keys_absent_from_auth_responses_and_status(tmp_path: Path, caplog) -> None:
+    """TR-8 (AC4): developer keys never reach login/verify/rotate/status or logs."""
+    issuer = FakeWyzeIssuer()
+    inject_fake_issuers(wyze=issuer)
+    client, _app, _path = make_client(tmp_path)
+
+    with caplog.at_level(logging.DEBUG):
+        login = client.post(
+            "/api/auth/wyze/login",
+            json={
+                "email": "wyze@example.com",
+                "password": "pw",
+                "api_id": "api-id-123",
+                "api_key": "api-key-456",
+            },
+        )
+        verify = client.post(
+            "/api/auth/wyze/verify",
+            json={"session_id": login.json()["session_id"], "code": "654321"},
+        )
+        rotate = client.post(
+            "/api/auth/wyze/rotate",
+            json={"email": "wyze@example.com", "password": "pw"},
+        )
+        status = client.get("/api/auth/status")
+
+    for response in (login, verify, rotate, status):
+        assert "api-id-123" not in response.text, response.text
+        assert "api-key-456" not in response.text, response.text
+
+    assert "api-id-123" not in caplog.text
+    assert "api-key-456" not in caplog.text
+
+
 def test_tokens_absent_from_logs_and_tempfiles_are_0600(tmp_path: Path, caplog) -> None:
     """TR-13 (AC5): no token/credential in logs; the helper creates no capture files."""
     issued = encode_ring_token({"rt": "cli-issued-rt", "hid": "cli-hid"})
