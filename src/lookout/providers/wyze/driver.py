@@ -114,6 +114,8 @@ class WyzeProviderDriver(BaseProviderDriver):
                 "method": start.challenge.method,
                 "destination": start.challenge.destination,
                 "provider": self.provider_id,
+                "key_id": str(api_id) if api_id else None,
+                "api_key": str(api_key) if api_key else None,
             },
         )
         return AuthResult(

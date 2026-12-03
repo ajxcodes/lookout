@@ -207,6 +207,8 @@ def test_standalone_sidecar_2fa_modal_interaction(
     expect(page.locator("#modal-credentials")).to_be_visible(timeout=5000)
     page.locator("#cred-email").fill("wyze-e2e@example.com")
     page.locator("#cred-password").fill("fake-password")
+    page.locator("#cred-api-id").fill("e2e-developer-key-id")
+    page.locator("#cred-api-key").fill("e2e-developer-api-key")
     page.locator("#btn-cred-submit").click()
 
     # A 2fa_required response opens the one-time-code modal.
@@ -215,8 +217,8 @@ def test_standalone_sidecar_2fa_modal_interaction(
     expect(page.locator("#modal-2fa-desc")).to_contain_text("emailed a code")
     assert page.locator("#modal-2fa").is_visible() and page.locator("#btn-verify-2fa").is_visible()
 
-    # #109 invariant: the modal asks only for a one-time code. It must not collect a
-    # TOTP secret or API key id/secret.
+    # The developer API fields live in the credential modal, never the 2FA modal,
+    # which asks only for a one-time code and must not collect a TOTP secret.
     expect(page.locator("#code-2fa")).to_be_visible()
     expect(page.locator("#modal-2fa #cred-totp")).to_have_count(0)
     expect(page.locator("#modal-2fa #cred-api-key")).to_have_count(0)
@@ -232,16 +234,22 @@ def test_standalone_sidecar_2fa_modal_interaction(
     login_response["payload"] = {
         "status": "error",
         "provider": "wyze",
-        "message": "400 Client Error: Bad Request for url: https://auth-prod.api.wyze.com/api/user/login",
+        "message": (
+            "Wyze rejected the login (HTTP 400, errorCode 1000): "
+            "Invalid User Name or Password. Check the Wyze email/password and the "
+            "Developer API Key ID and API Key copied from the Wyze Developer Console."
+        ),
     }
 
     page.locator("#btn-auth-wyze").click()
     expect(page.locator("#modal-credentials")).to_be_visible(timeout=5000)
     page.locator("#cred-email").fill("wyze-e2e@example.com")
     page.locator("#cred-password").fill("fake-password")
+    page.locator("#cred-api-id").fill("e2e-developer-key-id")
+    page.locator("#cred-api-key").fill("e2e-developer-api-key")
     page.locator("#btn-cred-submit").click()
 
-    expect(page.locator("#cred-status")).to_contain_text("Bad Request", timeout=5000)
+    expect(page.locator("#cred-status")).to_contain_text("Developer API Key ID", timeout=5000)
     expect(page.locator("#modal-2fa")).to_be_hidden()
 
 

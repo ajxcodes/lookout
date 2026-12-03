@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
-import lookout.providers
 from lookout.config.schema import LookoutConfig
 from lookout.providers.base import (
     BaseProviderDriver,
@@ -41,7 +40,7 @@ class ProviderRegistry:
 
     def discover_providers(self) -> None:
         """Scan src/lookout/providers/ packages for driver implementations."""
-        provider_pkg_path = lookout.providers.__path__
+        provider_pkg_path = [str(Path(__file__).resolve().parent)]
         for module_info in pkgutil.iter_modules(provider_pkg_path):
             name = module_info.name
             if name in ("base", "registry", "templates") or name.startswith("_"):

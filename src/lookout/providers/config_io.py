@@ -32,7 +32,15 @@ class ConfigWriteError(RuntimeError):
 
 
 _PROVIDER_CREDENTIAL_FIELDS: dict[str, tuple[str, ...]] = {
-    "wyze": ("email", "password", "auth_token", "refresh_token", "user_id"),
+    "wyze": (
+        "email",
+        "password",
+        "auth_token",
+        "refresh_token",
+        "user_id",
+        "key_id",
+        "api_key",
+    ),
     "ring": ("email", "auth_token", "refresh_token", "session_id"),
 }
 _TOP_LEVEL_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s|$)")

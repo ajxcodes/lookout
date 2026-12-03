@@ -126,6 +126,31 @@ def test_rotate_ring_preserves_wyze_section_byte_for_byte(tmp_path: Path) -> Non
     assert doc["wyze"]["refresh_token"] == "wyze-old-refresh"
 
 
+def test_keyless_rotate_hydrates_developer_keys_from_disk(tmp_path: Path) -> None:
+    """TR-14 (AC1): a keyless rotate reuses a developer pair that exists only on disk."""
+    issuer = FakeWyzeIssuer()
+    inject_fake_issuers(wyze=issuer)
+    disk = LookoutConfig(
+        wyze=WyzeConfig(
+            email="wyze@example.com",
+            password="pw",
+            auth_token="disk-token",
+            key_id="api-id-123",
+            api_key="api-key-456",
+        )
+    )
+    live = LookoutConfig(wyze=WyzeConfig(email="wyze@example.com", password="pw"))
+    client, _app, _path, _before = _seed(tmp_path, live, disk)
+
+    response = client.post(
+        "/api/auth/wyze/rotate",
+        json={"email": "wyze@example.com", "password": "pw"},
+    )
+    assert response.status_code == 200, response.text
+    assert issuer.last_key_id == "api-id-123"
+    assert issuer.last_api_key == "api-key-456"
+
+
 def test_rotation_leaves_non_target_sections_and_fields_untouched(tmp_path: Path) -> None:
     disk = _disk_config()
     inject_fake_issuers(wyze=FakeWyzeIssuer())

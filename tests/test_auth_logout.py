@@ -7,6 +7,7 @@ import os
 import stat
 from pathlib import Path
 
+import yaml
 from auth_test_helpers import FakeRingIssuer, inject_fake_issuers, make_client
 
 from lookout.adapters.native_event_poller import NativeEventPoller
@@ -137,6 +138,25 @@ def test_logout_does_not_remove_or_mutate_cameras(tmp_path: Path) -> None:
 
     assert config.cameras == before
     assert config.ring.logged_out is True and config.wyze.logged_out is True
+
+
+def test_logout_clears_wyze_developer_keys(tmp_path: Path) -> None:
+    """TR-13 (AC4): logout clears key_id/api_key and the legacy api_id alias."""
+    inject_fake_issuers()
+    config = LookoutConfig(wyze=WyzeConfig(email="user@wyze.com", auth_token="wyze-token"))
+    client, _app, path = make_client(tmp_path, config, with_config_file=True)
+    path.write_text(
+        "wyze:\n  email: user@wyze.com\n  auth_token: wyze-token\n  api_id: legacy-api-id\n",
+        encoding="utf-8",
+    )
+
+    response = client.post("/api/auth/wyze/logout", json={})
+    assert response.status_code == 200, response.text
+    assert config.wyze.key_id is None
+    assert config.wyze.api_key is None
+
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["wyze"]["api_id"] is None
 
 
 def test_wyze_logout_clears_cached_user_id(tmp_path: Path) -> None:

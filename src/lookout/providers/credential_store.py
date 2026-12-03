@@ -26,6 +26,8 @@ WYZE_SECRET_FIELDS = (
     "refresh_token",
     "password",
     "user_id",
+    "key_id",
+    "api_key",
 )
 
 _SIDECAR_NAMES = {"ring": "ring-mqtt.env", "wyze": "wyze-bridge.env"}
@@ -109,6 +111,10 @@ def clear_provider_credentials(
                 clear_patch[field] = None
     section.logged_out = True
     clear_patch["logged_out"] = True
+    if pid == "wyze":
+        # A legacy alias may still live in the raw disk block; null it so the
+        # section-scoped write cannot resurrect a cleared developer key id.
+        clear_patch["api_id"] = None
 
     redact_sidecar_secrets(pid, sidecar_dir)
 
