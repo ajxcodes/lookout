@@ -85,6 +85,16 @@ uv run python -m lookout
 
 If no configuration file exists at startup, Lookout automatically redirects you to the interactive Setup Wizard at `http://localhost:8000/setup` to configure your cameras, AI models, and storage directories.
 
+### Setup Wizard entry contexts
+
+The wizard is one shared surface with three explicit launch contexts:
+
+- `?source=onboarding` (default) — the five-step first-run flow.
+- `?source=admin` — credentials-only provider management launched from **System Administration → Integrations**. Saving happens immediately, and **Done** returns to `/?open=settings&section=integrations`.
+- `?source=reauth&reauth=<provider>&return=<path>` — a forced provider reauthentication launched from camera settings. The provider's credential modal opens in rotate mode and returns to `<path>` (the camera/viewer) when finished. The legacy `?reauth=<provider>` query is accepted as an alias.
+
+An onboarding draft is kept in `sessionStorage` for the tab, so leaving and re-entering `/setup` restores the current step and values instead of resetting to step 1. A successful finalize clears the draft. Admin and reauth launches never write a draft and never re-run first-run finalization, so entering them on an already-configured system cannot reset the app.
+
 Reopening `/setup` on a configured system prefills the current cameras and settings. Credential fields show whether a secret is already configured; leaving one blank preserves the stored secret, so finalizing only writes the values you changed.
 
 ---

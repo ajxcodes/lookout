@@ -11,9 +11,22 @@
 <body>
   <div class="setup-container">
     <header class="setup-header">
-      <h1 class="setup-title">Lookout Setup Wizard</h1>
-      <p class="setup-subtitle">Configure your privacy-first smart home camera intelligence platform in under 3 minutes.</p>
+      <h1 class="setup-title" id="setup-title">Lookout Setup Wizard</h1>
+      <p class="setup-subtitle" id="setup-subtitle">Configure your privacy-first smart home camera intelligence platform in under 3 minutes.</p>
     </header>
+
+    <section class="auth-only-panel" id="auth-only-panel" hidden>
+      <div>
+        <h2 class="panel-title" id="auth-only-title">Provider Credentials</h2>
+        <p class="panel-desc" id="auth-only-desc">
+          Authenticate, rotate, or log out of your camera provider accounts. Changes save immediately.
+        </p>
+      </div>
+      <div id="auth-only-providers-list" style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm);"></div>
+      <div class="auth-only-footer">
+        <button class="btn btn-primary" id="btn-auth-only-close" type="button">Done</button>
+      </div>
+    </section>
 
     <nav class="stepper-nav">
       <div class="step-indicator active" data-step="1">

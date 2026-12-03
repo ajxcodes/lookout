@@ -77,6 +77,7 @@ export class ProviderAuthPanel {
     onAdopt = null,
     adoptMode = "callback",
     onStatusChange = null,
+    onAuthComplete = null,
     documentRef = document,
     modalRoot = document.body,
   } = {}) {
@@ -84,6 +85,7 @@ export class ProviderAuthPanel {
     this.onAdopt = onAdopt;
     this.adoptMode = adoptMode;
     this.onStatusChange = onStatusChange;
+    this.onAuthComplete = onAuthComplete;
     this.documentRef = documentRef;
     this.modalRoot = modalRoot || documentRef.body;
 
@@ -511,6 +513,7 @@ export class ProviderAuthPanel {
         this.closeCredentialsModal();
         this.forceAuth = false;
         await this.refresh();
+        if (this.onAuthComplete) this.onAuthComplete(providerId, data.status);
       } else {
         this._statusError(data.message || "Authentication failed");
       }
@@ -626,6 +629,7 @@ export class ProviderAuthPanel {
       if (data.status === "authenticated") {
         this.close2faModal();
         await this.refresh();
+        if (this.onAuthComplete) this.onAuthComplete(providerId, data.status);
       } else {
         this._status2fa(data.message || "Invalid verification code", "#ef4444");
       }

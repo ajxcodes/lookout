@@ -33,6 +33,20 @@ export class SettingsModal {
     this.triggerEvictionBtn = this.modal ? this.modal.querySelector("#trigger-eviction-btn") : null;
     this.feedbackEl = this.modal ? this.modal.querySelector("#storage-action-feedback") : null;
 
+    // The credentials-only wizard is a separate surface; make its launch link
+    // ingress-aware and route Done back into this Integrations section.
+    try {
+      const credentialManager = document.getElementById("open-credential-manager");
+      if (credentialManager) {
+        const returnPath = `${window.location.pathname}?open=settings&section=integrations`;
+        credentialManager.href = resolveUrl(
+          `/setup?source=admin&return=${encodeURIComponent(returnPath)}`
+        );
+      }
+    } catch (_) {
+      // The DOM shim used by headless tests may not expose a full window.
+    }
+
     this.bindEvents();
   }
 
