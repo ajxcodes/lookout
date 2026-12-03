@@ -2,10 +2,23 @@
  * 5-Step First-Run Onboarding Setup Wizard Controller.
  */
 import { resolveUrl } from "./utils/url.js";
+import { resolveSetupContext } from "./utils/entry-context.js";
 import { ProviderAuthPanel } from "./components/provider-auth-card.js";
 
 export class SetupWizard {
-  constructor() {
+  constructor({ locationSearch, storage, navigate } = {}) {
+    this.locationSearch =
+      locationSearch !== undefined
+        ? locationSearch
+        : typeof window !== "undefined" && window.location
+          ? window.location.search || ""
+          : "";
+    this.context = resolveSetupContext(this.locationSearch, resolveUrl("/"));
+    this.progressKey = `lookout.setupWizard.draft.v1.${this.context.source}`;
+    this.storage = storage !== undefined ? storage : this.defaultStorage();
+    this.navigate = navigate || null;
+    this.progressCleared = false;
+
     this.currentStep = 1;
     this.totalSteps = 5;
 
@@ -24,7 +37,18 @@ export class SetupWizard {
 
     this.initElements();
     this.bindEvents();
-    this.updateStepView();
+    this.applyEntryContext();
+    if (!this.context.credentialsOnly) {
+      this.updateStepView();
+    }
+  }
+
+  defaultStorage() {
+    try {
+      return typeof window !== "undefined" ? window.sessionStorage || null : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   defaultConfig() {
@@ -136,9 +160,20 @@ export class SetupWizard {
   initElements() {
     this.indicators = document.querySelectorAll(".step-indicator");
     this.panels = document.querySelectorAll(".step-panel");
+    this.stepperNav = document.querySelector(".stepper-nav");
+    this.setupFooter = document.querySelector(".setup-footer");
     this.btnPrev = document.getElementById("btn-prev");
     this.btnNext = document.getElementById("btn-next");
     this.btnFinalize = document.getElementById("btn-finalize");
+
+    // Entry-context chrome: title/subtitle and the credentials-only surface.
+    this.setupTitle = document.getElementById("setup-title");
+    this.setupSubtitle = document.getElementById("setup-subtitle");
+    this.authOnlyPanel = document.getElementById("auth-only-panel");
+    this.authOnlyTitle = document.getElementById("auth-only-title");
+    this.authOnlyDesc = document.getElementById("auth-only-desc");
+    this.authOnlyProvidersList = document.getElementById("auth-only-providers-list");
+    this.btnAuthOnlyClose = document.getElementById("btn-auth-only-close");
 
     // Step 1: AI
     this.aiProviderSelect = document.getElementById("ai-provider");
@@ -162,16 +197,23 @@ export class SetupWizard {
     this.cameraListEl = document.getElementById("cameras-list");
 
     // Step 2: provider accounts are rendered by the shared auth component.
-    this.providerCardsContainer = document.getElementById("sidecar-providers-list");
+    const onboardingMount = document.getElementById("sidecar-providers-list");
+    this.providerCardsContainer = this.context.credentialsOnly
+      ? this.authOnlyProvidersList || onboardingMount
+      : onboardingMount;
     this.providerAuthPanel = new ProviderAuthPanel({
       container: this.providerCardsContainer,
-      onAdopt: (manifest) =>
-        this.adoptBridgeStream(
-          manifest.id,
-          manifest.default_stream_url || `rtsp://localhost:8554/${manifest.id}`,
-          `${manifest.id}-camera`,
-          manifest.default_camera_name || manifest.display_name || manifest.name || manifest.id
-        ),
+      adoptMode: this.context.credentialsOnly ? "api" : "callback",
+      onAdopt: this.context.credentialsOnly
+        ? null
+        : (manifest) =>
+            this.adoptBridgeStream(
+              manifest.id,
+              manifest.default_stream_url || `rtsp://localhost:8554/${manifest.id}`,
+              `${manifest.id}-camera`,
+              manifest.default_camera_name || manifest.display_name || manifest.name || manifest.id
+            ),
+      onAuthComplete: (provider, status) => this.handleAuthComplete(provider, status),
     });
 
     // Step 3: Residents & Pets
@@ -198,10 +240,18 @@ export class SetupWizard {
     this.btnPrev.addEventListener("click", () => this.prevStep());
     this.btnNext.addEventListener("click", () => this.nextStep());
     this.btnFinalize.addEventListener("click", () => this.finalize());
+    if (this.btnAuthOnlyClose) {
+      this.btnAuthOnlyClose.addEventListener("click", () => this.closeAndReturn());
+    }
 
     // Dirty tracking: only edited fields are gathered into the payload.
     const markDirty = (flag, element, eventName = "input") => {
-      if (element) element.addEventListener(eventName, () => { this.dirty[flag] = true; });
+      if (element) {
+        element.addEventListener(eventName, () => {
+          this.dirty[flag] = true;
+          this.saveProgress();
+        });
+      }
     };
     markDirty("aiHost", this.aiHostInput);
     markDirty("aiKey", this.aiKeyInput);
@@ -221,7 +271,25 @@ export class SetupWizard {
         this.dirty.aiKey = false;
         this.dirty.aiModel = false;
         this.prefillAiFields(this.aiProviderSelect.value);
+        this.saveProgress();
       });
+    }
+
+    // Camera form edits persist a draft without claiming an onboarding step
+    // edit (the fields are only gathered when the camera is added).
+    const saveOnly = (element, eventName = "input") => {
+      if (element) element.addEventListener(eventName, () => this.saveProgress());
+    };
+    saveOnly(this.camIdInput);
+    saveOnly(this.camNameInput);
+    saveOnly(this.camUrlInput);
+    saveOnly(this.camLocationInput);
+    saveOnly(this.camTypeSelect, "change");
+    saveOnly(this.camEnabledInput, "change");
+
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("beforeunload", () => this.saveProgress());
+      window.addEventListener("pagehide", () => this.saveProgress());
     }
 
     // Step 1: AI Test
@@ -301,6 +369,7 @@ export class SetupWizard {
       this.camNameInput.value = "";
       this.camUrlInput.value = "";
       if (this.camLocationInput) this.camLocationInput.value = "";
+      this.saveProgress();
     });
 
     // Step 3: Face Upload
@@ -341,20 +410,211 @@ export class SetupWizard {
   async loadExistingConfig() {
     try {
       const res = await fetch(resolveUrl("/api/setup/config"));
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data || typeof data !== "object") return;
-
-      if (data.config && typeof data.config === "object") {
-        this.configData = this.deepMerge(this.defaultConfig(), data.config);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data === "object") {
+          if (data.config && typeof data.config === "object") {
+            this.configData = this.deepMerge(this.defaultConfig(), data.config);
+          }
+          this.secretStatus =
+            data.secrets && typeof data.secrets === "object" ? data.secrets : {};
+          this.loadedFromExisting = Boolean(data.configured);
+          this.prefillFields();
+          this.renderCameraList();
+        }
       }
-      this.secretStatus =
-        data.secrets && typeof data.secrets === "object" ? data.secrets : {};
-      this.loadedFromExisting = Boolean(data.configured);
-      this.prefillFields();
-      this.renderCameraList();
     } catch (_) {
       // Keep the hardcoded defaults when prefill is unavailable.
+    }
+    this.restoreProgress();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Entry context (onboarding / admin / reauth)
+  // ---------------------------------------------------------------------------
+
+  applyEntryContext() {
+    if (!this.context.credentialsOnly) return;
+
+    const hide = (element) => {
+      if (!element) return;
+      element.hidden = true;
+      element.style.display = "none";
+    };
+    hide(this.stepperNav);
+    hide(this.setupFooter);
+    this.panels.forEach((panel) => panel.classList.remove("active"));
+
+    if (this.authOnlyPanel) this.authOnlyPanel.hidden = false;
+
+    if (this.context.source === "reauth") {
+      const provider = this.context.reauthProvider;
+      const label = provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "";
+      if (this.setupTitle) {
+        this.setupTitle.textContent = provider
+          ? `${label} Reauthentication`
+          : "Provider Reauthentication";
+      }
+      if (this.setupSubtitle) {
+        this.setupSubtitle.textContent =
+          "Enter your credentials to restore access. You will return to the camera when finished.";
+      }
+      if (this.btnAuthOnlyClose) this.btnAuthOnlyClose.textContent = "Back to camera";
+    } else {
+      if (this.setupTitle) this.setupTitle.textContent = "Provider Credentials";
+      if (this.setupSubtitle) {
+        this.setupSubtitle.textContent =
+          "Authenticate, rotate, or log out of your camera provider accounts. Changes save immediately.";
+      }
+      if (this.btnAuthOnlyClose) this.btnAuthOnlyClose.textContent = "Done";
+    }
+  }
+
+  handleAuthComplete(provider, status) {
+    if (this.context.source !== "reauth") return;
+    if (this.providerAuthPanel) this.providerAuthPanel.closeModals();
+    this.navigateTo(this.context.returnPath);
+  }
+
+  closeAndReturn() {
+    if (!this.context.credentialsOnly) this.saveProgress();
+    this.navigateTo(this.context.returnPath);
+  }
+
+  navigateTo(url) {
+    if (this.navigate) {
+      this.navigate(url);
+      return;
+    }
+    if (typeof window !== "undefined" && window.location) {
+      window.location.href = url;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draft progress
+  // ---------------------------------------------------------------------------
+
+  snapshotFormValues() {
+    return {
+      aiProvider: this.aiProviderSelect ? this.aiProviderSelect.value : "",
+      aiHost: this.aiHostInput ? this.aiHostInput.value : "",
+      aiKey: this.aiKeyInput ? this.aiKeyInput.value : "",
+      aiModel: this.aiModelInput ? this.aiModelInput.value : "",
+      camId: this.camIdInput ? this.camIdInput.value : "",
+      camName: this.camNameInput ? this.camNameInput.value : "",
+      camUrl: this.camUrlInput ? this.camUrlInput.value : "",
+      camLocation: this.camLocationInput ? this.camLocationInput.value : "",
+      camType: this.camTypeSelect ? this.camTypeSelect.value : "",
+      camEnabled: this.camEnabledInput ? Boolean(this.camEnabledInput.checked) : true,
+      residentName: this.residentNameInput ? this.residentNameInput.value : "",
+      residentId: this.residentIdInput ? this.residentIdInput.value : "",
+      petName: this.petNameInput ? this.petNameInput.value : "",
+      petSpecies: this.petSpeciesSelect ? this.petSpeciesSelect.value : "",
+      notifName: this.notifNameInput ? this.notifNameInput.value : "",
+      notifType: this.notifTypeSelect ? this.notifTypeSelect.value : "",
+      notifDest: this.notifDestInput ? this.notifDestInput.value : "",
+    };
+  }
+
+  applyFormValues(values) {
+    if (!values || typeof values !== "object") return;
+    const setValue = (element, value) => {
+      if (element && typeof value === "string") element.value = value;
+    };
+    setValue(this.aiProviderSelect, values.aiProvider);
+    setValue(this.aiHostInput, values.aiHost);
+    setValue(this.aiKeyInput, values.aiKey);
+    setValue(this.aiModelInput, values.aiModel);
+    setValue(this.camIdInput, values.camId);
+    setValue(this.camNameInput, values.camName);
+    setValue(this.camUrlInput, values.camUrl);
+    setValue(this.camLocationInput, values.camLocation);
+    setValue(this.camTypeSelect, values.camType);
+    if (this.camEnabledInput && typeof values.camEnabled === "boolean") {
+      this.camEnabledInput.checked = values.camEnabled;
+    }
+    setValue(this.residentNameInput, values.residentName);
+    setValue(this.residentIdInput, values.residentId);
+    setValue(this.petNameInput, values.petName);
+    setValue(this.petSpeciesSelect, values.petSpecies);
+    setValue(this.notifNameInput, values.notifName);
+    setValue(this.notifTypeSelect, values.notifType);
+    setValue(this.notifDestInput, values.notifDest);
+  }
+
+  readProgress() {
+    if (!this.storage) return null;
+    try {
+      const raw = this.storage.getItem(this.progressKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  saveProgress() {
+    if (this.context.credentialsOnly || this.progressCleared || !this.storage) return;
+    try {
+      this.gatherStepData();
+      this.storage.setItem(
+        this.progressKey,
+        JSON.stringify({
+          version: 1,
+          source: this.context.source,
+          currentStep: this.currentStep,
+          configData: this.configData,
+          dirty: this.dirty,
+          formValues: this.snapshotFormValues(),
+          savedAt: Date.now(),
+        })
+      );
+    } catch (_) {
+      // Storage may be unavailable (private mode) or over quota.
+    }
+  }
+
+  restoreProgress() {
+    const draft = this.readProgress();
+    if (!draft || draft.version !== 1 || draft.source !== this.context.source) return;
+
+    if (draft.configData && typeof draft.configData === "object") {
+      this.configData = this.deepMerge(this.defaultConfig(), draft.configData);
+    }
+    if (draft.dirty && typeof draft.dirty === "object") {
+      this.dirty = { ...this.dirty, ...draft.dirty };
+    }
+    const step = Number.parseInt(draft.currentStep, 10);
+    this.currentStep = Number.isFinite(step) ? Math.min(this.totalSteps, Math.max(1, step)) : 1;
+
+    this.prefillFields();
+    this.renderCameraList();
+    this.applyFormValues(draft.formValues);
+    this.updateStepView();
+  }
+
+  clearProgress() {
+    this.progressCleared = true;
+    if (!this.storage) return;
+    try {
+      this.storage.removeItem(this.progressKey);
+    } catch (_) {
+      // Nothing to clear when storage is unavailable.
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Navigation & finalize
+  // ---------------------------------------------------------------------------
+
+  async start() {
+    await this.loadExistingConfig();
+    if (!this.context.credentialsOnly) return;
+    await this.checkSidecars();
+    if (this.context.source === "reauth" && this.context.reauthProvider) {
+      await this.startAuth(this.context.reauthProvider, true);
     }
   }
 
@@ -486,6 +746,7 @@ export class SetupWizard {
       removeBtn.addEventListener("click", () => {
         this.configData.cameras.splice(idx, 1);
         this.renderCameraList();
+        this.saveProgress();
       });
 
       item.appendChild(label);
@@ -505,11 +766,14 @@ export class SetupWizard {
     if (this.currentStep < this.totalSteps) {
       this.currentStep += 1;
       this.updateStepView();
+      this.saveProgress();
     }
   }
 
   prevStep() {
     if (this.currentStep > 1) {
+      this.gatherStepData();
+      this.saveProgress();
       this.currentStep -= 1;
       this.updateStepView();
     }
@@ -641,6 +905,11 @@ export class SetupWizard {
   }
 
   async finalize() {
+    if (this.context.credentialsOnly) {
+      this.closeAndReturn();
+      return;
+    }
+
     this.gatherStepData();
     this.btnFinalize.disabled = true;
     this.btnFinalize.textContent = "Writing Configuration...";
@@ -657,8 +926,9 @@ export class SetupWizard {
         throw new Error(errData.detail || "Setup finalization failed");
       }
 
-      // Success - Redirect to root viewer
-      window.location.href = resolveUrl("/");
+      // Success - Return to the launch surface (the viewer by default).
+      this.clearProgress();
+      this.navigateTo(this.context.returnPath);
     } catch (err) {
       alert(`Error finalizing setup: ${err.message}`);
       this.btnFinalize.disabled = false;
@@ -688,19 +958,8 @@ export class SetupWizard {
 
 document.addEventListener("DOMContentLoaded", async () => {
   const wizard = new SetupWizard();
-  await wizard.loadExistingConfig();
+  await wizard.start();
   // Expose the wizard so the viewer's "Reauthenticate" camera action can open
   // this same credential modal with force=true (the AC4 Rotate path).
   window.lookoutWizard = wizard;
-
-  // AC10: "Reauthenticate" on a camera card may route here with ?reauth=<provider>.
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const reauthProvider = params.get("reauth");
-    if (reauthProvider) {
-      wizard.startAuth(reauthProvider, true);
-    }
-  } catch (_) {
-    // Ignore malformed query strings; the wizard still initializes normally.
-  }
 });

@@ -129,6 +129,24 @@ body {
   margin-bottom: var(--space-md);
 }
 
+/* Credentials-only surface (admin launch and camera reauthentication) */
+.auth-only-panel {
+  padding: var(--space-xl);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.auth-only-panel[hidden] {
+  display: none;
+}
+
+.auth-only-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: var(--space-md);
+}
+
 /* Form Controls */
 .form-group {
   display: flex;
