@@ -81,9 +81,10 @@ def test_setup_test_notification_ping(unconfigured_app) -> None:
 
 
 def test_wizard_renders_four_auth_states_without_hardcoded_credentials() -> None:
-    """TR-16 (AC6): wizard handles pre_authenticated/2fa_required/authenticated/error."""
+    """TR-16 (AC6): the shared component handles every auth state."""
     source = (
-        Path(__file__).parents[1] / "src/lookout/adapters/web/static/js/setup-wizard.js"
+        Path(__file__).parents[1]
+        / "src/lookout/adapters/web/static/js/components/provider-auth-card.js"
     ).read_text(encoding="utf-8")
     for state in ("pre_authenticated", "2fa_required", "authenticated", "error"):
         assert state in source
@@ -93,16 +94,21 @@ def test_wizard_renders_four_auth_states_without_hardcoded_credentials() -> None
 
 
 def test_wizard_collects_developer_keys_but_never_totp_secret() -> None:
-    """TR-11 (AC1/AC4): the wizard collects the developer pair, never a TOTP secret."""
+    """TR-11 (AC1/AC4): the shared component collects the developer pair, never a TOTP secret."""
     static = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
-    html = (static / "setup.html").read_text(encoding="utf-8")
-    script = (static / "js/setup-wizard.js").read_text(encoding="utf-8")
-    assert 'id="cred-api-id"' in html
-    assert 'id="cred-api-key"' in html
-    assert "cred-totp" not in html
-    assert "api_id" in script
-    assert "api_key" in script
-    combined = (html + script).lower()
+    component = (static / "js/components/provider-auth-card.js").read_text(encoding="utf-8")
+    wyze_manifest = (
+        Path(__file__).parents[1] / "src/lookout/providers/wyze/manifest.json"
+    ).read_text(encoding="utf-8")
+    ring_manifest = (
+        Path(__file__).parents[1] / "src/lookout/providers/ring/manifest.json"
+    ).read_text(encoding="utf-8")
+    assert "cred-api-id" in component
+    assert "cred-api-key" in component
+    assert "cred-totp" not in component
+    assert "api_id" in component
+    assert "api_key" in component
+    combined = (component + wyze_manifest + ring_manifest).lower()
     assert "authenticator" in combined
     assert "totp_key" not in combined
 
@@ -314,10 +320,10 @@ def _run_provider_cards_dom_check(tmp_path: Path) -> dict[str, Any]:
     raise AssertionError(f"DOM harness produced no result: {proc.stdout} {proc.stderr}")
 
 
-def test_every_provider_card_exposes_four_controls(tmp_path: Path) -> None:
-    """TR-1 (AC1/AC5): every manifest provider card exposes exactly four controls."""
+def test_every_provider_card_exposes_canonical_actions(tmp_path: Path) -> None:
+    """TR-8 (AC1/AC5): every manifest provider card exposes the canonical five actions."""
     rendered = _run_provider_cards_dom_check(tmp_path)
-    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out"]
+    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
 
     cards = rendered["before"]["cards"]
     assert {card["id"] for card in cards} == {
@@ -328,7 +334,7 @@ def test_every_provider_card_exposes_four_controls(tmp_path: Path) -> None:
         assert card["buttons"] == expected
         for label in expected:
             assert card["buttons"].count(label) == 1
-        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 4
+        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 5
 
 
 def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -> None:
@@ -346,7 +352,7 @@ def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -
 def test_provider_cards_do_not_duplicate_on_rerender(tmp_path: Path) -> None:
     """TR-3 (AC3): re-entering Step 2 rebuilds the cards without duplicates."""
     rendered = _run_provider_cards_dom_check(tmp_path)
-    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out"]
+    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
 
     after = rendered["after"]
     assert after["cardCount"] == 2
@@ -358,10 +364,11 @@ def test_provider_cards_do_not_duplicate_on_rerender(tmp_path: Path) -> None:
 
 
 def test_setup_html_has_no_hardcoded_provider_cards() -> None:
-    """TR-4 (AC5): the static markup has no cards; the JS is the single render path."""
+    """TR-4 (AC5): the static markup has no cards; the shared component is the only path."""
     static = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
     html = (static / "setup.html").read_text(encoding="utf-8")
     script = (static / "js/setup-wizard.js").read_text(encoding="utf-8")
+    component = (static / "js/components/provider-auth-card.js").read_text(encoding="utf-8")
 
     assert 'id="sidecar-providers-list"' in html
     for pid in ("wyze", "ring"):
@@ -371,12 +378,17 @@ def test_setup_html_has_no_hardcoded_provider_cards() -> None:
             f'id="btn-auth-{pid}"',
             f'id="btn-rotate-{pid}"',
             f'id="btn-logout-{pid}"',
+            f'id="btn-test-{pid}"',
         ):
             assert element not in html
+    assert "modal-credentials" not in html
+    assert "modal-2fa" not in html
+    assert "cred-" not in html
 
-    assert "renderProviderCards" in script
-    for label in ("Adopt Stream", "Authenticate", "Rotate credentials", "Log out"):
-        assert label in script
+    assert "ProviderAuthPanel" in script
+    assert "renderProviderCards" not in script
+    for label in ("Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"):
+        assert label in component
 
 
 def test_adopt_prefill_comes_from_the_manifest(tmp_path: Path) -> None:

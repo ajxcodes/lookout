@@ -71,8 +71,8 @@ def test_every_camera_card_exposes_remove_button(tmp_path: Path) -> None:
     Strengthened to a DOM-level test: tiles are rendered via LiveGrid.setCameras()
     and the controls are asserted on the actual tile elements.
     """
-    wizard_js = (_JS_DIR / "setup-wizard.js").read_text(encoding="utf-8")
-    assert "logout" in wizard_js.lower()
+    auth_component = (_JS_DIR / "components/provider-auth-card.js").read_text(encoding="utf-8")
+    assert "logout" in auth_component.lower()
 
     # DOM-level assertion on the real rendered tiles.
     rendered = _render_tiles_via_live_grid(tmp_path)

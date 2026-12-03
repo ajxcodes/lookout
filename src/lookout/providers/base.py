@@ -129,6 +129,7 @@ class ProviderManifest(BaseModel):
     default_camera_name: str | None = None
     supported_2fa: list[str] = Field(default_factory=list)
     auth_fields: list[dict[str, Any]] = Field(default_factory=list)
+    auth_guidance: list[str] = Field(default_factory=list)
     badge: str = ""
     docs_url: str | None = None
 

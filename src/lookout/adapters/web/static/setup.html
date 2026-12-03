@@ -83,10 +83,10 @@
         <p class="panel-desc">Add camera RTSP/HTTP stream URLs, adopt detected bridge streams, or authenticate Wyze & Ring accounts.</p>
       </div>
 
-      <!-- Sidecar Bridge Integrations -->
+      <!-- Camera Provider Accounts -->
       <div style="background:var(--bg-subtle);padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);">
-        <h3 style="font-size:0.875rem;font-weight:600;margin-bottom:var(--space-xs);">Bridge Sidecars & Ecosystem Accounts</h3>
-        <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-sm);">Connect directly via native 2FA cloud authentication and embedded go2rtc streams.</p>
+        <h3 style="font-size:0.875rem;font-weight:600;margin-bottom:var(--space-xs);">Camera Provider Accounts</h3>
+        <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-sm);">Authenticate native Wyze and Ring accounts with 2FA, then adopt streams served by the embedded go2rtc server.</p>
         
         <div id="sidecar-providers-list" style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm);margin-bottom:var(--space-sm);">
           <p class="provider-placeholder" style="font-size:0.75rem;color:var(--text-muted);grid-column:1 / -1;">Loading providers…</p>
@@ -136,66 +136,6 @@
         </div>
       </div>
     </section>
-
-    <!-- Interactive 2FA Modal -->
-    <div class="modal-backdrop" id="modal-2fa" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);align-items:center;justify-content:center;z-index:9999;">
-      <div class="modal-box" style="background:#1e293b;padding:24px;border-radius:8px;max-width:420px;width:90%;color:#fff;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <h3 id="modal-2fa-title" style="margin:0;font-size:1.125rem;font-weight:600;">Two-Factor Authentication</h3>
-          <button class="btn" id="modal-2fa-close" type="button" style="padding:2px 8px;">✕</button>
-        </div>
-        <p id="modal-2fa-desc" style="font-size:0.875rem;color:#94a3b8;margin-bottom:16px;">Enter the one-time code from your email, text message, or authenticator app.</p>
-        <div class="form-group" style="margin-bottom:16px;">
-          <label class="form-label" for="code-2fa" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Verification Code</label>
-          <input class="form-input" id="code-2fa" type="text" placeholder="123456" maxlength="8" style="width:100%;font-size:1.25rem;letter-spacing:4px;text-align:center;box-sizing:border-box;">
-        </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;font-size:0.75rem;color:#94a3b8;">
-          <span id="countdown-2fa">Expires in: 60s</span>
-          <button class="btn-link" id="btn-resend-2fa" type="button" style="background:none;border:none;color:#38bdf8;cursor:pointer;padding:0;">Resend Code</button>
-        </div>
-        <div id="status-2fa" style="font-size:0.8125rem;margin-bottom:16px;"></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button class="btn" id="btn-cancel-2fa" type="button">Cancel</button>
-          <button class="btn btn-primary" id="btn-verify-2fa" type="button">Verify Code</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Real provider credential modal (no credentials are ever hardcoded) -->
-    <div class="modal-backdrop" id="modal-credentials" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);align-items:center;justify-content:center;z-index:10000;">
-      <div class="modal-box" style="background:#1e293b;padding:24px;border-radius:8px;max-width:420px;width:90%;color:#fff;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <h3 id="cred-title" style="margin:0;font-size:1.125rem;font-weight:600;">Provider Login</h3>
-          <button class="btn" id="cred-close" type="button" style="padding:2px 8px;">✕</button>
-        </div>
-        <p id="cred-desc" style="font-size:0.875rem;color:#94a3b8;margin-bottom:16px;">Enter your provider credentials to issue real tokens.</p>
-        <div class="form-group" style="margin-bottom:12px;">
-          <label class="form-label" for="cred-email" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Email</label>
-          <input class="form-input" id="cred-email" type="email" autocomplete="username" style="width:100%;box-sizing:border-box;">
-        </div>
-        <div class="form-group" style="margin-bottom:12px;">
-          <label class="form-label" for="cred-password" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Password</label>
-          <input class="form-input" id="cred-password" type="password" autocomplete="current-password" style="width:100%;box-sizing:border-box;">
-        </div>
-        <div id="cred-developer-keys" style="display:none;margin-bottom:12px;">
-          <div class="form-group" style="margin-bottom:12px;">
-            <label class="form-label" for="cred-api-id" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Wyze Developer API Key ID</label>
-            <input class="form-input" id="cred-api-id" type="text" autocomplete="off" style="width:100%;box-sizing:border-box;">
-          </div>
-          <div class="form-group" style="margin-bottom:8px;">
-            <label class="form-label" for="cred-api-key" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Wyze Developer API Key</label>
-            <input class="form-input" id="cred-api-key" type="password" autocomplete="off" style="width:100%;box-sizing:border-box;">
-          </div>
-          <p style="font-size:0.75rem;color:#94a3b8;margin:0;">Copy both values from the Wyze Developer Console. Wyze rejects login without them. If your account uses SSO, set a Wyze password in the Wyze app first.</p>
-        </div>
-        <div id="cred-status" style="font-size:0.8125rem;margin-bottom:16px;"></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button class="btn" id="btn-cred-cancel" type="button">Cancel</button>
-          <button class="btn btn-primary" id="btn-cred-submit" type="button">Authenticate</button>
-        </div>
-      </div>
-    </div>
-
 
     <!-- Step 3: Household -->
     <section class="step-panel" id="step-3">
