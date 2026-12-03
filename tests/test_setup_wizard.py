@@ -1,5 +1,8 @@
 """Unit and integration tests for the first-run onboarding setup wizard."""
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +14,8 @@ from fastapi.testclient import TestClient
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.web.app import create_app
 from lookout.providers.wyze.authenticator import WyzeChallenge
+
+_JS_DIR = Path(__file__).parents[1] / "src/lookout/adapters/web/static/js"
 
 
 @pytest.fixture
@@ -287,6 +292,106 @@ def test_first_run_developer_keys_survive_finalize(tmp_path: Path) -> None:
     saved = yaml.safe_load(target_path.read_text(encoding="utf-8"))
     assert saved["wyze"]["key_id"] == "api-id-123"
     assert saved["wyze"]["api_key"] == "api-key-456"
+
+
+def _run_provider_cards_dom_check(tmp_path: Path) -> dict[str, Any]:
+    """Run the headless provider-card harness and return its DOM_RESULT payload."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the provider-card DOM-level test")
+    harness = Path(__file__).parent / "js" / "setup_provider_cards_dom_check.mjs"
+    proc = subprocess.run(
+        [node, str(harness), str(_JS_DIR)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for line in proc.stdout.splitlines():
+        if line.startswith("DOM_RESULT="):
+            return json.loads(line[len("DOM_RESULT=") :])
+    raise AssertionError(f"DOM harness produced no result: {proc.stdout} {proc.stderr}")
+
+
+def test_every_provider_card_exposes_four_controls(tmp_path: Path) -> None:
+    """TR-1 (AC1/AC5): every manifest provider card exposes exactly four controls."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out"]
+
+    cards = rendered["before"]["cards"]
+    assert {card["id"] for card in cards} == {
+        "card-provider-wyze",
+        "card-provider-ring",
+    }
+    for card in cards:
+        assert card["buttons"] == expected
+        for label in expected:
+            assert card["buttons"].count(label) == 1
+        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 4
+
+
+def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -> None:
+    """TR-2 (AC2): Rotate opens the forced modal and posts to /rotate with force."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+
+    assert rendered["rotate"]["display"] == "flex"
+    assert rendered["rotate"]["title"] == "Rotate WYZE credentials"
+    assert rendered["rotate"]["force"] is True
+    assert rendered["rotateRequest"]["url"].endswith("/api/auth/wyze/rotate")
+    assert rendered["rotateRequest"]["method"] == "POST"
+    assert rendered["rotateRequest"]["body"]["force"] is True
+
+
+def test_provider_cards_do_not_duplicate_on_rerender(tmp_path: Path) -> None:
+    """TR-3 (AC3): re-entering Step 2 rebuilds the cards without duplicates."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out"]
+
+    after = rendered["after"]
+    assert after["cardCount"] == 2
+    assert after["duplicateIds"] == []
+    for card in after["cards"]:
+        assert card["buttons"] == expected
+        for label in expected:
+            assert card["buttons"].count(label) == 1
+
+
+def test_setup_html_has_no_hardcoded_provider_cards() -> None:
+    """TR-4 (AC5): the static markup has no cards; the JS is the single render path."""
+    static = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
+    html = (static / "setup.html").read_text(encoding="utf-8")
+    script = (static / "js/setup-wizard.js").read_text(encoding="utf-8")
+
+    assert 'id="sidecar-providers-list"' in html
+    for pid in ("wyze", "ring"):
+        for element in (
+            f'id="card-provider-{pid}"',
+            f'id="btn-adopt-{pid}"',
+            f'id="btn-auth-{pid}"',
+            f'id="btn-rotate-{pid}"',
+            f'id="btn-logout-{pid}"',
+        ):
+            assert element not in html
+
+    assert "renderProviderCards" in script
+    for label in ("Adopt Stream", "Authenticate", "Rotate credentials", "Log out"):
+        assert label in script
+
+
+def test_adopt_prefill_comes_from_the_manifest(tmp_path: Path) -> None:
+    """TR-6 (AC1): Adopt pre-fills the same stream URI the old hardcoded card used."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+
+    assert rendered["adopt"]["url"] == "rtsp://localhost:8554/wyze_cam"
+    assert rendered["adopt"]["cameraId"] == "wyze-camera"
+    assert rendered["adopt"]["cameraName"] == "Wyze Cam Bridge"
+
+    providers = Path(__file__).parents[1] / "src/lookout/providers"
+    wyze = json.loads((providers / "wyze" / "manifest.json").read_text(encoding="utf-8"))
+    ring = json.loads((providers / "ring" / "manifest.json").read_text(encoding="utf-8"))
+    assert wyze["default_stream_url"] == "rtsp://localhost:8554/wyze_cam"
+    assert ring["default_stream_url"] == "ring://doorbell_1"
 
 
 def test_finalize_keeps_explicit_body_credentials(tmp_path: Path) -> None:

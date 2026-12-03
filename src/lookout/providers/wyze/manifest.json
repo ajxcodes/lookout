@@ -10,8 +10,8 @@
     "http": 5000,
     "rtsp": 8554
   },
-  "default_stream_url": "rtsp://localhost:8554/",
-  "default_camera_name": "Wyze Cam",
+  "default_stream_url": "rtsp://localhost:8554/wyze_cam",
+  "default_camera_name": "Wyze Cam Bridge",
   "supported_2fa": [
     "totp",
     "sms",

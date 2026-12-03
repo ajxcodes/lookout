@@ -145,12 +145,8 @@ export class SetupWizard {
     this.cameraListEl = document.getElementById("cameras-list");
 
     // Step 2: Sidecar Integrations & 2FA Modal
-    this.badgeWyzeStatus = document.getElementById("badge-wyze-status");
-    this.badgeRingStatus = document.getElementById("badge-ring-status");
-    this.btnAdoptWyze = document.getElementById("btn-adopt-wyze");
-    this.btnAdoptRing = document.getElementById("btn-adopt-ring");
-    this.btnAuthWyze = document.getElementById("btn-auth-wyze");
-    this.btnAuthRing = document.getElementById("btn-auth-ring");
+    this.providerCardsContainer = document.getElementById("sidecar-providers-list");
+    this.providerBadges = {};
     this.modal2fa = document.getElementById("modal-2fa");
     this.modal2faClose = document.getElementById("modal-2fa-close");
     this.modal2faTitle = document.getElementById("modal-2fa-title");
@@ -286,22 +282,6 @@ export class SetupWizard {
     });
 
     // Sidecar bridge & 2FA events
-    if (this.btnAuthWyze) {
-      this.btnAuthWyze.addEventListener("click", () => this.startAuth("wyze"));
-    }
-    if (this.btnAuthRing) {
-      this.btnAuthRing.addEventListener("click", () => this.startAuth("ring"));
-    }
-    if (this.btnAdoptWyze) {
-      this.btnAdoptWyze.addEventListener("click", () =>
-        this.adoptBridgeStream("wyze", "rtsp://localhost:8554/wyze_cam", "wyze-camera", "Wyze Cam Bridge")
-      );
-    }
-    if (this.btnAdoptRing) {
-      this.btnAdoptRing.addEventListener("click", () =>
-        this.adoptBridgeStream("ring", "ring://doorbell_1", "ring-doorbell", "Ring Doorbell")
-      );
-    }
     if (this.btnVerify2fa) {
       this.btnVerify2fa.addEventListener("click", () => this.submit2fa());
     }
@@ -529,67 +509,145 @@ export class SetupWizard {
     }
   }
 
+  renderProviderCards(providers) {
+    if (!this.providerCardsContainer) return;
+    this.providerCardsContainer.innerHTML = "";
+    this.providerBadges = {};
+
+    const seen = new Set();
+    const manifests = (providers || []).filter((prov) => {
+      if (!prov || !prov.id || seen.has(prov.id)) return false;
+      seen.add(prov.id);
+      return true;
+    });
+
+    if (manifests.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "provider-placeholder";
+      empty.style.fontSize = "0.75rem";
+      empty.style.color = "var(--text-muted)";
+      empty.textContent = "No stream providers are registered.";
+      this.providerCardsContainer.appendChild(empty);
+      return;
+    }
+
+    manifests.forEach((prov) => {
+      const id = prov.id;
+      const displayName = prov.display_name || prov.name || id;
+
+      const card = document.createElement("div");
+      card.className = "sidecar-card";
+      card.id = `card-provider-${id}`;
+      card.style.border = "1px solid var(--border-subtle)";
+      card.style.borderRadius = "var(--radius-md)";
+      card.style.padding = "var(--space-sm)";
+      card.style.background = "var(--bg-surface)";
+
+      const header = document.createElement("div");
+      header.style.display = "flex";
+      header.style.justifyContent = "space-between";
+      header.style.alignItems = "center";
+      header.style.marginBottom = "var(--space-xs)";
+
+      const title = document.createElement("span");
+      title.style.fontWeight = "600";
+      title.style.fontSize = "0.8125rem";
+      title.textContent = displayName;
+
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.id = `badge-${id}-status`;
+      badge.style.fontSize = "0.6875rem";
+      badge.style.padding = "2px 6px";
+      badge.style.borderRadius = "4px";
+      badge.style.background = "var(--bg-subtle)";
+      badge.style.color = "var(--text-muted)";
+      badge.textContent = "Checking...";
+
+      header.appendChild(title);
+      header.appendChild(badge);
+
+      const desc = document.createElement("div");
+      desc.id = `desc-${id}`;
+      desc.style.fontSize = "0.75rem";
+      desc.style.color = "var(--text-muted)";
+      desc.style.marginBottom = "var(--space-xs)";
+      desc.textContent = prov.description || "";
+
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.gap = "var(--space-xs)";
+      row.style.flexWrap = "wrap";
+
+      const makeButton = (buttonId, label, primary = false) => {
+        const button = document.createElement("button");
+        button.className = primary ? "btn btn-sm btn-primary" : "btn btn-sm";
+        button.id = buttonId;
+        button.type = "button";
+        button.style.fontSize = "0.75rem";
+        button.style.padding = "3px 8px";
+        button.textContent = label;
+        return button;
+      };
+
+      const adoptBtn = makeButton(`btn-adopt-${id}`, "Adopt Stream");
+      adoptBtn.addEventListener("click", () =>
+        this.adoptBridgeStream(
+          id,
+          prov.default_stream_url || `rtsp://localhost:8554/${id}`,
+          `${id}-camera`,
+          prov.default_camera_name || displayName
+        )
+      );
+
+      const authBtn = makeButton(`btn-auth-${id}`, "Authenticate", true);
+      authBtn.addEventListener("click", () => this.startAuth(id));
+
+      const rotateBtn = makeButton(`btn-rotate-${id}`, "Rotate credentials");
+      rotateBtn.addEventListener("click", () => this.startAuth(id, true));
+
+      const logoutBtn = makeButton(`btn-logout-${id}`, "Log out");
+      logoutBtn.addEventListener("click", () => this.logoutProvider(id));
+
+      row.appendChild(adoptBtn);
+      row.appendChild(authBtn);
+      row.appendChild(rotateBtn);
+      row.appendChild(logoutBtn);
+
+      card.appendChild(header);
+      card.appendChild(desc);
+      card.appendChild(row);
+      this.providerCardsContainer.appendChild(card);
+      this.providerBadges[id] = badge;
+    });
+  }
+
+  renderProviderError(message) {
+    if (!this.providerCardsContainer) return;
+    this.providerCardsContainer.innerHTML = "";
+    this.providerBadges = {};
+    const el = document.createElement("p");
+    el.className = "provider-placeholder";
+    el.style.fontSize = "0.75rem";
+    el.style.color = "var(--text-muted)";
+    el.textContent = message;
+    this.providerCardsContainer.appendChild(el);
+  }
+
   async checkSidecars() {
     try {
-      // 1. Fetch provider manifests to render dynamic brand cards
+      // 1. Fetch provider manifests to render the brand cards (single render path)
       try {
         const provRes = await fetch(resolveUrl("/api/providers"));
         if (provRes.ok) {
           const provData = await provRes.json();
-          const providers = provData.providers || [];
-          const container = document.getElementById("sidecar-providers-list");
-          if (container && providers.length > 0) {
-            providers.forEach((prov) => {
-              let card = document.getElementById(`card-provider-${prov.id}`);
-              if (!card) {
-                card = document.createElement("div");
-                card.className = "sidecar-card";
-                card.id = `card-provider-${prov.id}`;
-                card.style.cssText =
-                  "border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:var(--space-sm);background:var(--bg-surface);";
-                card.innerHTML = `
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-xs);">
-                    <span style="font-weight:600;font-size:0.8125rem;">${prov.display_name || prov.name}</span>
-                    <span class="badge" id="badge-${prov.id}-status" style="font-size:0.6875rem;padding:2px 6px;border-radius:4px;background:var(--bg-subtle);color:var(--text-muted);">Checking...</span>
-                  </div>
-                  <div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-xs);" id="desc-${prov.id}">${prov.description || ""}</div>
-                  <div style="display:flex;gap:var(--space-xs);flex-wrap:wrap;">
-                    <button class="btn btn-sm" id="btn-adopt-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Adopt Stream</button>
-                    <button class="btn btn-sm btn-primary" id="btn-auth-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Authenticate</button>
-                    <button class="btn btn-sm" id="btn-rotate-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Rotate credentials</button>
-                    <button class="btn btn-sm" id="btn-logout-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Log out</button>
-                  </div>
-                `;
-                container.appendChild(card);
-                const adoptBtn = document.getElementById(`btn-adopt-${prov.id}`);
-                if (adoptBtn) {
-                  adoptBtn.addEventListener("click", () =>
-                    this.adoptBridgeStream(
-                      prov.id,
-                      prov.default_stream_url || `rtsp://localhost:8554/${prov.id}`,
-                      `${prov.id}-camera`,
-                      prov.display_name
-                    )
-                  );
-                }
-                const authBtn = document.getElementById(`btn-auth-${prov.id}`);
-                if (authBtn) {
-                  authBtn.addEventListener("click", () => this.startAuth(prov.id));
-                }
-                const rotateBtn = document.getElementById(`btn-rotate-${prov.id}`);
-                if (rotateBtn) {
-                  rotateBtn.addEventListener("click", () => this.startAuth(prov.id, true));
-                }
-                const logoutBtn = document.getElementById(`btn-logout-${prov.id}`);
-                if (logoutBtn) {
-                  logoutBtn.addEventListener("click", () => this.logoutProvider(prov.id));
-                }
-              }
-            });
-          }
+          this.renderProviderCards(provData.providers || []);
         }
       } catch (err) {
         console.warn("Could not fetch provider manifests:", err);
+        this.renderProviderError(
+          "Unable to load the provider list. Go back and re-enter this step to retry."
+        );
       }
 
       // 2. Query status report
@@ -598,7 +656,9 @@ export class SetupWizard {
       const data = await res.json();
 
       Object.keys(data).forEach((pid) => {
-        const badge = document.getElementById(`badge-${pid}-status`);
+        const badge =
+          this.providerBadges[pid] ||
+          document.getElementById(`badge-${pid}-status`);
         const pStatus = data[pid];
         if (badge && pStatus && typeof pStatus === "object") {
           if (pStatus.status === "pre_authenticated") {

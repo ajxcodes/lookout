@@ -201,6 +201,7 @@ def test_standalone_sidecar_2fa_modal_interaction(
 
     # Step 2: Cameras & Sidecars
     expect(page.locator("#step-2")).to_be_visible()
+    expect(page.locator("#card-provider-wyze")).to_be_visible()
     page.locator("#btn-auth-wyze").click()
 
     # Real-auth flow: the credential modal opens first (no tokens are issued yet).
@@ -251,6 +252,35 @@ def test_standalone_sidecar_2fa_modal_interaction(
 
     expect(page.locator("#cred-status")).to_contain_text("Developer API Key ID", timeout=5000)
     expect(page.locator("#modal-2fa")).to_be_hidden()
+
+
+def test_setup_provider_cards_expose_rotate_controls(
+    page: Page, unconfigured_server: dict[str, Any]
+) -> None:
+    """TR-5 (AC1/AC2): manifest-rendered cards expose all four controls and Rotate forces."""
+    base_url = unconfigured_server["standalone_base_url"]
+    page.goto(f"{base_url}/setup")
+    expect(page.locator("#step-1")).to_be_visible()
+    page.locator("#btn-next").click()
+
+    labels = {
+        "adopt": "Adopt Stream",
+        "auth": "Authenticate",
+        "rotate": "Rotate credentials",
+        "logout": "Log out",
+    }
+    for pid in ("wyze", "ring"):
+        expect(page.locator(f"#card-provider-{pid}")).to_be_visible(timeout=5000)
+        for key, label in labels.items():
+            button = page.locator(f"#btn-{key}-{pid}")
+            expect(button).to_be_visible()
+            expect(button).to_have_text(label)
+
+    page.locator("#btn-rotate-wyze").click()
+    expect(page.locator("#modal-credentials")).to_be_visible(timeout=5000)
+    expect(page.locator("#cred-title")).to_have_text("Rotate WYZE credentials")
+    page.locator("#btn-cred-cancel").click()
+    expect(page.locator("#modal-credentials")).to_be_hidden()
 
 
 def test_standalone_ptz_controls_gated_on_ptz_enabled(page: Page, standalone_base_url: str) -> None:
