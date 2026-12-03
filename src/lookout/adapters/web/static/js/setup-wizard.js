@@ -9,7 +9,26 @@ export class SetupWizard {
     this.currentStep = 1;
     this.totalSteps = 5;
 
-    this.configData = {
+    this.configData = this.defaultConfig();
+    this.secretStatus = {};
+    this.loadedFromExisting = false;
+    this.dirty = {
+      aiProvider: false,
+      aiHost: false,
+      aiKey: false,
+      aiModel: false,
+      resident: false,
+      pet: false,
+      notification: false,
+    };
+
+    this.initElements();
+    this.bindEvents();
+    this.updateStepView();
+  }
+
+  defaultConfig() {
+    return {
       system_name: "Lookout",
       residents: [],
       pets: [],
@@ -112,10 +131,6 @@ export class SetupWizard {
         enabled: true,
       },
     };
-
-    this.initElements();
-    this.bindEvents();
-    this.updateStepView();
   }
 
   initElements() {
@@ -129,6 +144,7 @@ export class SetupWizard {
     this.aiProviderSelect = document.getElementById("ai-provider");
     this.aiHostInput = document.getElementById("ai-host");
     this.aiKeyInput = document.getElementById("ai-key");
+    this.aiKeyStatus = document.getElementById("ai-key-status");
     this.aiModelInput = document.getElementById("ai-model");
     this.btnTestAi = document.getElementById("btn-test-ai");
     this.aiStatusPill = document.getElementById("ai-status-pill");
@@ -182,6 +198,31 @@ export class SetupWizard {
     this.btnPrev.addEventListener("click", () => this.prevStep());
     this.btnNext.addEventListener("click", () => this.nextStep());
     this.btnFinalize.addEventListener("click", () => this.finalize());
+
+    // Dirty tracking: only edited fields are gathered into the payload.
+    const markDirty = (flag, element, eventName = "input") => {
+      if (element) element.addEventListener(eventName, () => { this.dirty[flag] = true; });
+    };
+    markDirty("aiHost", this.aiHostInput);
+    markDirty("aiKey", this.aiKeyInput);
+    markDirty("aiModel", this.aiModelInput);
+    markDirty("resident", this.residentNameInput);
+    markDirty("resident", this.residentIdInput);
+    markDirty("pet", this.petNameInput);
+    markDirty("pet", this.petSpeciesSelect, "change");
+    markDirty("notification", this.notifNameInput);
+    markDirty("notification", this.notifTypeSelect, "change");
+    markDirty("notification", this.notifDestInput);
+
+    if (this.aiProviderSelect) {
+      this.aiProviderSelect.addEventListener("change", () => {
+        this.dirty.aiProvider = true;
+        this.dirty.aiHost = false;
+        this.dirty.aiKey = false;
+        this.dirty.aiModel = false;
+        this.prefillAiFields(this.aiProviderSelect.value);
+      });
+    }
 
     // Step 1: AI Test
     this.btnTestAi.addEventListener("click", async () => {
@@ -297,6 +338,107 @@ export class SetupWizard {
     });
   }
 
+  async loadExistingConfig() {
+    try {
+      const res = await fetch(resolveUrl("/api/setup/config"));
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || typeof data !== "object") return;
+
+      if (data.config && typeof data.config === "object") {
+        this.configData = this.deepMerge(this.defaultConfig(), data.config);
+      }
+      this.secretStatus =
+        data.secrets && typeof data.secrets === "object" ? data.secrets : {};
+      this.loadedFromExisting = Boolean(data.configured);
+      this.prefillFields();
+      this.renderCameraList();
+    } catch (_) {
+      // Keep the hardcoded defaults when prefill is unavailable.
+    }
+  }
+
+  deepMerge(base, override) {
+    if (Array.isArray(override)) return override.slice();
+    if (override && typeof override === "object") {
+      const result =
+        base && typeof base === "object" && !Array.isArray(base) ? { ...base } : {};
+      for (const [key, value] of Object.entries(override)) {
+        result[key] = this.deepMerge(result[key], value);
+      }
+      return result;
+    }
+    return override === undefined ? base : override;
+  }
+
+  currentAiProvider() {
+    const tier = this.configData?.cascade?.tiers?.[0];
+    if (tier === "opencode_go" || tier === "opencode_free") return "opencode";
+    if (tier === "local_edge" || tier === "offline") return "local_edge";
+    if (tier === "gemini") return "gemini";
+    return "ollama";
+  }
+
+  prefillFields() {
+    const provider = this.currentAiProvider();
+    if (this.aiProviderSelect) this.aiProviderSelect.value = provider;
+    this.prefillAiFields(provider);
+
+    const resident = this.configData.residents?.[0];
+    if (resident) {
+      if (this.residentNameInput) this.residentNameInput.value = resident.name || "";
+      if (this.residentIdInput) this.residentIdInput.value = resident.id || "";
+    }
+
+    const pet = this.configData.pets?.[0];
+    if (pet) {
+      if (this.petNameInput) this.petNameInput.value = pet.name || "";
+      if (this.petSpeciesSelect) this.petSpeciesSelect.value = pet.species || "dog";
+    }
+
+    const target = this.configData.notification_targets?.[0];
+    if (target) {
+      if (this.notifNameInput) this.notifNameInput.value = target.name || "";
+      if (this.notifTypeSelect) this.notifTypeSelect.value = target.target_type || "webhook";
+      if (this.notifDestInput) this.notifDestInput.value = target.destination || "";
+    }
+  }
+
+  prefillAiFields(provider) {
+    let host = "";
+    let model = "";
+    let secretKey = null;
+
+    if (provider === "ollama") {
+      host = this.configData.ollama?.host || "";
+      model = this.configData.ollama?.model || "";
+    } else if (provider === "gemini") {
+      host = this.configData.gemini?.api_url || "";
+      model = this.configData.gemini?.model || "";
+      secretKey = "gemini.api_key";
+    } else if (provider === "opencode") {
+      host = this.configData.opencode?.api_url || "";
+      model = this.configData.opencode?.model_go || "";
+      secretKey = "opencode.api_key";
+    }
+
+    if (this.aiHostInput) this.aiHostInput.value = host;
+    if (this.aiModelInput) this.aiModelInput.value = model;
+    if (this.aiKeyInput) this.aiKeyInput.value = "";
+    this.setSecretStatus(
+      this.aiKeyStatus,
+      secretKey ? Boolean(this.secretStatus[secretKey]) : false
+    );
+  }
+
+  setSecretStatus(element, configured) {
+    if (!element) return;
+    element.textContent = configured
+      ? "Configured — leave blank to keep existing"
+      : "Not configured";
+    element.dataset.configured = configured ? "true" : "false";
+  }
+
   async uploadFace(file) {
     const residentId = this.residentIdInput.value.trim() || "resident-1";
     const formData = new FormData();
@@ -332,16 +474,22 @@ export class SetupWizard {
       item.style.background = "var(--bg-subtle)";
       item.style.borderRadius = "var(--radius-md)";
       item.style.fontSize = "0.8125rem";
-      item.innerHTML = `
-        <span><strong>${c.name}</strong> (${c.id}) - <code>${c.stream_url}</code></span>
-        <button class="btn btn-danger" style="padding:2px 8px;font-size:0.75rem;">Remove</button>
-      `;
 
-      item.querySelector("button").addEventListener("click", () => {
+      const label = document.createElement("span");
+      label.innerHTML = `<strong>${c.name}</strong> (${c.id}) - <code>${c.stream_url}</code>`;
+
+      const removeBtn = document.createElement("button");
+      removeBtn.className = "btn btn-danger";
+      removeBtn.style.padding = "2px 8px";
+      removeBtn.style.fontSize = "0.75rem";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
         this.configData.cameras.splice(idx, 1);
         this.renderCameraList();
       });
 
+      item.appendChild(label);
+      item.appendChild(removeBtn);
       this.cameraListEl.appendChild(item);
     });
   }
@@ -370,39 +518,85 @@ export class SetupWizard {
   gatherStepData() {
     if (this.currentStep === 1) {
       const p = this.aiProviderSelect.value;
+      const host = this.aiHostInput.value.trim();
+      const model = this.aiModelInput.value.trim();
+      const key = this.aiKeyInput.value.trim();
+
       if (p === "ollama") {
-        this.configData.ollama.host = this.aiHostInput.value.trim() || this.configData.ollama.host;
-        this.configData.ollama.model = this.aiModelInput.value.trim() || this.configData.ollama.model;
+        if (this.dirty.aiHost && host) this.configData.ollama.host = host;
+        if (this.dirty.aiModel && model) this.configData.ollama.model = model;
       } else if (p === "gemini") {
-        this.configData.gemini.api_key = this.aiKeyInput.value.trim() || null;
+        if (this.dirty.aiHost && host) this.configData.gemini.api_url = host;
+        if (this.dirty.aiModel && model) this.configData.gemini.model = model;
+        if (this.dirty.aiKey && key) this.configData.gemini.api_key = key;
       } else if (p === "opencode") {
-        this.configData.opencode.api_key = this.aiKeyInput.value.trim() || null;
+        if (this.dirty.aiHost && host) this.configData.opencode.api_url = host;
+        if (this.dirty.aiModel && model) this.configData.opencode.model_go = model;
+        if (this.dirty.aiKey && key) this.configData.opencode.api_key = key;
       }
     } else if (this.currentStep === 3) {
       const resName = this.residentNameInput.value.trim();
       const resId = this.residentIdInput.value.trim() || "resident-1";
-      if (resName) {
-        this.configData.residents = [{ id: resId, name: resName, notification_targets: ["default-target"], enrolled_faces: [] }];
+      if (this.dirty.resident && resName) {
+        if (!Array.isArray(this.configData.residents)) this.configData.residents = [];
+        if (this.configData.residents.length === 0) {
+          this.configData.residents.push({
+            id: resId,
+            name: resName,
+            notification_targets: [],
+            enrolled_faces: [],
+          });
+        } else {
+          this.configData.residents[0].name = resName;
+          this.configData.residents[0].id = resId;
+        }
       }
       const petName = this.petNameInput.value.trim();
-      if (petName) {
-        this.configData.pets = [{ id: petName.toLowerCase(), name: petName, species: this.petSpeciesSelect.value }];
+      if (this.dirty.pet && petName) {
+        if (!Array.isArray(this.configData.pets)) this.configData.pets = [];
+        if (this.configData.pets.length === 0) {
+          this.configData.pets.push({
+            id: petName.toLowerCase(),
+            name: petName,
+            species: this.petSpeciesSelect.value,
+          });
+        } else {
+          this.configData.pets[0].name = petName;
+          this.configData.pets[0].species = this.petSpeciesSelect.value;
+        }
       }
     } else if (this.currentStep === 4) {
+      if (!this.dirty.notification) return;
       const targetName = this.notifNameInput.value.trim() || "default-target";
       const targetType = this.notifTypeSelect.value;
       const dest = this.notifDestInput.value.trim() || "http://localhost:8080/webhook";
-      this.configData.notification_targets = [
-        {
+      if (!Array.isArray(this.configData.notification_targets)) {
+        this.configData.notification_targets = [];
+      }
+      if (this.configData.notification_targets.length === 0) {
+        this.configData.notification_targets.push({
           name: targetName,
           target_type: targetType,
           destination: dest,
           min_threat_level: 1,
           enabled: true,
-        },
-      ];
-      if (this.configData.residents.length > 0) {
-        this.configData.residents[0].notification_targets = [targetName];
+        });
+      } else {
+        const target = this.configData.notification_targets[0];
+        const previousName = target.name;
+        target.name = targetName;
+        target.target_type = targetType;
+        target.destination = dest;
+        if (
+          previousName !== targetName &&
+          Array.isArray(this.configData.residents) &&
+          this.configData.residents.length > 0
+        ) {
+          const resident = this.configData.residents[0];
+          resident.notification_targets = (resident.notification_targets || []).map(
+            (name) => (name === previousName ? targetName : name)
+          );
+        }
       }
     }
   }
@@ -429,7 +623,11 @@ export class SetupWizard {
     if (this.currentStep === 5) {
       this.gatherStepData();
       // No default/mock camera is auto-seeded; cameras must be added explicitly.
-      if (this.configData.notification_targets.length === 0) {
+      // A configured system must not gain a target merely by reaching step 5.
+      if (
+        !this.loadedFromExisting &&
+        this.configData.notification_targets.length === 0
+      ) {
         this.configData.notification_targets.push({
           name: "default-target",
           target_type: "webhook",
@@ -443,6 +641,7 @@ export class SetupWizard {
   }
 
   async finalize() {
+    this.gatherStepData();
     this.btnFinalize.disabled = true;
     this.btnFinalize.textContent = "Writing Configuration...";
 
@@ -487,8 +686,9 @@ export class SetupWizard {
 }
 
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   const wizard = new SetupWizard();
+  await wizard.loadExistingConfig();
   // Expose the wizard so the viewer's "Reauthenticate" camera action can open
   // this same credential modal with force=true (the AC4 Rotate path).
   window.lookoutWizard = wizard;
