@@ -85,6 +85,8 @@ uv run python -m lookout
 
 If no configuration file exists at startup, Lookout automatically redirects you to the interactive Setup Wizard at `http://localhost:8000/setup` to configure your cameras, AI models, and storage directories.
 
+Reopening `/setup` on a configured system prefills the current cameras and settings. Credential fields show whether a secret is already configured; leaving one blank preserves the stored secret, so finalizing only writes the values you changed.
+
 ---
 
 ## Container Images & Registries

@@ -184,6 +184,73 @@ def _preserve_disk_secrets(document: dict[str, Any], path: Path) -> dict[str, An
     return document
 
 
+def read_config_document(path: str | Path) -> dict[str, Any]:
+    """Read and parse the YAML mapping at ``path``.
+
+    Raises :class:`ConfigWriteError` when the file cannot be read or is not a
+    YAML mapping, so callers can refuse to overwrite rather than clobber it.
+    """
+    return _read_config_document(Path(path))
+
+
+def _atomic_replace(path: Path, data: str) -> Path | None:
+    """Atomically replace ``path`` with ``data`` and return the backup path.
+
+    The temporary file and the eventual ``config.yaml`` stay owner-only, and a
+    failed replace restores the previous file from its backup.
+    """
+    backup: Path | None = None
+    if path.exists():
+        backup = backup_path_for(path)
+        shutil.copy2(path, backup)
+        os.chmod(backup, 0o600)
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        if backup is not None and backup.exists():
+            os.replace(backup, path)
+        raise
+    return backup
+
+
+def atomic_write_document(
+    document: Mapping[str, Any],
+    config_path: str | Path,
+    *,
+    preserved_blocks: Iterable[str] = (),
+) -> Path | None:
+    """Atomically write a merged configuration document.
+
+    ``document`` already contains the on-disk secrets the caller chose to
+    preserve, so this deliberately bypasses ``_preserve_disk_secrets``.  When
+    ``preserved_blocks`` is supplied, those top-level YAML blocks are copied
+    byte-for-byte from the existing file.
+    """
+    path = Path(config_path)
+    data = yaml.safe_dump(dict(document), sort_keys=False)
+    preserved = list(preserved_blocks)
+    if preserved and path.exists():
+        try:
+            old_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ConfigWriteError(
+                f"Could not read existing configuration at {path}: {exc}"
+            ) from exc
+        data = _splice_preserved_blocks(data, old_text, preserved)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _atomic_replace(path, data)
+
+
 def atomic_write_config(
     config: Any,
     config_path: str | Path,
@@ -234,27 +301,7 @@ def atomic_write_config(
             document = _preserve_disk_secrets(document, path)
         data = yaml.safe_dump(document, sort_keys=False)
 
-    backup: Path | None = None
-    if path.exists():
-        backup = backup_path_for(path)
-        shutil.copy2(path, backup)
-        os.chmod(backup, 0o600)
-
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        if backup is not None and backup.exists():
-            os.replace(backup, path)
-        raise
-    return backup
+    return _atomic_replace(path, data)
 
 
 def atomic_write_text(path: str | Path, text: str, mode: int = 0o600) -> Path:

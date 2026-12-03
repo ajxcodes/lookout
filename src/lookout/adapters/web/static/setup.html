@@ -42,7 +42,7 @@
     <section class="step-panel active" id="step-1">
       <div>
         <h2 class="panel-title">Step 1: AI Inference Provider</h2>
-        <p class="panel-desc">Select your preferred vision model tier. Lookout defaults to a local Ollama instance for complete privacy.</p>
+        <p class="panel-desc">Select your preferred vision model tier. Lookout defaults to a local Ollama instance for complete privacy. Existing values are prefilled; leaving a credential blank keeps the stored secret.</p>
       </div>
 
       <div class="form-group">
@@ -63,6 +63,7 @@
       <div class="form-group" id="key-group">
         <label class="form-label" for="ai-key">API Key (if using Cloud tier)</label>
         <input class="form-input" id="ai-key" type="password" placeholder="Optional for Ollama">
+        <small id="ai-key-status" style="display:block;font-size:0.75rem;color:var(--text-muted);margin-top:4px;"></small>
       </div>
 
       <div class="form-group" id="model-group">
