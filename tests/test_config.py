@@ -462,3 +462,22 @@ def test_runtime_health_config_defaults_and_nonzero_event_age() -> None:
 
     with pytest.raises(ValidationError):
         RuntimeHealthConfig(max_event_age_seconds=0)
+
+
+def test_native_polling_config_defaults_and_overrides() -> None:
+    """TR-16 (AC4): native polling defaults are configurable."""
+    from lookout.config.schema import LookoutConfig, NativeConfig
+
+    defaults = NativeConfig()
+    assert defaults.poll_interval_seconds == 15.0 and defaults.lookback_seconds == 600.0
+
+    cfg = LookoutConfig(native={"poll_interval_seconds": 30.0, "lookback_seconds": 120.0})
+    assert cfg.native.poll_interval_seconds == 30.0
+    assert cfg.native.lookback_seconds == 120.0
+
+
+def test_config_example_documents_native_polling_defaults() -> None:
+    """TR-17 (AC4): config.example.yaml documents native polling defaults."""
+    example_path = Path(__file__).parent.parent / "config.example.yaml"
+    config = load_config(example_path)
+    assert config.native.lookback_seconds == 600.0

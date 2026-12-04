@@ -18,6 +18,25 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/native", tags=["native"])
 
+_EVENT_COUNTERS = ("fetched", "deduped", "filtered", "ingested", "dropped")
+
+
+def _event_poller_counters(poller_status: Any) -> dict[str, int]:
+    """Aggregate per-camera event counters from a poller status snapshot."""
+    result = {counter: 0 for counter in _EVENT_COUNTERS}
+    if not isinstance(poller_status, dict):
+        return result
+    for key in ("cameras", "health", "per_camera"):
+        container = poller_status.get(key)
+        if not isinstance(container, dict):
+            continue
+        for health in container.values():
+            if isinstance(health, dict):
+                for counter in _EVENT_COUNTERS:
+                    result[counter] += int(health.get(counter) or 0)
+        break
+    return result
+
 
 class NativeCredentialsRequest(BaseModel):
     provider: str | None = Field(default=None, description="Provider id (wyze/ring)")
@@ -385,6 +404,7 @@ async def native_status(request: Request) -> dict[str, Any]:
         "event_poller_last_event_count": event_poller_last_event_count,
         "event_poller_errors": event_poller_errors,
         "event_poller_errors_by_camera": event_poller_errors_by_camera,
+        "event_poller_counters": _event_poller_counters(poller_status),
     }
 
 

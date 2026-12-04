@@ -665,3 +665,62 @@ async def test_wyze_sound_trigger_without_confident_audio_abstains() -> None:
     assert confident.category == EventCategory.ACOUSTIC_ANOMALY
     assert confident.threat_level == ThreatLevel.HIGH
     assert len(notifier.sent_notifications) == 1
+
+
+async def test_poll_events_paginates_full_windows_within_lookback() -> None:
+    """TR-20 (AC5): Wyze pagination splits full windows within the lookback."""
+    from datetime import timedelta
+
+    now = datetime.now(UTC)
+    since = now - timedelta(minutes=10)
+
+    class _Event:
+        def __init__(self, event_id: str, ts: datetime) -> None:
+            self.id = event_id
+            self.time = ts
+            self.alarm_type = SimpleNamespace(description="motion")
+            self.tags = []
+            self.category = "motion"
+
+    events = [
+        _Event("e1", now - timedelta(minutes=9)),
+        _Event("e2", now - timedelta(minutes=5)),
+        _Event("e3", now - timedelta(minutes=1)),
+    ]
+
+    class _Raw:
+        def __init__(self) -> None:
+            self.list_calls: list[dict[str, Any]] = []
+            self.cameras = SimpleNamespace(
+                _list_cameras=lambda: [WYZE_DEVICE],
+                _api_client=lambda: FakeApiClient(),
+            )
+            self.events = SimpleNamespace(list=self._list)
+
+        def _list(self, **kwargs: Any) -> list[Any]:
+            self.list_calls.append(kwargs)
+            begin = _wyze_as_utc(kwargs["begin"])
+            end = _wyze_as_utc(kwargs["end"])
+            limit = int(kwargs.get("limit") or 20)
+            rows = [e for e in events if begin <= _wyze_as_utc(e.time) < end]
+            rows.sort(key=lambda e: _wyze_as_utc(e.time))
+            return rows[:limit]
+
+    raw = _Raw()
+    adapter = WyzeNativeAdapter(
+        config=WyzeConfig(auth_token="tok", refresh_token="ref"),
+        client=raw,
+        cameras=[_camera()],
+        page_limit=1,
+        max_pages=8,
+    )
+
+    payloads = await adapter.poll_events("office_cam", since=since)
+
+    # PLAN_DEVIATION (TR-20): plan literal used `event.id for event in payloads`
+    # but poll_events returns dict payloads with `event_id`.
+    assert len(raw.list_calls) > 1 and {payload["event_id"] for payload in payloads} == {
+        "e1",
+        "e2",
+        "e3",
+    }

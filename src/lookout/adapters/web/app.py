@@ -74,7 +74,7 @@ from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
 from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
-from lookout.config.schema import LookoutConfig, RingConfig, StorageConfig, WyzeConfig
+from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
 from lookout.domain.models import ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService
@@ -399,6 +399,11 @@ def create_app(
             )
             is_configured = False
 
+    # Partial/mocked configs without a native section still get sane defaults.
+    native_settings = getattr(active_config, "native", None)
+    if native_settings is None:
+        native_settings = NativeConfig()
+
     active_repo: EventRepositoryPort
     repository_fallback_error: str | None = None
     if repository is not None:
@@ -556,6 +561,20 @@ def create_app(
                     storage_base_path=media_dir,
                     failure_backoff_seconds=60.0,
                     max_concurrent_clips=runtime_health_config.max_concurrent_clips,
+                    interval=getattr(
+                        native_settings,
+                        "poll_interval_seconds",
+                        NativeConfig().poll_interval_seconds,
+                    ),
+                    lookback_seconds=getattr(
+                        native_settings, "lookback_seconds", NativeConfig().lookback_seconds
+                    ),
+                    event_queue_size=getattr(
+                        native_settings, "event_queue_size", NativeConfig().event_queue_size
+                    ),
+                    event_workers=getattr(
+                        native_settings, "event_workers", NativeConfig().event_workers
+                    ),
                 )
                 app.state.native_event_poller = native_poller
                 native_poller.start()
@@ -788,11 +807,19 @@ def create_app(
         config=wyze_native_config,
         stream_manager=native_manager,
         cameras=(active_config.cameras if active_config is not None else []),
+        page_limit=getattr(native_settings, "wyze_page_limit", NativeConfig().wyze_page_limit),
+        max_pages=getattr(native_settings, "wyze_max_pages", NativeConfig().wyze_max_pages),
     )
     app.state.ring_native = RingNativeAdapter(
         config=ring_native_config,
         stream_manager=native_manager,
         cameras=(active_config.cameras if active_config is not None else []),
+        history_limit=getattr(
+            native_settings, "ring_history_limit", NativeConfig().ring_history_limit
+        ),
+        history_max_pages=getattr(
+            native_settings, "ring_history_max_pages", NativeConfig().ring_history_max_pages
+        ),
     )
 
     # Typed Ring device settings/health. Best-effort like the Wyze capability

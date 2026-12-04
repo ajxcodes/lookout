@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
+from lookout.adapters.native_event_poller import PollEventsResult
 from lookout.adapters.native_stream_manager import (
     MediaCaptureError,
     NativeStreamManager,
@@ -60,6 +61,38 @@ _EVM_REASON_TOKENS = frozenset(
         "media_too_large",
         "network_error",
         "missing_url",
+    }
+)
+_RING_INGESTIBLE_KINDS = frozenset(
+    {
+        "motion",
+        "ding",
+        "doorbell",
+        "alarm",
+        "package",
+        "vehicle",
+        "car",
+        "animal",
+        "pet",
+        "person",
+        "human",
+        "wildlife",
+    }
+)
+_RING_LIVE_SESSION_KINDS = frozenset(
+    {
+        "on_demand",
+        "on-demand",
+        "ondemand",
+        "live_view",
+        "live-view",
+        "liveview",
+        "live_stream",
+        "live-stream",
+        "session",
+        "liveness",
+        "keepalive",
+        "heartbeat",
     }
 )
 
@@ -188,6 +221,44 @@ def _stable_event_type(kind: Any, detection_type: Any) -> str:
     return "unknown"
 
 
+def is_ingestible_ring_event(kind: Any, detection_type: Any = None) -> bool:
+    """True only for real Ring events; live-session rows are always rejected.
+
+    Live-view / on-demand rows are produced by continuous-recording retries and
+    are not events. They must never become ``CameraEvent``s or trigger snapshot
+    and clip work. Known CV/detection kinds (``person_detection``,
+    ``cv_motion_detection``, ``package_delivery``, ...) are accepted through the
+    stable event-type fallback.
+    """
+    text = str(kind or "").strip().lower().replace(" ", "_")
+    if text in _RING_LIVE_SESSION_KINDS:
+        return False
+    if text in _RING_INGESTIBLE_KINDS:
+        return True
+    detection = str(detection_type or "").strip().lower()
+    if detection and any(
+        token in detection
+        for token in (
+            "person",
+            "human",
+            "package",
+            "vehicle",
+            "car",
+            "animal",
+            "pet",
+            "dog",
+            "cat",
+            "motion",
+            "ding",
+            "doorbell",
+            "alarm",
+            "wildlife",
+        )
+    ):
+        return True
+    return _stable_event_type(kind, detection_type) in _RING_INGESTIBLE_KINDS
+
+
 def _cv_properties(cv: Any) -> dict[str, Any]:
     """Normalise a CV block (mapping or typed object) onto payload keys.
 
@@ -294,6 +365,8 @@ class RingNativeAdapter(VideoRecorderPort):
         cameras: list[Any] | None = None,
         evm_client: Any | None = None,
         snapshot_client: Any | None = None,
+        history_limit: int = 200,
+        history_max_pages: int = 3,
         **kwargs: Any,
     ) -> None:
         self.config = config or RingConfig()
@@ -316,6 +389,8 @@ class RingNativeAdapter(VideoRecorderPort):
         self._ring_client_created_at: Any | None = None
         self._last_ring_raw_empty: bool = False
         self.consecutive_failures: int = 0
+        self.history_limit = max(1, min(1000, int(history_limit)))
+        self.history_max_pages = max(1, min(10, int(history_max_pages)))
         runtime_dir = (
             kwargs.get("runtime_dir")
             or os.environ.get("LOOKOUT_GO2RTC_DIR")
@@ -897,14 +972,27 @@ class RingNativeAdapter(VideoRecorderPort):
         return camera_id
 
     def _map_evm_event(
-        self, camera_id: str, event: RingEvmEvent, *, since: datetime | None = None
+        self,
+        camera_id: str,
+        event: RingEvmEvent,
+        *,
+        since: datetime | None = None,
+        counters: dict[str, int] | None = None,
     ) -> dict[str, Any] | None:
         """Map a typed EVM event onto the legacy payload shape, URL-safe."""
         started = event.started_at
         if since is not None and started is not None and started < _as_utc(since):
+            if counters is not None:
+                counters["filtered"] = counters.get("filtered", 0) + 1
             return None
         event_id = str(event.event_id or "")
         if not event_id:
+            return None
+        cv = event.cv
+        detection_type = cv.detection_type if cv is not None else None
+        if not is_ingestible_ring_event(event.event_type, detection_type):
+            if counters is not None:
+                counters["filtered"] = counters.get("filtered", 0) + 1
             return None
         media = event.primary_media()
         if media is not None:
@@ -912,7 +1000,6 @@ class RingNativeAdapter(VideoRecorderPort):
         elif any(item.is_e2ee for item in event.media):
             logger.info("Ring EVM media skipped for event %s: e2ee_unsupported", event_id)
         descriptor = media.public_descriptor() if media is not None else {"available": False}
-        cv = event.cv
         cv_properties = _cv_properties(cv)
         metadata: dict[str, Any] = {
             "provider": "ring",
@@ -938,7 +1025,12 @@ class RingNativeAdapter(VideoRecorderPort):
         }
 
     async def _poll_evm(
-        self, camera_id: str, device: Any | None, since: datetime | None
+        self,
+        camera_id: str,
+        device: Any | None,
+        since: datetime | None,
+        *,
+        counters: dict[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch EVM history, falling back to the activity feed, and dedupe.
 
@@ -956,7 +1048,9 @@ class RingNativeAdapter(VideoRecorderPort):
             while page is not None and fetched < _EVM_MAX_PAGES:
                 result = await client.get_events(device_id, since=since, page=page)
                 for event in getattr(result, "events", ()):
-                    payload = self._map_evm_event(camera_id, event, since=since)
+                    if counters is not None:
+                        counters["fetched"] = counters.get("fetched", 0) + 1
+                    payload = self._map_evm_event(camera_id, event, since=since, counters=counters)
                     if payload is not None:
                         payloads.append(payload)
                 page = getattr(result, "next_page", None)
@@ -971,7 +1065,9 @@ class RingNativeAdapter(VideoRecorderPort):
             )
             payloads = []
         if not payloads:
-            payloads = await self._poll_activity_feed(client, device_id, since, camera_id)
+            payloads = await self._poll_activity_feed(
+                client, device_id, since, camera_id, counters=counters
+            )
         return self._dedupe_payloads(payloads)
 
     async def _poll_activity_feed(
@@ -980,6 +1076,8 @@ class RingNativeAdapter(VideoRecorderPort):
         device_id: str,
         since: datetime | None,
         camera_id: str,
+        *,
+        counters: dict[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch the EVM activity feed as the second EVM source, best-effort."""
         fetch = getattr(client, "get_activity_feed", None)
@@ -998,7 +1096,9 @@ class RingNativeAdapter(VideoRecorderPort):
             return []
         payloads: list[dict[str, Any]] = []
         for event in getattr(result, "events", ()):
-            payload = self._map_evm_event(camera_id, event, since=since)
+            if counters is not None:
+                counters["fetched"] = counters.get("fetched", 0) + 1
+            payload = self._map_evm_event(camera_id, event, since=since, counters=counters)
             if payload is not None:
                 payloads.append(payload)
         return payloads
@@ -1077,24 +1177,76 @@ class RingNativeAdapter(VideoRecorderPort):
         camera_id = str(camera_id)
         resolved_device: Any | None = None
 
-        async def _attempt() -> list[dict[str, Any]]:
+        async def _attempt() -> tuple[list[dict[str, Any]], int, int, bool, bool]:
             nonlocal resolved_device
             device = await self._resolve_ring_device(camera_id)
             resolved_device = device
-            history = await device.async_history(limit=50)
-            raw_empty = not (isinstance(history, Sequence) and len(history) > 0)
-            if not isinstance(history, Sequence):
-                history = []
+            since_moment = _as_utc(since) if since is not None else None
+
+            # Ring history is capped per call. Page backwards with ``older_than``
+            # (a native event id) until the lookback is covered or the cap is hit.
+            raw_history: list[dict[str, Any]] = []
+            seen_raw_ids: set[str] = set()
+            older_than: int | None = None
+            page_full = False
+            for _ in range(self.history_max_pages):
+                call: dict[str, Any] = {"limit": self.history_limit}
+                if older_than is not None:
+                    call["older_than"] = older_than
+                page = await device.async_history(**call)
+                if not isinstance(page, Sequence):
+                    break
+                rows = [item for item in page if isinstance(item, dict)]
+                if not rows:
+                    break
+                page_full = len(rows) >= self.history_limit
+                oldest_created: datetime | None = None
+                oldest_id: int | None = None
+                for item in rows:
+                    raw_id = str(item.get("id") or item.get("ding_id") or "")
+                    if raw_id and raw_id in seen_raw_ids:
+                        continue
+                    if raw_id:
+                        seen_raw_ids.add(raw_id)
+                    raw_history.append(item)
+                    created = _parse_datetime(item.get("created_at"))
+                    if created is not None and (oldest_created is None or created < oldest_created):
+                        oldest_created = created
+                    try:
+                        numeric_id = int(raw_id)
+                    except (TypeError, ValueError):
+                        numeric_id = None
+                    if numeric_id is not None and (oldest_id is None or numeric_id < oldest_id):
+                        oldest_id = numeric_id
+                if (
+                    since_moment is not None
+                    and oldest_created is not None
+                    and oldest_created < since_moment
+                ):
+                    break
+                if not page_full:
+                    break
+                if oldest_id is None:
+                    break
+                older_than = oldest_id
+
+            fetched_count = len(raw_history)
+            filtered_count = 0
+            # Track raw emptiness for caller's retry decision.
+            raw_empty = not raw_history
+
             payloads: list[dict[str, Any]] = []
-            for item in history:
-                if not isinstance(item, dict):
-                    continue
+            for item in raw_history:
                 created = _parse_datetime(item.get("created_at"))
-                if since is not None and created is not None and created < _as_utc(since):
+                if since_moment is not None and created is not None and created < since_moment:
+                    filtered_count += 1
                     continue
                 cv_properties = _cv_properties(item.get("cv_properties"))
                 detection_type = cv_properties["detection_type"]
                 kind = item.get("kind")
+                if not is_ingestible_ring_event(kind, detection_type):
+                    filtered_count += 1
+                    continue
                 event_id = str(item.get("id") or item.get("ding_id") or "")
                 snapshot_url = _sanitise_metadata_value(item.get("snapshot_url"))
                 metadata: dict[str, Any] = {
@@ -1117,17 +1269,19 @@ class RingNativeAdapter(VideoRecorderPort):
                         "metadata": metadata,
                     }
                 )
-            # Track raw emptiness for caller's retry decision.
-            self._last_ring_raw_empty = raw_empty
-            return payloads
+            return payloads, fetched_count, filtered_count, page_full, raw_empty
 
         payloads: list[dict[str, Any]] = []
+        fetched_count = 0
+        filtered_count = 0
+        page_full = False
+        raw_empty = True
         legacy_error: Exception | None = None
         max_attempts = max(2, len(self._profile_state.profiles) + 1)
         denials = 0
         for attempt in range(max_attempts):
             try:
-                payloads = await _attempt()
+                payloads, fetched_count, filtered_count, page_full, raw_empty = await _attempt()
             except Exception as exc:  # noqa: BLE001 - caller handles
                 self.consecutive_failures += 1
                 self._last_error = redact_error(f"{type(exc).__name__}: {exc}")
@@ -1155,7 +1309,6 @@ class RingNativeAdapter(VideoRecorderPort):
                     continue
                 raise
 
-            raw_empty = getattr(self, "_last_ring_raw_empty", False)
             # Retry once on suspicious empty history for internal (non-external) clients.
             if raw_empty and attempt == 0 and self._external_client is None:
                 await self._invalidate_ring_client()
@@ -1164,9 +1317,12 @@ class RingNativeAdapter(VideoRecorderPort):
 
         # The EVM lane fetches exactly once per tick, after the legacy retry
         # decision, so a quiet camera no longer issues two EVM requests.
+        evm_counters: dict[str, int] = {"fetched": 0, "filtered": 0}
         if getattr(self.config, "evm_history", False):
             try:
-                evm_payloads = await self._poll_evm(camera_id, resolved_device, since)
+                evm_payloads = await self._poll_evm(
+                    camera_id, resolved_device, since, counters=evm_counters
+                )
             except Exception as exc:  # noqa: BLE001 - EVM is best-effort only
                 logger.info(
                     "Ring EVM history unavailable for '%s': %s",
@@ -1176,6 +1332,8 @@ class RingNativeAdapter(VideoRecorderPort):
                 evm_payloads = []
             if evm_payloads:
                 payloads = self._merge_payloads(payloads, evm_payloads)
+        fetched_count += int(evm_counters.get("fetched") or 0)
+        filtered_count += int(evm_counters.get("filtered") or 0)
 
         if legacy_error is not None and not payloads:
             raise legacy_error
@@ -1186,7 +1344,6 @@ class RingNativeAdapter(VideoRecorderPort):
                 type(legacy_error).__name__,
             )
 
-        self._last_ring_raw_empty = not payloads
         # Persist rotated tokens after a successful fetch.
         if self._auth is not None:
             with contextlib.suppress(Exception):
@@ -1196,7 +1353,12 @@ class RingNativeAdapter(VideoRecorderPort):
         self._last_event_count = len(payloads)
         self._last_error = None
         self.consecutive_failures = 0
-        return payloads
+        return PollEventsResult(
+            payloads,
+            fetched_count=fetched_count,
+            filtered_count=filtered_count,
+            page_full=page_full,
+        )
 
     async def ingest_event(self, payload: dict[str, Any] | None = None) -> CameraEvent:
         """Build a CameraEvent from a real Ring event payload."""
@@ -1217,6 +1379,10 @@ class RingNativeAdapter(VideoRecorderPort):
         timestamp = _parse_datetime(payload.get("timestamp")) or datetime.now(UTC)
         kind = payload.get("kind")
         detection_type = payload.get("detection_type")
+        if not is_ingestible_ring_event(kind, detection_type):
+            raise ValueError(
+                "RingNativeAdapter refuses to build a CameraEvent from a live-session row"
+            )
         category = _category_from(kind, detection_type)
         event_type = str(payload.get("event_type") or _stable_event_type(kind, detection_type))
         summary = f"Ring {kind or 'event'}"

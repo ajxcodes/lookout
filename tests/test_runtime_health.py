@@ -464,3 +464,43 @@ def test_health_route_serves_cached_monitor_snapshot() -> None:
 
     assert response.status_code == 503
     assert response.json()["reasons"] == ["pid_limit"]
+
+
+async def test_health_payload_includes_native_event_counters() -> None:
+    """TR-21 (AC6): runtime health exposes per-camera and aggregate event counters."""
+    now = datetime.now(UTC)
+    poller = SimpleNamespace(
+        running=True,
+        health={
+            "running": True,
+            "last_poll": now.isoformat(),
+            "last_success": now.isoformat(),
+            "started_at": now.isoformat(),
+            "consecutive_failures": 0,
+            "cameras": {
+                "door": {
+                    "last_poll_at": now.isoformat(),
+                    "last_success_at": now.isoformat(),
+                    "last_error": None,
+                    "consecutive_failures": 0,
+                    "next_retry_at": None,
+                    "retry_after_seconds": 0.0,
+                    "fetched": 5,
+                    "deduped": 2,
+                    "filtered": 1,
+                    "ingested": 2,
+                    "dropped": 0,
+                }
+            },
+        },
+    )
+    state = _state(poller=poller, now=now)
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+    assert (
+        payload["cameras"]["door"]["fetched"] == 5
+        and payload["checks"]["poller"]["event_counters"]["ingested"] == 2
+    )
