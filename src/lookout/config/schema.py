@@ -856,6 +856,42 @@ class RuntimeHealthConfig(BaseModel):
     )
 
 
+class NativeConfig(BaseModel):
+    """Native event polling controls for Wyze/Ring cloud history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    poll_interval_seconds: float = Field(
+        default=15.0, gt=0.0, description="Seconds between native event poll ticks"
+    )
+    lookback_seconds: float = Field(
+        default=600.0,
+        gt=0.0,
+        description=(
+            "History window (seconds) re-queried on every tick; must comfortably exceed "
+            "measured provider history latency"
+        ),
+    )
+    ring_history_limit: int = Field(
+        default=200, ge=1, le=1000, description="Events requested per Ring history page"
+    )
+    ring_history_max_pages: int = Field(
+        default=3, ge=1, le=10, description="Maximum Ring history pages fetched per poll"
+    )
+    wyze_page_limit: int = Field(
+        default=20, ge=1, le=20, description="Wyze events.list page size (SDK cap is 20)"
+    )
+    wyze_max_pages: int = Field(
+        default=8, ge=1, le=32, description="Maximum Wyze window splits per poll"
+    )
+    event_queue_size: int = Field(
+        default=100, ge=1, description="Bounded queue size for accepted native events"
+    )
+    event_workers: int = Field(
+        default=1, ge=1, le=8, description="Workers draining the native event queue"
+    )
+
+
 class LookoutConfig(BaseModel):
     """Top-level configuration schema for Lookout."""
 
@@ -900,6 +936,9 @@ class LookoutConfig(BaseModel):
     runtime_health: RuntimeHealthConfig = Field(
         default_factory=RuntimeHealthConfig,
         description="Runtime health probe and watchdog thresholds",
+    )
+    native: NativeConfig = Field(
+        default_factory=NativeConfig, description="Native event polling controls"
     )
     public_url: str | None = Field(
         default=None, description="Public base URL of Lookout (used for notification links/media)"

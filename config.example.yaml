@@ -61,6 +61,21 @@ go2rtc:
   api_url: "http://localhost:1984"
   timeout_seconds: 10.0
 
+# Native event polling. The lookback is re-queried on every tick; it must
+# comfortably exceed measured cloud-history latency (Ring history lands ~70s
+# late, with a long tail). Overlapping windows are deduplicated by event id.
+# runtime_health.max_poll_age_seconds (below) is independent: it only checks
+# that a poll was attempted recently, not how far back the query reached.
+native:
+  poll_interval_seconds: 15.0
+  lookback_seconds: 600.0
+  ring_history_limit: 200
+  ring_history_max_pages: 3
+  wyze_page_limit: 20
+  wyze_max_pages: 8
+  event_queue_size: 100
+  event_workers: 1
+
 ring:
   auth_token: null
   api_url: "https://api.ring.com"

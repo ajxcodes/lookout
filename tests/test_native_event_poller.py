@@ -244,7 +244,7 @@ async def test_poller_start_uses_bounded_first_lookback_and_stops() -> None:
     first_since = adapter.since_calls[0]
     assert first_since is not None
     now = datetime.now(UTC)
-    assert timedelta(seconds=55) < now - first_since < timedelta(seconds=65)
+    assert timedelta(seconds=595) < now - first_since < timedelta(seconds=605)
 
 
 async def test_poller_two_pass_records_10s_clip_and_invokes_on_clip_ready(
@@ -654,3 +654,214 @@ async def test_poller_uses_metadata_event_id_for_dedup() -> None:
     await poller._tick()
 
     assert len(ingested) == 1
+
+
+async def test_poller_ingests_delayed_ring_event_once_across_overlapping_lookbacks() -> None:
+    """TR-10 (AC1/AC7): delayed Ring motion is ingested once across overlapping lookbacks."""
+
+    class _LateRingAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tick = 0
+
+        async def poll_events(
+            self, camera_id: str, since: datetime | None = None
+        ) -> list[dict[str, Any]]:
+            self.since_calls.append(since)
+            self.tick += 1
+            rows: list[dict[str, Any]] = []
+            if self.tick >= 2:
+                stamp = datetime.now(UTC) - timedelta(minutes=2)
+                if since is None or stamp >= since:
+                    rows.append(
+                        {
+                            "event_id": "late-motion",
+                            "kind": "motion",
+                            "timestamp": stamp.isoformat(),
+                        }
+                    )
+            return rows
+
+    adapter = _LateRingAdapter()
+    ingested: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload["metadata"]["event_id"])
+        return {"id": "e"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    await poller._tick()
+    await poller._tick()
+    await poller._tick()
+
+    assert ingested == ["late-motion"]
+
+
+async def test_poller_two_ticks_with_configured_lookback_pass_expected_since() -> None:
+    """TR-11 (AC1/AC7): each tick passes a lookback-derived since timestamp."""
+    lookback = 300.0
+    adapter = FakeAdapter()
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=lambda camera_id, payload: asyncio.sleep(0, result={"id": "x"}),
+        lookback_seconds=lookback,
+        record_clip=False,
+    )
+
+    before_first = datetime.now(UTC)
+    await poller._tick()
+    after_first = datetime.now(UTC)
+    before_second = datetime.now(UTC)
+    await poller._tick()
+    after_second = datetime.now(UTC)
+
+    assert len(adapter.since_calls) >= 2
+    first_since = adapter.since_calls[0]
+    second_since = adapter.since_calls[1]
+    assert first_since is not None and second_since is not None
+    assert abs((first_since - (before_first - timedelta(seconds=lookback))).total_seconds()) <= 2
+    assert abs((first_since - (after_first - timedelta(seconds=lookback))).total_seconds()) <= 2
+    assert abs((second_since - (before_second - timedelta(seconds=lookback))).total_seconds()) <= 2
+    assert abs((second_since - (after_second - timedelta(seconds=lookback))).total_seconds()) <= 2
+
+
+async def test_poller_skips_on_demand_without_snapshot_or_clip() -> None:
+    """TR-12 (AC2/AC7): on_demand rows never trigger snapshot, ingest, or clip."""
+
+    class _CaptureAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__({"door": [{"event_id": "live-1", "kind": "on_demand"}]})
+            self.capture_calls: list[str] = []
+
+        async def capture_snapshot(self, camera_id: str) -> str:
+            self.capture_calls.append(camera_id)
+            return ""
+
+    adapter = _CaptureAdapter()
+    manager = FakeFrameManager()
+    ingested: list[dict[str, Any]] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload)
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        stream_manager=manager,
+        record_clip=True,
+    )
+
+    await poller._tick()
+
+    assert ingested == []
+    assert manager.frame_calls == []
+    assert adapter.capture_calls == []
+
+
+async def test_poller_default_lookback_covers_wyze_p90_latency() -> None:
+    """TR-13 (AC3): default lookback covers the measured Wyze p90 latency."""
+    recent = datetime.now(UTC) - timedelta(seconds=28)
+    wyze = FakeAdapter(
+        {
+            "office": [
+                {
+                    "event_id": "wyze-p90",
+                    "kind": "motion",
+                    "timestamp": recent.isoformat(),
+                }
+            ]
+        }
+    )
+    ingested: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload["metadata"]["event_id"])
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=wyze,
+        ring=FakeAdapter(),
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    assert poller.lookback_seconds >= timedelta(seconds=600).total_seconds()
+    await poller._tick()
+    assert "wyze-p90" in ingested
+
+
+async def test_poller_reports_per_camera_counters() -> None:
+    """TR-14 (AC6): poller status exposes per-camera event counters."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {"event_id": "e1", "kind": "motion", "timestamp": "2026-01-01T00:00:00+00:00"},
+                {"event_id": "e2", "kind": "on_demand", "timestamp": "2026-01-01T00:00:01+00:00"},
+                {"event_id": "e3", "kind": "live_view", "timestamp": "2026-01-01T00:00:02+00:00"},
+            ]
+        }
+    )
+    ingested: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload["metadata"]["event_id"])
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    await poller._tick()
+
+    assert (
+        poller.status()["cameras"]["door"]["fetched"] == 3
+        and poller.status()["cameras"]["door"]["ingested"] == 1
+    )
+
+
+async def test_poller_counts_deduped_and_dropped_rows() -> None:
+    """TR-15 (AC6/AC7): poller counts deduped and dropped rows."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {"event_id": "dup-1", "kind": "motion", "timestamp": "2026-01-01T00:00:00+00:00"},
+                {"event_id": "dup-1", "kind": "motion", "timestamp": "2026-01-01T00:00:00+00:00"},
+                "not-a-dict",
+            ]
+        }
+    )
+    ingested: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload["metadata"]["event_id"])
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    await poller._tick()
+
+    status = poller.status()
+    assert status["cameras"]["door"]["deduped"] == 1 and status["cameras"]["door"]["dropped"] == 1

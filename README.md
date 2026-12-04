@@ -220,6 +220,15 @@ Native Wyze and Ring ingestion is the default: Lookout talks directly to the ven
 and streams media through an embedded go2rtc process that ships with the container. No sidecar
 is required, and `go2rtc.binary_path` / `LOOKOUT_GO2RTC_BINARY` can point at another binary.
 
+Native polling re-queries a configurable history window on every tick and deduplicates events by
+provider event id, so delayed cloud rows are ingested exactly once. The window is 600 seconds by
+default because Ring history can appear about 70 seconds (or more) after the event timestamp.
+Use the `native:` section of `config.example.yaml` to tune `poll_interval_seconds` (15 s),
+`lookback_seconds` (600 s), provider page sizes, and the bounded event queue; per-camera
+fetched/deduped/filtered/ingested/dropped counters are reported by `/health` and
+`/api/native/status`. `runtime_health.max_poll_age_seconds` is independent of the lookback: it
+only flags stale poll attempts.
+
 Sidecars remain supported as an optional fallback for deployments that already run them. Use
 `docker-compose.sidecar.yml` to link Lookout with external stream ingestors:
 - **alexxit/go2rtc**: WebRTC gateway and low-latency media hub.

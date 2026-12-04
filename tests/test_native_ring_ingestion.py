@@ -293,7 +293,7 @@ async def test_poll_events_maps_real_history_fields() -> None:
     assert payloads[0]["detection_type"] == "human"
     assert payloads[0]["answered"] is True
     assert payloads[0]["timestamp"] == created.isoformat()
-    assert device.history_calls == [{"limit": 50}]
+    assert device.history_calls == [{"limit": 200}]
 
 
 async def test_poll_events_filters_by_since() -> None:
@@ -1445,3 +1445,79 @@ async def test_poll_evm_logs_safe_status_fields(caplog: pytest.LogCaptureFixture
     assert "reason=http_rejected" in caplog.text
     for secret in (SYNTHETIC_TOKEN, "sig=", "media.example.invalid", "410964110"):
         assert secret not in caplog.text
+
+
+async def test_poll_events_filters_on_demand_and_live_session_kinds() -> None:
+    """TR-18 (AC2/AC7): live-session rows are filtered before ingest."""
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    device = FakeRingDevice(
+        history=[
+            {"id": 1, "created_at": created, "kind": "motion", "cv_properties": {}},
+            {"id": 2, "created_at": created, "kind": "on_demand", "cv_properties": {}},
+            {"id": 3, "created_at": created, "kind": "ding", "cv_properties": {}},
+            {"id": 4, "created_at": created, "kind": "live_view", "cv_properties": {}},
+            {"id": 5, "created_at": created, "kind": "alarm", "cv_properties": {}},
+            {"id": 6, "created_at": created, "kind": "on-demand", "cv_properties": {}},
+        ]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["kind"] for payload in payloads] == ["motion", "ding", "alarm"]
+
+
+async def test_poll_events_uses_configured_history_limit_and_paginates_until_since() -> None:
+    """TR-19 (AC5): Ring history uses configured limit and paginates the lookback."""
+    now = datetime.now(UTC)
+    since = now - timedelta(minutes=10)
+
+    class PaginatingDevice(FakeRingDevice):
+        def __init__(self) -> None:
+            super().__init__(history=[])
+            self.history_calls: list[dict[str, Any]] = []
+
+        async def async_history(self, **kwargs: Any) -> list[dict[str, Any]]:
+            self.history_calls.append(kwargs)
+            older_than = kwargs.get("older_than")
+            if older_than is None:
+                # First page: full (200 rows), newest first, oldest still inside window.
+                return [
+                    {
+                        "id": 2000 - i,
+                        "created_at": now - timedelta(seconds=i * 2),
+                        "kind": "motion",
+                        "cv_properties": {},
+                    }
+                    for i in range(200)
+                ]
+            # Second page: older rows, last one falls before since to stop pagination.
+            return [
+                {
+                    "id": 1000,
+                    "created_at": now - timedelta(minutes=5),
+                    "kind": "motion",
+                    "cv_properties": {},
+                },
+                {
+                    "id": 999,
+                    "created_at": now - timedelta(minutes=15),
+                    "kind": "motion",
+                    "cv_properties": {},
+                },
+            ]
+
+    device = PaginatingDevice()
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+    )
+
+    await adapter.poll_events("front_door", since=since)
+
+    assert device.history_calls[0]["limit"] == 200 and len(device.history_calls) > 1

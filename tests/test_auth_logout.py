@@ -182,3 +182,24 @@ def test_wyze_logout_clears_cached_user_id(tmp_path: Path) -> None:
     assert config.wyze.user_id is None
     assert config.wyze.auth_token is None
     assert config.cameras == before
+
+
+def test_native_status_exposes_aggregate_event_counters(tmp_path: Path) -> None:
+    """TR-22 (AC6): native status reports aggregate event counters."""
+    inject_fake_issuers()
+    config = LookoutConfig(ring=RingConfig(refresh_token=_VALID_TOKEN))
+    client, app, _path = make_client(tmp_path, config)
+
+    async def noop(camera_id, payload):
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=config,
+        wyze=app.state.wyze_native,
+        ring=app.state.ring_native,
+        ingest=noop,
+    )
+    app.state.native_event_poller = poller
+
+    status = client.get("/api/native/status").json()
+    assert status["event_poller_counters"]["dropped"] == 0
