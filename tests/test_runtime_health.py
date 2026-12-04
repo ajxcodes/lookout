@@ -500,6 +500,7 @@ async def test_health_payload_includes_native_event_counters() -> None:
         repository=_Repo([SimpleNamespace(timestamp=now)]),
         now=now,
     )
-    assert payload["cameras"]["door"]["fetched"] == 5 and payload["checks"]["poller"][
-        "event_counters"
-    ]["ingested"] == 2
+    assert (
+        payload["cameras"]["door"]["fetched"] == 5
+        and payload["checks"]["poller"]["event_counters"]["ingested"] == 2
+    )

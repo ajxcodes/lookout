@@ -6,7 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from lookout.adapters.native_event_poller import NativeEventPoller
+from lookout.adapters.native_event_poller import NativeEventPoller, PollEventsResult
 from lookout.config.schema import CameraConfig, LookoutConfig
 
 JPEG = b"\xff\xd8\xff\xe0" + b"poller-jpeg" * 64
@@ -39,7 +39,11 @@ class FakeAdapter:
         self.since_calls.append(since)
         if self.error is not None:
             raise self.error
-        return list(self.events.get(camera_id, []))
+        result = self.events.get(camera_id, [])
+        if isinstance(result, list) and type(result) is not list:
+            # Preserve list subclasses such as PollEventsResult (carries counters).
+            return result
+        return list(result)
 
 
 def _config() -> LookoutConfig:
@@ -865,3 +869,45 @@ async def test_poller_counts_deduped_and_dropped_rows() -> None:
 
     status = poller.status()
     assert status["cameras"]["door"]["deduped"] == 1 and status["cameras"]["door"]["dropped"] == 1
+
+
+async def test_poller_counts_evm_only_events_with_fetched_count() -> None:
+    """EVM-only poll results must update fetched/ingested counters coherently."""
+    adapter = FakeAdapter(
+        {
+            "door": PollEventsResult(
+                [
+                    {
+                        "event_id": "evm-1",
+                        "kind": "motion",
+                        "timestamp": "2026-01-01T00:00:00+00:00",
+                    }
+                ],
+                fetched_count=1,
+                filtered_count=0,
+            )
+        }
+    )
+    ingested: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append(payload["metadata"]["event_id"])
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    await poller._tick()
+
+    status = poller.status()["cameras"]["door"]
+    assert ingested == ["evm-1"]
+    assert status["fetched"] == 1
+    assert status["ingested"] == 1
+    assert status["filtered"] == 0
+    assert status["deduped"] == 0
+    assert status["dropped"] == 0

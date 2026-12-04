@@ -575,9 +575,7 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         end_moment = _as_utc(end)
         page_state = {"page_full": False}
 
-        def _fetch_window(
-            chunk_begin: datetime, chunk_end: datetime, depth: int = 0
-        ) -> list[Any]:
+        def _fetch_window(chunk_begin: datetime, chunk_end: datetime, depth: int = 0) -> list[Any]:
             rows = list(
                 self._client().events.list(
                     device_ids=[mac],

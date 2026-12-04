@@ -1289,6 +1289,66 @@ async def test_poll_events_uses_evm_when_legacy_history_fails() -> None:
     assert [payload["event_id"] for payload in payloads] == ["evm-only-1"]
 
 
+async def test_poll_events_counts_evm_rows_in_fetched_count() -> None:
+    """EVM-examined rows count as fetched so poller counters stay coherent."""
+
+    class FailingHistoryDevice(FakeRingDevice):
+        async def async_history(self, **kwargs: Any) -> list[dict[str, Any]]:
+            raise RuntimeError("upstream database connection lost")
+
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("evm-only-1", start=created),
+            _evm_event("evm-only-2", start=created + timedelta(seconds=10)),
+        ]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN, evm_history=True),
+        client=FakeRingClient([FailingHistoryDevice()]),
+        cameras=[_camera()],
+        evm_client=evm,
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["evm-only-1", "evm-only-2"]
+    assert payloads.fetched_count == 2
+    assert payloads.filtered_count == 0
+
+
+async def test_poll_events_counts_merged_evm_rows_in_fetched_count() -> None:
+    """Merged EVM rows are included in fetched_count alongside legacy rows."""
+    created = datetime.now(UTC) - timedelta(minutes=2)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("987654", start=created, media=[_evm_media()]),
+            _evm_event("555001", start=created + timedelta(seconds=30)),
+        ]
+    )
+    adapter, _ = _evm_adapter(
+        evm,
+        history=[
+            {
+                "id": 987654,
+                "created_at": created,
+                "kind": "motion",
+                "answered": True,
+                "cv_properties": {"detection_type": None},
+                "recording": {"status": "ready"},
+                "snapshot_url": "",
+            }
+        ],
+    )
+
+    payloads = await adapter.poll_events("front_door")
+
+    assert [payload["event_id"] for payload in payloads] == ["987654", "555001"]
+    # 1 legacy row examined + 2 EVM rows examined.
+    assert payloads.fetched_count == 3
+    assert payloads.filtered_count == 0
+
+
 async def test_poll_events_uses_evm_when_authz_profiles_are_exhausted(tmp_path: Any) -> None:
     """TR-10: profile exhaustion no longer blocks the EVM lane."""
 

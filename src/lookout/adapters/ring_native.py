@@ -1048,9 +1048,9 @@ class RingNativeAdapter(VideoRecorderPort):
             while page is not None and fetched < _EVM_MAX_PAGES:
                 result = await client.get_events(device_id, since=since, page=page)
                 for event in getattr(result, "events", ()):
-                    payload = self._map_evm_event(
-                        camera_id, event, since=since, counters=counters
-                    )
+                    if counters is not None:
+                        counters["fetched"] = counters.get("fetched", 0) + 1
+                    payload = self._map_evm_event(camera_id, event, since=since, counters=counters)
                     if payload is not None:
                         payloads.append(payload)
                 page = getattr(result, "next_page", None)
@@ -1096,6 +1096,8 @@ class RingNativeAdapter(VideoRecorderPort):
             return []
         payloads: list[dict[str, Any]] = []
         for event in getattr(result, "events", ()):
+            if counters is not None:
+                counters["fetched"] = counters.get("fetched", 0) + 1
             payload = self._map_evm_event(camera_id, event, since=since, counters=counters)
             if payload is not None:
                 payloads.append(payload)
@@ -1208,9 +1210,7 @@ class RingNativeAdapter(VideoRecorderPort):
                         seen_raw_ids.add(raw_id)
                     raw_history.append(item)
                     created = _parse_datetime(item.get("created_at"))
-                    if created is not None and (
-                        oldest_created is None or created < oldest_created
-                    ):
+                    if created is not None and (oldest_created is None or created < oldest_created):
                         oldest_created = created
                     try:
                         numeric_id = int(raw_id)
@@ -1317,7 +1317,7 @@ class RingNativeAdapter(VideoRecorderPort):
 
         # The EVM lane fetches exactly once per tick, after the legacy retry
         # decision, so a quiet camera no longer issues two EVM requests.
-        evm_counters: dict[str, int] = {"filtered": 0}
+        evm_counters: dict[str, int] = {"fetched": 0, "filtered": 0}
         if getattr(self.config, "evm_history", False):
             try:
                 evm_payloads = await self._poll_evm(
@@ -1332,6 +1332,7 @@ class RingNativeAdapter(VideoRecorderPort):
                 evm_payloads = []
             if evm_payloads:
                 payloads = self._merge_payloads(payloads, evm_payloads)
+        fetched_count += int(evm_counters.get("fetched") or 0)
         filtered_count += int(evm_counters.get("filtered") or 0)
 
         if legacy_error is not None and not payloads:
