@@ -283,7 +283,8 @@ class ContinuousRecorderService:
 
     def _segment_path(self, camera_id: str) -> Path:
         # Template path used only for ffmpeg output target (never exposed as status).
-        return self._segment_dir(camera_id) / "%Y" / "%m" / "%d" / "%H-%M-%S.mp4"
+        # Flat layout keeps ffmpeg 5.1.9 (bookworm) compatible: no -strftime_mkdir.
+        return self._segment_dir(camera_id) / "%Y-%m-%d_%H-%M-%S.mp4"
 
     def _find_latest_segment(self, camera_id: str) -> Path | None:
         root = self._segment_dir(camera_id)
@@ -392,8 +393,6 @@ class ContinuousRecorderService:
                 "1",
                 "-strftime",
                 "1",
-                "-strftime_mkdir",
-                "1",
                 output,
             ]
         )
@@ -494,6 +493,35 @@ class ContinuousRecorderService:
                 return False
             await asyncio.sleep(min(poll, max(0.0, deadline - now)))
 
+    async def _read_stderr_tail(self, proc: Any, max_bytes: int = 8192) -> str:
+        """Drain stderr to EOF and return a bounded tail.
+
+        Tolerates missing/None stderr (e.g. factory-created fake procs) and read errors.
+        Draining to EOF prevents pipe deadlock when ffmpeg writes to stderr.
+        """
+        stderr = getattr(proc, "stderr", None)
+        if stderr is None:
+            return ""
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await stderr.read(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                # Keep only a bounded tail in memory.
+                while chunks and total - len(chunks[0]) > max_bytes:
+                    total -= len(chunks[0])
+                    chunks.pop(0)
+            data = b"".join(chunks)
+            if len(data) > max_bytes:
+                data = data[-max_bytes:]
+            return data.decode("utf-8", errors="replace").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
     # ------------------------------------------------------------------
     # Process spawn / supervision
     # ------------------------------------------------------------------
@@ -520,6 +548,7 @@ class ContinuousRecorderService:
 
         # Real spawn.
         try:
+            self._segment_dir(camera_id).mkdir(parents=True, exist_ok=True)
 
             def _prenice() -> None:
                 with contextlib.suppress(OSError):
@@ -529,7 +558,7 @@ class ContinuousRecorderService:
                 *cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
                 preexec_fn=_prenice,
                 start_new_session=True,
             )
@@ -585,6 +614,7 @@ class ContinuousRecorderService:
         state["running"] = False
 
         proc: Any | None = None
+        stderr_tail_task: asyncio.Task[str] | None = None
         try:
             # Shield the spawn so a cancellation that lands mid-spawn still
             # lets us recover (and reap) the process that was created.
@@ -601,9 +631,16 @@ class ContinuousRecorderService:
             state["running"] = True
             state["last_error"] = None
 
+            if getattr(proc, "stderr", None) is not None:
+                stderr_tail_task = asyncio.create_task(self._read_stderr_tail(proc))
+
             # Startup health check: require a real segment file to appear.
             healthy = await self._wait_for_first_segment(cid, proc)
             if self._stop_event.is_set():
+                if stderr_tail_task is not None:
+                    stderr_tail_task.cancel()
+                    with contextlib.suppress(Exception):
+                        await stderr_tail_task
                 await terminate_and_reap(proc, cleanup_group=True)
                 self._processes.pop(cid, None)
                 state["running"] = False
@@ -616,13 +653,23 @@ class ContinuousRecorderService:
                     if float(self.health_check_seconds).is_integer()
                     else self.health_check_seconds
                 )
+                stderr_tail = ""
+                if stderr_tail_task is not None:
+                    with contextlib.suppress(Exception):
+                        stderr_tail = await stderr_tail_task
+                else:
+                    stderr_tail = await self._read_stderr_tail(proc)
                 if rc is None:
                     err = f"No continuous segment written within {window}s"
+                    if stderr_tail:
+                        err = f"{err}: {stderr_tail}"
                 else:
                     err = (
                         f"No continuous segment written within {window}s "
                         f"(ffmpeg exited with code {rc})"
                     )
+                    if stderr_tail:
+                        err = f"{err}: {stderr_tail}"
                 await self._mark_unhealthy(cid, error=err, terminate_proc=proc)
                 return
 
@@ -646,6 +693,13 @@ class ContinuousRecorderService:
                         break
                     await asyncio.sleep(0.05)
 
+            stderr_tail = ""
+            if stderr_tail_task is not None:
+                with contextlib.suppress(Exception):
+                    stderr_tail = await stderr_tail_task
+            else:
+                stderr_tail = await self._read_stderr_tail(proc)
+
             if self._stop_event.is_set():
                 return
 
@@ -654,18 +708,28 @@ class ContinuousRecorderService:
                 err = f"ffmpeg exited with code {rc}"
             else:
                 err = "ffmpeg exited unexpectedly"
+            if stderr_tail:
+                err = f"{err}: {stderr_tail}"
             # Refresh stats in case a final segment landed.
             self._refresh_segment_stats(cid)
             await self._mark_unhealthy(cid, error=err, terminate_proc=proc)
             return
 
         except asyncio.CancelledError:
+            if stderr_tail_task is not None:
+                stderr_tail_task.cancel()
+                with contextlib.suppress(Exception):
+                    await stderr_tail_task
             await terminate_and_reap(proc, cleanup_group=True)
             self._processes.pop(cid, None)
             state["running"] = False
             raise
         except Exception as exc:  # noqa: BLE001
             # Spawn/start failure: report and do not auto-restart.
+            if stderr_tail_task is not None:
+                stderr_tail_task.cancel()
+                with contextlib.suppress(Exception):
+                    await stderr_tail_task
             await self._mark_unhealthy(cid, error=str(exc), terminate_proc=proc)
             return
         finally:
