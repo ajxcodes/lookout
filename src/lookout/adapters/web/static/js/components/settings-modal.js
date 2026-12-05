@@ -786,7 +786,7 @@ export class SettingsModal {
         const selectedTypes = new Set(cam.notification_event_types || eventTypes);
         const pass1 = cam.notify_pass1 !== false;
         const pass2 = cam.notify_pass2 !== false;
-        const continuousRecording = cam.continuous_recording !== false;
+        const continuousRecording = cam.continuous_recording === true;
 
         card.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">

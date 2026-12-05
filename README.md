@@ -319,6 +319,30 @@ cameras:
     tier: "standard"
 ```
 
+### Continuous recording (explicit opt-in)
+
+Continuous recording is **off by default**. Enable it explicitly per camera (or globally) only for supported sources:
+
+```yaml
+continuous_recording:
+  enabled: false          # global default (off)
+
+cameras:
+  - id: "front-porch"
+    name: "Front Porch"
+    stream_url: "rtsp://localhost:8554/front_porch"
+    continuous_recording: true   # explicit per-camera opt-in
+```
+
+Provider support matrix:
+
+| Provider/source | Continuous recording | Notes |
+|---|---|---|
+| Generic / Wyze / RTSP cameras | Supported (opt-in) | Requires ffmpeg to segment the camera's RTSP source. |
+| Ring | Unsupported | Ring live bridge sessions are on-demand and cannot be continuously segmented safely. Ring cameras are never preloaded/retried for continuous recording. |
+
+Status is reported by `GET /api/continuous/status` (aliases: `/api/recordings/status`). The status shows real segment path/bytes/time when healthy, and a clear `unsupported`/`unhealthy` state with `last_error` when not. Unhealthy or unsupported cameras are not preloaded and are not retried in a loop.
+
 ---
 
 ## Troubleshooting & FAQs
