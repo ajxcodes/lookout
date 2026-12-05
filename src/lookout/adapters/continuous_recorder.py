@@ -162,16 +162,11 @@ class ContinuousRecorderService:
             if self._state[cid]["last_segment"] is None:
                 self._state[cid]["last_segment"] = str(self._segment_path(cid))
 
+    def _segment_dir(self, camera_id: str) -> Path:
+        return self.storage_base_path / "continuous" / str(camera_id)
+
     def _segment_path(self, camera_id: str) -> Path:
-        return (
-            self.storage_base_path
-            / "continuous"
-            / str(camera_id)
-            / "%Y"
-            / "%m"
-            / "%d"
-            / "%H-%M-%S.mp4"
-        )
+        return self._segment_dir(camera_id) / "%Y-%m-%d_%H-%M-%S.mp4"
 
     def build_ffmpeg_command(self, camera_id: Any, **kwargs: Any) -> list[str]:
         cid = str(camera_id)
@@ -212,8 +207,6 @@ class ContinuousRecorderService:
                 "1",
                 "-strftime",
                 "1",
-                "-strftime_mkdir",
-                "1",
                 output,
             ]
         )
@@ -227,6 +220,35 @@ class ContinuousRecorderService:
 
     def _spawn_sync_factory(self) -> Any:
         return None
+
+    async def _read_stderr_tail(self, proc: Any, max_bytes: int = 8192) -> str:
+        """Drain stderr to EOF and return a bounded tail.
+
+        Tolerates missing/None stderr (e.g. factory-created fake procs) and read errors.
+        Draining to EOF prevents pipe deadlock when ffmpeg writes to stderr.
+        """
+        stderr = getattr(proc, "stderr", None)
+        if stderr is None:
+            return ""
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await stderr.read(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                # Keep only a bounded tail in memory.
+                while chunks and total - len(chunks[0]) > max_bytes:
+                    total -= len(chunks[0])
+                    chunks.pop(0)
+            data = b"".join(chunks)
+            if len(data) > max_bytes:
+                data = data[-max_bytes:]
+            return data.decode("utf-8", errors="replace").strip()
+        except Exception:  # noqa: BLE001
+            return ""
 
     async def _spawn(self, camera_id: str) -> Any:
         cmd = self.build_ffmpeg_command(camera_id)
@@ -251,6 +273,7 @@ class ContinuousRecorderService:
 
         # Real spawn.
         try:
+            self._segment_dir(camera_id).mkdir(parents=True, exist_ok=True)
 
             def _prenice() -> None:
                 with contextlib.suppress(OSError):
@@ -260,7 +283,7 @@ class ContinuousRecorderService:
                 *cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
                 preexec_fn=_prenice,
                 start_new_session=True,
             )
@@ -302,11 +325,34 @@ class ContinuousRecorderService:
                 state["last_error"] = None
                 if proc is None:
                     raise RuntimeError(f"ffmpeg spawn for {cid} returned no process")
+
+                stderr_tail_task: asyncio.Task[str] | None = None
+                if getattr(proc, "stderr", None) is not None:
+                    stderr_tail_task = asyncio.create_task(self._read_stderr_tail(proc))
                 if hasattr(proc, "wait"):
-                    await proc.wait()
+                    rc = await proc.wait()
                 else:
+                    rc = 0
                     await asyncio.sleep(1)
+                stderr_tail = ""
+                if stderr_tail_task is not None:
+                    with contextlib.suppress(Exception):
+                        stderr_tail = await stderr_tail_task
+                else:
+                    # Fallback for fake procs with no stderr pipe but maybe stderr attr handled.
+                    stderr_tail = await self._read_stderr_tail(proc)
+
+                if rc != 0 and not self._stop_event.is_set():
+                    msg = f"ffmpeg exited with code {rc}"
+                    if stderr_tail:
+                        msg = f"{msg}: {stderr_tail}"
+                    state["last_error"] = msg
+                    logger.warning("Continuous recorder %s: %s", cid, msg)
             except asyncio.CancelledError:
+                # Drain stderr best-effort to avoid leaking transport warnings.
+                if proc is not None and getattr(proc, "stderr", None) is not None:
+                    with contextlib.suppress(Exception):
+                        await self._read_stderr_tail(proc)
                 await terminate_and_reap(proc, cleanup_group=True)
                 proc = None
                 self._processes.pop(cid, None)
