@@ -1,36 +1,45 @@
 """Tests for the supervised continuous recorder service."""
 
+from __future__ import annotations
+
 import asyncio
+from pathlib import Path
 
 import pytest
 
 from lookout.adapters.continuous_recorder import ContinuousRecorderService
-from lookout.config.schema import LookoutConfig
+from lookout.config.schema import CameraConfig, LookoutConfig
 
 
 class _Cam:
-    def __init__(self, cid: str, enabled: bool = True, cr: bool | None = None) -> None:
+    def __init__(self, cid: str, enabled: bool = True, cr: bool | None = None, **kwargs) -> None:
         self.id = cid
         self.enabled = enabled
         self.continuous_recording = cr
+        for k, v in kwargs.items():
+            setattr(self, k, v)
 
 
 class _Proc:
     def __init__(self, wait_event: asyncio.Event | None = None) -> None:
         self.terminated = False
         self.killed = False
+        self.returncode = None
         self._wait_event = wait_event or asyncio.Event()
 
     async def wait(self) -> int:
         await self._wait_event.wait()
+        self.returncode = 0
         return 0
 
     def terminate(self) -> None:
         self.terminated = True
+        self.returncode = 0
         self._wait_event.set()
 
     def kill(self) -> None:
         self.killed = True
+        self.returncode = -9
         self._wait_event.set()
 
 
@@ -55,21 +64,282 @@ def test_opted_out_camera_not_recorded() -> None:
     assert "opted-out" not in recorder.status()
 
 
-@pytest.mark.asyncio
-async def test_supervisor_restarts_on_failure() -> None:
+def test_default_config_does_not_record_cameras() -> None:
+    calls: list[object] = []
+
     async def factory(*a, **k):
-        raise RuntimeError("boom")
+        calls.append((a, k))
+        return _Proc()
 
     recorder = ContinuousRecorderService(
         config=LookoutConfig(),
-        cameras=[_Cam("cam1")],
+        cameras=[CameraConfig(id="cam1", name="Cam 1", stream_url="rtsp://x")],
+        storage_base_path="/tmp/scratchpad",
+        process_factory=factory,
+    )
+    status = recorder.status()
+    assert status == {}
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ring_camera_is_reported_unsupported_and_not_started() -> None:
+    calls: list[object] = []
+
+    async def factory(*a, **k):
+        calls.append((a, k))
+        raise RuntimeError("should not be called")
+
+    cfg = LookoutConfig(
+        continuous_recording={"enabled": True},
+        cameras=[
+            CameraConfig(
+                id="ring1",
+                name="Ring",
+                stream_url="ring://1",
+                provider="ring",
+                continuous_recording=True,
+            )
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
         storage_base_path="/tmp/scratchpad",
         process_factory=factory,
     )
     await recorder.start()
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(0.2)
+    status = recorder.status()["ring1"]
+    assert status["supported"] is False
+    assert status["state"] == "unsupported"
+    reason = (status.get("unsupported_reason") or "").lower()
+    assert "ring" in reason and ("live" in reason or "on-demand" in reason or "on demand" in reason)
+    assert status["running"] is False
+    assert calls == []
     await recorder.stop()
-    assert recorder.restart_count >= 1 and recorder.backoff_seconds in (1, 2, 4)
+
+
+@pytest.mark.asyncio
+async def test_ring_camera_does_not_inherit_global_true() -> None:
+    calls: list[object] = []
+    preload_calls: list[set[str]] = []
+
+    async def factory(*a, **k):
+        calls.append((a, k))
+        return _Proc()
+
+    cfg = LookoutConfig(
+        continuous_recording={"enabled": True},
+        cameras=[
+            CameraConfig(
+                id="ring1",
+                name="Ring",
+                stream_url="ring://1",
+                provider="ring",
+                continuous_recording=None,
+            )
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/scratchpad",
+        process_factory=factory,
+        on_preload_change=lambda ids: preload_calls.append(set(ids)),
+    )
+    await recorder.start()
+    await asyncio.sleep(0.2)
+    status = recorder.status()
+    # not enabled for recording / no spawn / no preload id
+    assert calls == []
+    assert all("ring1" not in s for s in preload_calls)
+    if "ring1" in status:
+        assert status["ring1"].get("running") is False
+        assert status["ring1"].get("supported") is False or status["ring1"].get("enabled") is False
+    await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_status_reports_real_segment_not_template(tmp_path: Path) -> None:
+    proc = _Proc()
+
+    async def factory(*a, **k):
+        return proc
+
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        process_factory=factory,
+        health_check_seconds=2.0,
+    )
+    seg = tmp_path / "continuous" / "cam1" / "2026" / "12" / "05" / "12-00-00.mp4"
+    seg.parent.mkdir(parents=True, exist_ok=True)
+    seg.write_bytes(b"fake-mp4-segment")
+
+    await recorder.start()
+    await asyncio.sleep(0.3)
+    status = recorder.status()["cam1"]
+    assert status["last_segment"] == str(seg)
+    assert status["last_segment_path"] == str(seg)
+    assert "%Y" not in status["last_segment"]
+    assert "%H" not in status["last_segment"]
+    assert isinstance(status["last_segment_bytes"], int) and status["last_segment_bytes"] > 0
+    assert status["last_segment_at"]
+    await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_source_reports_error_state_and_no_retry_loop() -> None:
+    calls: list[int] = []
+
+    async def factory(*a, **k):
+        calls.append(1)
+        raise RuntimeError("ffmpeg missing")
+
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/scratchpad",
+        process_factory=factory,
+        health_check_seconds=0.1,
+    )
+    await recorder.start()
+    await asyncio.sleep(0.4)
+    status = recorder.status()["cam1"]
+    assert status["state"] in {"unhealthy", "failed"}
+    assert status["running"] is False
+    assert status["healthy"] is False
+    assert status.get("last_error")
+    assert status.get("last_segment") is None
+    assert len(calls) == 1
+    await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_no_segment_within_health_window_marks_unhealthy_and_stops() -> None:
+    proc = _Proc()
+
+    async def factory(*a, **k):
+        return proc
+
+    preload_calls: list[set[str]] = []
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/scratchpad",
+        process_factory=factory,
+        health_check_seconds=0.1,
+        on_preload_change=lambda ids: preload_calls.append(set(ids)),
+    )
+    await recorder.start()
+    await asyncio.sleep(0.4)
+    status = recorder.status()["cam1"]
+    assert proc.terminated is True
+    assert status["state"] == "unhealthy"
+    assert status["healthy"] is False
+    assert "No continuous segment written" in (status.get("last_error") or "")
+    assert status["running"] is False
+    # no automatic restart occurs
+    assert preload_calls == [] or all("cam1" not in s for s in preload_calls)
+    await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_unhealthy_or_unsupported_camera_not_preloaded(tmp_path: Path) -> None:
+    preload_calls: list[set[str]] = []
+
+    # Unsupported Ring camera (explicitly requested) should never be preloaded.
+    async def ring_factory(*a, **k):
+        raise RuntimeError("should not be called")
+
+    ring_cfg = LookoutConfig(
+        continuous_recording={"enabled": True},
+        cameras=[
+            CameraConfig(
+                id="ring1",
+                name="Ring",
+                stream_url="ring://1",
+                provider="ring",
+                continuous_recording=True,
+            )
+        ],
+    )
+    ring_rec = ContinuousRecorderService(
+        config=ring_cfg,
+        cameras=ring_cfg.cameras,
+        storage_base_path=str(tmp_path),
+        process_factory=ring_factory,
+        on_preload_change=lambda ids: preload_calls.append(set(ids)),
+    )
+    await ring_rec.start()
+    await asyncio.sleep(0.2)
+    assert all("ring1" not in ids for ids in preload_calls)
+    await ring_rec.stop()
+
+    # Supported camera that becomes unhealthy should be removed / never preloaded.
+    preload_calls2: list[set[str]] = []
+    proc = _Proc()
+
+    async def factory(*a, **k):
+        return proc
+
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    rec = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        process_factory=factory,
+        health_check_seconds=0.1,
+        on_preload_change=lambda ids: preload_calls2.append(set(ids)),
+    )
+    await rec.start()
+    await asyncio.sleep(0.4)
+    status = rec.status()["cam1"]
+    assert status["healthy"] is False
+    # never preloaded as healthy; callback may be called with empty set or not called at all
+    assert all("cam1" not in ids for ids in preload_calls2)
+    await rec.stop()
 
 
 @pytest.mark.asyncio
@@ -79,9 +349,19 @@ async def test_graceful_shutdown_terminates() -> None:
     async def factory(*a, **k):
         return proc
 
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
     recorder = ContinuousRecorderService(
-        config=LookoutConfig(),
-        cameras=[_Cam("cam1")],
+        config=cfg,
+        cameras=cfg.cameras,
         storage_base_path="/tmp/scratchpad",
         process_factory=factory,
     )
@@ -92,30 +372,43 @@ async def test_graceful_shutdown_terminates() -> None:
 
 
 @pytest.mark.asyncio
-async def test_status_reports_running_and_last_segment() -> None:
+async def test_status_reports_running_and_no_template_last_segment(tmp_path: Path) -> None:
     proc = _Proc()
 
     async def factory(*a, **k):
         return proc
 
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
     recorder = ContinuousRecorderService(
-        config=LookoutConfig(),
-        cameras=[_Cam("cam1")],
-        storage_base_path="/tmp/scratchpad",
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
         process_factory=factory,
+        health_check_seconds=5.0,
     )
     await recorder.start()
     await asyncio.sleep(0.1)
-    status = recorder.status()
-    assert status["cam1"]["running"] is True and status["cam1"]["last_segment"] is not None
+    status = recorder.status()["cam1"]
+    assert status["running"] is True
+    # No real segment exists yet, so last_segment must not be a strftime template.
+    assert status["last_segment"] is None
     await recorder.stop()
 
 
 @pytest.mark.asyncio
-async def test_accelerated_restart_loop_reaps_every_child(
+async def test_no_retry_loop_reaps_child_on_fast_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TR-27: an accelerated restart loop leaves no unreaped children behind."""
+    """A fast-exiting ffmpeg process does not restart-loop and leaves no unreaped child."""
     real_sleep = asyncio.sleep
 
     async def fast_sleep(*_args, **_kwargs):
@@ -130,36 +423,43 @@ async def test_accelerated_restart_loop_reaps_every_child(
 
         async def wait(self) -> int:
             self.wait_calls += 1
-            self.returncode = 0
-            return 0
+            self.returncode = 1
+            return 1
 
         def terminate(self) -> None:
-            self.returncode = 0
+            self.returncode = 1
 
         def kill(self) -> None:
-            self.returncode = 0
+            self.returncode = 1
 
-    proc = _FastProc()
     spawns = 0
 
     async def factory(*a, **k):
         nonlocal spawns
-        if spawns >= 20:
-            raise RuntimeError("restart budget exhausted")
         spawns += 1
-        return proc
+        return _FastProc()
 
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
     recorder = ContinuousRecorderService(
-        config=LookoutConfig(),
-        cameras=[_Cam("cam1")],
+        config=cfg,
+        cameras=cfg.cameras,
         storage_base_path="/tmp/scratchpad",
         process_factory=factory,
+        health_check_seconds=0.0,
     )
     await recorder.start()
-    for _ in range(10_000):
-        if spawns >= 20 and proc.wait_calls >= 20:
-            break
+    for _ in range(200):
         await real_sleep(0)
     await recorder.stop()
 
-    assert proc.wait_calls == 20 and recorder._processes == {}
+    assert spawns == 1
+    assert recorder._processes == {}
