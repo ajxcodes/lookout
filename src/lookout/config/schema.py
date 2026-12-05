@@ -5,6 +5,10 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from lookout.domain.acoustic import (
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_SOUND_LABEL_CATEGORIES,
+)
 from lookout.domain.models import EventCategory, ThreatLevel
 
 
@@ -725,32 +729,13 @@ class AudioClassifierConfig(BaseModel):
 
     model_path: str = Field(default="models/yamnet.tflite", description="YAMNet model file path")
     confidence_threshold: float = Field(
-        default=0.5,
+        default=DEFAULT_CONFIDENCE_THRESHOLD,
         ge=0.0,
         le=1.0,
         description="Minimum confidence before an acoustic label may set an event category",
     )
     sound_label_categories: dict[str, EventCategory | None] = Field(
-        default_factory=lambda: {
-            # Confident emergency labels escalate to an acoustic anomaly.
-            "glass_break": EventCategory.ACOUSTIC_ANOMALY,
-            "car_alarm": EventCategory.ACOUSTIC_ANOMALY,
-            "smoke_alarm": EventCategory.ACOUSTIC_ANOMALY,
-            "siren": EventCategory.ACOUSTIC_ANOMALY,
-            "gunshot": EventCategory.ACOUSTIC_ANOMALY,
-            "scream": EventCategory.ACOUSTIC_ANOMALY,
-            # Benign / non-discriminating labels never set an acoustic category.
-            "alarm": None,
-            "other": None,
-            "ambient": None,
-            "silence": None,
-            "doorbell": None,
-            "speech": None,
-            "bark": None,
-            "dog_bark": None,
-            "dog_whimper": None,
-            "cat_meow": None,
-        },
+        default_factory=lambda: dict(DEFAULT_SOUND_LABEL_CATEGORIES),
         description=(
             "Configurable YAMNet-style label to event-category mapping. A null value marks a "
             "benign label that must not raise an acoustic event; absent labels abstain."

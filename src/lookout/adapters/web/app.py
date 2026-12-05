@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.face_recognition import FaceRecognitionAdapter
 from lookout.adapters.go2rtc import Go2RtcAdapter
@@ -958,7 +959,7 @@ def create_app(
         push_settings_adapter=push_settings_adapter,
         device_settings_adapter=app.state.ring_device_settings,
         config=active_config,
-        config_path=resolved_config_path,
+        config_store=AtomicConfigStore(resolved_config_path),
     )
 
     from lookout.adapters.sqlite.members import HouseholdMembersRepository

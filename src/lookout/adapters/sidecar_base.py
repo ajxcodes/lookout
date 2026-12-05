@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from lookout.config.schema import CameraConfig, LookoutConfig, mask_secret
-from lookout.ports.sidecar_provider import SidecarProviderPort
+from lookout.providers.base import SidecarProviderPort
 
 logger = logging.getLogger(__name__)
 

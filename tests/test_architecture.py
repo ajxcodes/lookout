@@ -32,9 +32,30 @@ from lookout.ports.ingress import EventIngressPort
 
 LOOKOUT_ROOT = Path(__file__).parent.parent / "src" / "lookout"
 
+# Layers a core package must never reach into. ``adapters`` covers the web
+# composition adapter; ``api``/``cli``/``__main__`` are the composition roots.
+OUTER_LAYERS = ("adapters", "providers", "config", "api", "cli", "__main__")
+
+
+def _is_import_module_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id == "import_module"
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "import_module"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "importlib"
+    )
+
 
 def _extract_imported_modules(file_path: Path) -> list[str]:
-    """Parse python AST and extract all top-level imported module paths."""
+    """Parse python AST and extract imported modules, including dynamic ones.
+
+    Both ``import x``/``from x import y`` statements and string constants passed
+    to ``importlib.import_module("x")``/``import_module("x")`` are returned, so a
+    late-bound adapter import cannot slip past the boundary tests.
+    """
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     imports: list[str] = []
     for node in ast.walk(tree):
@@ -43,7 +64,29 @@ def _extract_imported_modules(file_path: Path) -> list[str]:
                 imports.append(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imports.append(node.module)
+        elif (
+            isinstance(node, ast.Call)
+            and _is_import_module_call(node)
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            imports.append(node.args[0].value)
     return imports
+
+
+def _violations_against(roots: tuple[str, ...], forbidden_layers: tuple[str, ...]) -> list[str]:
+    """Return imports under ``roots`` that reach into ``forbidden_layers``."""
+    violations: list[str] = []
+    for root in roots:
+        for py_file in (LOOKOUT_ROOT / root).rglob("*.py"):
+            for mod in _extract_imported_modules(py_file):
+                if any(
+                    mod == f"lookout.{layer}" or mod.startswith(f"lookout.{layer}.")
+                    for layer in forbidden_layers
+                ):
+                    violations.append(f"{py_file.relative_to(LOOKOUT_ROOT)} -> {mod}")
+    return violations
 
 
 def test_domain_has_no_adapter_or_external_imports() -> None:
@@ -301,3 +344,153 @@ def test_npu_adapters_and_hwaccel_maintain_hexagonal_boundaries() -> None:
             assert "lookout.adapters.npu" not in mod
             assert "lookout.adapters.ffmpeg" not in mod
             assert "lookout.adapters.benchmark" not in mod
+
+
+# ----------------------------------------------------------------------
+# Hexagonal boundary audit (issue #157): layer rules and frozen ratchets
+# ----------------------------------------------------------------------
+
+# Frozen by issue #157. Each key is an imported top-level adapter module and
+# each value is the set of top-level adapters importing it (24 keys / 42
+# edges). These are intra-vendor composition, shared utility leaves and thin
+# alias modules; see docs/ARCHITECTURE.md §6 "Tracked exceptions".
+TRACKED_SIBLING_ADAPTER_IMPORTS: dict[str, frozenset[str]] = {
+    "ffmpeg": frozenset({"benchmark"}),
+    "light_ml": frozenset({"benchmark"}),
+    "subprocess_utils": frozenset({"continuous_recorder", "ffmpeg", "native_stream_manager"}),
+    "native_event_poller": frozenset({"continuous_recorder"}),
+    "memory": frozenset({"fastapi_ingress"}),
+    "fastapi_ingress": frozenset({"fastapi", "ingress_fastapi"}),
+    "tempfile": frozenset({"ffmpeg", "go2rtc", "ring"}),
+    "home_assistant": frozenset({"home_assistant_egress"}),
+    "ntfy": frozenset({"ntfy_dispatcher"}),
+    "native_stream_manager": frozenset(
+        {"native_event_poller", "ring_native", "runtime_health", "wyze_native"}
+    ),
+    "ring_native": frozenset({"ring_auth"}),
+    "ring_api_compat": frozenset({"ring_native"}),
+    "ring_evm": frozenset({"ring_native"}),
+    "ring_rendering_control": frozenset({"ring_native"}),
+    "ring_snapshot": frozenset({"ring_native"}),
+    "ring_auth": frozenset({"ring_webrtc"}),
+    "sidecar_registry": frozenset({"sidecar_discovery", "sidecar_sync"}),
+    "sqlite": frozenset({"storage_service"}),
+    "wyze_device_identity": frozenset(
+        {
+            "wyze_agora_ptz",
+            "wyze_hl",
+            "wyze_iot_cloud",
+            "wyze_pan_scan",
+            "wyze_push_settings",
+            "wyze_sd_coverage",
+        }
+    ),
+    "wyze_iot_cloud": frozenset(
+        {"wyze_agora_ptz", "wyze_native", "wyze_pan_scan", "wyze_push_settings"}
+    ),
+    "wyze_identity": frozenset({"wyze_iot_cloud"}),
+    "wyze_signing": frozenset({"wyze_iot_cloud", "wyze_native"}),
+    "wyze_native": frozenset({"wyze_iot_cloud"}),
+    "wyze_agora_ptz": frozenset({"wyze_native"}),
+}
+
+# Frozen by issue #157: the provider -> adapter edges that form the tracked
+# providers <-> adapters cycle (source path relative to src/lookout, import).
+TRACKED_PROVIDER_ADAPTER_IMPORTS: tuple[tuple[str, str], ...] = (
+    ("providers/auth_service.py", "lookout.adapters.ring_auth"),
+    ("providers/auth_service.py", "lookout.adapters.ring_native"),
+    ("providers/credential_probe.py", "lookout.adapters.ring_native"),
+    ("providers/ring/authenticator.py", "lookout.adapters.ring_auth"),
+    ("providers/ring/authenticator.py", "lookout.adapters.ring_native"),
+    ("providers/ring/device_settings.py", "lookout.adapters.ring_auth"),
+    ("providers/ring/device_settings.py", "lookout.adapters.ring_device_settings"),
+    ("providers/ring/device_settings.py", "lookout.adapters.ring_native"),
+)
+
+
+def _sibling_adapter_edges() -> set[tuple[str, str]]:
+    """Return (importer, imported) pairs between top-level adapter modules."""
+    adapters_dir = LOOKOUT_ROOT / "adapters"
+    targets = {
+        entry.stem
+        for entry in adapters_dir.iterdir()
+        if entry.name != "__init__.py" and (entry.is_dir() or entry.suffix == ".py")
+    }
+    edges: set[tuple[str, str]] = set()
+    for py_file in adapters_dir.glob("*.py"):
+        if py_file.stem == "__init__":
+            continue
+        for mod in _extract_imported_modules(py_file):
+            if not mod.startswith("lookout.adapters."):
+                continue
+            target = mod.split(".")[2]
+            if target == py_file.stem or target not in targets:
+                continue
+            edges.add((py_file.stem, target))
+    return edges
+
+
+def _tracked_sibling_edges() -> set[tuple[str, str]]:
+    return {
+        (importer, imported)
+        for imported, importers in TRACKED_SIBLING_ADAPTER_IMPORTS.items()
+        for importer in importers
+    }
+
+
+def _provider_adapter_edges() -> tuple[tuple[str, str], ...]:
+    edges: set[tuple[str, str]] = set()
+    for py_file in (LOOKOUT_ROOT / "providers").rglob("*.py"):
+        for mod in _extract_imported_modules(py_file):
+            if mod == "lookout.adapters" or mod.startswith("lookout.adapters."):
+                edges.add((str(py_file.relative_to(LOOKOUT_ROOT)), mod))
+    return tuple(sorted(edges))
+
+
+def test_domain_imports_stay_within_core() -> None:
+    """TR-201: domain imports only domain/ports and the stdlib (static or dynamic)."""
+    assert _violations_against(("domain",), OUTER_LAYERS) == []
+
+
+def test_ports_imports_stay_within_core() -> None:
+    """TR-202: ports import only ports/domain typing and the stdlib."""
+    assert _violations_against(("ports",), OUTER_LAYERS) == []
+
+
+def test_config_does_not_import_outer_layers() -> None:
+    """TR-203: config may import domain but never adapters or providers."""
+    violations = _violations_against(("config",), ("adapters", "providers"))
+    assert violations == []
+
+
+def test_memory_and_sqlite_adapters_are_isolated() -> None:
+    """TR-204: memory and sqlite are leaf adapters with no sibling adapter imports."""
+    violations: list[str] = []
+    for package in ("memory", "sqlite"):
+        for py_file in (LOOKOUT_ROOT / "adapters" / package).rglob("*.py"):
+            for mod in _extract_imported_modules(py_file):
+                if mod != "lookout.adapters" and not mod.startswith("lookout.adapters."):
+                    continue
+                parts = mod.split(".")
+                if len(parts) < 3 or parts[2] != package:
+                    violations.append(f"{py_file.relative_to(LOOKOUT_ROOT)} -> {mod}")
+    assert violations == []
+
+
+def test_top_level_adapter_cross_imports_are_tracked() -> None:
+    """TR-205: the frozen register matches the real top-level adapter cross-imports."""
+    actual = _sibling_adapter_edges()
+    assert actual == _tracked_sibling_edges()
+
+
+def test_provider_adapter_imports_are_tracked() -> None:
+    """TR-206: the providers <-> adapters cycle is frozen to the documented edges."""
+    actual = _provider_adapter_edges()
+    assert actual == TRACKED_PROVIDER_ADAPTER_IMPORTS
+
+
+def test_architecture_guide_documents_enforced_boundaries() -> None:
+    """TR-207: the delivered architecture note documents the audit and its exceptions."""
+    guide = (Path(__file__).parent.parent / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "## 6. Boundary Audit" in guide
+    assert "### Tracked exceptions" in guide
