@@ -1,52 +1,14 @@
 """YAMNet acoustic classification adapter for emergency and pet distress detection."""
 
-import logging
 import time
 from collections.abc import Callable
 
 from lookout.config.schema import AudioClassifierConfig
-from lookout.domain.models import EventCategory, InferenceProvenance
+from lookout.domain.acoustic import resolve_acoustic_category
+from lookout.domain.models import InferenceProvenance
 from lookout.ports.egress import AudioClassifierPort
 
-logger = logging.getLogger(__name__)
-
-
-def resolve_acoustic_category(
-    label: str,
-    confidence: float,
-    config: AudioClassifierConfig | None = None,
-) -> tuple[EventCategory | None, str | None]:
-    """Map a classifier label to an event category, abstaining with an observable reason.
-
-    Abstentions return ``(None, reason)`` where reason is one of ``low_confidence``,
-    ``unmapped_label`` or ``benign_label``. This is the single place the acoustic
-    taxonomy is resolved, shared by both ingestion and media enrichment.
-    """
-    cfg = config or AudioClassifierConfig()
-
-    if confidence < cfg.confidence_threshold:
-        reason = "low_confidence"
-        logger.info(
-            "Acoustic label '%s' abstained (%s): confidence %.2f < %.2f",
-            label,
-            reason,
-            confidence,
-            cfg.confidence_threshold,
-        )
-        return None, reason
-
-    if label not in cfg.sound_label_categories:
-        reason = "unmapped_label"
-        logger.info("Acoustic label '%s' abstained (%s)", label, reason)
-        return None, reason
-
-    category = cfg.sound_label_categories[label]
-    if category is None:
-        reason = "benign_label"
-        logger.info("Acoustic label '%s' abstained (%s)", label, reason)
-        return None, reason
-
-    return category, None
+__all__ = ["YamnetAudioClassifierAdapter", "resolve_acoustic_category"]
 
 
 class YamnetAudioClassifierAdapter(AudioClassifierPort):

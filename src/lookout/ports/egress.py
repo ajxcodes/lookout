@@ -311,6 +311,20 @@ class HlCameraPropertyPort(Protocol):
 
 
 @runtime_checkable
+class ConfigStorePort(Protocol):
+    """Port for persisting the in-memory configuration model.
+
+    The config type is intentionally erased to ``Any`` so the core does not
+    depend on ``lookout.config``: each adapter knows the concrete model it
+    persists and where it lives.
+    """
+
+    def save(self, config: Any) -> None:
+        """Persist ``config``; implementations decide the storage and format."""
+        ...
+
+
+@runtime_checkable
 class DeviceSettingsPort(Protocol):
     """Port for typed read/write of device settings and health.
 

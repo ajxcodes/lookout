@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any
 from uuid import uuid4
 
+from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
 from lookout.domain.models import (
     CameraEvent,
     DetectionMetrics,
@@ -26,24 +26,6 @@ from lookout.ports.egress import (
 from lookout.ports.ingress import EventIngressPort
 
 logger = logging.getLogger(__name__)
-
-
-class _AudioConfigLike(Protocol):
-    """Config surface the acoustic mapper needs, defined in-domain to keep boundaries clean."""
-
-    confidence_threshold: float
-    sound_label_categories: dict[str, EventCategory | None]
-
-
-def _resolve_acoustic(
-    label: str, confidence: float, config: _AudioConfigLike | None
-) -> tuple[EventCategory | None, str | None]:
-    """Late-bind the adapter's pure mapper; the domain may not import adapters statically."""
-    module = importlib.import_module("lookout.adapters.audio_classifier")
-    result: tuple[EventCategory | None, str | None] = module.resolve_acoustic_category(
-        label, confidence, config
-    )
-    return result
 
 
 try:
@@ -78,7 +60,7 @@ class EventProcessingService(EventIngressPort):
         notification_threshold: ThreatLevel = ThreatLevel.LOW,
         notification_target: str = "default",
         config: Any = None,
-        audio_config: _AudioConfigLike | None = None,
+        audio_config: AcousticConfigLike | None = None,
     ) -> None:
         self.repository = repository
         self.notification = notification
@@ -269,7 +251,9 @@ class EventProcessingService(EventIngressPort):
             if self.audio_classifier is not None and audio_bytes:
                 label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
                 provenance.append(audio_prov)
-                audio_category, audio_reason = _resolve_acoustic(label, conf, self.audio_config)
+                audio_category, audio_reason = resolve_acoustic_category(
+                    label, conf, self.audio_config
+                )
                 metadata["audio_classification"] = {
                     "label": label,
                     "confidence": conf,
@@ -506,7 +490,7 @@ class EventProcessingService(EventIngressPort):
         if self.audio_classifier is not None and audio_bytes:
             label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
             event.provenance.append(audio_prov)
-            audio_category, audio_reason = _resolve_acoustic(label, conf, self.audio_config)
+            audio_category, audio_reason = resolve_acoustic_category(label, conf, self.audio_config)
             event.metadata["audio_classification"] = {
                 "label": label,
                 "confidence": conf,
