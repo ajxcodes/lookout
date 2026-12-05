@@ -336,7 +336,7 @@ You can run automated local smoke tests using Docker or Podman:
 ./scripts/smoke_ci.sh --act
 ```
 
-For complete documentation on quality gates and Home Assistant test fixtures, see [docs/TESTING.md](docs/TESTING.md).
+For complete documentation on quality gates and Home Assistant test fixtures, see [docs/TESTING.md](docs/TESTING.md). For Playwright browser E2E setup, debug commands, and CI details, see [Playwright E2E Browser Tests](docs/TESTING.md#playwright-e2e-browser-tests) and the [E2E coverage map](docs/E2E_COVERAGE.md).
 
 For Home Assistant setup, see [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md).
 
