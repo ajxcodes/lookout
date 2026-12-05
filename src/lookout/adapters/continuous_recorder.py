@@ -274,6 +274,7 @@ class ContinuousRecorderService:
     def _is_ring_id(self, camera_id: str) -> bool:
         cam = self._camera_by_id(camera_id)
         return bool(cam is not None and self._is_ring(cam))
+
     # ------------------------------------------------------------------
     # Segment paths / stats
     # ------------------------------------------------------------------
@@ -459,6 +460,8 @@ class ContinuousRecorderService:
         state["running"] = False
         state["healthy"] = False
         state["last_error"] = error
+        if state.get("enabled") and state.get("supported"):
+            logger.warning("Continuous recording unhealthy for camera %s: %s", camera_id, error)
         self._healthy_ids.discard(camera_id)
         self._refresh_segment_stats(camera_id)
         await terminate_and_reap(terminate_proc, cleanup_group=True)
@@ -490,6 +493,7 @@ class ContinuousRecorderService:
             if now >= deadline:
                 return False
             await asyncio.sleep(min(poll, max(0.0, deadline - now)))
+
     # ------------------------------------------------------------------
     # Process spawn / supervision
     # ------------------------------------------------------------------
@@ -669,6 +673,7 @@ class ContinuousRecorderService:
             state["running"] = current is proc and self._exit_code(current) is None
             if state.get("state") not in {"recording"}:
                 state["running"] = False
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -701,9 +706,7 @@ class ContinuousRecorderService:
                 state["healthy"] = False
                 state["running"] = False
                 state["last_error"] = reason
-                logger.warning(
-                    "Continuous recording unsupported for camera %s: %s", cid, reason
-                )
+                logger.warning("Continuous recording unsupported for camera %s: %s", cid, reason)
             elif not enabled:
                 # Disabled cameras are omitted from status by default; keep state minimal.
                 state["state"] = "disabled"

@@ -238,7 +238,9 @@ async def test_failed_source_reports_error_state_and_no_retry_loop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_segment_within_health_window_marks_unhealthy_and_stops() -> None:
+async def test_no_segment_within_health_window_marks_unhealthy_and_stops(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     proc = _Proc()
 
     async def factory(*a, **k):
@@ -263,8 +265,9 @@ async def test_no_segment_within_health_window_marks_unhealthy_and_stops() -> No
         health_check_seconds=0.1,
         on_preload_change=lambda ids: preload_calls.append(set(ids)),
     )
-    await recorder.start()
-    await asyncio.sleep(0.4)
+    with caplog.at_level("WARNING", logger="lookout.adapters.continuous_recorder"):
+        await recorder.start()
+        await asyncio.sleep(0.4)
     status = recorder.status()["cam1"]
     assert proc.terminated is True
     assert status["state"] == "unhealthy"
@@ -273,6 +276,15 @@ async def test_no_segment_within_health_window_marks_unhealthy_and_stops() -> No
     assert status["running"] is False
     # no automatic restart occurs
     assert preload_calls == [] or all("cam1" not in s for s in preload_calls)
+    warning_messages = [
+        r.message
+        for r in caplog.records
+        if r.levelname == "WARNING"
+        and r.name == "lookout.adapters.continuous_recorder"
+    ]
+    assert any(
+        "cam1" in msg and "No continuous segment written" in msg for msg in warning_messages
+    )
     await recorder.stop()
 
 
