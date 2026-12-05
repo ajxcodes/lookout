@@ -16,11 +16,15 @@ def test_storage_config_save_persists_across_reload(
     page.goto(base_url)
     expect(page.locator(".brand-logo")).to_be_visible()
 
-    page.locator("#open-settings-btn").click()
+    with page.expect_response(
+        lambda r: "/api/storage/config" in r.url and r.request.method == "GET"
+    ):
+        page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
 
     max_storage = page.locator("#setting-max-storage-gb")
     expect(max_storage).to_be_visible()
+    expect(max_storage).not_to_have_value("")
     max_storage.fill("77")
     page.locator("#save-storage-config-btn").click()
 
