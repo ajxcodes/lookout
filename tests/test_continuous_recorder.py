@@ -279,12 +279,9 @@ async def test_no_segment_within_health_window_marks_unhealthy_and_stops(
     warning_messages = [
         r.message
         for r in caplog.records
-        if r.levelname == "WARNING"
-        and r.name == "lookout.adapters.continuous_recorder"
+        if r.levelname == "WARNING" and r.name == "lookout.adapters.continuous_recorder"
     ]
-    assert any(
-        "cam1" in msg and "No continuous segment written" in msg for msg in warning_messages
-    )
+    assert any("cam1" in msg and "No continuous segment written" in msg for msg in warning_messages)
     await recorder.stop()
 
 
