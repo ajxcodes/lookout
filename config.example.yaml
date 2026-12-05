@@ -57,6 +57,22 @@ storage:
   archive_max_storage_gb: null
   archive_max_storage_percent: 90.0
 
+# Continuous recording is OFF by default (explicit opt-in).
+# Enable globally and/or per camera. Ring is currently unsupported for
+# continuous recording because Ring live bridge sessions are on-demand and
+# cannot be continuously segmented safely; unsupported cameras are reported
+# in /api/continuous/status and are never preloaded/retried.
+continuous_recording:
+  enabled: false
+  segment_seconds: 60
+  retention_days: 1
+  max_storage_gb: 50.0
+
+# Per-camera opt-in example:
+# cameras:
+#   - id: "front-porch"
+#     continuous_recording: true   # explicit opt-in for a supported RTSP camera
+
 go2rtc:
   api_url: "http://localhost:1984"
   timeout_seconds: 10.0

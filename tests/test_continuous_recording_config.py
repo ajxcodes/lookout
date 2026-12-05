@@ -6,7 +6,7 @@ from lookout.config.schema import CameraConfig, ContinuousRecordingConfig, Looko
 def test_continuous_recording_config_defaults() -> None:
     cfg = ContinuousRecordingConfig()
     assert (
-        cfg.enabled is True
+        cfg.enabled is False
         and cfg.segment_seconds == 60
         and cfg.retention_days == 1
         and cfg.max_storage_gb == 50.0

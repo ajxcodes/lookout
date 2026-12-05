@@ -114,7 +114,10 @@ class ContinuousRecordingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = Field(default=True, description="Whether continuous recording is active")
+    enabled: bool = Field(
+        default=False,
+        description="Whether continuous recording is active (explicit opt-in; default off)",
+    )
     segment_seconds: int = Field(
         default=60, ge=1, description="Length of each recorded segment in seconds"
     )
@@ -226,7 +229,8 @@ class CameraConfig(BaseModel):
         default=None,
         description=(
             "Whether this camera records continuously (None inherits the global "
-            "continuous_recording.enabled setting)"
+            "continuous_recording.enabled setting; Ring cameras are not continuously "
+            "recorded by default and are unsupported when requested)"
         ),
     )
     motion_tag_enabled: bool | None = Field(
