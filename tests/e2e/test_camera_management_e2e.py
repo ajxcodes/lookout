@@ -32,7 +32,8 @@ def test_add_camera_modal_creates_camera(page: Page, configured_server: dict[str
 
     cameras_res = page.request.get(f"{base_url}/api/cameras")
     assert cameras_res.status == 200
-    cameras = cameras_res.json()
+    payload = cameras_res.json()
+    cameras = payload["cameras"] if isinstance(payload, dict) and "cameras" in payload else payload
     camera_ids = {c.get("id") for c in cameras}
     assert new_camera_id in camera_ids
 

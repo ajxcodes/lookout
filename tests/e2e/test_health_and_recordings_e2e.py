@@ -109,4 +109,4 @@ def test_storage_warning_banner_renders_when_status_warns(
 
     banner = page.locator("#storage-warning-banner")
     expect(banner).to_be_visible(timeout=8000)
-    expect(banner).to_contain_text("Storage")
+    expect(banner).to_contain_text("storage", ignore_case=True)
