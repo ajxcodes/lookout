@@ -351,14 +351,14 @@ def test_npu_adapters_and_hwaccel_maintain_hexagonal_boundaries() -> None:
 # ----------------------------------------------------------------------
 
 # Frozen by issue #157. Each key is an imported top-level adapter module and
-# each value is the set of top-level adapters importing it (24 keys / 42
+# each value is the set of top-level adapters importing it (24 keys / 44
 # edges). These are intra-vendor composition, shared utility leaves and thin
 # alias modules; see docs/ARCHITECTURE.md §6 "Tracked exceptions".
 TRACKED_SIBLING_ADAPTER_IMPORTS: dict[str, frozenset[str]] = {
     "ffmpeg": frozenset({"benchmark"}),
     "light_ml": frozenset({"benchmark"}),
     "subprocess_utils": frozenset({"continuous_recorder", "ffmpeg", "native_stream_manager"}),
-    "native_event_poller": frozenset({"continuous_recorder"}),
+    "native_event_poller": frozenset({"continuous_recorder", "ring_native", "wyze_native"}),
     "memory": frozenset({"fastapi_ingress"}),
     "fastapi_ingress": frozenset({"fastapi", "ingress_fastapi"}),
     "tempfile": frozenset({"ffmpeg", "go2rtc", "ring"}),
@@ -481,6 +481,25 @@ def test_top_level_adapter_cross_imports_are_tracked() -> None:
     """TR-205: the frozen register matches the real top-level adapter cross-imports."""
     actual = _sibling_adapter_edges()
     assert actual == _tracked_sibling_edges()
+
+
+def test_native_event_poller_importers_are_tracked() -> None:
+    """TR-208: native_event_poller's importers are exactly the three native adapters."""
+    importers = {
+        importer
+        for importer, imported in _sibling_adapter_edges()
+        if imported == "native_event_poller"
+    }
+    assert importers == {"continuous_recorder", "ring_native", "wyze_native"}
+    assert TRACKED_SIBLING_ADAPTER_IMPORTS["native_event_poller"] == importers
+
+
+def test_architecture_guide_register_counts_match() -> None:
+    """TR-209: the architecture guide quotes the live register's edge count."""
+    guide = (Path(__file__).parent.parent / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    edge_count = len(_tracked_sibling_edges())
+    assert f"| V6 | {edge_count} top-level adapter sibling imports |" in guide
+    assert f"the {edge_count} edges are intra-vendor composition" in guide
 
 
 def test_provider_adapter_imports_are_tracked() -> None:
