@@ -12,7 +12,15 @@ import yaml
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
+from lookout.adapters.native_stream_manager import redact_error
+from lookout.config.native_adoption import (
+    adopt_native_cameras,
+    discovery_catalog,
+    find_native_camera,
+    normalize_discovered_device,
+)
 from lookout.config.schema import RingConfig, WyzeConfig
+from lookout.providers.config_io import atomic_write_config
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +52,14 @@ class NativeCredentialsRequest(BaseModel):
     native_ingestion: bool | None = Field(default=None, description="Enable native ingestion")
     wyze: dict[str, Any] | None = None
     ring: dict[str, Any] | None = None
+
+
+class NativeAdoptRequest(BaseModel):
+    provider: str = Field(..., description="Provider id (wyze/ring)")
+    device_ids: list[str] = Field(
+        default_factory=list, description="Discovered device ids to adopt"
+    )
+    enabled: bool = Field(default=True, description="Whether the adopted cameras start enabled")
 
 
 def _persist_config(request: Request) -> None:
@@ -252,14 +268,143 @@ async def native_discover(
     except Exception as exc:  # noqa: BLE001 - surfaced as a provider error
         raise HTTPException(
             status_code=502,
-            detail=f"{type(exc).__name__}: {exc}",
+            detail=redact_error(exc),
         ) from exc
     models_backfilled = _backfill_native_models(request, provider, devices)
+    catalog = discovery_catalog(provider, devices)
+    active_config = getattr(request.app.state, "config", None)
+    for entry in catalog:
+        adopted = False
+        if active_config is not None:
+            adopted = find_native_camera(active_config, provider, entry["id"]) is not None
+        entry["adopted"] = adopted
     return {
         "status": "ok",
         "provider": provider,
         "devices": devices,
+        "cameras": catalog,
         "models_backfilled": models_backfilled,
+    }
+
+
+@router.post("/adopt")
+async def native_adopt(request: Request, payload: NativeAdoptRequest) -> dict[str, Any]:
+    """Adopt discovered native devices into the configuration and start ingestion."""
+    provider = str(payload.provider or "").lower()
+    if provider not in ("wyze", "ring"):
+        raise HTTPException(status_code=400, detail="provider must be 'wyze' or 'ring'")
+
+    device_ids: list[str] = []
+    for raw_id in payload.device_ids or []:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="device_ids must be a non-empty list of non-empty strings",
+            )
+        if raw_id not in device_ids:
+            device_ids.append(raw_id)
+    if not device_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="device_ids must be a non-empty list of non-empty strings",
+        )
+
+    from lookout.adapters.web.app import activate_native_runtime, rebind_native_runtime
+
+    rebind_native_runtime(request.app)
+
+    active_config = getattr(request.app.state, "config", None)
+    if active_config is None:
+        raise HTTPException(status_code=400, detail="No active configuration")
+    provider_cfg = getattr(active_config, provider, None)
+    if provider_cfg is None:
+        raise HTTPException(status_code=400, detail=f"Unknown native provider '{provider}'")
+    if bool(getattr(provider_cfg, "logged_out", False)):
+        raise HTTPException(
+            status_code=400,
+            detail=(f"{provider.title()} is logged out. Reauthenticate before adopting cameras."),
+        )
+
+    adapter = _resolve_adapter(request, provider, None)
+    try:
+        devices = await adapter.discover_devices()
+    except Exception as exc:  # noqa: BLE001 - surfaced as a provider error
+        raise HTTPException(status_code=502, detail=redact_error(exc)) from exc
+
+    normalized: list[dict[str, Any]] = []
+    devices_by_id: dict[str, dict[str, Any]] = {}
+    for device in devices:
+        entry = normalize_discovered_device(provider, device)
+        if entry is not None:
+            normalized.append(entry)
+            devices_by_id.setdefault(entry["id"], device)
+    account_ids = {entry["id"] for entry in normalized}
+    unknown = [device_id for device_id in device_ids if device_id not in account_ids]
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown device id(s) for {provider}: {', '.join(unknown)}",
+        )
+    # Pass the raw (already account-validated) device documents so the pure
+    # helper can read Ring's hardware device_id and Wyze's stream_source.
+    selected = [devices_by_id[device_id] for device_id in device_ids]
+
+    old_cameras = list(active_config.cameras)
+    old_ingestion = bool(getattr(provider_cfg, "native_ingestion", False))
+    old_ids = list(getattr(provider_cfg, "native_device_ids", []) or [])
+    config_path = getattr(request.app.state, "config_path", None)
+    persisted = False
+
+    try:
+        outcome = adopt_native_cameras(active_config, provider, selected, enabled=payload.enabled)
+        provider_cfg.native_ingestion = True
+        merged_ids = list(old_ids)
+        for device_id in outcome.native_device_ids:
+            if device_id not in merged_ids:
+                merged_ids.append(device_id)
+        provider_cfg.native_device_ids = merged_ids
+        if config_path:
+            atomic_write_config(active_config, config_path)
+            persisted = True
+    except Exception as exc:  # noqa: BLE001 - rolled back and reported
+        active_config.cameras[:] = old_cameras
+        provider_cfg.native_ingestion = old_ingestion
+        provider_cfg.native_device_ids = old_ids
+        raise HTTPException(status_code=500, detail=redact_error(exc)) from exc
+
+    try:
+        activation = await activate_native_runtime(request.app)
+    except Exception as exc:  # noqa: BLE001 - adoption stays persisted
+        manager = getattr(request.app.state, "native_stream_manager", None)
+        activation = {
+            "stream_manager_running": bool(getattr(manager, "running", False)),
+            "event_poller_running": False,
+            "restart_required": True,
+            "detail": redact_error(exc),
+        }
+
+    adopted = [
+        {
+            "camera_id": camera.id,
+            "native_device_id": camera.native_device_id,
+            "native_provider": camera.native_provider,
+            "name": camera.name,
+            "stream_url": camera.stream_url,
+            "created": camera.id in outcome.created,
+        }
+        for camera in outcome.cameras
+    ]
+    restart_required = bool(activation.get("restart_required"))
+    return {
+        "status": "adopted",
+        "provider": provider,
+        "adopted": adopted,
+        "cameras": [camera.model_dump(mode="json") for camera in outcome.cameras],
+        "native_ingestion": bool(getattr(provider_cfg, "native_ingestion", False)),
+        "native_device_ids": list(getattr(provider_cfg, "native_device_ids", []) or []),
+        "persisted": persisted,
+        "activation": activation,
+        "restart_required": restart_required,
     }
 
 

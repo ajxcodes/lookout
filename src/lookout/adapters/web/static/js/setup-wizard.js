@@ -4,6 +4,10 @@
 import { resolveUrl } from "./utils/url.js";
 import { resolveSetupContext } from "./utils/entry-context.js";
 import { ProviderAuthPanel } from "./components/provider-auth-card.js";
+import {
+  NativeDiscoveryPanel,
+  mergeAdoptedCameras,
+} from "./components/native-discovery.js";
 
 export class SetupWizard {
   constructor({ locationSearch, storage, navigate } = {}) {
@@ -214,6 +218,11 @@ export class SetupWizard {
               manifest.default_camera_name || manifest.display_name || manifest.name || manifest.id
             ),
       onAuthComplete: (provider, status) => this.handleAuthComplete(provider, status),
+    });
+
+    this.nativeDiscoveryPanel = new NativeDiscoveryPanel({
+      container: document.getElementById("native-discovery-panel"),
+      onAdopted: (result) => this.handleNativeAdopted(result),
     });
 
     // Step 3: Residents & Pets
@@ -471,9 +480,27 @@ export class SetupWizard {
   }
 
   handleAuthComplete(provider, status) {
+    if (this.nativeDiscoveryPanel) this.nativeDiscoveryPanel.refresh();
     if (this.context.source !== "reauth") return;
     if (this.providerAuthPanel) this.providerAuthPanel.closeModals();
     this.navigateTo(this.context.returnPath);
+  }
+
+  handleNativeAdopted(result) {
+    if (!result || typeof result !== "object") return;
+    const provider = String(result.provider || "").toLowerCase();
+    this.configData.cameras = mergeAdoptedCameras(this.configData.cameras, result.cameras);
+    if (provider) {
+      if (!this.configData[provider] || typeof this.configData[provider] !== "object") {
+        this.configData[provider] = {};
+      }
+      this.configData[provider].native_ingestion = true;
+      this.configData[provider].native_device_ids = Array.isArray(result.native_device_ids)
+        ? result.native_device_ids.slice()
+        : [];
+    }
+    this.renderCameraList();
+    this.saveProgress();
   }
 
   closeAndReturn() {
@@ -937,8 +964,8 @@ export class SetupWizard {
   }
 
   async checkSidecars() {
-    if (!this.providerAuthPanel) return;
-    await this.providerAuthPanel.refresh();
+    if (this.providerAuthPanel) await this.providerAuthPanel.refresh();
+    if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
   }
 
   startAuth(provider, force = false) {

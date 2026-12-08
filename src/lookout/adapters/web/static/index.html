@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <base href="/">
   <title>Lookout - Smart Camera Intelligence</title>
-  <link rel="stylesheet" href="static/css/tokens.css?v=0.8.3">
-  <link rel="stylesheet" href="static/css/viewer.css?v=0.8.3">
-  <script type="module" src="static/js/app.js?v=0.8.3"></script>
+  <link rel="stylesheet" href="static/css/tokens.css?v=0.8.4">
+  <link rel="stylesheet" href="static/css/viewer.css?v=0.8.4">
+  <script type="module" src="static/js/app.js?v=0.8.4"></script>
 </head>
 <body>
   <!-- Header Bar -->
@@ -373,6 +373,12 @@
           <p class="setting-desc">Authenticate, rotate, log out, or test your Wyze and Ring provider accounts.</p>
           <div id="sidecar-integrations-list" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;"></div>
           <a class="btn btn-sm" id="open-credential-manager" href="/setup?source=admin" style="align-self:flex-start;margin-top:8px;">Manage provider credentials ↗</a>
+        </div>
+
+        <div class="setting-group" id="native-discovery-setting-group">
+          <label class="setting-label">Native Camera Discovery</label>
+          <p class="setting-desc">Discover the cameras on your authenticated Wyze/Ring accounts and adopt the selected devices. Adopting enables native ingestion for that provider.</p>
+          <div id="native-discovery-panel"></div>
         </div>
 
         <hr style="border:none;border-top:1px solid var(--border-subtle);">

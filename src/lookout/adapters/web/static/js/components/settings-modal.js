@@ -3,13 +3,21 @@
  */
 import { resolveUrl } from "../utils/url.js";
 import { ProviderAuthPanel } from "./provider-auth-card.js";
+import { NativeDiscoveryPanel } from "./native-discovery.js";
 
 export class SettingsModal {
-  constructor({ modalBackdrop, onClose, onAiModeChanged, onFocusViewChanged }) {
+  constructor({
+    modalBackdrop,
+    onClose,
+    onAiModeChanged,
+    onFocusViewChanged,
+    onCamerasChanged,
+  }) {
     this.modal = modalBackdrop;
     this.onClose = onClose;
     this.onAiModeChanged = onAiModeChanged;
     this.onFocusViewChanged = onFocusViewChanged;
+    this.onCamerasChanged = onCamerasChanged;
 
     this.focusControlsToggle = this.modal ? this.modal.querySelector("#setting-focus-controls-overlay") : null;
     this.acousticModeSelect = this.modal ? this.modal.querySelector("#setting-acoustic-mode") : null;
@@ -20,7 +28,9 @@ export class SettingsModal {
     this.facesContainer = this.modal ? (this.modal.querySelector("#face-gallery-list") || this.modal.querySelector("#faces-grid")) : null;
     this.entitiesContainer = this.modal ? this.modal.querySelector("#entity-catalog-list") : null;
     this.integrationsContainer = this.modal ? this.modal.querySelector("#sidecar-integrations-list") : null;
+    this.nativeDiscoveryContainer = this.modal ? this.modal.querySelector("#native-discovery-panel") : null;
     this.providerAuthPanel = null;
+    this.nativeDiscoveryPanel = null;
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
     this.homeAssistantContainer = this.modal ? this.modal.querySelector("#home-assistant-settings") : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
@@ -555,14 +565,25 @@ export class SettingsModal {
   }
 
   async loadIntegrations() {
-    if (!this.integrationsContainer) return;
+    if (this.nativeDiscoveryContainer && !this.nativeDiscoveryPanel) {
+      this.nativeDiscoveryPanel = new NativeDiscoveryPanel({
+        container: this.nativeDiscoveryContainer,
+        onAdopted: () => this.onCamerasChanged?.(),
+      });
+    }
+    if (!this.integrationsContainer) {
+      if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
+      return;
+    }
     if (!this.providerAuthPanel) {
       this.providerAuthPanel = new ProviderAuthPanel({
         container: this.integrationsContainer,
         adoptMode: "api",
+        onStatusChange: () => this.nativeDiscoveryPanel?.refresh(),
       });
     }
     await this.providerAuthPanel.refresh();
+    if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
   }
 
   async loadStorage() {

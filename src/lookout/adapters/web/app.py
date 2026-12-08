@@ -369,6 +369,198 @@ def _build_notification(
     return dispatcher, target.min_threat_level, "default"
 
 
+def rebind_native_runtime(app: FastAPI) -> None:
+    """Point every native runtime reference at the current ``app.state.config``.
+
+    ``POST /api/setup/finalize`` replaces ``app.state.config`` with a freshly
+    validated object while the adapters, stream manager, and poller keep the
+    pre-finalize instance.  Rebinding makes a post-finalize adoption live
+    without a container restart.
+    """
+    config = getattr(app.state, "config", None)
+    cameras = getattr(config, "cameras", None) if config is not None else []
+
+    manager = getattr(app.state, "native_stream_manager", None)
+    if manager is not None:
+        manager.config = config
+
+    wyze_native = getattr(app.state, "wyze_native", None)
+    if wyze_native is not None:
+        wyze_native.config = getattr(config, "wyze", None) or WyzeConfig()
+        wyze_native.cameras = cameras
+        wyze_native._client_instance = None
+
+    ring_native = getattr(app.state, "ring_native", None)
+    if ring_native is not None:
+        ring_native.config = getattr(config, "ring", None) or RingConfig()
+        ring_native.cameras = cameras
+
+    poller = getattr(app.state, "native_event_poller", None)
+    if poller is not None:
+        poller.config = config
+
+
+def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
+    """Build the native event poller from the app-state dependencies."""
+    config = getattr(app.state, "config", None)
+    native_settings = getattr(app.state, "native_settings", None) or NativeConfig()
+    runtime_health_config = (
+        getattr(app.state, "runtime_health_config", None) or RuntimeHealthConfig()
+    )
+    event_service = getattr(app.state, "event_service", None)
+    if event_service is None:
+        raise RuntimeError("Native event poller requires an event service")
+    ingest = event_service.ingest_raw_event
+    return NativeEventPoller(
+        config=config,
+        wyze=getattr(app.state, "wyze_native", None),
+        ring=getattr(app.state, "ring_native", None),
+        ingest=ingest,
+        on_event=getattr(app.state, "broadcast_event", None),
+        on_clip_ready=getattr(app.state, "on_clip_ready", None),
+        stream_manager=getattr(app.state, "native_stream_manager", None),
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=getattr(app.state, "media_dir", None),
+        failure_backoff_seconds=60.0,
+        max_concurrent_clips=runtime_health_config.max_concurrent_clips,
+        interval=getattr(
+            native_settings,
+            "poll_interval_seconds",
+            NativeConfig().poll_interval_seconds,
+        ),
+        lookback_seconds=getattr(
+            native_settings, "lookback_seconds", NativeConfig().lookback_seconds
+        ),
+        event_queue_size=getattr(
+            native_settings, "event_queue_size", NativeConfig().event_queue_size
+        ),
+        event_workers=getattr(native_settings, "event_workers", NativeConfig().event_workers),
+    )
+
+
+async def activate_native_runtime(app: FastAPI) -> dict[str, Any]:
+    """Register native streams and start the stream manager and event poller.
+
+    Used by the lifespan and by adoption.  Returns the activation snapshot the
+    adoption API reports so a live start and a restart-required outcome are
+    distinguishable to the caller.
+    """
+    rebind_native_runtime(app)
+
+    config = getattr(app.state, "config", None)
+    native_manager = getattr(app.state, "native_stream_manager", None)
+    native_cameras = (
+        [c for c in config.cameras if getattr(c, "native_provider", None)]
+        if config is not None
+        else []
+    )
+    native_enabled = bool(
+        native_cameras
+        or (config is not None and config.wyze.native_ingestion)
+        or (config is not None and config.ring.native_ingestion)
+    )
+    detail: str | None = None
+
+    # Register every enabled camera (generic + native) in embedded go2rtc.
+    if config is not None and native_manager is not None:
+        wyze_native = getattr(app.state, "wyze_native", None)
+        ring_native = getattr(app.state, "ring_native", None)
+        manager_running = bool(getattr(native_manager, "running", False))
+        for cam in config.cameras:
+            if not getattr(cam, "enabled", True):
+                continue
+            provider = (getattr(cam, "native_provider", None) or "").lower()
+            source = getattr(cam, "stream_url", None)
+            if provider == "wyze" and wyze_native is not None:
+                try:
+                    source = wyze_native._resolve_source(cam.id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Skipping Wyze source pre-population for %s: %s", cam.id, exc)
+            elif provider == "ring" and ring_native is not None:
+                try:
+                    source = ring_native._resolve_source(cam.id, snapshot=False)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Skipping Ring source pre-population for %s: %s", cam.id, exc)
+            if not source:
+                continue
+            if manager_running and hasattr(native_manager, "ensure_stream"):
+                try:
+                    await native_manager.ensure_stream(cam.id, source)
+                except Exception as exc:  # noqa: BLE001
+                    if detail is None:
+                        detail = redact_error(exc)
+            else:
+                native_manager.streams.setdefault(cam.id, source)
+
+    continuous_requested = bool(
+        getattr(getattr(config, "continuous_recording", None), "enabled", False)
+    ) or any(
+        getattr(c, "continuous_recording", None) is True
+        for c in (config.cameras if config is not None else [])
+    )
+    if (native_enabled or continuous_requested) and native_manager is not None:
+        ring_native = getattr(app.state, "ring_native", None)
+        if ring_native is not None:
+            for cam in native_cameras:
+                if (
+                    getattr(cam, "native_provider", None) == "ring"
+                    and cam.id not in native_manager.streams
+                ):
+                    try:
+                        native_manager.streams[cam.id] = ring_native._resolve_source(
+                            cam.id, snapshot=False
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Skipping Ring stream pre-population for %s: %s", cam.id, exc)
+        try:
+            await native_manager.start()
+        except Go2RtcUnavailableError as exc:
+            logger.warning("Native streaming unavailable: %s", exc)
+            if detail is None:
+                detail = redact_error(exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to start native stream manager: %s", exc)
+            if detail is None:
+                detail = redact_error(exc)
+
+    poller = getattr(app.state, "native_event_poller", None)
+    if native_enabled:
+        if poller is None:
+            factory = getattr(app.state, "native_poller_factory", None)
+            try:
+                poller = factory() if factory is not None else build_native_event_poller(app)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to build native event poller: %s", exc)
+                if detail is None:
+                    detail = redact_error(exc)
+                poller = None
+            if poller is not None:
+                poller.config = config
+                app.state.native_event_poller = poller
+        if poller is not None:
+            try:
+                poller.start()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to start native event poller: %s", exc)
+                if detail is None:
+                    detail = redact_error(exc)
+
+    stream_manager_running = bool(
+        native_manager is not None and getattr(native_manager, "running", False)
+    )
+    event_poller_running = bool(poller is not None and getattr(poller, "running", False))
+    restart_required = bool(
+        native_enabled and (not stream_manager_running or not event_poller_running)
+    )
+    return {
+        "stream_manager_running": stream_manager_running,
+        "event_poller_running": event_poller_running,
+        "restart_required": restart_required,
+        "detail": detail,
+    }
+
+
 def create_app(
     config: LookoutConfig | None = None,
     repository: EventRepositoryPort | None = None,
@@ -482,99 +674,10 @@ def create_app(
                 logger.warning("Home Assistant sync reconciliation error: %s", exc)
 
         native_manager = getattr(app.state, "native_stream_manager", None)
-        native_cameras = (
-            [c for c in active_config.cameras if getattr(c, "native_provider", None)]
-            if active_config is not None
-            else []
-        )
-        native_enabled = bool(
-            native_cameras
-            or (active_config is not None and active_config.wyze.native_ingestion)
-            or (active_config is not None and active_config.ring.native_ingestion)
-        )
-        # Register every enabled camera (generic + native) in embedded go2rtc.
-        if active_config is not None and native_manager is not None:
-            wyze_native = getattr(app.state, "wyze_native", None)
-            ring_native = getattr(app.state, "ring_native", None)
-            for cam in active_config.cameras:
-                if not getattr(cam, "enabled", True):
-                    continue
-                provider = (getattr(cam, "native_provider", None) or "").lower()
-                source = getattr(cam, "stream_url", None)
-                if provider == "wyze" and wyze_native is not None:
-                    try:
-                        source = wyze_native._resolve_source(cam.id)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("Skipping Wyze source pre-population for %s: %s", cam.id, exc)
-                elif provider == "ring" and ring_native is not None:
-                    try:
-                        source = ring_native._resolve_source(cam.id, snapshot=False)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("Skipping Ring source pre-population for %s: %s", cam.id, exc)
-                if source:
-                    native_manager.streams.setdefault(cam.id, source)
-            # Do not pre-seed continuous-recording preload from config inheritance.
-        # Healthy/supported recorders will register preload via on_preload_change.
-
-        continuous_requested = bool(
-            getattr(getattr(active_config, "continuous_recording", None), "enabled", False)
-        ) or any(
-            getattr(c, "continuous_recording", None) is True
-            for c in (active_config.cameras if active_config is not None else [])
-        )
-        if (native_enabled or continuous_requested) and native_manager is not None:
-            ring_native = getattr(app.state, "ring_native", None)
-            if ring_native is not None:
-                for cam in native_cameras:
-                    if (
-                        getattr(cam, "native_provider", None) == "ring"
-                        and cam.id not in native_manager.streams
-                    ):
-                        try:
-                            native_manager.streams[cam.id] = ring_native._resolve_source(
-                                cam.id, snapshot=False
-                            )
-                        except Exception as exc:
-                            logger.debug(
-                                "Skipping Ring stream pre-population for %s: %s", cam.id, exc
-                            )
-            try:
-                await native_manager.start()
-            except Go2RtcUnavailableError as exc:
-                logger.warning("Native streaming unavailable: %s", exc)
-            except Exception as exc:
-                logger.warning("Failed to start native stream manager: %s", exc)
-            if native_enabled:
-                native_poller = NativeEventPoller(
-                    config=active_config,
-                    wyze=getattr(app.state, "wyze_native", None),
-                    ring=getattr(app.state, "ring_native", None),
-                    ingest=active_event_service.ingest_raw_event,
-                    on_event=_broadcast_event,
-                    on_clip_ready=_on_clip_ready,
-                    stream_manager=native_manager,
-                    record_clip=True,
-                    clip_duration=10.0,
-                    storage_base_path=media_dir,
-                    failure_backoff_seconds=60.0,
-                    max_concurrent_clips=runtime_health_config.max_concurrent_clips,
-                    interval=getattr(
-                        native_settings,
-                        "poll_interval_seconds",
-                        NativeConfig().poll_interval_seconds,
-                    ),
-                    lookback_seconds=getattr(
-                        native_settings, "lookback_seconds", NativeConfig().lookback_seconds
-                    ),
-                    event_queue_size=getattr(
-                        native_settings, "event_queue_size", NativeConfig().event_queue_size
-                    ),
-                    event_workers=getattr(
-                        native_settings, "event_workers", NativeConfig().event_workers
-                    ),
-                )
-                app.state.native_event_poller = native_poller
-                native_poller.start()
+        # A poller holds an event-loop-bound stop event; a restarted lifespan
+        # always builds a fresh one instead of reusing a stopped instance.
+        app.state.native_event_poller = None
+        await activate_native_runtime(app)
 
         # Continuous recorder service (start if enabled).
         recorder = getattr(app.state, "continuous_recorder", None)
@@ -780,6 +883,9 @@ def create_app(
     app.state.is_configured = is_configured
     app.state.repository = active_repo
     app.state.event_service = active_event_service
+    app.state.broadcast_event = _broadcast_event
+    app.state.media_dir = media_dir
+    app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
@@ -789,6 +895,7 @@ def create_app(
         getattr(active_config, "runtime_health", None) if active_config is not None else None
     ) or RuntimeHealthConfig()
     app.state.repository_fallback_error = repository_fallback_error
+    app.state.runtime_health_config = runtime_health_config
     app.state.started_at = datetime.now(UTC)
     app.state.runtime_health_probe = RuntimeHealthProbe(
         config=runtime_health_config,
@@ -814,6 +921,7 @@ def create_app(
     # Native ingestion: one embedded go2rtc manager shared by all native adapters.
     native_manager = NativeStreamManager(config=active_config)
     app.state.native_stream_manager = native_manager
+    app.state.native_poller_factory = None
     app.state.on_clip_ready = _on_clip_ready
     app.state.continuous_recorder = None
     wyze_native_config = active_config.wyze if active_config is not None else WyzeConfig()
