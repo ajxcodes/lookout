@@ -57,7 +57,53 @@ To ensure flawless interoperability with Home Assistant OS, Supervised, and Cont
 
 ---
 
-## 3. Running Local Smoke Tests
+## 3. Playwright E2E Browser Tests
+
+Playwright E2E tests run a real Lookout FastAPI app in-process (uvicorn background thread) and drive a Chromium browser against it. The harness is hermetic: it uses temporary config/storage paths and Playwright route mocking, so it never contacts real Wyze/Ring cloud services, real RTSP/WebRTC cameras, or a real Home Assistant supervisor.
+
+### Prerequisites
+
+```bash
+uv sync --all-extras --dev
+uv run playwright install --with-deps chromium
+```
+
+### Local commands
+
+```bash
+# Collect E2E tests (fast sanity check)
+uv run pytest tests/e2e --collect-only -q
+
+# Run the full Playwright E2E suite
+uv run pytest tests/e2e -q
+
+# Debug variants
+uv run pytest tests/e2e --headed
+uv run pytest tests/e2e --video=retain-on-failure --tracing=retain-on-failure
+```
+
+> Note: the default `uv run pytest` command ignores `tests/e2e` because of `addopts = "--ignore=tests/e2e"` in `pyproject.toml`. Run `pytest tests/e2e` explicitly.
+
+### Scripted local/CI-equivalent target
+
+```bash
+./scripts/smoke_ci.sh --e2e
+```
+
+This installs Chromium (if needed) and runs the Playwright E2E suite with the same trace/video flags used in CI.
+
+### CI job
+
+- Workflow: `.github/workflows/ci.yml`
+- Job: `playwright-e2e`
+- Command: `uv run pytest tests/e2e --video=retain-on-failure --tracing=retain-on-failure`
+- Artifact on failure/retention: `playwright-test-results` (contains traces/videos when retained)
+
+### Coverage map
+
+See [docs/E2E_COVERAGE.md](E2E_COVERAGE.md) for the flow-by-flow map of covered, added, and deferred scenarios.
+
+## 4. Running Local Smoke Tests
 
 You can run the entire smoke test suite on your local machine using the provided script [`scripts/smoke_ci.sh`](../scripts/smoke_ci.sh).
 
