@@ -17,6 +17,8 @@ from lookout.config.schema import ContinuousRecordingConfig, TranscodeConfig, re
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_STDERR_DRAIN_TIMEOUT_SECONDS = 5.0
+
 
 def _awaitable_dict_cls() -> Any:
     try:
@@ -119,6 +121,10 @@ class ContinuousRecorderService:
         )
 
         self.health_check_seconds = float(kwargs.get("health_check_seconds", 10.0))
+        self.stderr_drain_timeout = max(
+            0.0,
+            float(kwargs.get("stderr_drain_timeout", _DEFAULT_STDERR_DRAIN_TIMEOUT_SECONDS)),
+        )
         self.on_preload_change: PreloadCallback | None = kwargs.get("on_preload_change")
 
         # Optional config path for persistence (not required here).
@@ -468,7 +474,8 @@ class ContinuousRecorderService:
         await self._notify_preload_change()
 
     async def _wait_for_first_segment(self, camera_id: str, proc: Any) -> bool:
-        deadline = asyncio.get_event_loop().time() + max(0.0, self.health_check_seconds)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, self.health_check_seconds)
         poll = 0.5
         while True:
             if self._stop_event.is_set():
@@ -488,7 +495,7 @@ class ContinuousRecorderService:
                     polled = None
                 if polled is not None:
                     return False
-            now = asyncio.get_event_loop().time()
+            now = loop.time()
             if now >= deadline:
                 return False
             await asyncio.sleep(min(poll, max(0.0, deadline - now)))
@@ -520,6 +527,30 @@ class ContinuousRecorderService:
                 data = data[-max_bytes:]
             return data.decode("utf-8", errors="replace").strip()
         except Exception:  # noqa: BLE001
+            return ""
+
+    async def _collect_stderr_tail(
+        self,
+        proc: Any,
+        task: asyncio.Task[str] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        """Collect the bounded stderr tail without ever blocking on a live pipe."""
+        pending: asyncio.Task[str] = (
+            task if task is not None else asyncio.ensure_future(self._read_stderr_tail(proc))
+        )
+        limit = self.stderr_drain_timeout if timeout is None else max(0.0, timeout)
+        try:
+            return await asyncio.wait_for(pending, timeout=limit)
+        except TimeoutError:
+            logger.warning("Timed out draining recorder stderr after %.2fs", limit)
+            return ""
+        except asyncio.CancelledError:
+            pending.cancel()
+            raise
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not fail supervision
+            logger.debug("stderr tail collection failed: %s", exc)
             return ""
 
     # ------------------------------------------------------------------
@@ -653,12 +684,12 @@ class ContinuousRecorderService:
                     if float(self.health_check_seconds).is_integer()
                     else self.health_check_seconds
                 )
-                stderr_tail = ""
-                if stderr_tail_task is not None:
-                    with contextlib.suppress(Exception):
-                        stderr_tail = await stderr_tail_task
-                else:
-                    stderr_tail = await self._read_stderr_tail(proc)
+                if rc is None:
+                    # The child is still running: reap it first so its stderr
+                    # pipe reaches EOF; otherwise draining the tail would block
+                    # forever on a hung process.
+                    await terminate_and_reap(proc, cleanup_group=True)
+                stderr_tail = await self._collect_stderr_tail(proc, stderr_tail_task)
                 if rc is None:
                     err = f"No continuous segment written within {window}s"
                     if stderr_tail:
@@ -693,12 +724,7 @@ class ContinuousRecorderService:
                         break
                     await asyncio.sleep(0.05)
 
-            stderr_tail = ""
-            if stderr_tail_task is not None:
-                with contextlib.suppress(Exception):
-                    stderr_tail = await stderr_tail_task
-            else:
-                stderr_tail = await self._read_stderr_tail(proc)
+            stderr_tail = await self._collect_stderr_tail(proc, stderr_tail_task)
 
             if self._stop_event.is_set():
                 return
