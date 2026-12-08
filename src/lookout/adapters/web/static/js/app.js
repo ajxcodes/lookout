@@ -313,6 +313,7 @@ class LookoutApp {
         console.log("Runtime AI mode updated to:", mode);
       },
       onFocusViewChanged: (prefs) => this.updateFocusPreferences(prefs),
+      onCamerasChanged: () => this.fetchCameras(),
     });
 
     const videoContainer = document.querySelector(".video-container");

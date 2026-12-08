@@ -1,5 +1,6 @@
 """REST API endpoints for first-run onboarding setup wizard."""
 
+import copy
 import logging
 import shutil
 import socket
@@ -44,9 +45,11 @@ _PROVIDER_CREDENTIAL_FIELDS = (
     "api_key",
 )
 
+_NATIVE_STATE_FIELDS = ("native_ingestion", "native_device_ids")
 
-def _merge_live_provider_credentials(body: dict[str, Any], live_config: Any) -> None:
-    """Carry credentials from the live config into a finalize body.
+
+def _merge_live_provider_state(body: dict[str, Any], live_config: Any) -> None:
+    """Carry credentials and native ingestion state from the live config.
 
     Step 2 of the first-run wizard authenticates a provider and writes the
     issued token onto ``app.state.config``.  The finalize payload is the
@@ -54,6 +57,10 @@ def _merge_live_provider_credentials(body: dict[str, Any], live_config: Any) -> 
     and saving it verbatim would replace the fresh token with schema defaults.
     Copy the live provider section (or its missing credential fields) into the
     body whenever the posted payload does not supply a credential value.
+
+    Native adoption during the wizard mutates the live provider section as
+    well; carried ``native_ingestion``/``native_device_ids`` values keep a
+    stale finalize payload from silently disabling ingestion.
     """
     if live_config is None:
         return
@@ -75,6 +82,12 @@ def _merge_live_provider_credentials(body: dict[str, Any], live_config: Any) -> 
             value = getattr(live_section, field, None)
             if value is not None:
                 body_section[field] = value
+        for field in _NATIVE_STATE_FIELDS:
+            if field in body_section:
+                continue
+            value = getattr(live_section, field, None)
+            if value is not None:
+                body_section[field] = copy.deepcopy(value)
 
 
 def _load_prefill_config(request: Request) -> LookoutConfig:
@@ -356,7 +369,7 @@ async def finalize_setup(request: Request) -> dict[str, Any]:
 
     # Preserve credentials attached by the step-2 authentication before the
     # body (which may omit provider sections) replaces the runtime config.
-    _merge_live_provider_credentials(merged, getattr(request.app.state, "config", None))
+    _merge_live_provider_state(merged, getattr(request.app.state, "config", None))
 
     try:
         validated_config = LookoutConfig.model_validate(merged)
