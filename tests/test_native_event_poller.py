@@ -911,3 +911,83 @@ async def test_poller_counts_evm_only_events_with_fetched_count() -> None:
     assert status["filtered"] == 0
     assert status["deduped"] == 0
     assert status["dropped"] == 0
+
+
+async def test_tick_drains_events_concurrently_with_polling() -> None:
+    """A one-slot queue must not drop a tick's events while cameras are polled."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {
+                    "event_id": f"evt-{index}",
+                    "kind": "motion",
+                    "timestamp": f"2026-01-01T00:00:{index:02d}+00:00",
+                }
+                for index in range(5)
+            ]
+        }
+    )
+    ingested: list[str] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        await asyncio.sleep(0)  # a real ingest always yields to the loop
+        ingested.append(payload["metadata"]["event_id"])
+        return {"id": payload["metadata"]["event_id"]}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+        event_queue_size=1,
+        event_workers=1,
+    )
+
+    await poller._tick()
+
+    assert len(ingested) == 5
+    assert poller.status()["cameras"]["door"]["dropped"] == 0
+
+
+async def test_tick_rolls_back_dedup_when_queue_put_times_out() -> None:
+    """A timed-out enqueue is retryable: the dedup key is rolled back and counted."""
+    adapter = FakeAdapter(
+        {
+            "door": [
+                {
+                    "event_id": f"evt-{index}",
+                    "kind": "motion",
+                    "timestamp": f"2026-01-01T00:00:{index:02d}+00:00",
+                }
+                for index in range(1, 4)
+            ]
+        }
+    )
+    release = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        await release.wait()
+        return {"id": payload["metadata"]["event_id"]}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+        event_queue_size=1,
+        event_workers=1,
+        event_put_timeout=0.05,
+    )
+
+    tick = asyncio.create_task(poller._tick())
+    await asyncio.sleep(0.2)
+
+    assert poller.status()["cameras"]["door"]["dropped"] == 1
+    assert ("ring", "evt-1") in poller._seen
+    assert ("ring", "evt-2") in poller._seen
+    assert ("ring", "evt-3") not in poller._seen
+
+    release.set()
+    await asyncio.wait_for(tick, 2)
