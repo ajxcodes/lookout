@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.web.app import create_app
 from lookout.adapters.wyze_agora_ptz import (
@@ -140,7 +141,7 @@ def _build_app(tmp_path: Path, adapter) -> TestClient:
         cameras=config.cameras,
         ptz_adapters={"cam1": adapter},
         config=config,
-        config_path=config_path,
+        config_store=AtomicConfigStore(config_path),
     )
     return TestClient(app)
 

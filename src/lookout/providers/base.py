@@ -129,6 +129,7 @@ class ProviderManifest(BaseModel):
     default_camera_name: str | None = None
     supported_2fa: list[str] = Field(default_factory=list)
     auth_fields: list[dict[str, Any]] = Field(default_factory=list)
+    auth_guidance: list[str] = Field(default_factory=list)
     badge: str = ""
     docs_url: str | None = None
 
@@ -161,6 +162,46 @@ class ProviderDriverProtocol(Protocol):
     def get_stream_urls(self, config: LookoutConfig | None = None) -> list[StreamDescriptor]: ...
     def get_ui_manifest(self) -> ProviderManifest: ...
     def get_logger(self) -> logging.Logger: ...
+
+
+@runtime_checkable
+class SidecarProviderPort(Protocol):
+    """Protocol for bridge sidecar authentication, probing, and config synchronization.
+
+    This SPI lives in the provider layer (next to ``ProviderDriverProtocol``)
+    because its contract is expressed in the provider/config vocabulary; the
+    ports package stays free of ``lookout.config`` imports.
+    """
+
+    provider_id: str
+    display_name: str
+    default_ports: dict[str, int]
+
+    def probe_existing(self, config: LookoutConfig | None = None) -> dict[str, Any] | Any:
+        """Detect existing environment variables, active sockets, or pre-authenticated bridges."""
+        ...
+
+    def initiate_login(self, credentials: dict[str, Any]) -> dict[str, Any] | Any:
+        """Initiate provider authentication or trigger interactive 2FA challenge."""
+        ...
+
+    def verify_2fa(self, session_id: str, code: str) -> dict[str, Any] | Any:
+        """Verify 2FA challenge code and obtain authenticated tokens."""
+        ...
+
+    def sync_environment(self, config: LookoutConfig, base_dir: Path) -> Path | list[Path]:
+        """Synchronize provider container environment variables to env file."""
+        ...
+
+    def test_connection(self, endpoint: str | None = None) -> dict[str, Any] | Any:
+        """Verify stream or sidecar API endpoint reachability."""
+        ...
+
+    def adopt_stream(
+        self, stream_url: str, camera_id: str, camera_name: str, config: LookoutConfig
+    ) -> CameraConfig:
+        """Adopt pre-existing stream into system camera configuration."""
+        ...
 
 
 class BaseProviderDriver(abc.ABC):

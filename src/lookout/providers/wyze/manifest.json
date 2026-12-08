@@ -10,12 +10,16 @@
     "http": 5000,
     "rtsp": 8554
   },
-  "default_stream_url": "rtsp://localhost:8554/",
-  "default_camera_name": "Wyze Cam",
+  "default_stream_url": "rtsp://localhost:8554/wyze_cam",
+  "default_camera_name": "Wyze Cam Bridge",
   "supported_2fa": [
     "totp",
     "sms",
     "email"
+  ],
+  "auth_guidance": [
+    "Wyze requires the Developer API Key ID and API Key from the Wyze Developer Console; login fails without them.",
+    "If your Wyze account uses SSO, set a Wyze password in the Wyze app first."
   ],
   "auth_fields": [
     {
@@ -30,6 +34,20 @@
       "label": "Wyze Password",
       "type": "password",
       "required": true
+    },
+    {
+      "key": "key_id",
+      "label": "Wyze Developer API Key ID",
+      "type": "text",
+      "required": true,
+      "placeholder": "Developer Console Key ID"
+    },
+    {
+      "key": "api_key",
+      "label": "Wyze Developer API Key",
+      "type": "password",
+      "required": true,
+      "placeholder": "Developer Console API Key"
     }
   ],
   "docs_url": "https://github.com/mrlt8/docker-wyze-bridge"

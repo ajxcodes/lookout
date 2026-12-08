@@ -1,5 +1,8 @@
 """Unit and integration tests for the first-run onboarding setup wizard."""
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +14,8 @@ from fastapi.testclient import TestClient
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.web.app import create_app
 from lookout.providers.wyze.authenticator import WyzeChallenge
+
+_JS_DIR = Path(__file__).parents[1] / "src/lookout/adapters/web/static/js"
 
 
 @pytest.fixture
@@ -76,9 +81,10 @@ def test_setup_test_notification_ping(unconfigured_app) -> None:
 
 
 def test_wizard_renders_four_auth_states_without_hardcoded_credentials() -> None:
-    """TR-16 (AC6): wizard handles pre_authenticated/2fa_required/authenticated/error."""
+    """TR-16 (AC6): the shared component handles every auth state."""
     source = (
-        Path(__file__).parents[1] / "src/lookout/adapters/web/static/js/setup-wizard.js"
+        Path(__file__).parents[1]
+        / "src/lookout/adapters/web/static/js/components/provider-auth-card.js"
     ).read_text(encoding="utf-8")
     for state in ("pre_authenticated", "2fa_required", "authenticated", "error"):
         assert state in source
@@ -87,15 +93,22 @@ def test_wizard_renders_four_auth_states_without_hardcoded_credentials() -> None
     assert "logout" in source.lower()
 
 
-def test_no_totp_secret_or_api_key_fields_in_wizard() -> None:
-    """TR-11 (AC4): the wizard never asks for a TOTP secret or API key/ID."""
+def test_wizard_collects_developer_keys_but_never_totp_secret() -> None:
+    """TR-11 (AC1/AC4): the shared component collects the developer pair, never a TOTP secret."""
     static = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
-    html = (static / "setup.html").read_text(encoding="utf-8")
-    script = (static / "js/setup-wizard.js").read_text(encoding="utf-8")
-    assert "cred-totp" not in html
-    assert "cred-api-id" not in html
-    assert "cred-api-key" not in html
-    combined = (html + script).lower()
+    component = (static / "js/components/provider-auth-card.js").read_text(encoding="utf-8")
+    wyze_manifest = (
+        Path(__file__).parents[1] / "src/lookout/providers/wyze/manifest.json"
+    ).read_text(encoding="utf-8")
+    ring_manifest = (
+        Path(__file__).parents[1] / "src/lookout/providers/ring/manifest.json"
+    ).read_text(encoding="utf-8")
+    assert "cred-api-id" in component
+    assert "cred-api-key" in component
+    assert "cred-totp" not in component
+    assert "api_id" in component
+    assert "api_key" in component
+    combined = (component + wyze_manifest + ring_manifest).lower()
     assert "authenticator" in combined
     assert "totp_key" not in combined
 
@@ -253,6 +266,144 @@ def test_first_run_no_2fa_token_survives_finalize(tmp_path: Path) -> None:
     saved = yaml.safe_load(target_path.read_text(encoding="utf-8"))
     assert saved["wyze"]["auth_token"] == "NO2FA_A"
     assert saved["wyze"]["refresh_token"] == "NO2FA_R"
+
+
+def test_first_run_developer_keys_survive_finalize(tmp_path: Path) -> None:
+    """TR-7 (AC1): step-2 developer keys reach config.yaml through finalize."""
+    issuer = FakeWyzeIssuer()
+    inject_fake_issuers(wyze=issuer)
+    client, app, target_path = _first_run_app(tmp_path)
+
+    login = client.post(
+        "/api/auth/wyze/login",
+        json={
+            "email": "u@example.com",
+            "password": "pw",
+            "api_id": "api-id-123",
+            "api_key": "api-key-456",
+        },
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["status"] == "2fa_required"
+
+    verify = client.post(
+        "/api/auth/wyze/verify",
+        json={"session_id": login.json()["session_id"], "code": "654321"},
+    )
+    assert verify.json()["status"] == "authenticated", verify.text
+
+    finalize = client.post("/api/setup/finalize", json=_wizard_payload())
+    assert finalize.status_code == 200, finalize.text
+
+    saved = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+    assert saved["wyze"]["key_id"] == "api-id-123"
+    assert saved["wyze"]["api_key"] == "api-key-456"
+
+
+def _run_provider_cards_dom_check(tmp_path: Path) -> dict[str, Any]:
+    """Run the headless provider-card harness and return its DOM_RESULT payload."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the provider-card DOM-level test")
+    harness = Path(__file__).parent / "js" / "setup_provider_cards_dom_check.mjs"
+    proc = subprocess.run(
+        [node, str(harness), str(_JS_DIR)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for line in proc.stdout.splitlines():
+        if line.startswith("DOM_RESULT="):
+            return json.loads(line[len("DOM_RESULT=") :])
+    raise AssertionError(f"DOM harness produced no result: {proc.stdout} {proc.stderr}")
+
+
+def test_every_provider_card_exposes_canonical_actions(tmp_path: Path) -> None:
+    """TR-8 (AC1/AC5): every manifest provider card exposes the canonical five actions."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
+
+    cards = rendered["before"]["cards"]
+    assert {card["id"] for card in cards} == {
+        "card-provider-wyze",
+        "card-provider-ring",
+    }
+    for card in cards:
+        assert card["buttons"] == expected
+        for label in expected:
+            assert card["buttons"].count(label) == 1
+        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 5
+
+
+def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -> None:
+    """TR-2 (AC2): Rotate opens the forced modal and posts to /rotate with force."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+
+    assert rendered["rotate"]["display"] == "flex"
+    assert rendered["rotate"]["title"] == "Rotate WYZE credentials"
+    assert rendered["rotate"]["force"] is True
+    assert rendered["rotateRequest"]["url"].endswith("/api/auth/wyze/rotate")
+    assert rendered["rotateRequest"]["method"] == "POST"
+    assert rendered["rotateRequest"]["body"]["force"] is True
+
+
+def test_provider_cards_do_not_duplicate_on_rerender(tmp_path: Path) -> None:
+    """TR-3 (AC3): re-entering Step 2 rebuilds the cards without duplicates."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
+
+    after = rendered["after"]
+    assert after["cardCount"] == 2
+    assert after["duplicateIds"] == []
+    for card in after["cards"]:
+        assert card["buttons"] == expected
+        for label in expected:
+            assert card["buttons"].count(label) == 1
+
+
+def test_setup_html_has_no_hardcoded_provider_cards() -> None:
+    """TR-4 (AC5): the static markup has no cards; the shared component is the only path."""
+    static = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
+    html = (static / "setup.html").read_text(encoding="utf-8")
+    script = (static / "js/setup-wizard.js").read_text(encoding="utf-8")
+    component = (static / "js/components/provider-auth-card.js").read_text(encoding="utf-8")
+
+    assert 'id="sidecar-providers-list"' in html
+    for pid in ("wyze", "ring"):
+        for element in (
+            f'id="card-provider-{pid}"',
+            f'id="btn-adopt-{pid}"',
+            f'id="btn-auth-{pid}"',
+            f'id="btn-rotate-{pid}"',
+            f'id="btn-logout-{pid}"',
+            f'id="btn-test-{pid}"',
+        ):
+            assert element not in html
+    assert "modal-credentials" not in html
+    assert "modal-2fa" not in html
+    assert "cred-" not in html
+
+    assert "ProviderAuthPanel" in script
+    assert "renderProviderCards" not in script
+    for label in ("Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"):
+        assert label in component
+
+
+def test_adopt_prefill_comes_from_the_manifest(tmp_path: Path) -> None:
+    """TR-6 (AC1): Adopt pre-fills the same stream URI the old hardcoded card used."""
+    rendered = _run_provider_cards_dom_check(tmp_path)
+
+    assert rendered["adopt"]["url"] == "rtsp://localhost:8554/wyze_cam"
+    assert rendered["adopt"]["cameraId"] == "wyze-camera"
+    assert rendered["adopt"]["cameraName"] == "Wyze Cam Bridge"
+
+    providers = Path(__file__).parents[1] / "src/lookout/providers"
+    wyze = json.loads((providers / "wyze" / "manifest.json").read_text(encoding="utf-8"))
+    ring = json.loads((providers / "ring" / "manifest.json").read_text(encoding="utf-8"))
+    assert wyze["default_stream_url"] == "rtsp://localhost:8554/wyze_cam"
+    assert ring["default_stream_url"] == "ring://doorbell_1"
 
 
 def test_finalize_keeps_explicit_body_credentials(tmp_path: Path) -> None:

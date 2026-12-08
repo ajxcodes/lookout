@@ -2,6 +2,7 @@
 
 from lookout.ports.egress import (
     AudioClassifierPort,
+    ConfigStorePort,
     EventRepositoryPort,
     FaceRecognitionPort,
     MediaArchivalPort,
@@ -16,10 +17,10 @@ from lookout.ports.ingress import (
     EventIngressPort,
     ViewerApiPort,
 )
-from lookout.ports.sidecar_provider import SidecarProviderPort
 
 __all__ = [
     "AudioClassifierPort",
+    "ConfigStorePort",
     "EventIngressPort",
     "EventRepositoryPort",
     "FaceRecognitionPort",
@@ -27,7 +28,6 @@ __all__ = [
     "MediaTranscoderPort",
     "NotificationPort",
     "PtzControlPort",
-    "SidecarProviderPort",
     "StorageServicePort",
     "VideoRecorderPort",
     "ViewerApiPort",

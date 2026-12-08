@@ -9,6 +9,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.web.app import create_app
 from lookout.adapters.wyze_iot_cloud import (
@@ -20,6 +21,7 @@ from lookout.adapters.wyze_iot_cloud import (
 )
 from lookout.adapters.wyze_signing import WyzeSigner
 from lookout.config.schema import CameraConfig, LookoutConfig, StorageConfig, WyzeConfig
+from lookout.domain.errors import UnsupportedCapabilityError
 from lookout.domain.ptz_service import PtzControlService
 from lookout.ports.egress import MotionTagPort
 
@@ -146,7 +148,7 @@ def _build_app(tmp_path, adapter) -> tuple[LookoutConfig, Path, TestClient]:
         cameras=config.cameras,
         motion_tag_adapter=adapter,
         config=config,
-        config_path=config_path,
+        config_store=AtomicConfigStore(config_path),
     )
     return config, config_path, TestClient(app)
 
@@ -517,9 +519,8 @@ async def test_set_motion_tag_skips_cloud_write_when_unsupported():
     adapter = _adapter(iot)
     camera = _wyze_camera()
     service = PtzControlService(cameras=[camera], motion_tag_adapter=adapter)
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(UnsupportedCapabilityError):
         await service.set_motion_tag("cam1", True)
-    assert getattr(excinfo.value, "status_code", None) == 501
     assert iot.write_bodies == []
     assert camera.motion_tag_enabled is None
 

@@ -11,9 +11,22 @@
 <body>
   <div class="setup-container">
     <header class="setup-header">
-      <h1 class="setup-title">Lookout Setup Wizard</h1>
-      <p class="setup-subtitle">Configure your privacy-first smart home camera intelligence platform in under 3 minutes.</p>
+      <h1 class="setup-title" id="setup-title">Lookout Setup Wizard</h1>
+      <p class="setup-subtitle" id="setup-subtitle">Configure your privacy-first smart home camera intelligence platform in under 3 minutes.</p>
     </header>
+
+    <section class="auth-only-panel" id="auth-only-panel" hidden>
+      <div>
+        <h2 class="panel-title" id="auth-only-title">Provider Credentials</h2>
+        <p class="panel-desc" id="auth-only-desc">
+          Authenticate, rotate, or log out of your camera provider accounts. Changes save immediately.
+        </p>
+      </div>
+      <div id="auth-only-providers-list" style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm);"></div>
+      <div class="auth-only-footer">
+        <button class="btn btn-primary" id="btn-auth-only-close" type="button">Done</button>
+      </div>
+    </section>
 
     <nav class="stepper-nav">
       <div class="step-indicator active" data-step="1">
@@ -42,7 +55,7 @@
     <section class="step-panel active" id="step-1">
       <div>
         <h2 class="panel-title">Step 1: AI Inference Provider</h2>
-        <p class="panel-desc">Select your preferred vision model tier. Lookout defaults to a local Ollama instance for complete privacy.</p>
+        <p class="panel-desc">Select your preferred vision model tier. Lookout defaults to a local Ollama instance for complete privacy. Existing values are prefilled; leaving a credential blank keeps the stored secret.</p>
       </div>
 
       <div class="form-group">
@@ -63,6 +76,7 @@
       <div class="form-group" id="key-group">
         <label class="form-label" for="ai-key">API Key (if using Cloud tier)</label>
         <input class="form-input" id="ai-key" type="password" placeholder="Optional for Ollama">
+        <small id="ai-key-status" style="display:block;font-size:0.75rem;color:var(--text-muted);margin-top:4px;"></small>
       </div>
 
       <div class="form-group" id="model-group">
@@ -83,37 +97,13 @@
         <p class="panel-desc">Add camera RTSP/HTTP stream URLs, adopt detected bridge streams, or authenticate Wyze & Ring accounts.</p>
       </div>
 
-      <!-- Sidecar Bridge Integrations -->
+      <!-- Camera Provider Accounts -->
       <div style="background:var(--bg-subtle);padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);">
-        <h3 style="font-size:0.875rem;font-weight:600;margin-bottom:var(--space-xs);">Bridge Sidecars & Ecosystem Accounts</h3>
-        <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-sm);">Connect directly via native 2FA cloud authentication and embedded go2rtc streams.</p>
+        <h3 style="font-size:0.875rem;font-weight:600;margin-bottom:var(--space-xs);">Camera Provider Accounts</h3>
+        <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-sm);">Authenticate native Wyze and Ring accounts with 2FA, then adopt streams served by the embedded go2rtc server.</p>
         
         <div id="sidecar-providers-list" style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm);margin-bottom:var(--space-sm);">
-          <!-- Wyze Provider Card -->
-          <div class="sidecar-card" id="card-provider-wyze" style="border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:var(--space-sm);background:var(--bg-surface);">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-xs);">
-              <span style="font-weight:600;font-size:0.8125rem;">Wyze Cam Bridge</span>
-              <span class="badge" id="badge-wyze-status" style="font-size:0.6875rem;padding:2px 6px;border-radius:4px;background:var(--bg-subtle);color:var(--text-muted);">Checking...</span>
-            </div>
-            <div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-xs);" id="desc-wyze">Native Wyze Cloud + embedded go2rtc</div>
-            <div style="display:flex;gap:var(--space-xs);">
-              <button class="btn btn-sm" id="btn-adopt-wyze" type="button" style="font-size:0.75rem;padding:3px 8px;">Adopt Stream</button>
-              <button class="btn btn-sm btn-primary" id="btn-auth-wyze" type="button" style="font-size:0.75rem;padding:3px 8px;">Authenticate</button>
-            </div>
-          </div>
-
-          <!-- Ring Provider Card -->
-          <div class="sidecar-card" id="card-provider-ring" style="border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:var(--space-sm);background:var(--bg-surface);">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-xs);">
-              <span style="font-weight:600;font-size:0.8125rem;">Ring Video Doorbell</span>
-              <span class="badge" id="badge-ring-status" style="font-size:0.6875rem;padding:2px 6px;border-radius:4px;background:var(--bg-subtle);color:var(--text-muted);">Checking...</span>
-            </div>
-            <div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-xs);" id="desc-ring">Native Ring Cloud + embedded go2rtc</div>
-            <div style="display:flex;gap:var(--space-xs);">
-              <button class="btn btn-sm" id="btn-adopt-ring" type="button" style="font-size:0.75rem;padding:3px 8px;">Adopt Stream</button>
-              <button class="btn btn-sm btn-primary" id="btn-auth-ring" type="button" style="font-size:0.75rem;padding:3px 8px;">Authenticate</button>
-            </div>
-          </div>
+          <p class="provider-placeholder" style="font-size:0.75rem;color:var(--text-muted);grid-column:1 / -1;">Loading providers…</p>
         </div>
       </div>
 
@@ -160,55 +150,6 @@
         </div>
       </div>
     </section>
-
-    <!-- Interactive 2FA Modal -->
-    <div class="modal-backdrop" id="modal-2fa" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);align-items:center;justify-content:center;z-index:9999;">
-      <div class="modal-box" style="background:#1e293b;padding:24px;border-radius:8px;max-width:420px;width:90%;color:#fff;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <h3 id="modal-2fa-title" style="margin:0;font-size:1.125rem;font-weight:600;">Two-Factor Authentication</h3>
-          <button class="btn" id="modal-2fa-close" type="button" style="padding:2px 8px;">✕</button>
-        </div>
-        <p id="modal-2fa-desc" style="font-size:0.875rem;color:#94a3b8;margin-bottom:16px;">Enter the one-time code from your email, text message, or authenticator app.</p>
-        <div class="form-group" style="margin-bottom:16px;">
-          <label class="form-label" for="code-2fa" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Verification Code</label>
-          <input class="form-input" id="code-2fa" type="text" placeholder="123456" maxlength="8" style="width:100%;font-size:1.25rem;letter-spacing:4px;text-align:center;box-sizing:border-box;">
-        </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;font-size:0.75rem;color:#94a3b8;">
-          <span id="countdown-2fa">Expires in: 60s</span>
-          <button class="btn-link" id="btn-resend-2fa" type="button" style="background:none;border:none;color:#38bdf8;cursor:pointer;padding:0;">Resend Code</button>
-        </div>
-        <div id="status-2fa" style="font-size:0.8125rem;margin-bottom:16px;"></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button class="btn" id="btn-cancel-2fa" type="button">Cancel</button>
-          <button class="btn btn-primary" id="btn-verify-2fa" type="button">Verify Code</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Real provider credential modal (no credentials are ever hardcoded) -->
-    <div class="modal-backdrop" id="modal-credentials" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);align-items:center;justify-content:center;z-index:10000;">
-      <div class="modal-box" style="background:#1e293b;padding:24px;border-radius:8px;max-width:420px;width:90%;color:#fff;box-shadow:0 10px 25px rgba(0,0,0,0.5);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <h3 id="cred-title" style="margin:0;font-size:1.125rem;font-weight:600;">Provider Login</h3>
-          <button class="btn" id="cred-close" type="button" style="padding:2px 8px;">✕</button>
-        </div>
-        <p id="cred-desc" style="font-size:0.875rem;color:#94a3b8;margin-bottom:16px;">Enter your provider credentials to issue real tokens.</p>
-        <div class="form-group" style="margin-bottom:12px;">
-          <label class="form-label" for="cred-email" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Email</label>
-          <input class="form-input" id="cred-email" type="email" autocomplete="username" style="width:100%;box-sizing:border-box;">
-        </div>
-        <div class="form-group" style="margin-bottom:12px;">
-          <label class="form-label" for="cred-password" style="display:block;margin-bottom:4px;font-size:0.8125rem;">Password</label>
-          <input class="form-input" id="cred-password" type="password" autocomplete="current-password" style="width:100%;box-sizing:border-box;">
-        </div>
-        <div id="cred-status" style="font-size:0.8125rem;margin-bottom:16px;"></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button class="btn" id="btn-cred-cancel" type="button">Cancel</button>
-          <button class="btn btn-primary" id="btn-cred-submit" type="button">Authenticate</button>
-        </div>
-      </div>
-    </div>
-
 
     <!-- Step 3: Household -->
     <section class="step-panel" id="step-3">

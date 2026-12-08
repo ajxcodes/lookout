@@ -154,6 +154,8 @@ class FakeWyzeIssuer:
         self.resend_calls = 0
         self.disposed: list[str] = []
         self.last_email: str | None = None
+        self.last_key_id: str | None = None
+        self.last_api_key: str | None = None
 
     def begin_login(
         self,
@@ -164,6 +166,8 @@ class FakeWyzeIssuer:
     ) -> WyzeLoginStart:
         self.begin_calls += 1
         self.last_email = email
+        self.last_key_id = key_id
+        self.last_api_key = api_key
         if self.tokens is not None:
             return WyzeLoginStart(
                 issuer_session_id=None,

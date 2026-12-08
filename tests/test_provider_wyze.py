@@ -1,8 +1,10 @@
 """Unit tests for self-contained Wyze provider driver."""
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from auth_test_helpers import (
     WYZE_ISSUED_ACCESS,
     WYZE_ISSUED_REFRESH,
@@ -11,7 +13,11 @@ from auth_test_helpers import (
 )
 
 from lookout.config.schema import LookoutConfig, WyzeConfig
-from lookout.providers.wyze.authenticator import WyzeSdkIssuer
+from lookout.providers.wyze.authenticator import (
+    WyzeLoginError,
+    WyzeSdkIssuer,
+    _ensure_sdk_log_redaction,
+)
 from lookout.providers.wyze.driver import WyzeProviderDriver
 
 
@@ -19,6 +25,15 @@ class _HttpError(Exception):
     def __init__(self, status: int) -> None:
         super().__init__(f"HTTP {status}")
         self.response = SimpleNamespace(status_code=status)
+
+
+class _HttpErrorWithBody(Exception):
+    def __init__(self, payload: dict[str, object], status: int = 400) -> None:
+        super().__init__(
+            f"{status} Client Error: Bad Request for url: "
+            "https://auth-prod.api.wyze.com/api/user/login"
+        )
+        self.response = SimpleNamespace(status_code=status, json=lambda: payload)
 
 
 def _issuer_with(responses: list[object]) -> tuple[WyzeSdkIssuer, FakeAuthTransport]:
@@ -176,8 +191,91 @@ def test_no_2fa_login_returns_tokens_without_challenge() -> None:
     assert start.tokens["access_token"] == "NO2FA_A"
 
 
-def test_login_succeeds_without_key_id_or_api_key() -> None:
-    """TR-18 (AC7): login succeeds with no Developer API key headers."""
+def test_driver_forwards_developer_keys_to_issuer() -> None:
+    """TR-2 (AC1): the driver forwards api_id/api_key to the issuer unchanged."""
+    issuer = FakeWyzeIssuer()
+    driver = WyzeProviderDriver(token_issuer=issuer)
+
+    result = driver.authenticate(
+        {
+            "email": "user@wyze.com",
+            "password": "secure-password",
+            "api_id": "api-id-123",
+            "api_key": "api-key-456",
+        }
+    )
+
+    assert result.status == "2fa_required"
+    assert issuer.last_key_id == "api-id-123"
+    assert issuer.last_api_key == "api-key-456"
+
+
+def test_login_response_error_names_developer_key_and_error_code() -> None:
+    """TR-3 (AC2): a Wyze error body names the developer pair and errorCode."""
+    issuer, _transport = _issuer_with(
+        [_HttpErrorWithBody({"errorCode": 1000, "description": "Invalid User Name or Password"})]
+    )
+
+    with pytest.raises(WyzeLoginError) as excinfo:
+        issuer.begin_login("u@example.com", "pw", key_id="KID", api_key="KEY")
+
+    message = str(excinfo.value)
+    assert "errorCode 1000" in message
+    assert "Developer API Key ID" in message
+    assert "API Key" in message
+    assert "Bad Request for url" not in message
+
+
+def test_missing_developer_keys_error_names_key_fields() -> None:
+    """TR-4 (AC2): a keyless failed login names the missing developer pair."""
+    issuer, _transport = _issuer_with(
+        [_HttpErrorWithBody({"errorCode": 1000, "description": "Invalid User Name or Password"})]
+    )
+
+    with pytest.raises(WyzeLoginError) as excinfo:
+        issuer.begin_login("u@example.com", "pw")
+
+    message = str(excinfo.value)
+    assert "no Developer API Key ID or API Key was supplied" in message
+    assert "Bad Request for url" not in message
+
+
+def test_sso_only_login_error_is_actionable() -> None:
+    """TR-5 (AC3): an SSO-managed account gets a set-a-password message."""
+    issuer, _transport = _issuer_with(
+        [
+            _HttpErrorWithBody(
+                {"errorCode": 1005, "description": "This account is managed by Google SSO"}
+            )
+        ]
+    )
+
+    with pytest.raises(WyzeLoginError) as excinfo:
+        issuer.begin_login("u@example.com", "pw", key_id="KID", api_key="KEY")
+
+    message = str(excinfo.value)
+    assert "SSO" in message
+    assert "Set a Wyze password" in message
+
+
+def test_wyze_sdk_debug_log_filter_redacts_secrets(caplog) -> None:
+    """TR-9 (AC4): SDK debug records never emit developer keys or tokens."""
+    _ensure_sdk_log_redaction()
+    sdk_logger = logging.getLogger("wyze_sdk.service.base")
+
+    with caplog.at_level(logging.DEBUG, logger="wyze_sdk.service.base"):
+        sdk_logger.debug(
+            "headers: {'keyid': 'KID-SECRET', 'apikey': 'KEY-SECRET', "
+            "'authorization': 'Bearer TOKEN-SECRET'}"
+        )
+
+    assert "KID-SECRET" not in caplog.text
+    assert "KEY-SECRET" not in caplog.text
+    assert "TOKEN-SECRET" not in caplog.text
+
+
+def test_issuer_omits_key_headers_when_keys_absent() -> None:
+    """An issuer caller that supplies no developer keys sends no key headers."""
     issuer, transport = _issuer_with(
         [
             {

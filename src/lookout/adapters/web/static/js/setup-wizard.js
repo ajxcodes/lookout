@@ -2,13 +2,57 @@
  * 5-Step First-Run Onboarding Setup Wizard Controller.
  */
 import { resolveUrl } from "./utils/url.js";
+import { resolveSetupContext } from "./utils/entry-context.js";
+import { ProviderAuthPanel } from "./components/provider-auth-card.js";
 
 export class SetupWizard {
-  constructor() {
+  constructor({ locationSearch, storage, navigate } = {}) {
+    this.locationSearch =
+      locationSearch !== undefined
+        ? locationSearch
+        : typeof window !== "undefined" && window.location
+          ? window.location.search || ""
+          : "";
+    this.context = resolveSetupContext(this.locationSearch, resolveUrl("/"));
+    this.progressKey = `lookout.setupWizard.draft.v1.${this.context.source}`;
+    this.storage = storage !== undefined ? storage : this.defaultStorage();
+    this.navigate = navigate || null;
+    this.progressCleared = false;
+
     this.currentStep = 1;
     this.totalSteps = 5;
 
-    this.configData = {
+    this.configData = this.defaultConfig();
+    this.secretStatus = {};
+    this.loadedFromExisting = false;
+    this.dirty = {
+      aiProvider: false,
+      aiHost: false,
+      aiKey: false,
+      aiModel: false,
+      resident: false,
+      pet: false,
+      notification: false,
+    };
+
+    this.initElements();
+    this.bindEvents();
+    this.applyEntryContext();
+    if (!this.context.credentialsOnly) {
+      this.updateStepView();
+    }
+  }
+
+  defaultStorage() {
+    try {
+      return typeof window !== "undefined" ? window.sessionStorage || null : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  defaultConfig() {
+    return {
       system_name: "Lookout",
       residents: [],
       pets: [],
@@ -111,23 +155,31 @@ export class SetupWizard {
         enabled: true,
       },
     };
-
-    this.initElements();
-    this.bindEvents();
-    this.updateStepView();
   }
 
   initElements() {
     this.indicators = document.querySelectorAll(".step-indicator");
     this.panels = document.querySelectorAll(".step-panel");
+    this.stepperNav = document.querySelector(".stepper-nav");
+    this.setupFooter = document.querySelector(".setup-footer");
     this.btnPrev = document.getElementById("btn-prev");
     this.btnNext = document.getElementById("btn-next");
     this.btnFinalize = document.getElementById("btn-finalize");
+
+    // Entry-context chrome: title/subtitle and the credentials-only surface.
+    this.setupTitle = document.getElementById("setup-title");
+    this.setupSubtitle = document.getElementById("setup-subtitle");
+    this.authOnlyPanel = document.getElementById("auth-only-panel");
+    this.authOnlyTitle = document.getElementById("auth-only-title");
+    this.authOnlyDesc = document.getElementById("auth-only-desc");
+    this.authOnlyProvidersList = document.getElementById("auth-only-providers-list");
+    this.btnAuthOnlyClose = document.getElementById("btn-auth-only-close");
 
     // Step 1: AI
     this.aiProviderSelect = document.getElementById("ai-provider");
     this.aiHostInput = document.getElementById("ai-host");
     this.aiKeyInput = document.getElementById("ai-key");
+    this.aiKeyStatus = document.getElementById("ai-key-status");
     this.aiModelInput = document.getElementById("ai-model");
     this.btnTestAi = document.getElementById("btn-test-ai");
     this.aiStatusPill = document.getElementById("ai-status-pill");
@@ -144,39 +196,25 @@ export class SetupWizard {
     this.btnAddCam = document.getElementById("btn-add-cam");
     this.cameraListEl = document.getElementById("cameras-list");
 
-    // Step 2: Sidecar Integrations & 2FA Modal
-    this.badgeWyzeStatus = document.getElementById("badge-wyze-status");
-    this.badgeRingStatus = document.getElementById("badge-ring-status");
-    this.btnAdoptWyze = document.getElementById("btn-adopt-wyze");
-    this.btnAdoptRing = document.getElementById("btn-adopt-ring");
-    this.btnAuthWyze = document.getElementById("btn-auth-wyze");
-    this.btnAuthRing = document.getElementById("btn-auth-ring");
-    this.modal2fa = document.getElementById("modal-2fa");
-    this.modal2faClose = document.getElementById("modal-2fa-close");
-    this.modal2faTitle = document.getElementById("modal-2fa-title");
-    this.modal2faDesc = document.getElementById("modal-2fa-desc");
-    this.code2faInput = document.getElementById("code-2fa");
-    this.btnVerify2fa = document.getElementById("btn-verify-2fa");
-    this.btnCancel2fa = document.getElementById("btn-cancel-2fa");
-    this.btnResend2fa = document.getElementById("btn-resend-2fa");
-    this.countdown2fa = document.getElementById("countdown-2fa");
-    this.status2fa = document.getElementById("status-2fa");
-
-    // Real credential capture (no hardcoded credentials anywhere in the wizard).
-    this.modalCredentials = document.getElementById("modal-credentials");
-    this.credTitle = document.getElementById("cred-title");
-    this.credDesc = document.getElementById("cred-desc");
-    this.credEmail = document.getElementById("cred-email");
-    this.credPassword = document.getElementById("cred-password");
-    this.credStatus = document.getElementById("cred-status");
-    this.btnCredSubmit = document.getElementById("btn-cred-submit");
-    this.btnCredCancel = document.getElementById("btn-cred-cancel");
-    this.btnCredClose = document.getElementById("cred-close");
-    this.activeCredentialProvider = null;
-    this.forceAuth = false;
-    this.active2faProvider = null;
-    this.active2faSessionId = null;
-    this.countdownTimer = null;
+    // Step 2: provider accounts are rendered by the shared auth component.
+    const onboardingMount = document.getElementById("sidecar-providers-list");
+    this.providerCardsContainer = this.context.credentialsOnly
+      ? this.authOnlyProvidersList || onboardingMount
+      : onboardingMount;
+    this.providerAuthPanel = new ProviderAuthPanel({
+      container: this.providerCardsContainer,
+      adoptMode: this.context.credentialsOnly ? "api" : "callback",
+      onAdopt: this.context.credentialsOnly
+        ? null
+        : (manifest) =>
+            this.adoptBridgeStream(
+              manifest.id,
+              manifest.default_stream_url || `rtsp://localhost:8554/${manifest.id}`,
+              `${manifest.id}-camera`,
+              manifest.default_camera_name || manifest.display_name || manifest.name || manifest.id
+            ),
+      onAuthComplete: (provider, status) => this.handleAuthComplete(provider, status),
+    });
 
     // Step 3: Residents & Pets
     this.residentNameInput = document.getElementById("resident-name");
@@ -202,6 +240,57 @@ export class SetupWizard {
     this.btnPrev.addEventListener("click", () => this.prevStep());
     this.btnNext.addEventListener("click", () => this.nextStep());
     this.btnFinalize.addEventListener("click", () => this.finalize());
+    if (this.btnAuthOnlyClose) {
+      this.btnAuthOnlyClose.addEventListener("click", () => this.closeAndReturn());
+    }
+
+    // Dirty tracking: only edited fields are gathered into the payload.
+    const markDirty = (flag, element, eventName = "input") => {
+      if (element) {
+        element.addEventListener(eventName, () => {
+          this.dirty[flag] = true;
+          this.saveProgress();
+        });
+      }
+    };
+    markDirty("aiHost", this.aiHostInput);
+    markDirty("aiKey", this.aiKeyInput);
+    markDirty("aiModel", this.aiModelInput);
+    markDirty("resident", this.residentNameInput);
+    markDirty("resident", this.residentIdInput);
+    markDirty("pet", this.petNameInput);
+    markDirty("pet", this.petSpeciesSelect, "change");
+    markDirty("notification", this.notifNameInput);
+    markDirty("notification", this.notifTypeSelect, "change");
+    markDirty("notification", this.notifDestInput);
+
+    if (this.aiProviderSelect) {
+      this.aiProviderSelect.addEventListener("change", () => {
+        this.dirty.aiProvider = true;
+        this.dirty.aiHost = false;
+        this.dirty.aiKey = false;
+        this.dirty.aiModel = false;
+        this.prefillAiFields(this.aiProviderSelect.value);
+        this.saveProgress();
+      });
+    }
+
+    // Camera form edits persist a draft without claiming an onboarding step
+    // edit (the fields are only gathered when the camera is added).
+    const saveOnly = (element, eventName = "input") => {
+      if (element) element.addEventListener(eventName, () => this.saveProgress());
+    };
+    saveOnly(this.camIdInput);
+    saveOnly(this.camNameInput);
+    saveOnly(this.camUrlInput);
+    saveOnly(this.camLocationInput);
+    saveOnly(this.camTypeSelect, "change");
+    saveOnly(this.camEnabledInput, "change");
+
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("beforeunload", () => this.saveProgress());
+      window.addEventListener("pagehide", () => this.saveProgress());
+    }
 
     // Step 1: AI Test
     this.btnTestAi.addEventListener("click", async () => {
@@ -280,46 +369,8 @@ export class SetupWizard {
       this.camNameInput.value = "";
       this.camUrlInput.value = "";
       if (this.camLocationInput) this.camLocationInput.value = "";
+      this.saveProgress();
     });
-
-    // Sidecar bridge & 2FA events
-    if (this.btnAuthWyze) {
-      this.btnAuthWyze.addEventListener("click", () => this.startAuth("wyze"));
-    }
-    if (this.btnAuthRing) {
-      this.btnAuthRing.addEventListener("click", () => this.startAuth("ring"));
-    }
-    if (this.btnAdoptWyze) {
-      this.btnAdoptWyze.addEventListener("click", () =>
-        this.adoptBridgeStream("wyze", "rtsp://localhost:8554/wyze_cam", "wyze-camera", "Wyze Cam Bridge")
-      );
-    }
-    if (this.btnAdoptRing) {
-      this.btnAdoptRing.addEventListener("click", () =>
-        this.adoptBridgeStream("ring", "ring://doorbell_1", "ring-doorbell", "Ring Doorbell")
-      );
-    }
-    if (this.btnVerify2fa) {
-      this.btnVerify2fa.addEventListener("click", () => this.submit2fa());
-    }
-    if (this.btnCancel2fa) {
-      this.btnCancel2fa.addEventListener("click", () => this.close2faModal());
-    }
-    if (this.modal2faClose) {
-      this.modal2faClose.addEventListener("click", () => this.close2faModal());
-    }
-    if (this.btnResend2fa) {
-      this.btnResend2fa.addEventListener("click", () => this.resend2fa());
-    }
-    if (this.btnCredSubmit) {
-      this.btnCredSubmit.addEventListener("click", () => this.submitCredentials());
-    }
-    if (this.btnCredCancel) {
-      this.btnCredCancel.addEventListener("click", () => this.closeCredentialsModal());
-    }
-    if (this.btnCredClose) {
-      this.btnCredClose.addEventListener("click", () => this.closeCredentialsModal());
-    }
 
     // Step 3: Face Upload
     if (this.faceDropzone && this.faceFileInput) {
@@ -354,6 +405,298 @@ export class SetupWizard {
         this.setStatus(this.notifStatusPill, "error", err.message);
       }
     });
+  }
+
+  async loadExistingConfig() {
+    try {
+      const res = await fetch(resolveUrl("/api/setup/config"));
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data === "object") {
+          if (data.config && typeof data.config === "object") {
+            this.configData = this.deepMerge(this.defaultConfig(), data.config);
+          }
+          this.secretStatus =
+            data.secrets && typeof data.secrets === "object" ? data.secrets : {};
+          this.loadedFromExisting = Boolean(data.configured);
+          this.prefillFields();
+          this.renderCameraList();
+        }
+      }
+    } catch (_) {
+      // Keep the hardcoded defaults when prefill is unavailable.
+    }
+    this.restoreProgress();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Entry context (onboarding / admin / reauth)
+  // ---------------------------------------------------------------------------
+
+  applyEntryContext() {
+    if (!this.context.credentialsOnly) return;
+
+    const hide = (element) => {
+      if (!element) return;
+      element.hidden = true;
+      element.style.display = "none";
+    };
+    hide(this.stepperNav);
+    hide(this.setupFooter);
+    this.panels.forEach((panel) => panel.classList.remove("active"));
+
+    if (this.authOnlyPanel) this.authOnlyPanel.hidden = false;
+
+    if (this.context.source === "reauth") {
+      const provider = this.context.reauthProvider;
+      const label = provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "";
+      if (this.setupTitle) {
+        this.setupTitle.textContent = provider
+          ? `${label} Reauthentication`
+          : "Provider Reauthentication";
+      }
+      if (this.setupSubtitle) {
+        this.setupSubtitle.textContent =
+          "Enter your credentials to restore access. You will return to the camera when finished.";
+      }
+      if (this.btnAuthOnlyClose) this.btnAuthOnlyClose.textContent = "Back to camera";
+    } else {
+      if (this.setupTitle) this.setupTitle.textContent = "Provider Credentials";
+      if (this.setupSubtitle) {
+        this.setupSubtitle.textContent =
+          "Authenticate, rotate, or log out of your camera provider accounts. Changes save immediately.";
+      }
+      if (this.btnAuthOnlyClose) this.btnAuthOnlyClose.textContent = "Done";
+    }
+  }
+
+  handleAuthComplete(provider, status) {
+    if (this.context.source !== "reauth") return;
+    if (this.providerAuthPanel) this.providerAuthPanel.closeModals();
+    this.navigateTo(this.context.returnPath);
+  }
+
+  closeAndReturn() {
+    if (!this.context.credentialsOnly) this.saveProgress();
+    this.navigateTo(this.context.returnPath);
+  }
+
+  navigateTo(url) {
+    if (this.navigate) {
+      this.navigate(url);
+      return;
+    }
+    if (typeof window !== "undefined" && window.location) {
+      window.location.href = url;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draft progress
+  // ---------------------------------------------------------------------------
+
+  snapshotFormValues() {
+    return {
+      aiProvider: this.aiProviderSelect ? this.aiProviderSelect.value : "",
+      aiHost: this.aiHostInput ? this.aiHostInput.value : "",
+      aiKey: this.aiKeyInput ? this.aiKeyInput.value : "",
+      aiModel: this.aiModelInput ? this.aiModelInput.value : "",
+      camId: this.camIdInput ? this.camIdInput.value : "",
+      camName: this.camNameInput ? this.camNameInput.value : "",
+      camUrl: this.camUrlInput ? this.camUrlInput.value : "",
+      camLocation: this.camLocationInput ? this.camLocationInput.value : "",
+      camType: this.camTypeSelect ? this.camTypeSelect.value : "",
+      camEnabled: this.camEnabledInput ? Boolean(this.camEnabledInput.checked) : true,
+      residentName: this.residentNameInput ? this.residentNameInput.value : "",
+      residentId: this.residentIdInput ? this.residentIdInput.value : "",
+      petName: this.petNameInput ? this.petNameInput.value : "",
+      petSpecies: this.petSpeciesSelect ? this.petSpeciesSelect.value : "",
+      notifName: this.notifNameInput ? this.notifNameInput.value : "",
+      notifType: this.notifTypeSelect ? this.notifTypeSelect.value : "",
+      notifDest: this.notifDestInput ? this.notifDestInput.value : "",
+    };
+  }
+
+  applyFormValues(values) {
+    if (!values || typeof values !== "object") return;
+    const setValue = (element, value) => {
+      if (element && typeof value === "string") element.value = value;
+    };
+    setValue(this.aiProviderSelect, values.aiProvider);
+    setValue(this.aiHostInput, values.aiHost);
+    setValue(this.aiKeyInput, values.aiKey);
+    setValue(this.aiModelInput, values.aiModel);
+    setValue(this.camIdInput, values.camId);
+    setValue(this.camNameInput, values.camName);
+    setValue(this.camUrlInput, values.camUrl);
+    setValue(this.camLocationInput, values.camLocation);
+    setValue(this.camTypeSelect, values.camType);
+    if (this.camEnabledInput && typeof values.camEnabled === "boolean") {
+      this.camEnabledInput.checked = values.camEnabled;
+    }
+    setValue(this.residentNameInput, values.residentName);
+    setValue(this.residentIdInput, values.residentId);
+    setValue(this.petNameInput, values.petName);
+    setValue(this.petSpeciesSelect, values.petSpecies);
+    setValue(this.notifNameInput, values.notifName);
+    setValue(this.notifTypeSelect, values.notifType);
+    setValue(this.notifDestInput, values.notifDest);
+  }
+
+  readProgress() {
+    if (!this.storage) return null;
+    try {
+      const raw = this.storage.getItem(this.progressKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  saveProgress() {
+    if (this.context.credentialsOnly || this.progressCleared || !this.storage) return;
+    try {
+      this.gatherStepData();
+      this.storage.setItem(
+        this.progressKey,
+        JSON.stringify({
+          version: 1,
+          source: this.context.source,
+          currentStep: this.currentStep,
+          configData: this.configData,
+          dirty: this.dirty,
+          formValues: this.snapshotFormValues(),
+          savedAt: Date.now(),
+        })
+      );
+    } catch (_) {
+      // Storage may be unavailable (private mode) or over quota.
+    }
+  }
+
+  restoreProgress() {
+    const draft = this.readProgress();
+    if (!draft || draft.version !== 1 || draft.source !== this.context.source) return;
+
+    if (draft.configData && typeof draft.configData === "object") {
+      this.configData = this.deepMerge(this.defaultConfig(), draft.configData);
+    }
+    if (draft.dirty && typeof draft.dirty === "object") {
+      this.dirty = { ...this.dirty, ...draft.dirty };
+    }
+    const step = Number.parseInt(draft.currentStep, 10);
+    this.currentStep = Number.isFinite(step) ? Math.min(this.totalSteps, Math.max(1, step)) : 1;
+
+    this.prefillFields();
+    this.renderCameraList();
+    this.applyFormValues(draft.formValues);
+    this.updateStepView();
+  }
+
+  clearProgress() {
+    this.progressCleared = true;
+    if (!this.storage) return;
+    try {
+      this.storage.removeItem(this.progressKey);
+    } catch (_) {
+      // Nothing to clear when storage is unavailable.
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Navigation & finalize
+  // ---------------------------------------------------------------------------
+
+  async start() {
+    await this.loadExistingConfig();
+    if (!this.context.credentialsOnly) return;
+    await this.checkSidecars();
+    if (this.context.source === "reauth" && this.context.reauthProvider) {
+      await this.startAuth(this.context.reauthProvider, true);
+    }
+  }
+
+  deepMerge(base, override) {
+    if (Array.isArray(override)) return override.slice();
+    if (override && typeof override === "object") {
+      const result =
+        base && typeof base === "object" && !Array.isArray(base) ? { ...base } : {};
+      for (const [key, value] of Object.entries(override)) {
+        result[key] = this.deepMerge(result[key], value);
+      }
+      return result;
+    }
+    return override === undefined ? base : override;
+  }
+
+  currentAiProvider() {
+    const tier = this.configData?.cascade?.tiers?.[0];
+    if (tier === "opencode_go" || tier === "opencode_free") return "opencode";
+    if (tier === "local_edge" || tier === "offline") return "local_edge";
+    if (tier === "gemini") return "gemini";
+    return "ollama";
+  }
+
+  prefillFields() {
+    const provider = this.currentAiProvider();
+    if (this.aiProviderSelect) this.aiProviderSelect.value = provider;
+    this.prefillAiFields(provider);
+
+    const resident = this.configData.residents?.[0];
+    if (resident) {
+      if (this.residentNameInput) this.residentNameInput.value = resident.name || "";
+      if (this.residentIdInput) this.residentIdInput.value = resident.id || "";
+    }
+
+    const pet = this.configData.pets?.[0];
+    if (pet) {
+      if (this.petNameInput) this.petNameInput.value = pet.name || "";
+      if (this.petSpeciesSelect) this.petSpeciesSelect.value = pet.species || "dog";
+    }
+
+    const target = this.configData.notification_targets?.[0];
+    if (target) {
+      if (this.notifNameInput) this.notifNameInput.value = target.name || "";
+      if (this.notifTypeSelect) this.notifTypeSelect.value = target.target_type || "webhook";
+      if (this.notifDestInput) this.notifDestInput.value = target.destination || "";
+    }
+  }
+
+  prefillAiFields(provider) {
+    let host = "";
+    let model = "";
+    let secretKey = null;
+
+    if (provider === "ollama") {
+      host = this.configData.ollama?.host || "";
+      model = this.configData.ollama?.model || "";
+    } else if (provider === "gemini") {
+      host = this.configData.gemini?.api_url || "";
+      model = this.configData.gemini?.model || "";
+      secretKey = "gemini.api_key";
+    } else if (provider === "opencode") {
+      host = this.configData.opencode?.api_url || "";
+      model = this.configData.opencode?.model_go || "";
+      secretKey = "opencode.api_key";
+    }
+
+    if (this.aiHostInput) this.aiHostInput.value = host;
+    if (this.aiModelInput) this.aiModelInput.value = model;
+    if (this.aiKeyInput) this.aiKeyInput.value = "";
+    this.setSecretStatus(
+      this.aiKeyStatus,
+      secretKey ? Boolean(this.secretStatus[secretKey]) : false
+    );
+  }
+
+  setSecretStatus(element, configured) {
+    if (!element) return;
+    element.textContent = configured
+      ? "Configured — leave blank to keep existing"
+      : "Not configured";
+    element.dataset.configured = configured ? "true" : "false";
   }
 
   async uploadFace(file) {
@@ -391,16 +734,23 @@ export class SetupWizard {
       item.style.background = "var(--bg-subtle)";
       item.style.borderRadius = "var(--radius-md)";
       item.style.fontSize = "0.8125rem";
-      item.innerHTML = `
-        <span><strong>${c.name}</strong> (${c.id}) - <code>${c.stream_url}</code></span>
-        <button class="btn btn-danger" style="padding:2px 8px;font-size:0.75rem;">Remove</button>
-      `;
 
-      item.querySelector("button").addEventListener("click", () => {
+      const label = document.createElement("span");
+      label.innerHTML = `<strong>${c.name}</strong> (${c.id}) - <code>${c.stream_url}</code>`;
+
+      const removeBtn = document.createElement("button");
+      removeBtn.className = "btn btn-danger";
+      removeBtn.style.padding = "2px 8px";
+      removeBtn.style.fontSize = "0.75rem";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
         this.configData.cameras.splice(idx, 1);
         this.renderCameraList();
+        this.saveProgress();
       });
 
+      item.appendChild(label);
+      item.appendChild(removeBtn);
       this.cameraListEl.appendChild(item);
     });
   }
@@ -416,11 +766,14 @@ export class SetupWizard {
     if (this.currentStep < this.totalSteps) {
       this.currentStep += 1;
       this.updateStepView();
+      this.saveProgress();
     }
   }
 
   prevStep() {
     if (this.currentStep > 1) {
+      this.gatherStepData();
+      this.saveProgress();
       this.currentStep -= 1;
       this.updateStepView();
     }
@@ -429,39 +782,85 @@ export class SetupWizard {
   gatherStepData() {
     if (this.currentStep === 1) {
       const p = this.aiProviderSelect.value;
+      const host = this.aiHostInput.value.trim();
+      const model = this.aiModelInput.value.trim();
+      const key = this.aiKeyInput.value.trim();
+
       if (p === "ollama") {
-        this.configData.ollama.host = this.aiHostInput.value.trim() || this.configData.ollama.host;
-        this.configData.ollama.model = this.aiModelInput.value.trim() || this.configData.ollama.model;
+        if (this.dirty.aiHost && host) this.configData.ollama.host = host;
+        if (this.dirty.aiModel && model) this.configData.ollama.model = model;
       } else if (p === "gemini") {
-        this.configData.gemini.api_key = this.aiKeyInput.value.trim() || null;
+        if (this.dirty.aiHost && host) this.configData.gemini.api_url = host;
+        if (this.dirty.aiModel && model) this.configData.gemini.model = model;
+        if (this.dirty.aiKey && key) this.configData.gemini.api_key = key;
       } else if (p === "opencode") {
-        this.configData.opencode.api_key = this.aiKeyInput.value.trim() || null;
+        if (this.dirty.aiHost && host) this.configData.opencode.api_url = host;
+        if (this.dirty.aiModel && model) this.configData.opencode.model_go = model;
+        if (this.dirty.aiKey && key) this.configData.opencode.api_key = key;
       }
     } else if (this.currentStep === 3) {
       const resName = this.residentNameInput.value.trim();
       const resId = this.residentIdInput.value.trim() || "resident-1";
-      if (resName) {
-        this.configData.residents = [{ id: resId, name: resName, notification_targets: ["default-target"], enrolled_faces: [] }];
+      if (this.dirty.resident && resName) {
+        if (!Array.isArray(this.configData.residents)) this.configData.residents = [];
+        if (this.configData.residents.length === 0) {
+          this.configData.residents.push({
+            id: resId,
+            name: resName,
+            notification_targets: [],
+            enrolled_faces: [],
+          });
+        } else {
+          this.configData.residents[0].name = resName;
+          this.configData.residents[0].id = resId;
+        }
       }
       const petName = this.petNameInput.value.trim();
-      if (petName) {
-        this.configData.pets = [{ id: petName.toLowerCase(), name: petName, species: this.petSpeciesSelect.value }];
+      if (this.dirty.pet && petName) {
+        if (!Array.isArray(this.configData.pets)) this.configData.pets = [];
+        if (this.configData.pets.length === 0) {
+          this.configData.pets.push({
+            id: petName.toLowerCase(),
+            name: petName,
+            species: this.petSpeciesSelect.value,
+          });
+        } else {
+          this.configData.pets[0].name = petName;
+          this.configData.pets[0].species = this.petSpeciesSelect.value;
+        }
       }
     } else if (this.currentStep === 4) {
+      if (!this.dirty.notification) return;
       const targetName = this.notifNameInput.value.trim() || "default-target";
       const targetType = this.notifTypeSelect.value;
       const dest = this.notifDestInput.value.trim() || "http://localhost:8080/webhook";
-      this.configData.notification_targets = [
-        {
+      if (!Array.isArray(this.configData.notification_targets)) {
+        this.configData.notification_targets = [];
+      }
+      if (this.configData.notification_targets.length === 0) {
+        this.configData.notification_targets.push({
           name: targetName,
           target_type: targetType,
           destination: dest,
           min_threat_level: 1,
           enabled: true,
-        },
-      ];
-      if (this.configData.residents.length > 0) {
-        this.configData.residents[0].notification_targets = [targetName];
+        });
+      } else {
+        const target = this.configData.notification_targets[0];
+        const previousName = target.name;
+        target.name = targetName;
+        target.target_type = targetType;
+        target.destination = dest;
+        if (
+          previousName !== targetName &&
+          Array.isArray(this.configData.residents) &&
+          this.configData.residents.length > 0
+        ) {
+          const resident = this.configData.residents[0];
+          resident.notification_targets = (resident.notification_targets || []).map(
+            (name) => (name === previousName ? targetName : name)
+          );
+        }
       }
     }
   }
@@ -488,7 +887,11 @@ export class SetupWizard {
     if (this.currentStep === 5) {
       this.gatherStepData();
       // No default/mock camera is auto-seeded; cameras must be added explicitly.
-      if (this.configData.notification_targets.length === 0) {
+      // A configured system must not gain a target merely by reaching step 5.
+      if (
+        !this.loadedFromExisting &&
+        this.configData.notification_targets.length === 0
+      ) {
         this.configData.notification_targets.push({
           name: "default-target",
           target_type: "webhook",
@@ -502,6 +905,12 @@ export class SetupWizard {
   }
 
   async finalize() {
+    if (this.context.credentialsOnly) {
+      this.closeAndReturn();
+      return;
+    }
+
+    this.gatherStepData();
     this.btnFinalize.disabled = true;
     this.btnFinalize.textContent = "Writing Configuration...";
 
@@ -517,8 +926,9 @@ export class SetupWizard {
         throw new Error(errData.detail || "Setup finalization failed");
       }
 
-      // Success - Redirect to root viewer
-      window.location.href = resolveUrl("/");
+      // Success - Return to the launch surface (the viewer by default).
+      this.clearProgress();
+      this.navigateTo(this.context.returnPath);
     } catch (err) {
       alert(`Error finalizing setup: ${err.message}`);
       this.btnFinalize.disabled = false;
@@ -527,329 +937,13 @@ export class SetupWizard {
   }
 
   async checkSidecars() {
-    try {
-      // 1. Fetch provider manifests to render dynamic brand cards
-      try {
-        const provRes = await fetch(resolveUrl("/api/providers"));
-        if (provRes.ok) {
-          const provData = await provRes.json();
-          const providers = provData.providers || [];
-          const container = document.getElementById("sidecar-providers-list");
-          if (container && providers.length > 0) {
-            providers.forEach((prov) => {
-              let card = document.getElementById(`card-provider-${prov.id}`);
-              if (!card) {
-                card = document.createElement("div");
-                card.className = "sidecar-card";
-                card.id = `card-provider-${prov.id}`;
-                card.style.cssText =
-                  "border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:var(--space-sm);background:var(--bg-surface);";
-                card.innerHTML = `
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-xs);">
-                    <span style="font-weight:600;font-size:0.8125rem;">${prov.display_name || prov.name}</span>
-                    <span class="badge" id="badge-${prov.id}-status" style="font-size:0.6875rem;padding:2px 6px;border-radius:4px;background:var(--bg-subtle);color:var(--text-muted);">Checking...</span>
-                  </div>
-                  <div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-xs);" id="desc-${prov.id}">${prov.description || ""}</div>
-                  <div style="display:flex;gap:var(--space-xs);flex-wrap:wrap;">
-                    <button class="btn btn-sm" id="btn-adopt-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Adopt Stream</button>
-                    <button class="btn btn-sm btn-primary" id="btn-auth-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Authenticate</button>
-                    <button class="btn btn-sm" id="btn-rotate-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Rotate credentials</button>
-                    <button class="btn btn-sm" id="btn-logout-${prov.id}" type="button" style="font-size:0.75rem;padding:3px 8px;">Log out</button>
-                  </div>
-                `;
-                container.appendChild(card);
-                const adoptBtn = document.getElementById(`btn-adopt-${prov.id}`);
-                if (adoptBtn) {
-                  adoptBtn.addEventListener("click", () =>
-                    this.adoptBridgeStream(
-                      prov.id,
-                      prov.default_stream_url || `rtsp://localhost:8554/${prov.id}`,
-                      `${prov.id}-camera`,
-                      prov.display_name
-                    )
-                  );
-                }
-                const authBtn = document.getElementById(`btn-auth-${prov.id}`);
-                if (authBtn) {
-                  authBtn.addEventListener("click", () => this.startAuth(prov.id));
-                }
-                const rotateBtn = document.getElementById(`btn-rotate-${prov.id}`);
-                if (rotateBtn) {
-                  rotateBtn.addEventListener("click", () => this.startAuth(prov.id, true));
-                }
-                const logoutBtn = document.getElementById(`btn-logout-${prov.id}`);
-                if (logoutBtn) {
-                  logoutBtn.addEventListener("click", () => this.logoutProvider(prov.id));
-                }
-              }
-            });
-          }
-        }
-      } catch (err) {
-        console.warn("Could not fetch provider manifests:", err);
-      }
-
-      // 2. Query status report
-      const res = await fetch(resolveUrl("/api/auth/status"));
-      if (!res.ok) return;
-      const data = await res.json();
-
-      Object.keys(data).forEach((pid) => {
-        const badge = document.getElementById(`badge-${pid}-status`);
-        const pStatus = data[pid];
-        if (badge && pStatus && typeof pStatus === "object") {
-          if (pStatus.status === "pre_authenticated") {
-            badge.textContent = "Connected (Pre-authenticated)";
-            badge.style.background = "#10b981";
-            badge.style.color = "#ffffff";
-          } else if (pStatus.status === "authenticated" || pStatus.status === "connected") {
-            badge.textContent = "Connected (Authenticated)";
-            badge.style.background = "#10b981";
-            badge.style.color = "#ffffff";
-          } else if (pStatus.status === "2fa_required") {
-            badge.textContent = "2FA required";
-            badge.style.background = "#f59e0b";
-            badge.style.color = "#ffffff";
-          } else if (pStatus.status === "logged_out") {
-            badge.textContent = "Logged out";
-            badge.style.background = "#6b7280";
-            badge.style.color = "#ffffff";
-          } else if (pStatus.status === "error") {
-            badge.textContent = "Authentication error";
-            badge.style.background = "#ef4444";
-            badge.style.color = "#ffffff";
-          } else {
-            badge.textContent = "Unconfigured";
-            badge.style.background = "var(--bg-subtle)";
-            badge.style.color = "var(--text-muted)";
-          }
-        }
-      });
-    } catch (err) {
-      console.warn("Could not probe sidecar status:", err);
-    }
+    if (!this.providerAuthPanel) return;
+    await this.providerAuthPanel.refresh();
   }
 
   startAuth(provider, force = false) {
-    this.activeCredentialProvider = provider;
-    this.forceAuth = Boolean(force);
-    if (this.credTitle) {
-      this.credTitle.textContent = force
-        ? `Rotate ${provider.toUpperCase()} credentials`
-        : `${provider.toUpperCase()} Login`;
-    }
-    if (this.credDesc) {
-      this.credDesc.textContent = force
-        ? "Re-enter your credentials to issue fresh tokens. Existing credentials are replaced."
-        : "Enter your real provider credentials to issue authentication tokens.";
-    }
-    if (this.credEmail) this.credEmail.value = "";
-    if (this.credPassword) this.credPassword.value = "";
-    if (this.credStatus) {
-      this.credStatus.textContent = "";
-      this.credStatus.style.color = "inherit";
-    }
-    if (this.modalCredentials) this.modalCredentials.style.display = "flex";
-  }
-
-  closeCredentialsModal() {
-    if (this.modalCredentials) this.modalCredentials.style.display = "none";
-    if (this.credPassword) this.credPassword.value = "";
-  }
-
-  async submitCredentials() {
-    const provider = this.activeCredentialProvider;
-    if (!provider) return;
-    const creds = {
-      email: (this.credEmail && this.credEmail.value.trim()) || "",
-      password: (this.credPassword && this.credPassword.value) || "",
-      force: this.forceAuth,
-    };
-    if (!creds.email || !creds.password) {
-      if (this.credStatus) {
-        this.credStatus.textContent = "Email and password are required.";
-        this.credStatus.style.color = "#ef4444";
-      }
-      return;
-    }
-    if (this.btnCredSubmit) {
-      this.btnCredSubmit.disabled = true;
-      this.btnCredSubmit.textContent = "Authenticating...";
-    }
-    try {
-      const endpoint = this.forceAuth ? "rotate" : "login";
-      const res = await fetch(resolveUrl(`/api/auth/${provider}/${endpoint}`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(creds),
-      });
-      const data = await res.json();
-      if (data.status === "2fa_required") {
-        this.closeCredentialsModal();
-        this.open2faModal(provider, data.session_id, data.message);
-      } else if (data.status === "pre_authenticated") {
-        this.closeCredentialsModal();
-        await this.checkSidecars();
-      } else if (data.status === "authenticated") {
-        this.closeCredentialsModal();
-        await this.checkSidecars();
-      } else {
-        if (this.credStatus) {
-          this.credStatus.textContent = data.message || "Authentication failed";
-          this.credStatus.style.color = "#ef4444";
-        }
-      }
-    } catch (err) {
-      if (this.credStatus) {
-        this.credStatus.textContent = `Authentication error: ${err.message}`;
-        this.credStatus.style.color = "#ef4444";
-      }
-    } finally {
-      if (this.btnCredSubmit) {
-        this.btnCredSubmit.disabled = false;
-        this.btnCredSubmit.textContent = "Authenticate";
-      }
-    }
-  }
-
-  async logoutProvider(provider) {
-    try {
-      const res = await fetch(resolveUrl(`/api/auth/${provider}/logout`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (res.ok) {
-        await this.checkSidecars();
-      }
-    } catch (err) {
-      console.warn(`logout failed for ${provider}:`, err);
-    }
-  }
-
-  open2faModal(provider, sessionId, message) {
-    this.active2faProvider = provider;
-    this.active2faSessionId = sessionId;
-    if (this.modal2faTitle) {
-      this.modal2faTitle.textContent = `${provider === "wyze" ? "Wyze" : "Ring"} 2FA Verification`;
-    }
-    if (this.modal2faDesc) {
-      this.modal2faDesc.textContent =
-        message || "Enter the one-time code from your email, text message, or authenticator app.";
-    }
-    if (this.code2faInput) {
-      this.code2faInput.value = "";
-    }
-    if (this.status2fa) {
-      this.status2fa.textContent = "";
-      this.status2fa.style.color = "inherit";
-    }
-    if (this.modal2fa) {
-      this.modal2fa.style.display = "flex";
-    }
-
-    // Start 60s countdown
-    let timeLeft = 60;
-    if (this.countdownTimer) clearInterval(this.countdownTimer);
-    if (this.countdown2fa) this.countdown2fa.textContent = `Expires in: ${timeLeft}s`;
-    this.countdownTimer = setInterval(() => {
-      timeLeft -= 1;
-      if (this.countdown2fa) {
-        this.countdown2fa.textContent = timeLeft > 0 ? `Expires in: ${timeLeft}s` : "Code expired";
-      }
-      if (timeLeft <= 0) {
-        clearInterval(this.countdownTimer);
-      }
-    }, 1000);
-  }
-
-  close2faModal() {
-    if (this.modal2fa) {
-      this.modal2fa.style.display = "none";
-    }
-    if (this.countdownTimer) {
-      clearInterval(this.countdownTimer);
-    }
-  }
-
-  async resend2fa() {
-    const provider = this.active2faProvider || "wyze";
-    const sessionId = this.active2faSessionId;
-    if (this.status2fa) {
-      this.status2fa.textContent = "Resending 2FA code...";
-      this.status2fa.style.color = "inherit";
-    }
-    try {
-      const res = await fetch(resolveUrl(`/api/auth/${provider}/resend`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId }),
-      });
-      const data = await res.json();
-      if (this.status2fa) {
-        this.status2fa.textContent = data.message || "A new code was requested.";
-        this.status2fa.style.color = data.status === "error" ? "#ef4444" : "inherit";
-      }
-    } catch (err) {
-      if (this.status2fa) {
-        this.status2fa.textContent = `Resend error: ${err.message}`;
-        this.status2fa.style.color = "#ef4444";
-      }
-    }
-  }
-
-  async submit2fa() {
-    const code = this.code2faInput ? this.code2faInput.value.trim() : "";
-    if (!code) {
-      if (this.status2fa) {
-        this.status2fa.textContent = "Please enter the 6-digit code";
-        this.status2fa.style.color = "#ef4444";
-      }
-      return;
-    }
-
-    if (this.btnVerify2fa) {
-      this.btnVerify2fa.disabled = true;
-      this.btnVerify2fa.textContent = "Verifying...";
-    }
-
-    try {
-      const res = await fetch(resolveUrl(`/api/auth/${this.active2faProvider}/verify`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: this.active2faSessionId,
-          code: code,
-        }),
-      });
-
-      const data = await res.json();
-      if (data.status === "authenticated") {
-        if (this.status2fa) {
-          this.status2fa.textContent = "Verification successful!";
-          this.status2fa.style.color = "#10b981";
-        }
-        setTimeout(() => {
-          this.close2faModal();
-          this.checkSidecars();
-        }, 600);
-      } else {
-        if (this.status2fa) {
-          this.status2fa.textContent = data.message || "Invalid verification code";
-          this.status2fa.style.color = "#ef4444";
-        }
-      }
-    } catch (err) {
-      if (this.status2fa) {
-        this.status2fa.textContent = `Verification error: ${err.message}`;
-        this.status2fa.style.color = "#ef4444";
-      }
-    } finally {
-      if (this.btnVerify2fa) {
-        this.btnVerify2fa.disabled = false;
-        this.btnVerify2fa.textContent = "Verify Code";
-      }
-    }
+    if (!this.providerAuthPanel) return;
+    return this.providerAuthPanel.startAuth(provider, force);
   }
 
   adoptBridgeStream(provider, defaultUrl, defaultId, defaultName) {
@@ -862,20 +956,10 @@ export class SetupWizard {
 }
 
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   const wizard = new SetupWizard();
+  await wizard.start();
   // Expose the wizard so the viewer's "Reauthenticate" camera action can open
   // this same credential modal with force=true (the AC4 Rotate path).
   window.lookoutWizard = wizard;
-
-  // AC10: "Reauthenticate" on a camera card may route here with ?reauth=<provider>.
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const reauthProvider = params.get("reauth");
-    if (reauthProvider) {
-      wizard.startAuth(reauthProvider, true);
-    }
-  } catch (_) {
-    // Ignore malformed query strings; the wizard still initializes normally.
-  }
 });

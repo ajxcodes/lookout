@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from lookout.adapters.native_event_poller import PollEventsResult
 from lookout.adapters.native_stream_manager import MediaCaptureError, NativeStreamManager
 from lookout.config.schema import WyzeConfig
 from lookout.ports.egress import PtzControlPort, VideoRecorderPort
@@ -89,6 +90,8 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         client: Any | None = None,
         cameras: list[Any] | None = None,
         iot_cloud: Any | None = None,
+        page_limit: int = 20,
+        max_pages: int = 8,
         **kwargs: Any,
     ) -> None:
         self.config = config or WyzeConfig()
@@ -100,6 +103,9 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         self._last_error: str | None = None
         self._last_success: Any | None = None
         self._last_event_count: int = 0
+        # wyze_sdk caps events.list at 20 rows, so wide windows are split by time.
+        self.page_limit = max(1, min(20, int(page_limit)))
+        self.max_pages = max(1, min(32, int(max_pages)))
         self.iot_cloud = iot_cloud
         self._ptz: _PtzAdapterWithStatus = build_wyze_ptz_adapter(
             self.config,
@@ -565,17 +571,46 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         mac = self._resolve_mac(camera_id)
         begin = since if since is not None else datetime.now(UTC) - timedelta(days=1)
         end = datetime.now(UTC)
+        begin_moment = _as_utc(begin)
+        end_moment = _as_utc(end)
+        page_state = {"page_full": False}
 
-        def _fetch() -> list[Any]:
-            return list(
+        def _fetch_window(chunk_begin: datetime, chunk_end: datetime, depth: int = 0) -> list[Any]:
+            rows = list(
                 self._client().events.list(
                     device_ids=[mac],
-                    begin=_as_utc(begin),
-                    end=_as_utc(end),
-                    limit=20,
+                    begin=chunk_begin,
+                    end=chunk_end,
+                    limit=self.page_limit,
                     order_by=2,
                 )
             )
+            full = len(rows) >= self.page_limit
+            if depth == 0:
+                page_state["page_full"] = full
+            if not full or depth >= self.max_pages:
+                return rows
+            midpoint = chunk_begin + (chunk_end - chunk_begin) / 2
+            if midpoint <= chunk_begin or midpoint >= chunk_end:
+                return rows
+            # A full page may hide later rows: split the window in half and
+            # combine both halves. Overlaps are removed by id below.
+            return _fetch_window(chunk_begin, midpoint, depth + 1) + _fetch_window(
+                midpoint, chunk_end, depth + 1
+            )
+
+        def _fetch() -> list[Any]:
+            rows = _fetch_window(begin_moment, end_moment)
+            seen_ids: set[str] = set()
+            unique: list[Any] = []
+            for row in rows:
+                ident = str(getattr(row, "id", "") or "")
+                if ident:
+                    if ident in seen_ids:
+                        continue
+                    seen_ids.add(ident)
+                unique.append(row)
+            return unique
 
         attempt = 0
         while True:
@@ -593,6 +628,8 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
                 self._last_error = str(exc)
                 raise
 
+        fetched_count = len(events)
+        filtered_count = 0
         payloads: list[dict[str, Any]] = []
         for event in events:
             event_time = getattr(event, "time", None)
@@ -601,6 +638,7 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
                 and since is not None
                 and _as_utc(event_time) < _as_utc(since)
             ):
+                filtered_count += 1
                 continue
             alarm_type = getattr(event, "alarm_type", None)
             alarm_description = getattr(alarm_type, "description", None)
@@ -633,7 +671,12 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         self._last_success = datetime.now(UTC)
         self._last_event_count = len(payloads)
         self._last_error = None
-        return payloads
+        return PollEventsResult(
+            payloads,
+            fetched_count=fetched_count,
+            filtered_count=filtered_count,
+            page_full=bool(page_state["page_full"]),
+        )
 
     async def run_action(
         self, camera_id: str, action_key: str, action_params: dict[str, Any] | None = None

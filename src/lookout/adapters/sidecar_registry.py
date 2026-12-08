@@ -5,8 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from lookout.ports.sidecar_provider import SidecarProviderPort
-from lookout.providers.base import BaseProviderDriver
+from lookout.providers.base import BaseProviderDriver, SidecarProviderPort
 from lookout.providers.registry import ProviderRegistry
 
 logger = logging.getLogger(__name__)

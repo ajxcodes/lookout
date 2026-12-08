@@ -157,8 +157,8 @@ def test_build_ffmpeg_command_includes_audio_when_enabled() -> None:
     assert ("-f", "segment") in pairs
     assert ("-reset_timestamps", "1") in pairs
     assert ("-strftime", "1") in pairs
-    assert ("-strftime_mkdir", "1") in pairs
-    assert "continuous/cam1/%Y/%m/%d/%H-%M-%S.mp4" in cmd[-1]
+    assert ("-strftime_mkdir", "1") not in pairs
+    assert cmd[-1].endswith("continuous/cam1/%Y-%m-%d_%H-%M-%S.mp4")
 
 
 def test_build_ffmpeg_command_omits_audio_when_disabled() -> None:
@@ -335,3 +335,19 @@ async def test_clip_still_rejects_non_mp4_with_audio_enabled(tmp_path: Any) -> N
             await manager.clip("cam1", 5)
     finally:
         await client.aclose()
+
+
+def test_build_ffmpeg_command_audio_enabled_uses_bookworm_safe_path() -> None:
+    recorder = ContinuousRecorderService(
+        config=LookoutConfig(), cameras=[], storage_base_path="/tmp/audio-smoke"
+    )
+    cmd = recorder.build_ffmpeg_command("cam1")
+    joined = " ".join(cmd)
+    assert "video=h264,h265&audio=all" in joined
+    pairs = _pairs(cmd)
+    assert ("-map", "0:a:0?") in pairs
+    assert ("-c:a", "aac") in pairs
+    assert ("-f", "segment") in pairs
+    assert ("-strftime", "1") in pairs
+    assert "-strftime_mkdir" not in cmd
+    assert cmd[-1].endswith("continuous/cam1/%Y-%m-%d_%H-%M-%S.mp4")

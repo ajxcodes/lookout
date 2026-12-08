@@ -16,7 +16,56 @@ from lookout.adapters.native_stream_manager import redact_error
 
 logger = logging.getLogger(__name__)
 
-_FIRST_TICK_LOOKBACK = timedelta(seconds=60)
+_DEFAULT_INTERVAL_SECONDS = 15.0
+_DEFAULT_LOOKBACK_SECONDS = 600.0
+_DEFAULT_EVENT_QUEUE_SIZE = 100
+_DEFAULT_EVENT_WORKERS = 1
+_DEFAULT_RING_HISTORY_LIMIT = 200
+_DEFAULT_WYZE_PAGE_LIMIT = 20
+_DEFAULT_WYZE_MAX_PAGES = 8
+
+# Live-view / on-demand sessions are not events. They must never reach snapshot
+# capture, ingest, or clip recording, regardless of which adapter returned them.
+_LIVE_SESSION_KINDS = frozenset(
+    {
+        "on_demand",
+        "on-demand",
+        "ondemand",
+        "live_view",
+        "live-view",
+        "liveview",
+        "live_stream",
+        "live-stream",
+        "session",
+        "liveness",
+        "keepalive",
+        "heartbeat",
+    }
+)
+
+_EVENT_COUNTERS = ("fetched", "deduped", "filtered", "ingested", "dropped")
+
+
+class PollEventsResult(list[dict[str, Any]]):
+    """List of event payloads plus per-call poll counters.
+
+    A list subclass keeps backward compatibility for callers/tests that expect
+    ``poll_events()`` to return a plain list, while letting the poller attribute
+    counters to the specific call (safe under concurrent camera polls).
+    """
+
+    def __init__(
+        self,
+        events: list[dict[str, Any]] | None = None,
+        *,
+        fetched_count: int = 0,
+        filtered_count: int = 0,
+        page_full: bool = False,
+    ) -> None:
+        super().__init__(events or [])
+        self.fetched_count = int(fetched_count)
+        self.filtered_count = int(filtered_count)
+        self.page_full = bool(page_full)
 
 
 class _AwaitableDict(dict[str, Any]):
@@ -48,7 +97,7 @@ class NativeEventPoller:
         ingest: Callable[[str, dict[str, Any]], Awaitable[Any]],
         on_event: Callable[[Any], Awaitable[Any]] | None = None,
         on_clip_ready: Callable[[Any], Awaitable[Any]] | None = None,
-        interval: float = 15.0,
+        interval: float | None = None,
         *,
         stream_manager: Any | None = None,
         dedup_size: int = _DEFAULT_DEDUP_SIZE,
@@ -58,6 +107,12 @@ class NativeEventPoller:
         failure_backoff_seconds: float = 0.0,
         max_backoff_seconds: float = 900.0,
         max_concurrent_clips: int = 2,
+        lookback_seconds: float | None = None,
+        event_queue_size: int | None = None,
+        event_workers: int | None = None,
+        ring_history_limit: int | None = None,
+        wyze_page_limit: int | None = None,
+        wyze_max_pages: int | None = None,
     ) -> None:
         self.config = config
         self.wyze = wyze
@@ -65,7 +120,60 @@ class NativeEventPoller:
         self.ingest = ingest
         self.on_event = on_event
         self.on_clip_ready = on_clip_ready
-        self.interval = float(interval)
+        native = getattr(config, "native", None)
+        self.interval = float(
+            self._resolve_setting(
+                native, "poll_interval_seconds", interval, _DEFAULT_INTERVAL_SECONDS
+            )
+        )
+        self.lookback_seconds = float(
+            self._resolve_setting(
+                native, "lookback_seconds", lookback_seconds, _DEFAULT_LOOKBACK_SECONDS
+            )
+        )
+        self.event_queue_size = max(
+            1,
+            int(
+                self._resolve_setting(
+                    native, "event_queue_size", event_queue_size, _DEFAULT_EVENT_QUEUE_SIZE
+                )
+            ),
+        )
+        self.event_workers = max(
+            1,
+            int(
+                self._resolve_setting(
+                    native, "event_workers", event_workers, _DEFAULT_EVENT_WORKERS
+                )
+            ),
+        )
+        self.ring_history_limit = max(
+            1,
+            int(
+                self._resolve_setting(
+                    native,
+                    "ring_history_limit",
+                    ring_history_limit,
+                    _DEFAULT_RING_HISTORY_LIMIT,
+                )
+            ),
+        )
+        self.wyze_page_limit = max(
+            1,
+            int(
+                self._resolve_setting(
+                    native, "wyze_page_limit", wyze_page_limit, _DEFAULT_WYZE_PAGE_LIMIT
+                )
+            ),
+        )
+        self.wyze_max_pages = max(
+            1,
+            int(
+                self._resolve_setting(
+                    native, "wyze_max_pages", wyze_max_pages, _DEFAULT_WYZE_MAX_PAGES
+                )
+            ),
+        )
         self.failure_backoff_seconds = max(0.0, float(failure_backoff_seconds))
         self.max_backoff_seconds = max(0.0, float(max_backoff_seconds))
         self.stream_manager = stream_manager
@@ -155,9 +263,29 @@ class NativeEventPoller:
                 "consecutive_failures": 0,
                 "next_retry_at": None,
                 "retry_after_seconds": 0.0,
+                **{counter: 0 for counter in _EVENT_COUNTERS},
             }
             self._health[camera_id] = health
         return health
+
+    def _bump(self, camera_id: str, counter: str) -> None:
+        """Increment one of the cumulative per-camera event counters."""
+        health = self._ensure_health(camera_id)
+        health[counter] = int(health.get(counter) or 0) + 1
+
+    @staticmethod
+    def _resolve_setting(native: Any, name: str, explicit: Any, default: Any) -> Any:
+        """Resolve a setting: explicit argument, then config.native, then default."""
+        if explicit is not None:
+            return explicit
+        value = getattr(native, name, None) if native is not None else None
+        return default if value is None else value
+
+    @staticmethod
+    def _is_live_session(kind: Any) -> bool:
+        """True for live-view/on-demand rows that are not real events."""
+        text = str(kind or "").strip().lower().replace(" ", "_")
+        return text in _LIVE_SESSION_KINDS
 
     @staticmethod
     def _redact_error(text: Any) -> str:
@@ -206,9 +334,6 @@ class NativeEventPoller:
         return sum(int(health.get("last_event_count") or 0) for health in self._health.values())
 
     async def _run(self) -> None:
-        now = datetime.now(UTC)
-        for camera in self._native_cameras():
-            self._last_poll[str(camera.id)] = now - _FIRST_TICK_LOOKBACK
         while not self._stop_event.is_set():
             try:
                 await self._tick()
@@ -279,101 +404,198 @@ class NativeEventPoller:
             self._seen.popitem(last=False)
 
     async def _tick(self) -> None:
-        had_failure = False
-        now = datetime.now(UTC)
-        for camera in self._native_cameras():
-            camera_id = str(camera.id)
-            provider = str(getattr(camera, "native_provider", "") or "").lower()
-            if provider in self.paused_providers:
-                continue
-            adapter = self._adapter_for(provider)
-            if adapter is None:
-                continue
-            health = self._ensure_health(camera_id)
-            next_retry_at = health.get("next_retry_at")
-            if next_retry_at is not None and now < next_retry_at:
+        tick_now = datetime.now(UTC)
+        # Every tick re-queries the full lookback. Overlapping windows are safe
+        # because ingest is deduplicated by (provider, event_id).
+        since = tick_now - timedelta(seconds=self.lookback_seconds)
+        queue: asyncio.Queue[tuple[str, str, dict[str, Any]]] = asyncio.Queue(
+            maxsize=self.event_queue_size
+        )
+        results = await asyncio.gather(
+            *(
+                self._poll_camera(camera, tick_now, since, queue)
+                for camera in self._native_cameras()
+            ),
+            return_exceptions=True,
+        )
+        # An unexpected gather-level exception still counts as a failed tick.
+        had_failure = any(result is True or isinstance(result, BaseException) for result in results)
+        await self._drain_queue(queue)
+        if not had_failure:
+            self.consecutive_failures = 0
+
+    async def _poll_camera(
+        self,
+        camera: Any,
+        tick_now: datetime,
+        since: datetime,
+        queue: asyncio.Queue[tuple[str, str, dict[str, Any]]],
+    ) -> bool:
+        """Poll one camera; enqueue accepted events. Returns True on fetch failure."""
+        camera_id = str(camera.id)
+        provider = str(getattr(camera, "native_provider", "") or "").lower()
+        if provider in self.paused_providers:
+            return False
+        adapter = self._adapter_for(provider)
+        if adapter is None:
+            return False
+        health = self._ensure_health(camera_id)
+        next_retry_at = health.get("next_retry_at")
+        if next_retry_at is not None:
+            retry_at = self._as_datetime(next_retry_at)
+            if retry_at is not None and tick_now < retry_at:
                 # Inside the per-camera cooldown: skip without another log line.
-                continue
-            health["last_poll_at"] = now
-            self._last_attempt[camera_id] = now
-            since = self._last_poll.get(camera_id)
-            if since is not None:
-                since = since - timedelta(seconds=2)
-            try:
-                events = await adapter.poll_events(camera_id, since)
-            except Exception as exc:  # noqa: BLE001 - per-camera isolation
-                had_failure = True
-                self.consecutive_failures += 1
-                failures = int(health.get("consecutive_failures") or 0) + 1
-                health["consecutive_failures"] = failures
-                redacted = self._redact_error(str(exc))
-                health["last_error"] = redacted
-                if self.failure_backoff_seconds > 0:
-                    delay = min(
-                        self.max_backoff_seconds,
-                        self.failure_backoff_seconds * (2 ** (failures - 1)),
-                    )
-                    health["next_retry_at"] = datetime.now(UTC) + timedelta(seconds=delay)
-                    health["retry_after_seconds"] = float(delay)
-                    if not health.get("_backoff_logged"):
-                        logger.warning(
-                            "Native event poll failed for camera '%s' (%s): %s; backing off %.1fs",
-                            camera_id,
-                            provider,
-                            redacted,
-                            delay,
-                        )
-                        health["_backoff_logged"] = True
-                else:
+                return False
+        health["last_poll_at"] = tick_now
+        self._last_attempt[camera_id] = tick_now
+        # Record poll start for health/reporting. The `since` window is derived
+        # from tick_now - lookback_seconds (not this timestamp) so overlapping
+        # lookbacks remain safe and dedup is the source of truth.
+        self._last_poll[camera_id] = tick_now
+        try:
+            events = await adapter.poll_events(camera_id, since)
+        except Exception as exc:  # noqa: BLE001 - per-camera isolation
+            self.consecutive_failures += 1
+            failures = int(health.get("consecutive_failures") or 0) + 1
+            health["consecutive_failures"] = failures
+            redacted = self._redact_error(str(exc))
+            health["last_error"] = redacted
+            if self.failure_backoff_seconds > 0:
+                delay = min(
+                    self.max_backoff_seconds,
+                    self.failure_backoff_seconds * (2 ** (failures - 1)),
+                )
+                health["next_retry_at"] = datetime.now(UTC) + timedelta(seconds=delay)
+                health["retry_after_seconds"] = float(delay)
+                if not health.get("_backoff_logged"):
                     logger.warning(
-                        "Native event poll failed for camera '%s' (%s): %s",
+                        "Native event poll failed for camera '%s' (%s): %s; backing off %.1fs",
                         camera_id,
                         provider,
                         redacted,
+                        delay,
                     )
+                    health["_backoff_logged"] = True
+            else:
+                logger.warning(
+                    "Native event poll failed for camera '%s' (%s): %s",
+                    camera_id,
+                    provider,
+                    redacted,
+                )
+            return True
+        returned = events if isinstance(events, list) else list(events or [])
+        count = len(returned)
+        logger.debug(
+            "Native event poll for camera '%s' (%s) returned %d event(s)",
+            camera_id,
+            provider,
+            count,
+        )
+        health["last_success_at"] = datetime.now(UTC)
+        health["last_event_count"] = count
+        health["last_error"] = None
+        health["consecutive_failures"] = 0
+        health["next_retry_at"] = None
+        health["retry_after_seconds"] = 0.0
+        health["_backoff_logged"] = False
+
+        # Adapters report raw rows and their own rejects as per-call result
+        # counters (not shared mutable adapter state), so concurrent camera polls
+        # cannot misattribute counts.
+        raw_count = getattr(events, "fetched_count", None)
+        health["fetched"] = int(health.get("fetched") or 0) + int(
+            raw_count if raw_count is not None else count
+        )
+        filtered_count = getattr(events, "filtered_count", None)
+        if filtered_count is not None:
+            health["filtered"] = int(health.get("filtered") or 0) + int(filtered_count)
+
+        for event in returned:
+            if not isinstance(event, dict):
+                self._bump(camera_id, "dropped")
                 continue
-            returned = events if isinstance(events, list) else list(events or [])
-            count = len(returned)
-            logger.debug(
-                "Native event poll for camera '%s' (%s) returned %d event(s)",
-                camera_id,
-                provider,
-                count,
-            )
-            health["last_success_at"] = datetime.now(UTC)
-            health["last_event_count"] = count
-            health["last_error"] = None
-            health["consecutive_failures"] = 0
-            health["next_retry_at"] = None
-            health["retry_after_seconds"] = 0.0
-            health["_backoff_logged"] = False
-            self._last_poll[camera_id] = datetime.now(UTC)
-            for event in returned:
-                if not isinstance(event, dict):
-                    continue
-                event_id = str(event.get("event_id") or "")
-                if not event_id:
-                    # Push-shaped payloads carry the native id under metadata.
-                    event_id = str(self._native_event_id(event) or "")
-                if not event_id:
-                    event_id = str(
-                        uuid.uuid5(
-                            uuid.NAMESPACE_URL,
-                            f"{provider}:{event.get('timestamp')}:{event.get('kind')}",
-                        )
+            kind = str(event.get("kind") or event.get("alarm_type") or "")
+            if self._is_live_session(kind):
+                self._bump(camera_id, "filtered")
+                continue
+            event_id = str(event.get("event_id") or "")
+            if not event_id:
+                # Push-shaped payloads carry the native id under metadata.
+                event_id = str(self._native_event_id(event) or "")
+            if not event_id:
+                event_id = str(
+                    uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        f"{provider}:{event.get('timestamp')}:{event.get('kind')}",
                     )
-                key = (provider, event_id)
-                if key in self._seen:
-                    continue
-                self._remember(key)
-                await self._handle_event(camera_id, provider, event)
-        if not had_failure:
-            self.consecutive_failures = 0
+                )
+            key = (provider, event_id)
+            if key in self._seen:
+                self._bump(camera_id, "deduped")
+                continue
+            self._remember(key)
+            try:
+                queue.put_nowait((camera_id, provider, event))
+            except asyncio.QueueFull:
+                # Do not leave the key in _seen: the overlapping lookback is the
+                # safety net, so the event must be retryable on the next tick.
+                self._seen.pop(key, None)
+                self._bump(camera_id, "dropped")
+                logger.warning(
+                    "Native event queue full for camera '%s'; dropped event '%s'",
+                    camera_id,
+                    event_id,
+                )
+        return False
+
+    async def _drain_queue(self, queue: asyncio.Queue[tuple[str, str, dict[str, Any]]]) -> None:
+        """Drain accepted events with a bounded worker pool before the tick ends."""
+        if queue.empty():
+            return
+
+        async def worker() -> None:
+            while True:
+                try:
+                    camera_id, provider, event = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    await self._handle_event(camera_id, provider, event)
+                except Exception as exc:  # noqa: BLE001 - a worker must never crash
+                    logger.warning("Native event worker failed for '%s': %s", camera_id, exc)
+                finally:
+                    queue.task_done()
+
+        workers = [asyncio.create_task(worker()) for _ in range(self.event_workers)]
+        await queue.join()
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    @staticmethod
+    def _as_datetime(value: Any) -> datetime | None:
+        """Coerce a stored retry timestamp (datetime or ISO string) to UTC."""
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        if isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        return None
 
     async def _handle_event(self, camera_id: str, provider: str, event: dict[str, Any]) -> None:
         image: bytes | None = None
         snapshot_uri: str | None = None
         kind = str(event.get("kind") or event.get("alarm_type") or "motion")
+        # Defence in depth: a live-session row never reaches capture or ingest.
+        if self._is_live_session(kind):
+            self._bump(camera_id, "filtered")
+            return
         try:
             image, snapshot_uri = await self._capture_image(camera_id, provider, kind=kind)
         except Exception as exc:  # noqa: BLE001 - metadata-only ingest is acceptable
@@ -391,6 +613,7 @@ class NativeEventPoller:
         try:
             result = await self.ingest(camera_id, payload)
         except Exception as exc:  # noqa: BLE001 - keep polling other events
+            self._bump(camera_id, "dropped")
             logger.warning(
                 "Native event ingest failed for camera '%s' event '%s': %s",
                 camera_id,
@@ -398,6 +621,7 @@ class NativeEventPoller:
                 exc,
             )
             return
+        self._bump(camera_id, "ingested")
         if self.on_event is not None:
             try:
                 await self.on_event(result)

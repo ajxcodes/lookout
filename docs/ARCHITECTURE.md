@@ -163,3 +163,81 @@ Architecture rules are automatically verified in CI using `tests/test_architectu
 - `test_web_adapter_boundary_isolation`
 
 For comprehensive testing documentation and details on the 3-tier Home Assistant testing architecture, see [docs/TESTING.md](TESTING.md).
+
+---
+
+## 6. Boundary Audit (Issue #157)
+
+This audit classified every top-level package into one of five layers and
+verified the dependency direction. The arrow means "may depend on":
+
+```
+domain (core)  <--  ports (contracts)  <--  config (shared models/IO)  <--  adapters / providers (infrastructure)
+                                                                     <--  api.py / cli.py / __main__.py (composition roots)
+```
+
+### Enforced rules
+
+| Rule | Statement | Enforcement |
+|---|---|---|
+| R1 | `lookout.domain` imports only `lookout.domain.*`, `lookout.ports.*` and the stdlib (static **and** dynamic imports) | `test_domain_imports_stay_within_core` |
+| R2 | `lookout.ports` imports only `lookout.ports.*`, `lookout.domain.*` (typing) and the stdlib | `test_ports_imports_stay_within_core` |
+| R3 | `lookout.config` must not import `lookout.adapters` or `lookout.providers` (it may import `lookout.domain`) | `test_config_does_not_import_outer_layers` |
+| R4 | `lookout.adapters.memory` and `lookout.adapters.sqlite` are leaf adapters: no other adapter imports | `test_memory_and_sqlite_adapters_are_isolated` |
+| R5 | Top-level `lookout.adapters.*` sibling imports are frozen to the documented register | `test_top_level_adapter_cross_imports_are_tracked` |
+| R6 | `lookout.providers` must not import `lookout.adapters` beyond the documented register | `test_provider_adapter_imports_are_tracked` |
+
+`lookout.adapters.web` is the presentation/composition adapter: it is allowed to
+compose other adapters and provider drivers (it is the web composition root).
+`api.py`, `cli.py` and `__main__.py` are composition roots and may import every
+layer.
+
+### Verified boundaries
+
+- `lookout.domain.models` and `lookout.domain.sd_coverage`: stdlib only.
+- `lookout.ports.egress` / `ingress`: stdlib plus `lookout.domain.models` under `TYPE_CHECKING` only.
+- `lookout.config`: no `lookout.adapters` / `lookout.providers` imports.
+- `lookout.adapters.memory`, `lookout.adapters.sqlite`: no imports of any other adapter.
+- All mock/real adapters checked by the runtime-checkable port tests still satisfy their ports.
+
+### Violations found
+
+| ID | Violation | Location | Resolution |
+|---|---|---|---|
+| V1 | Domain dynamically imports an adapter: `importlib.import_module("lookout.adapters.audio_classifier")` | `src/lookout/domain/service.py` | **Fixed**: the taxonomy moved to `lookout.domain.acoustic` |
+| V2 | Domain imports a web framework and an HTTP client: `importlib.import_module("fastapi")`, `importlib.import_module("httpx")` | `src/lookout/domain/ptz_service.py` | **Fixed**: the domain raises `lookout.domain.errors.DomainError` subclasses; `lookout.adapters.web.errors` owns the HTTP mapping |
+| V3 | Domain performs config-file I/O: `import yaml` + `Path(...).write_text(...)` | `src/lookout/domain/ptz_service.py` | **Fixed**: persistence goes through `ConfigStorePort`; `lookout.adapters.config_store.AtomicConfigStore` implements it |
+| V4 | A port depends on the config schema: `from lookout.config.schema import CameraConfig, LookoutConfig` | `src/lookout/ports/sidecar_provider.py` | **Fixed**: the provider SPI moved to `lookout.providers.base` |
+| V5 | Package cycle `providers` <-> `adapters` (8 provider->adapter edges) | `providers/auth_service.py`, `providers/credential_probe.py`, `providers/ring/authenticator.py`, `providers/ring/device_settings.py` | **Tracked** (see below) |
+| V6 | 44 top-level adapter sibling imports | `src/lookout/adapters/*.py` | **Tracked** (see below) |
+
+### Tracked exceptions
+
+V5 and V6 are frozen by ratchet tests instead of being removed in this change.
+Both registers live in `tests/test_architecture.py`
+(`TRACKED_PROVIDER_ADAPTER_IMPORTS` and `TRACKED_SIBLING_ADAPTER_IMPORTS`) and
+are compared for **equality**: a new leak fails, and a silently fixed leak also
+fails until the register and this document are updated.
+
+- **V5 (providers <-> adapters cycle):** the Ring/Wyze provider drivers own
+  token/session primitives that currently live in `adapters/ring_auth.py` and
+  `adapters/ring_native.py`, while the HTTP adapter and sidecar registry consume
+  provider drivers. Breaking the cycle means relocating the vendor transport
+  modules into `providers/<vendor>/` - a dedicated follow-up. The ratchet
+  freezes the exact 8 edges so no new cycle edge can appear.
+- **V6 (adapter sibling imports):** the 44 edges are intra-vendor composition
+  (Ring transport family, Wyze transport family, native stream family), shared
+  utility leaves (`tempfile`, `subprocess_utils`), and thin alias modules
+  (`fastapi` -> `fastapi_ingress`, `ntfy_dispatcher` -> `ntfy`,
+  `home_assistant_egress` -> `home_assistant`). Splitting the adapter families
+  into separate packages is a dedicated follow-up.
+
+### Adding a new adapter
+
+1. Implement the port: a class with the protocol methods, nothing more.
+2. Verify conformance: `assert isinstance(adapter, Port)` in a test.
+3. Wire it only in a composition root (`adapters/web/app.py`, `api.py`,
+   `cli.py`, `__main__.py`), never in `domain` or `ports`.
+4. Never import an outer layer from `domain`/`ports`; if the core needs new
+   behaviour, add a port in `lookout.ports` and implement it in an adapter.
+5. Update a ratchet register only with a documented reason in this section.

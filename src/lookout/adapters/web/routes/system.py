@@ -181,21 +181,29 @@ async def _execute_reset(scope: Any, request: Request) -> dict[str, Any]:
                 except Exception:
                     pass
         elif s == "provider_auth":
+            patch: dict[str, dict[str, Any]] = {}
             if config is not None:
                 for section_name in ("ring", "wyze"):
                     section = getattr(config, section_name, None)
-                    if section is not None:
-                        with contextlib.suppress(Exception):
-                            section.logged_out = True
-                        for attr in ("refresh_token", "auth_token", "access_token"):
-                            if hasattr(section, attr):
-                                with contextlib.suppress(Exception):
-                                    setattr(section, attr, None)
+                    if section is None:
+                        continue
+                    section_patch: dict[str, Any] = {
+                        "refresh_token": None,
+                        "auth_token": None,
+                        "logged_out": True,
+                    }
+                    if hasattr(section, "access_token"):
+                        section_patch["access_token"] = None
+                    for attr, value in section_patch.items():
+                        if hasattr(section, attr):
+                            with contextlib.suppress(Exception):
+                                setattr(section, attr, value)
+                    patch[section_name] = section_patch
             if config_path and config is not None:
                 try:
                     from lookout.providers import config_io
 
-                    config_io.atomic_write_config(config, config_path)
+                    config_io.atomic_write_config(config, config_path, provider_patch=patch)
                 except Exception:
                     pass
         elif s == "notification_settings":

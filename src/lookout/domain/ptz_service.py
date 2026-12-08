@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 from typing import TYPE_CHECKING, Any
 
+from lookout.domain.errors import (
+    ForbiddenError,
+    InvalidRequestError,
+    NotFoundError,
+    UnsupportedCapabilityError,
+)
 from lookout.domain.models import (
     PUSH_SETTING_KEYS,
     DeviceSettingsSnapshot,
@@ -20,6 +25,7 @@ from lookout.domain.models import (
 
 if TYPE_CHECKING:
     from lookout.ports.egress import (
+        ConfigStorePort,
         DeviceSettingsPort,
         MotionTagPort,
         PanScanPort,
@@ -27,16 +33,6 @@ if TYPE_CHECKING:
         VideoRecorderPort,
         WyzePushSettingsPort,
     )
-
-
-def _http_exception(status_code: int, detail: str) -> Exception:
-    try:
-        fastapi = importlib.import_module("fastapi")
-        return fastapi.HTTPException(status_code=status_code, detail=detail)  # type: ignore[no-any-return]
-    except Exception:  # pragma: no cover
-        exc = Exception(detail)
-        exc.status_code = status_code  # type: ignore[attr-defined]
-        return exc
 
 
 class PtzControlService:
@@ -71,7 +67,7 @@ class PtzControlService:
             kwargs.get("video_recorder") or kwargs.get("recorder") or kwargs.get("video")
         )
         self.config: Any = kwargs.get("config")
-        self.config_path: Any = kwargs.get("config_path")
+        self.config_store: ConfigStorePort | None = kwargs.get("config_store")
         self.ptz_adapters: dict[str, PtzControlPort] = kwargs.get("ptz_adapters") or {}
         self.motion_tag_adapter: MotionTagPort | None = kwargs.get(
             "motion_tag_adapter"
@@ -86,19 +82,6 @@ class PtzControlService:
             "device_settings_adapter"
         )
 
-    @staticmethod
-    def _reraise(exc: Exception) -> None:
-        is_http = False
-        response = getattr(exc, "response", None)
-        try:
-            importlib.import_module("httpx")
-            is_http = exc.__class__.__name__ == "HTTPStatusError"
-        except Exception:
-            is_http = False
-        if is_http and response is not None:
-            raise _http_exception(response.status_code, str(exc))
-        raise exc
-
     def _camera(self, camera_id: str) -> Any:
         if camera_id in self.camera_map:
             return self.camera_map[camera_id]
@@ -108,14 +91,14 @@ class PtzControlService:
                 if getattr(cam, "id", None) == camera_id:
                     self.camera_map[camera_id] = cam
                     return cam
-        raise _http_exception(404, f"Camera '{camera_id}' not found")
+        raise NotFoundError(f"Camera '{camera_id}' not found")
 
     def _ptz_adapter(self, camera_id: str) -> PtzControlPort:
         if camera_id in self.ptz_adapters:
             return self.ptz_adapters[camera_id]
         if self.ptz_adapter is not None:
             return self.ptz_adapter
-        raise _http_exception(501, "PTZ not supported")
+        raise UnsupportedCapabilityError("PTZ not supported")
 
     def _clamp_speed(self, camera: Any, speed: float | None) -> float:
         if speed is None:
@@ -160,27 +143,20 @@ class PtzControlService:
 
     async def _ensure_enabled(self, camera: Any, camera_id: str) -> None:
         if not getattr(camera, "ptz_enabled", False):
-            raise _http_exception(403, f"PTZ disabled for camera '{camera_id}'")
+            raise ForbiddenError(f"PTZ disabled for camera '{camera_id}'")
 
     def _persist_config(self) -> None:
-        """Persist the in-memory config to the configured path.
+        """Persist the in-memory config through the injected ``ConfigStorePort``.
 
-        Preserves the historical ``update_settings`` behavior: only writes when
-        the target file already exists. Route handlers perform the atomic
-        create-or-replace write for their own flows.
+        Preserves the historical ``update_settings`` behavior: the adapter only
+        rewrites an existing file. Persistence failures are suppressed because
+        the in-memory mutation already succeeded; route handlers perform the
+        atomic create-or-replace write for their own flows.
         """
-        if not self.config_path:
+        if self.config_store is None or self.config is None:
             return
-        try:
-            from pathlib import Path
-
-            import yaml
-
-            p = Path(self.config_path)
-            if p.exists() and self.config is not None:
-                p.write_text(yaml.safe_dump(self.config.model_dump(mode="json"), sort_keys=False))
-        except Exception:  # noqa: BLE001
-            pass
+        with contextlib.suppress(Exception):
+            self.config_store.save(self.config)
 
     # PTZ operations
     async def move(
@@ -208,14 +184,14 @@ class PtzControlService:
                 "ok",
             )
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit(
                 "ptz_move",
                 camera_id,
                 {"pan": pan, "tilt": tilt, "zoom": zoom, "speed": speed},
                 "error",
             )
-            self._reraise(exc)
+            raise
 
     async def ptz_move(self, *a: Any, **k: Any) -> Any:
         return await self.move(*a, **k)
@@ -232,9 +208,9 @@ class PtzControlService:
             res = await adapter.stop(camera_id, bool(pt), bool(zm))
             await self._audit("ptz_stop", camera_id, {"pan_tilt": pt, "zoom": zm}, "ok")
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit("ptz_stop", camera_id, {"pan_tilt": pt, "zoom": zm}, "error")
-            self._reraise(exc)
+            raise
 
     async def ptz_stop(self, *a: Any, **k: Any) -> Any:
         return await self.stop(*a, **k)
@@ -262,14 +238,14 @@ class PtzControlService:
                 "ok",
             )
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit(
                 "ptz_step",
                 camera_id,
                 {"direction": direction, "amount": amount, "speed": speed},
                 "error",
             )
-            self._reraise(exc)
+            raise
 
     async def ptz_step(self, *a: Any, **k: Any) -> Any:
         return await self.step(*a, **k)
@@ -288,11 +264,11 @@ class PtzControlService:
                 "ptz_goto_preset", camera_id, {"preset": preset, "speed": speed}, "ok"
             )
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit(
                 "ptz_goto_preset", camera_id, {"preset": preset, "speed": speed}, "error"
             )
-            self._reraise(exc)
+            raise
 
     async def ptz_goto_preset(self, *a: Any, **k: Any) -> Any:
         return await self.goto_preset(*a, **k)
@@ -306,9 +282,9 @@ class PtzControlService:
             res = await adapter.set_preset(camera_id, str(name))
             await self._audit("ptz_set_preset", camera_id, {"name": name}, "ok")
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit("ptz_set_preset", camera_id, {"name": name}, "error")
-            self._reraise(exc)
+            raise
 
     async def list_presets(self, camera_id: str, **kwargs: Any) -> Any:
         camera = self._camera(camera_id)
@@ -318,9 +294,9 @@ class PtzControlService:
             res = await adapter.list_presets(camera_id)
             await self._audit("ptz_list_presets", camera_id, {}, "ok")
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit("ptz_list_presets", camera_id, {}, "error")
-            self._reraise(exc)
+            raise
 
     async def get_position(self, camera_id: str, **kwargs: Any) -> Any:
         camera = self._camera(camera_id)
@@ -330,9 +306,9 @@ class PtzControlService:
             res = await adapter.get_position(camera_id)
             await self._audit("ptz_get_position", camera_id, {}, "ok")
             return res
-        except Exception as exc:
+        except Exception:
             await self._audit("ptz_get_position", camera_id, {}, "error")
-            self._reraise(exc)
+            raise
 
     # Manual controls
     async def capture_snapshot(self, camera_id: str, **kwargs: Any) -> Any:
@@ -458,17 +434,17 @@ class PtzControlService:
         camera = self._camera(camera_id)
         key = self._ring_device_key(camera)
         if key is None or self.device_settings_adapter is None:
-            raise _http_exception(
-                501, f"Ring device settings not supported for camera '{camera_id}'"
+            raise UnsupportedCapabilityError(
+                f"Ring device settings not supported for camera '{camera_id}'"
             )
         if not profile:
-            raise _http_exception(
-                400, f"Motion sensitivity profile is required for camera '{camera_id}'"
+            raise InvalidRequestError(
+                f"Motion sensitivity profile is required for camera '{camera_id}'"
             )
         result = await self.device_settings_adapter.set_motion_profile(key, dict(profile))
         if not result.supported:
-            raise _http_exception(
-                501, f"Ring motion profile not supported for camera '{camera_id}'"
+            raise UnsupportedCapabilityError(
+                f"Ring motion profile not supported for camera '{camera_id}'"
             )
         await self._audit(
             "ring_motion_profile_set",
@@ -488,10 +464,14 @@ class PtzControlService:
     async def set_motion_tag(self, camera_id: str, enabled: bool) -> MotionTagWriteResult:
         camera = self._camera(camera_id)
         if self.motion_tag_adapter is None:
-            raise _http_exception(501, f"Motion tagging not supported for camera '{camera_id}'")
+            raise UnsupportedCapabilityError(
+                f"Motion tagging not supported for camera '{camera_id}'"
+            )
         result = await self.motion_tag_adapter.set_motion_tag(camera_id, bool(enabled))
         if not result.supported:
-            raise _http_exception(501, f"Motion tagging not supported for camera '{camera_id}'")
+            raise UnsupportedCapabilityError(
+                f"Motion tagging not supported for camera '{camera_id}'"
+            )
         camera.motion_tag_enabled = bool(enabled)
         self._persist_config()
         await self._audit("motion_tag_set", camera_id, {"enabled": bool(enabled)}, "ok")
@@ -507,10 +487,10 @@ class PtzControlService:
     async def set_pan_scan(self, camera_id: str, enabled: bool) -> PanScanWriteResult:
         camera = self._camera(camera_id)
         if self.pan_scan_adapter is None:
-            raise _http_exception(501, f"Pan Scan not supported for camera '{camera_id}'")
+            raise UnsupportedCapabilityError(f"Pan Scan not supported for camera '{camera_id}'")
         result = await self.pan_scan_adapter.set_pan_scan(camera_id, bool(enabled))
         if not result.supported:
-            raise _http_exception(501, f"Pan Scan not supported for camera '{camera_id}'")
+            raise UnsupportedCapabilityError(f"Pan Scan not supported for camera '{camera_id}'")
         camera.pan_scan_enabled = bool(enabled)
         self._persist_config()
         await self._audit("pan_scan_set", camera_id, {"enabled": bool(enabled)}, "ok")
@@ -532,13 +512,15 @@ class PtzControlService:
     ) -> PushSettingsWriteResult:
         camera = self._camera(camera_id)
         if key not in PUSH_SETTING_KEYS:
-            raise _http_exception(400, f"Unknown Wyze push setting '{key}'")
+            raise InvalidRequestError(f"Unknown Wyze push setting '{key}'")
         if self.push_settings_adapter is None:
-            raise _http_exception(501, f"Wyze push settings not supported for camera '{camera_id}'")
+            raise UnsupportedCapabilityError(
+                f"Wyze push settings not supported for camera '{camera_id}'"
+            )
         result = await self.push_settings_adapter.set_push_setting(camera_id, key, bool(enabled))
         if not result.supported:
-            raise _http_exception(
-                501, f"Wyze push setting '{key}' not supported for camera '{camera_id}'"
+            raise UnsupportedCapabilityError(
+                f"Wyze push setting '{key}' not supported for camera '{camera_id}'"
             )
         current = dict(getattr(camera, "wyze_push_settings", None) or {})
         current[key] = bool(enabled)

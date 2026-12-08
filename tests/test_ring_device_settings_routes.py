@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsAuthError,
     RingDeviceSettingsError,
@@ -133,7 +134,7 @@ def _build_app(
         device_settings_adapter=port,
         audit_logger=audit_logger,
         config=config,
-        config_path=config_path,
+        config_store=AtomicConfigStore(config_path),
     )
     return config, audit_logger, TestClient(app)
 

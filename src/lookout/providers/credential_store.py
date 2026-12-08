@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from lookout.providers.config_io import atomic_write_config
+from lookout.providers.config_io import atomic_write_config, merge_missing_provider_credentials
 from lookout.providers.credential_probe import DEFAULT_SIDECAR_DIR
 
 RING_SECRET_FIELDS = (
@@ -26,6 +26,8 @@ WYZE_SECRET_FIELDS = (
     "refresh_token",
     "password",
     "user_id",
+    "key_id",
+    "api_key",
 )
 
 _SIDECAR_NAMES = {"ring": "ring-mqtt.env", "wyze": "wyze-bridge.env"}
@@ -85,12 +87,17 @@ def clear_provider_credentials(
     token-free summary.
     """
     pid = provider.lower()
+    if config_path is not None:
+        # Restore the provider that is not being cleared from disk so the live
+        # object (and the scoped write) keeps its credentials.
+        merge_missing_provider_credentials(config, config_path)
     section = getattr(config, pid, None)
     if section is None:
         return {"provider": pid, "logged_out": True, "cleared": []}
 
     fields = RING_SECRET_FIELDS if pid == "ring" else WYZE_SECRET_FIELDS
     cleared: list[str] = []
+    clear_patch: dict[str, Any] = {}
     for field in fields:
         if hasattr(section, field):
             value = getattr(section, field)
@@ -98,13 +105,20 @@ def clear_provider_credentials(
                 cleared.append(field)
             if field == "two_factor_auth_required":
                 setattr(section, field, False)
+                clear_patch[field] = False
             else:
                 setattr(section, field, None)
+                clear_patch[field] = None
     section.logged_out = True
+    clear_patch["logged_out"] = True
+    if pid == "wyze":
+        # A legacy alias may still live in the raw disk block; null it so the
+        # section-scoped write cannot resurrect a cleared developer key id.
+        clear_patch["api_id"] = None
 
     redact_sidecar_secrets(pid, sidecar_dir)
 
     if config_path is not None:
-        atomic_write_config(config, config_path)
+        atomic_write_config(config, config_path, provider_patch={pid: clear_patch})
 
     return {"provider": pid, "logged_out": True, "cleared": cleared}

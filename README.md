@@ -85,6 +85,18 @@ uv run python -m lookout
 
 If no configuration file exists at startup, Lookout automatically redirects you to the interactive Setup Wizard at `http://localhost:8000/setup` to configure your cameras, AI models, and storage directories.
 
+### Setup Wizard entry contexts
+
+The wizard is one shared surface with three explicit launch contexts:
+
+- `?source=onboarding` (default) — the five-step first-run flow.
+- `?source=admin` — credentials-only provider management launched from **System Administration → Integrations**. Saving happens immediately, and **Done** returns to `/?open=settings&section=integrations`.
+- `?source=reauth&reauth=<provider>&return=<path>` — a forced provider reauthentication launched from camera settings. The provider's credential modal opens in rotate mode and returns to `<path>` (the camera/viewer) when finished. The legacy `?reauth=<provider>` query is accepted as an alias.
+
+An onboarding draft is kept in `sessionStorage` for the tab, so leaving and re-entering `/setup` restores the current step and values instead of resetting to step 1. A successful finalize clears the draft. Admin and reauth launches never write a draft and never re-run first-run finalization, so entering them on an already-configured system cannot reset the app.
+
+Reopening `/setup` on a configured system prefills the current cameras and settings. Credential fields show whether a secret is already configured; leaving one blank preserves the stored secret, so finalizing only writes the values you changed.
+
 ---
 
 ## Container Images & Registries
@@ -208,6 +220,15 @@ Native Wyze and Ring ingestion is the default: Lookout talks directly to the ven
 and streams media through an embedded go2rtc process that ships with the container. No sidecar
 is required, and `go2rtc.binary_path` / `LOOKOUT_GO2RTC_BINARY` can point at another binary.
 
+Native polling re-queries a configurable history window on every tick and deduplicates events by
+provider event id, so delayed cloud rows are ingested exactly once. The window is 600 seconds by
+default because Ring history can appear about 70 seconds (or more) after the event timestamp.
+Use the `native:` section of `config.example.yaml` to tune `poll_interval_seconds` (15 s),
+`lookback_seconds` (600 s), provider page sizes, and the bounded event queue; per-camera
+fetched/deduped/filtered/ingested/dropped counters are reported by `/health` and
+`/api/native/status`. `runtime_health.max_poll_age_seconds` is independent of the lookback: it
+only flags stale poll attempts.
+
 Sidecars remain supported as an optional fallback for deployments that already run them. Use
 `docker-compose.sidecar.yml` to link Lookout with external stream ingestors:
 - **alexxit/go2rtc**: WebRTC gateway and low-latency media hub.
@@ -297,6 +318,30 @@ cameras:
     enabled: true
     tier: "standard"
 ```
+
+### Continuous recording (explicit opt-in)
+
+Continuous recording is **off by default**. Enable it explicitly per camera (or globally) only for supported sources:
+
+```yaml
+continuous_recording:
+  enabled: false          # global default (off)
+
+cameras:
+  - id: "front-porch"
+    name: "Front Porch"
+    stream_url: "rtsp://localhost:8554/front_porch"
+    continuous_recording: true   # explicit per-camera opt-in
+```
+
+Provider support matrix:
+
+| Provider/source | Continuous recording | Notes |
+|---|---|---|
+| Generic / Wyze / RTSP cameras | Supported (opt-in) | Requires ffmpeg to segment the camera's RTSP source. |
+| Ring | Unsupported | Ring live bridge sessions are on-demand and cannot be continuously segmented safely. Ring cameras are never preloaded/retried for continuous recording. |
+
+Status is reported by `GET /api/continuous/status` (aliases: `/api/recordings/status`). The status shows real segment path/bytes/time when healthy, and a clear `unsupported`/`unhealthy` state with `last_error` when not. Unhealthy or unsupported cameras are not preloaded and are not retried in a loop.
 
 ---
 

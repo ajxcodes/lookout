@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.face_recognition import FaceRecognitionAdapter
 from lookout.adapters.go2rtc import Go2RtcAdapter
@@ -74,7 +75,7 @@ from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
 from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
-from lookout.config.schema import LookoutConfig, RingConfig, StorageConfig, WyzeConfig
+from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
 from lookout.domain.models import ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService
@@ -399,6 +400,11 @@ def create_app(
             )
             is_configured = False
 
+    # Partial/mocked configs without a native section still get sane defaults.
+    native_settings = getattr(active_config, "native", None)
+    if native_settings is None:
+        native_settings = NativeConfig()
+
     active_repo: EventRepositoryPort
     repository_fallback_error: str | None = None
     if repository is not None:
@@ -487,7 +493,6 @@ def create_app(
             or (active_config is not None and active_config.ring.native_ingestion)
         )
         # Register every enabled camera (generic + native) in embedded go2rtc.
-        recorded_ids: set[str] = set()
         if active_config is not None and native_manager is not None:
             wyze_native = getattr(app.state, "wyze_native", None)
             ring_native = getattr(app.state, "ring_native", None)
@@ -508,19 +513,16 @@ def create_app(
                         logger.debug("Skipping Ring source pre-population for %s: %s", cam.id, exc)
                 if source:
                     native_manager.streams.setdefault(cam.id, source)
-                # resolve recorded
-                cr = getattr(cam, "continuous_recording", None)
-                global_enabled = getattr(
-                    getattr(active_config, "continuous_recording", None), "enabled", True
-                )
-                if cr is None:
-                    cr = global_enabled
-                if cr and global_enabled:
-                    recorded_ids.add(str(cam.id))
-            if recorded_ids and hasattr(native_manager, "set_recorded_cameras"):
-                native_manager.set_recorded_cameras(recorded_ids)
+            # Do not pre-seed continuous-recording preload from config inheritance.
+        # Healthy/supported recorders will register preload via on_preload_change.
 
-        if (native_enabled or recorded_ids) and native_manager is not None:
+        continuous_requested = bool(
+            getattr(getattr(active_config, "continuous_recording", None), "enabled", False)
+        ) or any(
+            getattr(c, "continuous_recording", None) is True
+            for c in (active_config.cameras if active_config is not None else [])
+        )
+        if (native_enabled or continuous_requested) and native_manager is not None:
             ring_native = getattr(app.state, "ring_native", None)
             if ring_native is not None:
                 for cam in native_cameras:
@@ -556,6 +558,20 @@ def create_app(
                     storage_base_path=media_dir,
                     failure_backoff_seconds=60.0,
                     max_concurrent_clips=runtime_health_config.max_concurrent_clips,
+                    interval=getattr(
+                        native_settings,
+                        "poll_interval_seconds",
+                        NativeConfig().poll_interval_seconds,
+                    ),
+                    lookback_seconds=getattr(
+                        native_settings, "lookback_seconds", NativeConfig().lookback_seconds
+                    ),
+                    event_queue_size=getattr(
+                        native_settings, "event_queue_size", NativeConfig().event_queue_size
+                    ),
+                    event_workers=getattr(
+                        native_settings, "event_workers", NativeConfig().event_workers
+                    ),
                 )
                 app.state.native_event_poller = native_poller
                 native_poller.start()
@@ -566,6 +582,11 @@ def create_app(
             try:
                 from lookout.adapters.continuous_recorder import ContinuousRecorderService
 
+                def _on_continuous_preload_change(ids: set[str]) -> None:
+                    nm = getattr(app.state, "native_stream_manager", None)
+                    if nm is not None and hasattr(nm, "set_recorded_cameras"):
+                        nm.set_recorded_cameras(ids)
+
                 recorder = ContinuousRecorderService(
                     config=active_config,
                     cameras=(active_config.cameras if active_config is not None else []),
@@ -573,17 +594,30 @@ def create_app(
                     native_rtsp_port=getattr(
                         getattr(active_config, "go2rtc", None), "native_rtsp_port", None
                     ),
+                    on_preload_change=_on_continuous_preload_change,
                 )
                 app.state.continuous_recorder = recorder
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Continuous recorder unavailable: %s", exc)
                 app.state.continuous_recorder = None
                 recorder = None
-        if recorder is not None and getattr(
-            getattr(active_config, "continuous_recording", None), "enabled", True
-        ):
+        if recorder is not None:
             try:
                 await recorder.start()
+                # Post-start warning: surface unsupported/unhealthy recorders.
+                status = recorder.status()
+                if inspect.isawaitable(status):
+                    status = await status
+                bad = [
+                    cid
+                    for cid, st in (status or {}).items()
+                    if not st.get("supported", True) or st.get("state") in {"unhealthy", "failed"}
+                ]
+                if bad:
+                    logger.warning(
+                        "Continuous recording not healthy for cameras: %s",
+                        ", ".join(sorted(bad)),
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Continuous recorder failed to start: %s", exc)
 
@@ -788,11 +822,19 @@ def create_app(
         config=wyze_native_config,
         stream_manager=native_manager,
         cameras=(active_config.cameras if active_config is not None else []),
+        page_limit=getattr(native_settings, "wyze_page_limit", NativeConfig().wyze_page_limit),
+        max_pages=getattr(native_settings, "wyze_max_pages", NativeConfig().wyze_max_pages),
     )
     app.state.ring_native = RingNativeAdapter(
         config=ring_native_config,
         stream_manager=native_manager,
         cameras=(active_config.cameras if active_config is not None else []),
+        history_limit=getattr(
+            native_settings, "ring_history_limit", NativeConfig().ring_history_limit
+        ),
+        history_max_pages=getattr(
+            native_settings, "ring_history_max_pages", NativeConfig().ring_history_max_pages
+        ),
     )
 
     # Typed Ring device settings/health. Best-effort like the Wyze capability
@@ -894,7 +936,6 @@ def create_app(
     if active_config is not None and native_manager is not None:
         wyze_native = app.state.wyze_native
         ring_native = app.state.ring_native
-        recorded_ids: set[str] = set()
         for cam in active_config.cameras:
             if not getattr(cam, "enabled", True):
                 continue
@@ -908,16 +949,8 @@ def create_app(
                     source = ring_native._resolve_source(cam.id, snapshot=False)
             if source:
                 native_manager.streams.setdefault(cam.id, source)
-            cr = getattr(cam, "continuous_recording", None)
-            global_enabled = getattr(
-                getattr(active_config, "continuous_recording", None), "enabled", True
-            )
-            if cr is None:
-                cr = global_enabled
-            if cr and global_enabled:
-                recorded_ids.add(str(cam.id))
-        if recorded_ids and hasattr(native_manager, "set_recorded_cameras"):
-            native_manager.set_recorded_cameras(recorded_ids)
+        # Do not pre-seed continuous-recording preload from config inheritance.
+        # Healthy/supported recorders will register preload via on_preload_change.
     # Build per-camera PTZ adapters based on configured protocol
     ptz_adapters: dict[str, Any] = {}
     default_ptz_adapter = Go2RtcPtzAdapter(config=(active_config.go2rtc if active_config else None))
@@ -958,7 +991,7 @@ def create_app(
         push_settings_adapter=push_settings_adapter,
         device_settings_adapter=app.state.ring_device_settings,
         config=active_config,
-        config_path=resolved_config_path,
+        config_store=AtomicConfigStore(resolved_config_path),
     )
 
     from lookout.adapters.sqlite.members import HouseholdMembersRepository
@@ -1010,6 +1043,11 @@ def create_app(
     try:
         from lookout.adapters.continuous_recorder import ContinuousRecorderService
 
+        def _on_continuous_preload_change(ids: set[str]) -> None:
+            nm = getattr(app.state, "native_stream_manager", None)
+            if nm is not None and hasattr(nm, "set_recorded_cameras"):
+                nm.set_recorded_cameras(ids)
+
         recorder = ContinuousRecorderService(
             config=active_config,
             cameras=(active_config.cameras if active_config is not None else []),
@@ -1017,6 +1055,7 @@ def create_app(
             native_rtsp_port=getattr(
                 getattr(active_config, "go2rtc", None), "native_rtsp_port", None
             ),
+            on_preload_change=_on_continuous_preload_change,
         )
         app.state.continuous_recorder = recorder
     except Exception as exc:  # noqa: BLE001

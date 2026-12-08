@@ -3,16 +3,27 @@
 import logging
 import shutil
 import socket
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import httpx
-import yaml
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from lookout.config.schema import LookoutConfig
+from lookout.config.setup_wizard import (
+    is_blank_secret_value,
+    merge_wizard_payload,
+    provider_status,
+    sanitize_config_payload,
+)
+from lookout.providers.config_io import (
+    ConfigWriteError,
+    atomic_write_document,
+    read_config_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +32,17 @@ router = APIRouter(tags=["setup"])
 # Provider credential fields that a prior authentication step attaches to the
 # live config.  The first-run wizard authenticates in step 2 and then posts a
 # configuration body with no ``wyze`` section, so these must be carried over.
-_PROVIDER_CREDENTIAL_FIELDS = ("auth_token", "refresh_token", "email", "logged_out")
+_PROVIDER_CREDENTIAL_FIELDS = (
+    "auth_token",
+    "refresh_token",
+    "email",
+    "logged_out",
+    "password",
+    "user_id",
+    "session_id",
+    "key_id",
+    "api_key",
+)
 
 
 def _merge_live_provider_credentials(body: dict[str, Any], live_config: Any) -> None:
@@ -49,11 +70,52 @@ def _merge_live_provider_credentials(body: dict[str, Any], live_config: Any) -> 
             body[provider_id] = doc(mode="json")
             continue
         for field in _PROVIDER_CREDENTIAL_FIELDS:
-            if body_section.get(field) is not None:
+            if not is_blank_secret_value(body_section.get(field)):
                 continue
             value = getattr(live_section, field, None)
             if value is not None:
                 body_section[field] = value
+
+
+def _load_prefill_config(request: Request) -> LookoutConfig:
+    """Load the current configuration for prefill, disk first.
+
+    The wizard should reflect what will be loaded on the next start, not a
+    possibly stale live object.  Unreadable or invalid files fall back without
+    exposing parser text (which can echo malformed secret lines).
+    """
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path is not None:
+        path = Path(config_path)
+        try:
+            if path.exists():
+                return LookoutConfig.model_validate(read_config_document(path))
+        except Exception as exc:  # noqa: BLE001 - fall back without leaking values
+            logger.warning("Could not load setup prefill from %s (%s)", path, type(exc).__name__)
+
+    live = getattr(request.app.state, "config", None)
+    if isinstance(live, LookoutConfig):
+        return live
+    return LookoutConfig()
+
+
+def _safe_validation_detail(err: ValidationError) -> str:
+    """Render a pydantic error without ``input_value`` or secret material."""
+    parts: list[str] = []
+    for error in err.errors(include_url=False):
+        location = ".".join(str(part) for part in error.get("loc", ()))
+        message = str(error.get("msg", "Invalid value"))
+        parts.append(f"{location}: {message}" if location else message)
+    return "; ".join(parts) if parts else "Invalid configuration"
+
+
+def _documents_semantically_equal(existing: Mapping[str, Any], validated: LookoutConfig) -> bool:
+    """Return whether writing ``validated`` would change the persisted config."""
+    try:
+        existing_config = LookoutConfig.model_validate(dict(existing))
+    except ValidationError:
+        return False
+    return existing_config.model_dump(mode="json") == validated.model_dump(mode="json")
 
 
 class AiTestRequest(BaseModel):
@@ -84,6 +146,19 @@ class NotificationTestRequest(BaseModel):
 async def get_setup_status(request: Request) -> dict[str, Any]:
     """Check whether Lookout is configured or requires first-run onboarding."""
     return {"configured": bool(request.app.state.is_configured)}
+
+
+@router.get("/setup/config")
+async def get_setup_config(request: Request) -> dict[str, Any]:
+    """Return a secret-free view of the current configuration for prefill."""
+    config = _load_prefill_config(request)
+    sanitized, secrets = sanitize_config_payload(config)
+    return {
+        "configured": bool(request.app.state.is_configured),
+        "config": sanitized,
+        "secrets": secrets,
+        "providers": provider_status(config),
+    }
 
 
 @router.post("/setup/test-ai")
@@ -251,7 +326,7 @@ async def test_notification_target(payload: NotificationTestRequest) -> dict[str
 
 @router.post("/setup/finalize")
 async def finalize_setup(request: Request) -> dict[str, Any]:
-    """Validate full configuration JSON, write to config.yaml, and transition state."""
+    """Merge the wizard payload into ``config.yaml`` and transition state."""
     try:
         body = await request.json()
     except Exception as err:
@@ -260,22 +335,41 @@ async def finalize_setup(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="Configuration payload must be an object")
 
+    target_path: Path = request.app.state.config_path or Path("config.yaml")
+    file_existed = target_path.exists()
+    existing: dict[str, Any] = {}
+    if file_existed:
+        try:
+            existing = read_config_document(target_path)
+        except ConfigWriteError as err:
+            # The parser text can echo a malformed secret line, so name only
+            # the path and refuse to touch the file.
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Existing configuration at {target_path} could not be read; "
+                    "refusing to overwrite"
+                ),
+            ) from err
+
+    merged = merge_wizard_payload(existing, body)
+
     # Preserve credentials attached by the step-2 authentication before the
-    # body (which omits provider sections) replaces the runtime config.
-    _merge_live_provider_credentials(body, getattr(request.app.state, "config", None))
+    # body (which may omit provider sections) replaces the runtime config.
+    _merge_live_provider_credentials(merged, getattr(request.app.state, "config", None))
 
     try:
-        validated_config = LookoutConfig.model_validate(body)
-    except Exception as err:
+        validated_config = LookoutConfig.model_validate(merged)
+    except ValidationError as err:
         raise HTTPException(
-            status_code=422, detail=f"Configuration validation failed: {err}"
+            status_code=422,
+            detail=f"Configuration validation failed: {_safe_validation_detail(err)}",
         ) from err
 
-    target_path: Path = request.app.state.config_path or Path("config.yaml")
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-
-    yaml_str = yaml.safe_dump(validated_config.model_dump(mode="json"), sort_keys=False)
-    target_path.write_text(yaml_str, encoding="utf-8")
+    changed = not file_existed or not _documents_semantically_equal(existing, validated_config)
+    if changed:
+        preserved = [key for key in existing if key in merged and existing[key] == merged[key]]
+        atomic_write_document(merged, target_path, preserved_blocks=preserved)
 
     # Update runtime state
     request.app.state.config = validated_config
@@ -290,6 +384,9 @@ async def finalize_setup(request: Request) -> dict[str, Any]:
 
     return {
         "status": "finalized",
-        "message": "Configuration saved successfully",
+        "changed": changed,
+        "message": (
+            "Configuration saved successfully" if changed else "No configuration changes detected"
+        ),
         "config_path": str(target_path),
     }

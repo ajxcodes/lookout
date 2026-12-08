@@ -67,6 +67,35 @@ def test_test_connection_endpoint(test_client: TestClient) -> None:
     assert response.status_code == 200 and response.json()["reachable"] is True
 
 
+def test_provider_status_route(test_client: TestClient) -> None:
+    """TR-9: the per-provider status alias returns a status for each provider."""
+    for provider in ("wyze", "ring"):
+        response = test_client.get(f"/api/auth/{provider}/status")
+        assert response.status_code == 200
+        assert "status" in response.json()
+
+
+def test_provider_status_route_unknown_returns_404(test_client: TestClient) -> None:
+    """TR-10: an unknown provider id is a 404, not a made-up status."""
+    response = test_client.get("/api/auth/not-a-provider/status")
+    assert response.status_code == 404
+
+
+def test_provider_test_connection_route(test_client: TestClient) -> None:
+    """TR-11: the per-provider test alias matches the legacy /test shape."""
+    response = test_client.post(
+        "/api/auth/wyze/test-connection",
+        json={"endpoint": "mock://test"},
+    )
+    legacy = test_client.post(
+        "/api/auth/wyze/test",
+        json={"endpoint": "mock://test"},
+    )
+    assert response.status_code == 200
+    assert response.json()["provider"] == "wyze"
+    assert set(response.json()) == set(legacy.json())
+
+
 def test_auth_providers_endpoint(test_client: TestClient) -> None:
     """Verify /api/auth/providers returns list of registered providers."""
     response = test_client.get("/api/auth/providers")

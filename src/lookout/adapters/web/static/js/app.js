@@ -2008,12 +2008,52 @@ class LookoutApp {
       wizard.startAuth(provider, true);
       return;
     }
-    // The modal lives on the setup page; route there with a reauth hint and let
-    // the wizard open the same credential modal with force=true.
+    // The modal lives on the setup page; route there with an explicit reauth
+    // entry context and a return path that keeps this camera in focus.
     try {
-      window.location.href = resolveUrl(`/setup?reauth=${encodeURIComponent(provider)}`);
+      const returnPath = this.buildReauthReturnPath(cam);
+      window.location.href = resolveUrl(
+        `/setup?source=reauth&reauth=${encodeURIComponent(provider)}&return=${encodeURIComponent(returnPath)}`
+      );
     } catch (err) {
       console.warn("Reauthentication unavailable:", err);
+    }
+  }
+
+  /** Viewer location to return to after a forced reauthentication. */
+  buildReauthReturnPath(cam) {
+    const pathname = window.location.pathname || "/";
+    const search = window.location.search || "";
+    const hash = window.location.hash || "";
+    const params = new URLSearchParams(search);
+    const identifiesCamera =
+      params.has("camera_id") ||
+      params.has("camera") ||
+      /\/cameras\/[^/?#]+/.test(pathname);
+    if (!identifiesCamera && cam && cam.id) {
+      params.set("camera_id", cam.id);
+    }
+    const query = params.toString();
+    return `${query ? `${pathname}?${query}` : pathname}${hash}`;
+  }
+
+  /** Restore the System Administration surface from the admin wizard return. */
+  async openSettingsFromLocation() {
+    let params;
+    try {
+      params = new URLSearchParams(window.location.search || "");
+    } catch (_) {
+      return;
+    }
+    if (params.get("open") !== "settings") return;
+    if (this.settingsModal) {
+      await this.settingsModal.open();
+    }
+    const section = params.get("section") || "";
+    if (!/^[a-z0-9-]+$/.test(section)) return;
+    const target = document.getElementById(`section-${section}`);
+    if (target && target.scrollIntoView) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }
 
@@ -2252,6 +2292,7 @@ class LookoutApp {
     await this.fetchEvents();
     this.connectSse();
     this.checkDeepLink();
+    await this.openSettingsFromLocation();
   }
 }
 

@@ -14,8 +14,10 @@ def _make_app(tmp_path: Path):
     media = tmp_path / "media"
     media.mkdir(parents=True, exist_ok=True)
     cfg = LookoutConfig(storage=StorageConfig(base_path=str(media)))
-    # add a camera
-    cfg.cameras = [CameraConfig(id="cam1", name="cam1", stream_url="rtsp://x")]
+    # add a camera (explicit opt-in for continuous recording)
+    cfg.cameras = [
+        CameraConfig(id="cam1", name="cam1", stream_url="rtsp://x", continuous_recording=True)
+    ]
     app = create_app(config=cfg, repository=InMemoryEventRepository())
     # continuous recorder
     recorder = ContinuousRecorderService(config=cfg, cameras=cfg.cameras, storage_base_path=media)

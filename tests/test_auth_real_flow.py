@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from auth_test_helpers import (
     RING_ISSUED_TOKEN,
     WYZE_ISSUED_ACCESS,
@@ -93,6 +94,48 @@ async def test_wyze_login_and_2fa_return_real_tokens_via_injected_sdk(tmp_path: 
     assert result["auth_token"] == WYZE_ISSUED_ACCESS
     assert result["refresh_token"] == WYZE_ISSUED_REFRESH
     assert result["auth_token"] not in _MOCK_LITERALS
+
+
+def test_wyze_developer_keys_persist_and_reuse_on_rotate(tmp_path: Path) -> None:
+    """TR-6 (AC1): a keyed login persists the pair and a keyless rotate reuses it."""
+    issuer = FakeWyzeIssuer()
+    inject_fake_issuers(wyze=issuer)
+    client, _app, config_path = make_client(tmp_path, LookoutConfig())
+    config_path.write_text(
+        yaml.safe_dump(LookoutConfig().model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+
+    login = client.post(
+        "/api/auth/wyze/login",
+        json={
+            "email": "wyze@example.com",
+            "password": "pw",
+            "api_id": "api-id-123",
+            "api_key": "api-key-456",
+        },
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["status"] == "2fa_required", login.text
+
+    verify = client.post(
+        "/api/auth/wyze/verify",
+        json={"session_id": login.json()["session_id"], "code": "654321"},
+    )
+    assert verify.status_code == 200, verify.text
+    assert verify.json()["status"] == "authenticated", verify.text
+
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["wyze"]["key_id"] == "api-id-123"
+    assert saved["wyze"]["api_key"] == "api-key-456"
+
+    rotate = client.post(
+        "/api/auth/wyze/rotate",
+        json={"email": "wyze@example.com", "password": "pw"},
+    )
+    assert rotate.status_code == 200, rotate.text
+    assert issuer.last_key_id == "api-id-123"
+    assert issuer.last_api_key == "api-key-456"
 
 
 # The programmatic helper writes a single dotted wrapped token to stdout.  A

@@ -12,6 +12,7 @@ import respx
 import yaml
 from fastapi.testclient import TestClient
 
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.web.app import create_app
 from lookout.adapters.wyze_device_identity import (
@@ -312,7 +313,7 @@ def test_hl_route_reads_toggles_persists_and_audits(tmp_path: Path) -> None:
         ),
         audit_logger=audit_logger,
         config=config,
-        config_path=config_path,
+        config_store=AtomicConfigStore(config_path),
     )
 
     before = _run(service.get_motion_tag("mochi_pan_cam"))
@@ -341,7 +342,7 @@ def _build_app(
         cameras=config.cameras,
         motion_tag_adapter=adapter,
         config=config,
-        config_path=config_path,
+        config_store=AtomicConfigStore(config_path),
     )
     return config, config_path, TestClient(app)
 

@@ -5,6 +5,10 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from lookout.domain.acoustic import (
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_SOUND_LABEL_CATEGORIES,
+)
 from lookout.domain.models import EventCategory, ThreatLevel
 
 
@@ -114,7 +118,10 @@ class ContinuousRecordingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = Field(default=True, description="Whether continuous recording is active")
+    enabled: bool = Field(
+        default=False,
+        description="Whether continuous recording is active (explicit opt-in; default off)",
+    )
     segment_seconds: int = Field(
         default=60, ge=1, description="Length of each recorded segment in seconds"
     )
@@ -226,7 +233,8 @@ class CameraConfig(BaseModel):
         default=None,
         description=(
             "Whether this camera records continuously (None inherits the global "
-            "continuous_recording.enabled setting)"
+            "continuous_recording.enabled setting; Ring cameras are not continuously "
+            "recorded by default and are unsupported when requested)"
         ),
     )
     motion_tag_enabled: bool | None = Field(
@@ -312,7 +320,7 @@ class Go2RtcConfig(BaseModel):
     )
 
 
-_LEGACY_WYZE_AUTH_FIELDS = frozenset({"totp_key", "key_id", "api_key", "api_id"})
+_LEGACY_WYZE_AUTH_FIELDS = frozenset({"totp_key", "api_id"})
 
 
 class WyzeConfig(BaseModel):
@@ -324,6 +332,14 @@ class WyzeConfig(BaseModel):
     password: str | None = Field(default=None, description="Wyze account password")
     auth_token: str | None = Field(default=None, description="Wyze API access token")
     refresh_token: str | None = Field(default=None, description="Wyze API refresh token")
+    key_id: str | None = Field(
+        default=None,
+        description="Wyze Developer API Key ID, sent as the 'keyid' login header",
+    )
+    api_key: str | None = Field(
+        default=None,
+        description="Wyze Developer API Key, sent as the 'apikey' login header",
+    )
     user_id: str | None = Field(
         default=None,
         description="Wyze account user id override; defaults to the access-token JWT claim",
@@ -408,7 +424,11 @@ class WyzeConfig(BaseModel):
     @classmethod
     def _drop_legacy_auth_fields(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            return {k: v for k, v in data.items() if k not in _LEGACY_WYZE_AUTH_FIELDS}
+            normalized = dict(data)
+            legacy_api_id = normalized.get("api_id")
+            if legacy_api_id and not normalized.get("key_id"):
+                normalized["key_id"] = legacy_api_id
+            return {k: v for k, v in normalized.items() if k not in _LEGACY_WYZE_AUTH_FIELDS}
         return data
 
 
@@ -725,32 +745,13 @@ class AudioClassifierConfig(BaseModel):
 
     model_path: str = Field(default="models/yamnet.tflite", description="YAMNet model file path")
     confidence_threshold: float = Field(
-        default=0.5,
+        default=DEFAULT_CONFIDENCE_THRESHOLD,
         ge=0.0,
         le=1.0,
         description="Minimum confidence before an acoustic label may set an event category",
     )
     sound_label_categories: dict[str, EventCategory | None] = Field(
-        default_factory=lambda: {
-            # Confident emergency labels escalate to an acoustic anomaly.
-            "glass_break": EventCategory.ACOUSTIC_ANOMALY,
-            "car_alarm": EventCategory.ACOUSTIC_ANOMALY,
-            "smoke_alarm": EventCategory.ACOUSTIC_ANOMALY,
-            "siren": EventCategory.ACOUSTIC_ANOMALY,
-            "gunshot": EventCategory.ACOUSTIC_ANOMALY,
-            "scream": EventCategory.ACOUSTIC_ANOMALY,
-            # Benign / non-discriminating labels never set an acoustic category.
-            "alarm": None,
-            "other": None,
-            "ambient": None,
-            "silence": None,
-            "doorbell": None,
-            "speech": None,
-            "bark": None,
-            "dog_bark": None,
-            "dog_whimper": None,
-            "cat_meow": None,
-        },
+        default_factory=lambda: dict(DEFAULT_SOUND_LABEL_CATEGORIES),
         description=(
             "Configurable YAMNet-style label to event-category mapping. A null value marks a "
             "benign label that must not raise an acoustic event; absent labels abstain."
@@ -844,6 +845,42 @@ class RuntimeHealthConfig(BaseModel):
     )
 
 
+class NativeConfig(BaseModel):
+    """Native event polling controls for Wyze/Ring cloud history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    poll_interval_seconds: float = Field(
+        default=15.0, gt=0.0, description="Seconds between native event poll ticks"
+    )
+    lookback_seconds: float = Field(
+        default=600.0,
+        gt=0.0,
+        description=(
+            "History window (seconds) re-queried on every tick; must comfortably exceed "
+            "measured provider history latency"
+        ),
+    )
+    ring_history_limit: int = Field(
+        default=200, ge=1, le=1000, description="Events requested per Ring history page"
+    )
+    ring_history_max_pages: int = Field(
+        default=3, ge=1, le=10, description="Maximum Ring history pages fetched per poll"
+    )
+    wyze_page_limit: int = Field(
+        default=20, ge=1, le=20, description="Wyze events.list page size (SDK cap is 20)"
+    )
+    wyze_max_pages: int = Field(
+        default=8, ge=1, le=32, description="Maximum Wyze window splits per poll"
+    )
+    event_queue_size: int = Field(
+        default=100, ge=1, description="Bounded queue size for accepted native events"
+    )
+    event_workers: int = Field(
+        default=1, ge=1, le=8, description="Workers draining the native event queue"
+    )
+
+
 class LookoutConfig(BaseModel):
     """Top-level configuration schema for Lookout."""
 
@@ -888,6 +925,9 @@ class LookoutConfig(BaseModel):
     runtime_health: RuntimeHealthConfig = Field(
         default_factory=RuntimeHealthConfig,
         description="Runtime health probe and watchdog thresholds",
+    )
+    native: NativeConfig = Field(
+        default_factory=NativeConfig, description="Native event polling controls"
     )
     public_url: str | None = Field(
         default=None, description="Public base URL of Lookout (used for notification links/media)"
@@ -984,6 +1024,7 @@ SENSITIVE_KEYS: set[str] = {
     "auth_token",
     "refresh_token",
     "api_key",
+    "api_id",
     "key_id",
     "client_secret",
     "home_assistant_access_token",

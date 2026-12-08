@@ -18,6 +18,7 @@ from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsError,
     RingDeviceSettingsNotFoundError,
 )
+from lookout.adapters.web.errors import http_exception_from
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
@@ -274,10 +275,7 @@ async def add_camera(request: Request) -> dict[str, Any]:
                 config.cameras.remove(cam)
             except ValueError:
                 config.cameras = [c for c in config.cameras if getattr(c, "id", None) != cam.id]
-        status_code = getattr(exc, "status_code", None)
-        if status_code is None:
-            status_code = 500
-        raise HTTPException(status_code=int(status_code), detail=str(exc)) from None
+        raise http_exception_from(exc) from None
 
     # Best-effort Home Assistant sync for each newly persisted camera.
     ha_sync = getattr(request.app.state, "ha_sync", None)
@@ -567,14 +565,7 @@ async def camera_ptz(camera_id: str, payload: PtzActionRequest, request: Request
     except HTTPException:
         raise
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        # httpx status
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     return {
         "status": "ok",
         "result": res if not hasattr(res, "status_code") else {"status_code": res.status_code},
@@ -592,10 +583,7 @@ async def camera_snapshot(camera_id: str, request: Request) -> dict[str, Any]:
     try:
         res = await service.capture_snapshot(camera_id)
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     if config is not None and getattr(config, "storage", None) is not None:
         try:
             snap_src: Path | None = None
@@ -639,10 +627,7 @@ async def camera_record(camera_id: str, request: Request) -> dict[str, Any]:
     try:
         res = await service.record_clip(camera_id, duration=duration)
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     return {"status": "ok", "result": res}
 
 
@@ -660,10 +645,7 @@ async def camera_settings(
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
 
     # Apply HA-specific fields (not handled by ptz_service)
     ha_fields = (
@@ -737,13 +719,7 @@ async def camera_motion_tag(camera_id: str, request: Request) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     return {
         "supported": bool(getattr(state, "supported", False)),
         "enabled": getattr(state, "enabled", None),
@@ -773,13 +749,7 @@ async def camera_motion_tag_set(
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     if not getattr(result, "supported", False):
         raise HTTPException(
             status_code=501, detail=f"Motion tagging not supported for camera '{camera_id}'"
@@ -823,13 +793,7 @@ async def camera_pan_scan(camera_id: str, request: Request) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     return {
         "supported": bool(getattr(state, "supported", False)),
         "enabled": getattr(state, "enabled", None),
@@ -860,13 +824,7 @@ async def camera_pan_scan_set(
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     if not getattr(result, "supported", False):
         raise HTTPException(
             status_code=501, detail=f"Pan Scan not supported for camera '{camera_id}'"
@@ -942,13 +900,7 @@ async def camera_sd_coverage(
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
 
     return _sd_coverage_payload(
         camera_id,
@@ -1024,13 +976,7 @@ async def camera_wyze_push_settings(camera_id: str, request: Request) -> dict[st
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     return {
         "supported": bool(getattr(state, "supported", False)),
         "settings": dict(getattr(state, "settings", None) or {}),
@@ -1063,13 +1009,7 @@ async def camera_wyze_push_settings_set(
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as an HTTP error below
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            raise HTTPException(status_code=int(status), detail=str(exc)) from None
-        resp = getattr(exc, "response", None)
-        if resp is not None and getattr(resp, "status_code", None) is not None:
-            raise HTTPException(status_code=int(resp.status_code), detail=str(exc)) from None
-        raise HTTPException(status_code=500, detail=str(exc)) from None
+        raise http_exception_from(exc) from None
     if not getattr(result, "supported", False):
         raise HTTPException(
             status_code=501,

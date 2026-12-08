@@ -317,6 +317,11 @@ class RuntimeHealthProbe:
             "status": stream_health.get("status") or "ok",
             "classification": stream_health.get("classification") or "unknown",
             "error": redact_error(raw_error) if raw_error else None,
+            "fetched": int(poller_health.get("fetched") or 0),
+            "deduped": int(poller_health.get("deduped") or 0),
+            "filtered": int(poller_health.get("filtered") or 0),
+            "ingested": int(poller_health.get("ingested") or 0),
+            "dropped": int(poller_health.get("dropped") or 0),
         }
 
     # ------------------------------------------------------------------
@@ -458,6 +463,12 @@ class RuntimeHealthProbe:
                     else None,
                     "last_success_age_seconds": _age_seconds(last_success, now),
                     "consecutive_failures": int(poller_health.get("consecutive_failures") or 0),
+                    "event_counters": {
+                        counter: sum(
+                            int(camera.get(counter) or 0) for camera in poller_cameras.values()
+                        )
+                        for counter in ("fetched", "deduped", "filtered", "ingested", "dropped")
+                    },
                 },
                 "ingest": {
                     "ok": ingest_ok,

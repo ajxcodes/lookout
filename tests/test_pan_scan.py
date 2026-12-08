@@ -9,6 +9,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.web.app import create_app
 from lookout.adapters.web.helpers import build_camera_card_data
@@ -139,7 +140,7 @@ def _build_app(tmp_path, adapter) -> tuple[LookoutConfig, Path, TestClient]:
         cameras=config.cameras,
         pan_scan_adapter=adapter,
         config=config,
-        config_path=config_path,
+        config_store=AtomicConfigStore(config_path),
     )
     return config, config_path, TestClient(app)
 
