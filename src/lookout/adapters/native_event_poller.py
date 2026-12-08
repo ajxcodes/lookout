@@ -20,6 +20,7 @@ _DEFAULT_INTERVAL_SECONDS = 15.0
 _DEFAULT_LOOKBACK_SECONDS = 600.0
 _DEFAULT_EVENT_QUEUE_SIZE = 100
 _DEFAULT_EVENT_WORKERS = 1
+_DEFAULT_EVENT_PUT_TIMEOUT_SECONDS = 30.0
 _DEFAULT_RING_HISTORY_LIMIT = 200
 _DEFAULT_WYZE_PAGE_LIMIT = 20
 _DEFAULT_WYZE_MAX_PAGES = 8
@@ -110,6 +111,7 @@ class NativeEventPoller:
         lookback_seconds: float | None = None,
         event_queue_size: int | None = None,
         event_workers: int | None = None,
+        event_put_timeout: float | None = None,
         ring_history_limit: int | None = None,
         wyze_page_limit: int | None = None,
         wyze_max_pages: int | None = None,
@@ -145,6 +147,14 @@ class NativeEventPoller:
                 self._resolve_setting(
                     native, "event_workers", event_workers, _DEFAULT_EVENT_WORKERS
                 )
+            ),
+        )
+        self.event_put_timeout = max(
+            0.01,
+            float(
+                event_put_timeout
+                if event_put_timeout is not None
+                else _DEFAULT_EVENT_PUT_TIMEOUT_SECONDS
             ),
         )
         self.ring_history_limit = max(
@@ -411,16 +421,29 @@ class NativeEventPoller:
         queue: asyncio.Queue[tuple[str, str, dict[str, Any]]] = asyncio.Queue(
             maxsize=self.event_queue_size
         )
-        results = await asyncio.gather(
-            *(
-                self._poll_camera(camera, tick_now, since, queue)
-                for camera in self._native_cameras()
-            ),
-            return_exceptions=True,
-        )
-        # An unexpected gather-level exception still counts as a failed tick.
-        had_failure = any(result is True or isinstance(result, BaseException) for result in results)
-        await self._drain_queue(queue)
+        # Consumers run *while* cameras are polled, so a tick that produces more
+        # than event_queue_size events applies backpressure instead of dropping.
+        workers = [
+            asyncio.create_task(self._drain_worker(queue)) for _ in range(self.event_workers)
+        ]
+        had_failure = False
+        try:
+            results = await asyncio.gather(
+                *(
+                    self._poll_camera(camera, tick_now, since, queue)
+                    for camera in self._native_cameras()
+                ),
+                return_exceptions=True,
+            )
+            had_failure = any(
+                result is True or isinstance(result, BaseException) for result in results
+            )
+            # Polling has finished; no producer can enqueue, so join() is terminal.
+            await queue.join()
+        finally:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
         if not had_failure:
             self.consecutive_failures = 0
 
@@ -536,44 +559,31 @@ class NativeEventPoller:
                 continue
             self._remember(key)
             try:
-                queue.put_nowait((camera_id, provider, event))
-            except asyncio.QueueFull:
-                # Do not leave the key in _seen: the overlapping lookback is the
-                # safety net, so the event must be retryable on the next tick.
+                await asyncio.wait_for(
+                    queue.put((camera_id, provider, event)), timeout=self.event_put_timeout
+                )
+            except TimeoutError:
+                # Saturated consumers: leave the event retryable on the next overlapping
+                # lookback instead of silently losing it (mirrors the old QueueFull path).
                 self._seen.pop(key, None)
                 self._bump(camera_id, "dropped")
                 logger.warning(
-                    "Native event queue full for camera '%s'; dropped event '%s'",
+                    "Native event queue saturated for camera '%s'; dropped event '%s'",
                     camera_id,
                     event_id,
                 )
         return False
 
-    async def _drain_queue(self, queue: asyncio.Queue[tuple[str, str, dict[str, Any]]]) -> None:
-        """Drain accepted events with a bounded worker pool before the tick ends."""
-        if queue.empty():
-            return
-
-        async def worker() -> None:
-            while True:
-                try:
-                    camera_id, provider, event = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                try:
-                    await self._handle_event(camera_id, provider, event)
-                except Exception as exc:  # noqa: BLE001 - a worker must never crash
-                    logger.warning("Native event worker failed for '%s': %s", camera_id, exc)
-                finally:
-                    queue.task_done()
-
-        workers = [asyncio.create_task(worker()) for _ in range(self.event_workers)]
-        await queue.join()
-        for task in workers:
-            if not task.done():
-                task.cancel()
-        if workers:
-            await asyncio.gather(*workers, return_exceptions=True)
+    async def _drain_worker(self, queue: asyncio.Queue[tuple[str, str, dict[str, Any]]]) -> None:
+        """Consume accepted events until cancelled by the owning tick."""
+        while True:
+            camera_id, provider, event = await queue.get()
+            try:
+                await self._handle_event(camera_id, provider, event)
+            except Exception as exc:  # noqa: BLE001 - a worker must never crash
+                logger.warning("Native event worker failed for '%s': %s", camera_id, exc)
+            finally:
+                queue.task_done()
 
     @staticmethod
     def _as_datetime(value: Any) -> datetime | None:

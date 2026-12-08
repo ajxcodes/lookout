@@ -600,3 +600,74 @@ async def test_nonzero_exit_records_stderr_tail_in_last_error(tmp_path) -> None:
     assert err is not None
     assert "exited with code 1" in err
     assert "No such file or directory" in err
+
+
+@pytest.mark.asyncio
+async def test_stalled_stderr_tail_does_not_deadlock_supervision() -> None:
+    """A child that never closes stderr must not pin the not-healthy supervisor."""
+    proc = _Proc()
+    proc.stderr = asyncio.StreamReader()  # never receives EOF
+
+    async def factory():
+        return proc
+
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/scratchpad",
+        process_factory=factory,
+        health_check_seconds=0.0,
+        stderr_drain_timeout=0.05,
+    )
+    await recorder.start()
+    status = recorder.status()["cam1"]
+    for _ in range(200):
+        status = recorder.status()["cam1"]
+        if status["state"] == "unhealthy":
+            break
+        await asyncio.sleep(0.01)
+    await recorder.stop()
+
+    assert status["state"] == "unhealthy"
+    assert proc.terminated is True
+    assert "No continuous segment written" in (status["last_error"] or "")
+    assert "cam1" not in recorder._processes
+
+
+@pytest.mark.asyncio
+async def test_wait_for_first_segment_uses_running_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The health window must use asyncio.get_running_loop(), not get_event_loop()."""
+    real_get_running_loop = asyncio.get_running_loop
+    recorded_calls: list[bool] = []
+
+    def recording_get_running_loop():
+        recorded_calls.append(True)
+        return real_get_running_loop()
+
+    recorder = ContinuousRecorderService(
+        config=LookoutConfig(),
+        cameras=[_Cam("cam1")],
+        storage_base_path="/tmp/scratchpad",
+        health_check_seconds=0.0,
+    )
+
+    class _Stub:
+        returncode = None
+
+    monkeypatch.setattr(asyncio, "get_running_loop", recording_get_running_loop)
+    result = await recorder._wait_for_first_segment("cam1", _Stub())
+
+    assert result is False
+    assert recorded_calls
