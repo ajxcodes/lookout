@@ -4,6 +4,8 @@
 import { resolveUrl } from "../utils/url.js";
 import { ProviderAuthPanel } from "./provider-auth-card.js";
 import { NativeDiscoveryPanel } from "./native-discovery.js";
+import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
+import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 
 export class SettingsModal {
   constructor({
@@ -445,14 +447,18 @@ export class SettingsModal {
         const renderEdit = () => {
           const currentEmoji = ent.emoji || defaultEmoji[ent.entity_type] || "👤";
           row.innerHTML = `
-            <div class="entity-edit-form" style="display:flex;flex-direction:column;gap:6px;width:100%;">
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input class="input-control entity-emoji-input" type="text" value="${currentEmoji}" title="Emoji" style="width:52px;text-align:center;" />
-                <input class="input-control entity-name-input" type="text" value="${ent.name}" title="Name" style="flex:1;" />
+            <div class="entity-edit-form">
+              <div class="entity-edit-identity">
+                ${emojiInputMarkup({
+                  value: currentEmoji,
+                  title: "Emoji",
+                  className: "entity-emoji-input",
+                })}
+                <input class="input-control entity-name-input" type="text" value="${ent.name}" title="Name" />
               </div>
-              <div style="display:flex;gap:6px;">
-                <button class="btn btn-primary entity-save" style="padding:2px 8px;font-size:0.6875rem;">Save</button>
-                <button class="btn entity-cancel" style="padding:2px 8px;font-size:0.6875rem;">Cancel</button>
+              <div class="entity-edit-actions">
+                <button class="btn btn-primary entity-save">Save</button>
+                <button class="btn entity-cancel">Cancel</button>
               </div>
             </div>
           `;
@@ -460,7 +466,8 @@ export class SettingsModal {
           row.querySelector(".entity-cancel").addEventListener("click", renderView);
           row.querySelector(".entity-save").addEventListener("click", async () => {
             const name = row.querySelector(".entity-name-input").value.trim() || ent.name;
-            const emoji = row.querySelector(".entity-emoji-input").value.trim() || currentEmoji;
+            const emoji =
+              normalizeEmoji(row.querySelector(".entity-emoji-input").value) || currentEmoji;
             try {
               const saveRes = await fetch(resolveUrl("/api/entities"), {
                 method: "POST",
@@ -800,7 +807,6 @@ export class SettingsModal {
       for (const cam of cameras) {
         const card = document.createElement("div");
         card.className = "camera-notification-card";
-        card.style.cssText = "padding:10px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle);display:flex;flex-direction:column;gap:8px;";
 
         const enabled = cam.notifications_enabled !== false;
         const minThreat = cam.notification_min_threat || "";
@@ -810,70 +816,78 @@ export class SettingsModal {
         const continuousRecording = cam.continuous_recording === true;
 
         card.innerHTML = `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <div style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:0.85rem;">
-              <span>${cam.icon || "📷"}</span>
+          <div class="cam-notif-header">
+            <div class="cam-notif-title">
+              ${emojiInputMarkup({
+                value: cam.icon_custom || "",
+                placeholder: cam.icon || "📷",
+                title: "Camera display emoji",
+                className: "cam-notif-icon",
+              })}
               <span>${cam.name || cam.id}</span>
-              <span class="badge" style="font-size:0.7rem;padding:2px 6px;border-radius:4px;background:var(--bg-surface);">${cam.provider_badge || "generic"}</span>
+              <span class="badge">${cam.provider_badge || "generic"}</span>
             </div>
-            <label style="display:flex;align-items:center;gap:4px;font-size:0.8rem;cursor:pointer;">
+            <label>
               <input type="checkbox" class="cam-notif-enabled" ${enabled ? "checked" : ""}>
               <span>Alerts</span>
             </label>
           </div>
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:0.78rem;">
-            <label style="display:flex;align-items:center;gap:4px;">
+          <div class="cam-notif-controls">
+            <label>
               <span>Min Threat:</span>
-              <select class="cam-notif-threat" style="padding:2px 6px;border-radius:4px;border:1px solid var(--border-subtle);background:var(--bg-surface);color:inherit;">
+              <select class="cam-notif-threat">
                 ${threatLevels.map((t) => `<option value="${t.value}" ${minThreat === t.value ? "selected" : ""}>${t.label}</option>`).join("")}
               </select>
             </label>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              ${eventTypes.map((t) => `<label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" class="cam-notif-type" value="${t}" ${selectedTypes.has(t) ? "checked" : ""}><span>${t}</span></label>`).join("")}
+            <div class="cam-notif-flags">
+              ${eventTypes.map((t) => `<label><input type="checkbox" class="cam-notif-type" value="${t}" ${selectedTypes.has(t) ? "checked" : ""}><span>${t}</span></label>`).join("")}
             </div>
           </div>
-          <div style="display:flex;align-items:center;gap:12px;font-size:0.78rem;">
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+          <div class="cam-notif-flags">
+            <label>
               <input type="checkbox" class="cam-notif-pass1" ${pass1 ? "checked" : ""}>
               <span>Pass 1 (Instant)</span>
             </label>
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+            <label>
               <input type="checkbox" class="cam-notif-pass2" ${pass2 ? "checked" : ""}>
               <span>Pass 2 (Enriched Clip)</span>
             </label>
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+            <label>
               <input type="checkbox" class="cam-continuous-recording" ${continuousRecording ? "checked" : ""}>
               <span>Record continuously</span>
             </label>
           </div>
-          <div class="camera-ha-section" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
-            <div style="font-weight:600;font-size:0.8rem;margin-bottom:4px;">Home Assistant</div>
-            <label style="display:flex;align-items:center;gap:4px;font-size:0.78rem;">
+          <div class="camera-ha-section">
+            <div class="cam-ha-title">Home Assistant</div>
+            <label>
               <input type="checkbox" class="cam-ha-enabled" ${cam.ha_enabled !== false ? "checked" : ""}>
               <span>Enabled for HA</span>
             </label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
+            <div class="cam-ha-fields">
               <input class="input-control cam-ha-name" type="text" placeholder="Entity name" value="${cam.ha_entity_name || ""}">
               <input class="input-control cam-ha-unique" type="text" placeholder="Unique id" value="${cam.ha_unique_id || ""}">
               <input class="input-control cam-ha-class" type="text" placeholder="Device class" value="${cam.ha_device_class || ""}">
               <input class="input-control cam-ha-icon" type="text" placeholder="Icon" value="${cam.ha_icon || ""}">
             </div>
-            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;font-size:0.75rem;">
-              ${["motion","person","sound","ding"].map((t) => `<label style="display:flex;align-items:center;gap:3px;"><input type="checkbox" class="cam-ha-type" value="${t}" ${(cam.ha_event_types || []).includes(t) ? "checked" : ""}><span>${t}</span></label>`).join("")}
+            <div class="cam-ha-types">
+              ${["motion","person","sound","ding"].map((t) => `<label><input type="checkbox" class="cam-ha-type" value="${t}" ${(cam.ha_event_types || []).includes(t) ? "checked" : ""}><span>${t}</span></label>`).join("")}
             </div>
-            <div class="cam-ha-status" style="margin-top:6px;font-size:0.75rem;color:var(--text-muted);">Loading sync status...</div>
+            <div class="cam-ha-status">Loading sync status...</div>
           </div>
         `;
- 
+
         const saveChanges = async () => {
-          const payload = {
-            notifications_enabled: card.querySelector(".cam-notif-enabled").checked,
-            notification_min_threat: card.querySelector(".cam-notif-threat").value || null,
-            notification_event_types: Array.from(card.querySelectorAll(".cam-notif-type:checked")).map((el) => el.value),
-            notify_pass1: card.querySelector(".cam-notif-pass1").checked,
-            notify_pass2: card.querySelector(".cam-notif-pass2").checked,
-            continuous_recording: card.querySelector(".cam-continuous-recording").checked,
-          };
+          const payload = buildCameraSettingsPayload({
+            notificationsEnabled: card.querySelector(".cam-notif-enabled").checked,
+            minThreat: card.querySelector(".cam-notif-threat").value || null,
+            eventTypes: Array.from(card.querySelectorAll(".cam-notif-type:checked")).map(
+              (el) => el.value
+            ),
+            notifyPass1: card.querySelector(".cam-notif-pass1").checked,
+            notifyPass2: card.querySelector(".cam-notif-pass2").checked,
+            continuousRecording: card.querySelector(".cam-continuous-recording").checked,
+            icon: card.querySelector(".cam-notif-icon")?.value,
+          });
           try {
             const patchRes = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}/settings`, {
               method: "PATCH",
@@ -885,6 +899,8 @@ export class SettingsModal {
               this.feedbackEl.style.color = "#10b981";
               this.feedbackEl.textContent = `Saved notification settings for ${cam.name || cam.id}`;
             }
+            // Refresh the grid/switcher/timeline so a changed emoji appears.
+            this.onCamerasChanged?.();
           } catch (err) {
             if (this.feedbackEl) {
               this.feedbackEl.style.color = "#ef4444";

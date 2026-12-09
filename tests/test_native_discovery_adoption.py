@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.web.app import create_app
+from lookout.adapters.web.helpers import build_camera_card_data
 from lookout.config.schema import CameraConfig, LookoutConfig, RingConfig, StorageConfig, WyzeConfig
 
 
@@ -370,3 +371,178 @@ def test_adopt_rejects_logged_out_provider(tmp_path: Path) -> None:
     assert response.status_code == 400
     assert "Reauthenticate" in response.json()["detail"]
     assert not config_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Per-device display emoji (0.8.6 camera-icon pass)
+# ---------------------------------------------------------------------------
+
+
+def test_adopt_persists_per_device_icons(tmp_path: Path) -> None:
+    """TR-23: a per-device icon override lands on the resulting CameraConfig."""
+    client, app, _path = _client(tmp_path)
+
+    response = client.post(
+        "/api/native/adopt",
+        json={
+            "provider": "ring",
+            "device_ids": ["ring-dev-1"],
+            "icons": {"ring-dev-1": "🦉"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    cameras = {camera.id: camera for camera in app.state.config.cameras}
+    assert cameras["front-door"].icon == "🦉" and body["icons_applied"] == {"ring-dev-1": "🦉"}
+
+
+def test_adopt_without_icons_falls_back_to_inference(tmp_path: Path) -> None:
+    """TR-24: omitting icons leaves CameraConfig.icon unset (inference at payload time)."""
+    client, app, _path = _client(tmp_path)
+
+    response = client.post(
+        "/api/native/adopt",
+        json={"provider": "ring", "device_ids": ["ring-dev-1"]},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    camera = next(c for c in app.state.config.cameras if c.native_device_id == "ring-dev-1")
+    card = build_camera_card_data(camera)
+
+    assert (
+        camera.icon is None
+        and card["icon"] == "🚪"
+        and card["icon_custom"] is None
+        and body["icons_applied"] == {}
+    )
+
+
+def test_adopt_ignores_unknown_icon_ids(tmp_path: Path) -> None:
+    """TR-25: icon keys outside the selected, account-known ids never change config."""
+    client, app, _path = _client(tmp_path)
+
+    response = client.post(
+        "/api/native/adopt",
+        json={
+            "provider": "ring",
+            "device_ids": ["ring-dev-1"],
+            "icons": {"ring-dev-1": "🦉", "ghost-device": "🐶"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    cameras = {camera.id: camera for camera in app.state.config.cameras}
+    assert (
+        body["icons_applied"] == {"ring-dev-1": "🦉"}
+        and body["ignored_icon_ids"] == ["ghost-device"]
+        and cameras["front-door"].icon == "🦉"
+    )
+
+
+def test_adopt_blank_icon_clears_existing_override(tmp_path: Path) -> None:
+    """TR-26: a blank value on re-adoption clears the persisted override."""
+    client, app, _path = _client(tmp_path)
+
+    first = client.post(
+        "/api/native/adopt",
+        json={
+            "provider": "ring",
+            "device_ids": ["ring-dev-1"],
+            "icons": {"ring-dev-1": "🦉"},
+        },
+    )
+    assert first.status_code == 200, first.text
+
+    response = client.post(
+        "/api/native/adopt",
+        json={
+            "provider": "ring",
+            "device_ids": ["ring-dev-1"],
+            "icons": {"ring-dev-1": ""},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    cameras = {camera.id: camera for camera in app.state.config.cameras}
+    assert cameras["front-door"].icon is None and body["icons_applied"] == {"ring-dev-1": ""}
+
+
+def test_discovery_catalog_exposes_custom_and_effective_icons(tmp_path: Path) -> None:
+    """TR-27: discovery rows carry the raw and effective icon values."""
+    adopted = CameraConfig(
+        id="front-door",
+        name="Front Door",
+        stream_url="rtsp://localhost:8554/front-door",
+        native_provider="ring",
+        native_device_id="ring-dev-1",
+        icon="🦉",
+    )
+    inferred_device = {
+        "id": "ring-dev-2",
+        "device_api_id": "ring-dev-2",
+        "device_id": "hw-2",
+        "name": "Side Door",
+        "native_provider": "ring",
+    }
+    client, _app, _path = _client(
+        tmp_path,
+        devices=[RING_DEVICE, inferred_device],
+        cameras=[adopted],
+    )
+
+    response = client.post("/api/native/discover", json={"provider": "ring"})
+    assert response.status_code == 200, response.text
+    entries = {entry["id"]: entry for entry in response.json()["cameras"]}
+
+    custom_entry = entries["ring-dev-1"]
+    inferred_entry = entries["ring-dev-2"]
+    assert (
+        custom_entry["icon_custom"] == "🦉"
+        and custom_entry["icon"] == "🦉"
+        and inferred_entry["icon_custom"] is None
+        and inferred_entry["icon"] == "🚪"
+    )
+
+
+def test_adopt_rejects_overlong_icon_without_mutating_config(tmp_path: Path) -> None:
+    """TR-29: overlong icon values are rejected before any config write."""
+    client, _app, config_path = _client(tmp_path)
+
+    response = client.post(
+        "/api/native/adopt",
+        json={
+            "provider": "ring",
+            "device_ids": ["ring-dev-1"],
+            "icons": {"ring-dev-1": "🦉" * 20},
+        },
+    )
+
+    assert response.status_code == 400 and not config_path.exists()
+
+
+def test_adopt_omitted_icon_preserves_existing_custom_icon(tmp_path: Path) -> None:
+    """TR-30: re-adoption without an icon key keeps the user's custom emoji."""
+    client, app, _path = _client(tmp_path)
+
+    first = client.post(
+        "/api/native/adopt",
+        json={
+            "provider": "ring",
+            "device_ids": ["ring-dev-1"],
+            "icons": {"ring-dev-1": "🦉"},
+        },
+    )
+    assert first.status_code == 200, first.text
+
+    response = client.post(
+        "/api/native/adopt",
+        json={"provider": "ring", "device_ids": ["ring-dev-1"]},
+    )
+
+    assert response.status_code == 200, response.text
+    cameras = {camera.id: camera for camera in app.state.config.cameras}
+    assert cameras["front-door"].icon == "🦉"

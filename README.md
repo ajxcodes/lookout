@@ -311,6 +311,9 @@ cameras:
     stream_url: "rtsp://localhost:8554/front_porch"
     enabled: true
     tier: "critical"
+    # Optional viewer-only display emoji (distinct from `ha_icon`, the Home
+    # Assistant `mdi:` icon). Blank/missing falls back to name/location inference.
+    icon: "🚪"
 
   - id: "backyard"
     name: "Backyard"

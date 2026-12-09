@@ -42,13 +42,6 @@ function statusTone(status) {
   return "muted";
 }
 
-const STATUS_COLORS = {
-  success: { background: "#10b981", color: "#ffffff" },
-  warning: { background: "#f59e0b", color: "#ffffff" },
-  error: { background: "#ef4444", color: "#ffffff" },
-  muted: { background: "var(--bg-subtle)", color: "var(--text-muted)" },
-};
-
 // Stable key -> DOM id/payload map. Provider-specific fields stay manifest-driven;
 // only the identifier wiring is fixed so existing selectors keep working.
 const FIELD_MAP = {
@@ -158,8 +151,6 @@ export class ProviderAuthPanel {
     this.container.innerHTML = "";
     const el = this.documentRef.createElement("p");
     el.className = "provider-placeholder";
-    el.style.fontSize = "0.75rem";
-    el.style.color = "var(--text-muted)";
     el.textContent = message;
     this.container.appendChild(el);
   }
@@ -181,31 +172,17 @@ export class ProviderAuthPanel {
       card.className = "provider-auth-card";
       card.id = `card-provider-${id}`;
       card.dataset.providerId = id;
-      card.style.border = "1px solid var(--border-subtle)";
-      card.style.borderRadius = "var(--radius-md)";
-      card.style.padding = "var(--space-sm)";
-      card.style.background = "var(--bg-surface)";
 
       const header = this.documentRef.createElement("div");
-      header.style.display = "flex";
-      header.style.justifyContent = "space-between";
-      header.style.alignItems = "center";
-      header.style.marginBottom = "var(--space-xs)";
+      header.className = "provider-auth-card-header";
 
       const title = this.documentRef.createElement("span");
-      title.style.fontWeight = "600";
-      title.style.fontSize = "0.8125rem";
+      title.className = "provider-auth-card-title";
       title.textContent = displayName;
 
       const badge = this.documentRef.createElement("span");
-      badge.className = "badge provider-auth-badge";
+      badge.className = `badge provider-auth-badge is-${statusTone(status.status)}`;
       badge.id = `badge-${id}-status`;
-      badge.style.fontSize = "0.6875rem";
-      badge.style.padding = "2px 6px";
-      badge.style.borderRadius = "4px";
-      const colors = STATUS_COLORS[statusTone(status.status)];
-      badge.style.background = colors.background;
-      badge.style.color = colors.color;
       badge.textContent = providerStatusLabel(status.status);
 
       header.appendChild(title);
@@ -213,9 +190,7 @@ export class ProviderAuthPanel {
 
       const desc = this.documentRef.createElement("div");
       desc.id = `desc-${id}`;
-      desc.style.fontSize = "0.75rem";
-      desc.style.color = "var(--text-muted)";
-      desc.style.marginBottom = "var(--space-xs)";
+      desc.className = "provider-auth-card-desc";
       desc.textContent = manifest.description || "";
 
       card.appendChild(header);
@@ -224,17 +199,12 @@ export class ProviderAuthPanel {
       (manifest.auth_guidance || []).forEach((line) => {
         const guidance = this.documentRef.createElement("div");
         guidance.className = "provider-auth-guidance";
-        guidance.style.fontSize = "0.6875rem";
-        guidance.style.color = "var(--text-muted)";
-        guidance.style.marginBottom = "var(--space-xs)";
         guidance.textContent = line;
         card.appendChild(guidance);
       });
 
       const row = this.documentRef.createElement("div");
-      row.style.display = "flex";
-      row.style.gap = "var(--space-xs)";
-      row.style.flexWrap = "wrap";
+      row.className = "provider-auth-card-actions";
 
       const handlers = [
         () => this._handleAdopt(manifest),
@@ -252,8 +222,7 @@ export class ProviderAuthPanel {
 
       const testResult = this.documentRef.createElement("div");
       testResult.id = `test-result-${id}`;
-      testResult.style.fontSize = "0.6875rem";
-      testResult.style.marginTop = "var(--space-xs)";
+      testResult.className = "provider-auth-test-result";
 
       card.appendChild(row);
       card.appendChild(testResult);
@@ -266,8 +235,6 @@ export class ProviderAuthPanel {
     button.className = primary ? "btn btn-sm btn-primary" : "btn btn-sm";
     button.id = buttonId;
     button.type = "button";
-    button.style.fontSize = "0.75rem";
-    button.style.padding = "3px 8px";
     button.textContent = label;
     return button;
   }
@@ -299,12 +266,12 @@ export class ProviderAuthPanel {
       const data = await res.json().catch(() => ({}));
       if (resultEl) {
         resultEl.textContent = res.ok ? "Adopted stream" : data.detail || "Adopt failed";
-        resultEl.style.color = res.ok ? "#10b981" : "#ef4444";
+        this._setResultTone(resultEl, res.ok ? "success" : "error");
       }
     } catch (_err) {
       if (resultEl) {
         resultEl.textContent = "Adopt failed";
-        resultEl.style.color = "#ef4444";
+        this._setResultTone(resultEl, "error");
       }
     }
   }
@@ -328,7 +295,7 @@ export class ProviderAuthPanel {
     if (button) button.disabled = true;
     if (resultEl) {
       resultEl.textContent = "Testing...";
-      resultEl.style.color = "inherit";
+      this._setResultTone(resultEl, null);
     }
     try {
       const res = await fetch(resolveUrl(`/api/auth/${providerId}/test-connection`), {
@@ -340,12 +307,12 @@ export class ProviderAuthPanel {
       const reachable = Boolean(data.reachable);
       if (resultEl) {
         resultEl.textContent = reachable ? "Reachable" : "Failed";
-        resultEl.style.color = reachable ? "#10b981" : "#ef4444";
+        this._setResultTone(resultEl, reachable ? "success" : "error");
       }
     } catch (_err) {
       if (resultEl) {
         resultEl.textContent = "Failed";
-        resultEl.style.color = "#ef4444";
+        this._setResultTone(resultEl, "error");
       }
     } finally {
       if (button) button.disabled = false;
@@ -386,7 +353,7 @@ export class ProviderAuthPanel {
     const status = this.documentRef.getElementById("cred-status");
     if (status) {
       status.textContent = "";
-      status.style.color = "inherit";
+      this._setStatusTone(status, null);
     }
     const submit = this.documentRef.getElementById("btn-cred-submit");
     if (submit) {
@@ -403,9 +370,6 @@ export class ProviderAuthPanel {
       (manifest.auth_guidance || []).forEach((line) => {
         const el = this.documentRef.createElement("p");
         el.className = "provider-auth-guidance";
-        el.style.fontSize = "0.75rem";
-        el.style.color = "#94a3b8";
-        el.style.margin = "0";
         el.textContent = line;
         guidance.appendChild(el);
       });
@@ -460,11 +424,23 @@ export class ProviderAuthPanel {
     });
   }
 
+  _setResultTone(el, tone) {
+    if (!el) return;
+    el.classList.remove("is-success", "is-error");
+    if (tone) el.classList.add(`is-${tone}`);
+  }
+
+  _setStatusTone(el, tone) {
+    if (!el) return;
+    el.classList.remove("is-success", "is-error");
+    if (tone) el.classList.add(`is-${tone}`);
+  }
+
   _statusError(message) {
     const status = this.documentRef.getElementById("cred-status");
     if (status) {
       status.textContent = message;
-      status.style.color = "#ef4444";
+      this._setStatusTone(status, "error");
     }
   }
 
@@ -547,7 +523,7 @@ export class ProviderAuthPanel {
     const status = this.documentRef.getElementById("status-2fa");
     if (status) {
       status.textContent = "";
-      status.style.color = "inherit";
+      this._setStatusTone(status, null);
     }
     this._showModal(this.modal2fa);
 
@@ -576,11 +552,11 @@ export class ProviderAuthPanel {
     this.active2faSessionId = null;
   }
 
-  _status2fa(message, color = "inherit") {
+  _status2fa(message, tone = null) {
     const status = this.documentRef.getElementById("status-2fa");
     if (status) {
       status.textContent = message;
-      status.style.color = color;
+      this._setStatusTone(status, tone);
     }
   }
 
@@ -597,10 +573,10 @@ export class ProviderAuthPanel {
       const data = await res.json();
       this._status2fa(
         data.message || "A new code was requested.",
-        data.status === "error" ? "#ef4444" : "inherit"
+        data.status === "error" ? "error" : null
       );
     } catch (err) {
-      this._status2fa(`Resend error: ${err.message}`, "#ef4444");
+      this._status2fa(`Resend error: ${err.message}`, "error");
     }
   }
 
@@ -610,7 +586,7 @@ export class ProviderAuthPanel {
     const codeInput = this.documentRef.getElementById("code-2fa");
     const code = codeInput ? String(codeInput.value || "").trim() : "";
     if (!code) {
-      this._status2fa("Please enter the 6-digit code", "#ef4444");
+      this._status2fa("Please enter the 6-digit code", "error");
       return;
     }
 
@@ -631,10 +607,10 @@ export class ProviderAuthPanel {
         await this.refresh();
         if (this.onAuthComplete) this.onAuthComplete(providerId, data.status);
       } else {
-        this._status2fa(data.message || "Invalid verification code", "#ef4444");
+        this._status2fa(data.message || "Invalid verification code", "error");
       }
     } catch (err) {
-      this._status2fa(`Verification error: ${err.message}`, "#ef4444");
+      this._status2fa(`Verification error: ${err.message}`, "error");
     } finally {
       if (button) {
         button.disabled = false;
@@ -718,46 +694,28 @@ export class ProviderAuthPanel {
     backdrop.className = "provider-auth-modal-backdrop";
     backdrop.setAttribute("role", "dialog");
     backdrop.setAttribute("aria-modal", "true");
+    // Only the open/closed visibility stays inline; all visuals live in CSS.
     backdrop.style.display = "none";
-    backdrop.style.position = "fixed";
-    backdrop.style.inset = "0";
-    backdrop.style.background = "rgba(0,0,0,0.6)";
-    backdrop.style.alignItems = "center";
-    backdrop.style.justifyContent = "center";
-    backdrop.style.zIndex = "10000";
 
     const box = this.documentRef.createElement("div");
     box.className = "provider-auth-modal-box";
-    box.style.background = "#1e293b";
-    box.style.padding = "24px";
-    box.style.borderRadius = "8px";
-    box.style.maxWidth = "420px";
-    box.style.width = "90%";
-    box.style.color = "#fff";
-    box.style.boxShadow = "0 10px 25px rgba(0,0,0,0.5)";
     backdrop.appendChild(box);
     return { backdrop, box };
   }
 
   _buildHeader(box, titleId, titleText, closeId, closeFn) {
     const header = this.documentRef.createElement("div");
-    header.style.display = "flex";
-    header.style.justifyContent = "space-between";
-    header.style.alignItems = "center";
-    header.style.marginBottom = "12px";
+    header.className = "provider-auth-modal-header";
 
     const title = this.documentRef.createElement("h3");
     title.id = titleId;
-    title.style.margin = "0";
-    title.style.fontSize = "1.125rem";
-    title.style.fontWeight = "600";
+    title.className = "provider-auth-modal-title";
     title.textContent = titleText;
 
     const close = this.documentRef.createElement("button");
-    close.className = "btn";
+    close.className = "btn provider-auth-modal-close";
     close.id = closeId;
     close.type = "button";
-    close.style.padding = "2px 8px";
     close.textContent = "✕";
     close.addEventListener("click", closeFn);
 
@@ -769,23 +727,17 @@ export class ProviderAuthPanel {
   _buildFieldGroup(box, inputId, labelText, type, parent) {
     const group = this.documentRef.createElement("div");
     group.id = `${inputId}-group`;
-    group.className = "form-group";
-    group.style.marginBottom = "12px";
+    group.className = "form-group provider-auth-form-group";
 
     const label = this.documentRef.createElement("label");
-    label.className = "form-label";
+    label.className = "form-label provider-auth-form-label";
     label.id = `${inputId}-label`;
-    label.style.display = "block";
-    label.style.marginBottom = "4px";
-    label.style.fontSize = "0.8125rem";
     label.textContent = labelText;
 
     const input = this.documentRef.createElement("input");
-    input.className = "form-input";
+    input.className = "form-input provider-auth-form-input";
     input.id = inputId;
     input.type = type;
-    input.style.width = "100%";
-    input.style.boxSizing = "border-box";
 
     group.appendChild(label);
     group.appendChild(input);
@@ -801,9 +753,7 @@ export class ProviderAuthPanel {
 
     const desc = this.documentRef.createElement("p");
     desc.id = "cred-desc";
-    desc.style.fontSize = "0.875rem";
-    desc.style.color = "#94a3b8";
-    desc.style.marginBottom = "16px";
+    desc.className = "provider-auth-modal-desc";
     desc.textContent = "Enter your provider credentials to issue real tokens.";
     box.appendChild(desc);
 
@@ -812,8 +762,8 @@ export class ProviderAuthPanel {
 
     const developerKeys = this.documentRef.createElement("div");
     developerKeys.id = "cred-developer-keys";
+    developerKeys.className = "provider-auth-modal-developer-keys";
     developerKeys.style.display = "none";
-    developerKeys.style.marginBottom = "12px";
     box.appendChild(developerKeys);
     this._buildFieldGroup(
       developerKeys,
@@ -832,22 +782,16 @@ export class ProviderAuthPanel {
 
     const guidance = this.documentRef.createElement("div");
     guidance.id = "cred-guidance";
-    guidance.style.display = "flex";
-    guidance.style.flexDirection = "column";
-    guidance.style.gap = "4px";
-    guidance.style.marginBottom = "12px";
+    guidance.className = "provider-auth-modal-guidance";
     box.appendChild(guidance);
 
     const status = this.documentRef.createElement("div");
     status.id = "cred-status";
-    status.style.fontSize = "0.8125rem";
-    status.style.marginBottom = "16px";
+    status.className = "provider-auth-status";
     box.appendChild(status);
 
     const footer = this.documentRef.createElement("div");
-    footer.style.display = "flex";
-    footer.style.justifyContent = "flex-end";
-    footer.style.gap = "8px";
+    footer.className = "provider-auth-modal-footer";
 
     const cancel = this.documentRef.createElement("button");
     cancel.className = "btn";
@@ -883,9 +827,7 @@ export class ProviderAuthPanel {
 
     const desc = this.documentRef.createElement("p");
     desc.id = "modal-2fa-desc";
-    desc.style.fontSize = "0.875rem";
-    desc.style.color = "#94a3b8";
-    desc.style.marginBottom = "16px";
+    desc.className = "provider-auth-modal-desc";
     desc.textContent =
       "Enter the one-time code from your email, text message, or authenticator app.";
     box.appendChild(desc);
@@ -893,12 +835,7 @@ export class ProviderAuthPanel {
     this._buildFieldGroup(box, "code-2fa", "Verification Code", "text");
 
     const meta = this.documentRef.createElement("div");
-    meta.style.display = "flex";
-    meta.style.justifyContent = "space-between";
-    meta.style.alignItems = "center";
-    meta.style.marginBottom = "16px";
-    meta.style.fontSize = "0.75rem";
-    meta.style.color = "#94a3b8";
+    meta.className = "provider-auth-2fa-meta";
 
     const countdown = this.documentRef.createElement("span");
     countdown.id = "countdown-2fa";
@@ -908,11 +845,6 @@ export class ProviderAuthPanel {
     resend.className = "btn-link";
     resend.id = "btn-resend-2fa";
     resend.type = "button";
-    resend.style.background = "none";
-    resend.style.border = "none";
-    resend.style.color = "#38bdf8";
-    resend.style.cursor = "pointer";
-    resend.style.padding = "0";
     resend.textContent = "Resend Code";
     resend.addEventListener("click", () => this.resend2fa());
 
@@ -922,14 +854,11 @@ export class ProviderAuthPanel {
 
     const status = this.documentRef.createElement("div");
     status.id = "status-2fa";
-    status.style.fontSize = "0.8125rem";
-    status.style.marginBottom = "16px";
+    status.className = "provider-auth-status";
     box.appendChild(status);
 
     const footer = this.documentRef.createElement("div");
-    footer.style.display = "flex";
-    footer.style.justifyContent = "flex-end";
-    footer.style.gap = "8px";
+    footer.className = "provider-auth-modal-footer";
 
     const cancel = this.documentRef.createElement("button");
     cancel.className = "btn";

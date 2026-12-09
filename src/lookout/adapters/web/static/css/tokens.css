@@ -42,6 +42,9 @@
   --accent-primary: #2563eb;
   --accent-primary-hover: #1d4ed8;
 
+  /* Links rendered on the always-dark provider-auth modal (#1e293b). */
+  --link-on-dark: #38bdf8;
+
   /* Badge Contrast Tokens (WCAG AA >= 4.5:1, opaque backgrounds) */
   --badge-ring-fg: #0369a1;
   --badge-ring-bg: #e0f2fe;
@@ -104,6 +107,9 @@
 
     --accent-primary: #3b82f6;
     --accent-primary-hover: #60a5fa;
+
+    /* Links rendered on the always-dark provider-auth modal (#1e293b). */
+    --link-on-dark: #38bdf8;
 
     /* Badge Contrast Tokens (Dark Mode, WCAG AA >= 4.5:1) */
     --badge-ring-fg: #7dd3fc;

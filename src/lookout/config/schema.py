@@ -172,6 +172,13 @@ class CameraConfig(BaseModel):
         default=True, description="Whether to send enriched Pass 2 clip updates"
     )
     location: str | None = Field(default=None, description="Physical location (e.g., Front Porch)")
+    icon: str | None = Field(
+        default=None,
+        max_length=16,
+        description=(
+            "Optional user-chosen viewer display emoji; blank/missing falls back to inference"
+        ),
+    )
     sensitivity: float = Field(
         default=0.5, ge=0.0, le=1.0, description="Detection trigger sensitivity"
     )

@@ -249,7 +249,7 @@ export class TimelineList {
         : "";
 
       card.innerHTML = `
-        <div class="thumb-wrap" style="position:relative;">
+        <div class="thumb-wrap">
           <img class="event-thumb" src="${thumbUrl}" alt="Event poster" onerror="this.src='${placeholderUrl}'" />
           ${mediaTypeBadge}
         </div>

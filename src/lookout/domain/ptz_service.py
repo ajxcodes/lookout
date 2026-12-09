@@ -390,6 +390,10 @@ class PtzControlService:
             camera.stream_mode = settings["stream_mode"]
         if "continuous_recording" in settings:
             camera.continuous_recording = settings["continuous_recording"]  # persist config
+        if "icon" in settings:
+            raw_icon = settings["icon"]
+            value = raw_icon.strip() if isinstance(raw_icon, str) else ""
+            camera.icon = value or None
         self._persist_config()
         await self._audit("manual_update_settings", camera_id, settings, "ok")
         return camera

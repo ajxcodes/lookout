@@ -12,6 +12,7 @@ import { TimelineScrubber } from "./components/scrubber.js";
 import { SettingsModal } from "./components/settings-modal.js";
 import { ZoomController } from "./components/zoom-controller.js";
 import { resolveUrl } from "./utils/url.js";
+import { buildCameraSettingsPayload } from "./utils/camera-settings.js";
 import {
   eventTimeWithLocalHint,
   formatInBrowserZone,
@@ -141,6 +142,7 @@ class LookoutApp {
     this.cameraSettingsModal = document.getElementById("camera-settings-modal");
     this.csCamName = document.getElementById("cs-cam-name");
     this.csCamLocation = document.getElementById("cs-cam-location");
+    this.csCamIcon = document.getElementById("cs-cam-icon");
     this.csCamEnabled = document.getElementById("cs-cam-enabled");
     this.csCamMinThreat = document.getElementById("cs-cam-min-threat");
     this.csCamEventTypes = document.getElementById("cs-cam-event-types");
@@ -1245,8 +1247,7 @@ class LookoutApp {
       this.addCameraBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (this.addCameraDropdown) {
-          this.addCameraDropdown.style.display =
-            this.addCameraDropdown.style.display === "none" ? "block" : "none";
+          this.addCameraDropdown.classList.toggle("open");
         }
       });
     }
@@ -1255,7 +1256,7 @@ class LookoutApp {
     document.querySelectorAll(".add-camera-dropdown .dropdown-item").forEach((item) => {
       item.addEventListener("click", () => {
         const action = item.dataset.action;
-        if (this.addCameraDropdown) this.addCameraDropdown.style.display = "none";
+        if (this.addCameraDropdown) this.addCameraDropdown.classList.remove("open");
         if (action === "camera") this.openAddCameraModal();
         else if (action === "provider") {
           // Route to settings modal integrations tab
@@ -1267,7 +1268,7 @@ class LookoutApp {
     // Close dropdown on outside click
     document.addEventListener("click", (e) => {
       if (this.addCameraDropdown && !e.target.closest(".add-camera-menu-wrapper")) {
-        this.addCameraDropdown.style.display = "none";
+        this.addCameraDropdown.classList.remove("open");
       }
     });
 
@@ -1619,6 +1620,7 @@ class LookoutApp {
     if (cam) {
       if (this.csCamName) this.csCamName.value = cam.name || "";
       if (this.csCamLocation) this.csCamLocation.value = cam.location || "";
+      if (this.csCamIcon) this.csCamIcon.value = cam.icon_custom || "";
       if (this.csCamEnabled) this.csCamEnabled.checked = cam.enabled !== false;
       if (this.csCamMinThreat) this.csCamMinThreat.value = cam.notification_min_threat || "";
       if (this.csCamEventTypes) {
@@ -1754,18 +1756,20 @@ class LookoutApp {
   async saveCameraSettings() {
     const cam = this.currentSettingsCamera;
     if (!cam) return;
-    const payload = {};
-    if (this.csCamName) payload.name = this.csCamName.value.trim();
-    if (this.csCamLocation) payload.location = this.csCamLocation.value.trim();
-    if (this.csCamEnabled) payload.enabled = this.csCamEnabled.checked;
-    if (this.csCamMinThreat) payload.notification_min_threat = this.csCamMinThreat.value || null;
-    if (this.csCamEventTypes) {
-      payload.notification_event_types = Array.from(
-        this.csCamEventTypes.querySelectorAll(".cs-cam-event-type:checked")
-      ).map((cb) => cb.value);
-    }
-    if (this.csCamNotifyPass1) payload.notify_pass1 = this.csCamNotifyPass1.checked;
-    if (this.csCamNotifyPass2) payload.notify_pass2 = this.csCamNotifyPass2.checked;
+    const payload = buildCameraSettingsPayload({
+      name: this.csCamName ? this.csCamName.value : undefined,
+      location: this.csCamLocation ? this.csCamLocation.value : undefined,
+      enabled: this.csCamEnabled ? this.csCamEnabled.checked : undefined,
+      minThreat: this.csCamMinThreat ? this.csCamMinThreat.value : undefined,
+      eventTypes: this.csCamEventTypes
+        ? Array.from(this.csCamEventTypes.querySelectorAll(".cs-cam-event-type:checked")).map(
+            (cb) => cb.value
+          )
+        : undefined,
+      notifyPass1: this.csCamNotifyPass1 ? this.csCamNotifyPass1.checked : undefined,
+      notifyPass2: this.csCamNotifyPass2 ? this.csCamNotifyPass2.checked : undefined,
+      icon: this.csCamIcon ? this.csCamIcon.value : undefined,
+    });
     try {
       const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/settings`), {
         method: "PATCH",
