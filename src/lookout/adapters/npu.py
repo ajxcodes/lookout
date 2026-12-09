@@ -171,7 +171,7 @@ class TensorRTAccelerator(BaseNPUAccelerator):
     def is_available(self) -> bool:
         """Check for TensorrtExecutionProvider in ONNX Runtime."""
         try:
-            import onnxruntime as ort  # type: ignore[import-not-found]
+            import onnxruntime as ort
 
             return "TensorrtExecutionProvider" in ort.get_available_providers()
         except Exception:

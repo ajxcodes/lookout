@@ -15,12 +15,12 @@ WORKDIR /app
 
 # Install project dependencies with layer caching
 COPY pyproject.toml uv.lock package.json ./
-RUN uv sync --frozen --no-install-project --no-dev
+RUN uv sync --frozen --no-install-project --no-dev --extra ml
 
 # Copy application source and build/install project wheel
 COPY src ./src
 COPY README.md ./
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --extra ml
 
 # ------------------------------------------------------------------------------
 # Stage 2: Ring CLI (pinned Node 20 + ring-client-api@14.3.0)

@@ -11,9 +11,15 @@ from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
+from lookout.adapters.light_ml import (
+    DetectionOutcome,
+    LightMLObjectDetector,
+    ObjectDetectorProtocol,
+)
 from lookout.config.schema import (
     CascadeConfig,
     GeminiConfig,
+    LightMLConfig,
     OllamaConfig,
     OpenCodeConfig,
 )
@@ -499,107 +505,118 @@ class GeminiVisionProvider:
         return category, metrics, provenance
 
 
+LOCAL_EDGE_ABSTAIN_CONFIDENCE = 0.5
+
+LOCAL_EDGE_LABEL_CATEGORIES: dict[str, EventCategory] = {
+    "person": EventCategory.UNKNOWN_VISITOR,
+    "human": EventCategory.UNKNOWN_VISITOR,
+    "vehicle": EventCategory.VEHICLE,
+    "car": EventCategory.VEHICLE,
+    "truck": EventCategory.VEHICLE,
+    "dog": EventCategory.KNOWN_PET,
+    "cat": EventCategory.KNOWN_PET,
+    "pet": EventCategory.KNOWN_PET,
+}
+
+_LOCAL_EDGE_CATEGORY_PRECEDENCE = (
+    EventCategory.UNKNOWN_VISITOR,
+    EventCategory.VEHICLE,
+    EventCategory.KNOWN_PET,
+)
+
+
 class LocalEdgeVisionProvider:
-    """Tier 3: In-process CPU edge ML detector for people, pets, and vehicles."""
+    """Tier 3: In-process ONNX YOLOv8 detector with no network dependency."""
 
     def __init__(
         self,
-        model_name: str = "local-edge-vision-cpu",
+        model_name: str = "yolov8n-onnx",
         npu_runtime: Any = None,
+        *,
+        light_ml_config: LightMLConfig | None = None,
+        detector: ObjectDetectorProtocol | None = None,
+        fallback_category: EventCategory = EventCategory.ABSTAINED,
     ) -> None:
+        self.light_ml_config = light_ml_config or LightMLConfig()
+        self.fallback_category = fallback_category
         self.model_name = model_name
-        self.npu_runtime = npu_runtime
+        self.detector: ObjectDetectorProtocol = detector or LightMLObjectDetector(
+            config=self.light_ml_config, npu_runtime=npu_runtime
+        )
 
     async def analyze(
         self, image_bytes: bytes, prompt: str | None = None
     ) -> tuple[EventCategory, DetectionMetrics, InferenceProvenance]:
         start = time.perf_counter()
-        if self.npu_runtime is not None and self.npu_runtime.is_available():
-            boxes, latency_ms = self.npu_runtime.infer(image_bytes)
-            # Infer category from boxes; no detected cue means abstain.
-            category = EventCategory.ABSTAINED
-            confidence = 0.88
-            for b in boxes:
-                if b.label in ("pet", "dog", "cat"):
-                    category = EventCategory.KNOWN_PET
-                    confidence = max(confidence, b.confidence)
-                elif b.label in ("vehicle", "car", "truck"):
-                    category = EventCategory.VEHICLE
-                    confidence = max(confidence, b.confidence)
-                elif b.label in ("person", "resident"):
-                    category = EventCategory.UNKNOWN_VISITOR
-                    confidence = max(confidence, b.confidence)
-            metrics = DetectionMetrics(confidence=confidence, bounding_boxes=boxes)
-            provenance = InferenceProvenance(
-                provider="local_edge",
-                model_name=self.npu_runtime.get_active_accelerator().name,
-                latency_ms=latency_ms,
-                confidence=confidence,
-                raw_output=f"npu:{category.value}",
-            )
-            return category, metrics, provenance
+        if not self.light_ml_config.enabled:
+            return self._abstain(EventCategory.ABSTAINED, "detector_disabled", "unavailable", start)
 
-        payload_lower = image_bytes.lower()
+        outcome: DetectionOutcome = self.detector.detect_outcome(image_bytes)
+        boxes = [
+            box
+            for box in outcome.boxes
+            if box.confidence >= self.light_ml_config.confidence_threshold
+        ][: self.light_ml_config.max_entities]
 
-        # Deterministic lightweight edge detection heuristics
-        if b"dog" in payload_lower or b"cat" in payload_lower or b"pet" in payload_lower:
-            category = EventCategory.KNOWN_PET
-            label = (
-                "dog" if b"dog" in payload_lower else ("cat" if b"cat" in payload_lower else "pet")
+        if outcome.unavailable_reason is not None:
+            return self._abstain(
+                EventCategory.ABSTAINED, outcome.unavailable_reason, outcome.backend, start
             )
-            box = BoundingBox(
-                label=label, confidence=0.88, x_min=0.15, y_min=0.2, x_max=0.6, y_max=0.7
-            )
-            boxes = [box]
-            confidence = 0.88
-        elif (
-            b"car" in payload_lower
-            or b"truck" in payload_lower
-            or b"vehicle" in payload_lower
-            or b"bicycle" in payload_lower
-        ):
-            category = EventCategory.VEHICLE
-            box = BoundingBox(
-                label="vehicle", confidence=0.86, x_min=0.1, y_min=0.25, x_max=0.9, y_max=0.8
-            )
-            boxes = [box]
-            confidence = 0.86
-        elif (
-            b"person" in payload_lower or b"human" in payload_lower or b"resident" in payload_lower
-        ):
-            # An explicit person cue is the only path to UNKNOWN_VISITOR here.
-            category = EventCategory.UNKNOWN_VISITOR
-            box = BoundingBox(
-                label="person", confidence=0.85, x_min=0.25, y_min=0.1, x_max=0.75, y_max=0.9
-            )
-            boxes = [box]
-            confidence = 0.85
-        else:
-            # For real camera images without matched cues, classify as false positive
-            # rather than intruder; any other no-signal payload abstains.
-            is_real_image = image_bytes.startswith(b"\xff\xd8") or image_bytes.startswith(
-                b"\x89PNG"
-            )
-            if is_real_image:
-                category = EventCategory.FALSE_POSITIVE
-                boxes = []
-                confidence = 0.50
-            else:
-                category = EventCategory.ABSTAINED
-                boxes = []
-                confidence = 0.50
 
-        latency_ms = max(0.5, (time.perf_counter() - start) * 1000.0)
+        if not boxes:
+            return self._abstain(self.fallback_category, "no_detections", outcome.backend, start)
+
+        category, winner = self._resolve_category(boxes)
+        if category is None or winner is None:
+            return self._abstain(
+                self.fallback_category, "unmapped_detections", outcome.backend, start
+            )
+
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        metrics = DetectionMetrics(confidence=winner.confidence, bounding_boxes=boxes)
+        provenance = InferenceProvenance(
+            provider="local_edge",
+            model_name=self.model_name,
+            latency_ms=latency_ms,
+            confidence=winner.confidence,
+            raw_output=(
+                f"local_edge:{category.value}:backend={outcome.backend}:boxes={len(boxes)}"
+            ),
+            abstain_reason=None,
+        )
+        return category, metrics, provenance
+
+    @staticmethod
+    def _resolve_category(
+        boxes: list[BoundingBox],
+    ) -> tuple[EventCategory | None, BoundingBox | None]:
+        for category in _LOCAL_EDGE_CATEGORY_PRECEDENCE:
+            matches = [
+                box for box in boxes if LOCAL_EDGE_LABEL_CATEGORIES.get(box.label) == category
+            ]
+            if matches:
+                return category, max(matches, key=lambda box: box.confidence)
+        return None, None
+
+    def _abstain(
+        self,
+        category: EventCategory,
+        reason: str,
+        backend: str,
+        start: float,
+    ) -> tuple[EventCategory, DetectionMetrics, InferenceProvenance]:
+        latency_ms = (time.perf_counter() - start) * 1000.0
         metrics = DetectionMetrics(
-            confidence=confidence,
-            bounding_boxes=boxes,
+            confidence=LOCAL_EDGE_ABSTAIN_CONFIDENCE,
+            bounding_boxes=[],
         )
         provenance = InferenceProvenance(
             provider="local_edge",
             model_name=self.model_name,
             latency_ms=latency_ms,
-            confidence=confidence,
-            raw_output=f"local_edge:{category.value}",
+            confidence=LOCAL_EDGE_ABSTAIN_CONFIDENCE,
+            raw_output=f"local_edge:{category.value}:backend={backend}:reason={reason}",
+            abstain_reason=reason,
         )
         return category, metrics, provenance
 
@@ -639,11 +656,13 @@ class CascadeVisionAdapter(VisionInferencePort):
         opencode_config: OpenCodeConfig | None = None,
         gemini_config: GeminiConfig | None = None,
         providers: dict[str, TierVisionProvider] | None = None,
+        light_ml_config: LightMLConfig | None = None,
     ) -> None:
         self.cascade_config = cascade_config or CascadeConfig()
         self.ollama_config = ollama_config or OllamaConfig()
         self.opencode_config = opencode_config or OpenCodeConfig()
         self.gemini_config = gemini_config or GeminiConfig()
+        self.light_ml_config = light_ml_config or LightMLConfig()
 
         if providers is not None:
             self._providers = dict(providers)
@@ -653,7 +672,10 @@ class CascadeVisionAdapter(VisionInferencePort):
                 "opencode_go": OpenCodeVisionProvider(self.opencode_config, tier_type="go"),
                 "gemini": GeminiVisionProvider(self.gemini_config),
                 "opencode_free": OpenCodeVisionProvider(self.opencode_config, tier_type="free"),
-                "local_edge": LocalEdgeVisionProvider(),
+                "local_edge": LocalEdgeVisionProvider(
+                    light_ml_config=self.light_ml_config,
+                    fallback_category=self.cascade_config.fallback_category,
+                ),
                 "offline": OfflineVisionFallbackProvider(self.cascade_config.fallback_category),
             }
         self._runtime_mode: str = "auto"

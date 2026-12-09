@@ -16,12 +16,14 @@ from lookout.adapters.ai_cascade import (
 )
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.face_recognition import FaceRecognitionAdapter
+from lookout.adapters.light_ml import DetectionOutcome
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.memory.notification import MockNotificationAdapter
 from lookout.adapters.ring_native import _category_from
 from lookout.config.schema import (
     CascadeConfig,
     GeminiConfig,
+    LightMLConfig,
     OllamaConfig,
     OpenCodeConfig,
     PetConfig,
@@ -259,30 +261,184 @@ async def test_cascade_failover_to_local_edge_tier3() -> None:
     assert category == EventCategory.ABSTAINED
 
 
+class _StubDetector:
+    """Detector stub returning a fixed DetectionOutcome."""
+
+    def __init__(self, outcome: DetectionOutcome) -> None:
+        self.outcome = outcome
+
+    def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome:
+        return self.outcome
+
+
+def _person_box(confidence: float = 0.91) -> BoundingBox:
+    return BoundingBox(
+        label="person", confidence=confidence, x_min=0.1, y_min=0.2, x_max=0.35, y_max=0.85
+    )
+
+
+def _vehicle_box(confidence: float = 0.86) -> BoundingBox:
+    return BoundingBox(
+        label="vehicle", confidence=confidence, x_min=0.45, y_min=0.3, x_max=0.88, y_max=0.75
+    )
+
+
+def _pet_box(label: str = "dog", confidence: float = 0.77) -> BoundingBox:
+    return BoundingBox(
+        label=label, confidence=confidence, x_min=0.2, y_min=0.45, x_max=0.48, y_max=0.8
+    )
+
+
+def _outcome(*boxes: BoundingBox) -> DetectionOutcome:
+    return DetectionOutcome(boxes=list(boxes), latency_ms=4.0, backend="onnx")
+
+
 @pytest.mark.asyncio
-async def test_local_edge_vision_provider_person_detection() -> None:
-    """TR-12: LocalEdgeVisionProvider detects person and maps to UNKNOWN_VISITOR."""
-    provider = LocalEdgeVisionProvider()
-    category, metrics, provenance = await provider.analyze(b"frame data with human in view")
+async def test_local_edge_provider_maps_person_to_unknown_visitor() -> None:
+    """TR-1: a person detection maps to UNKNOWN_VISITOR with its confidence."""
+    box = _person_box(0.91)
+    provider = LocalEdgeVisionProvider(detector=_StubDetector(_outcome(box)))
+    category, metrics, provenance = await provider.analyze(b"frame")
 
     assert category == EventCategory.UNKNOWN_VISITOR
+    assert metrics.confidence == 0.91
+    assert [b.label for b in metrics.bounding_boxes] == ["person"]
     assert provenance.provider == "local_edge"
-    assert len(metrics.bounding_boxes) == 1
-    assert metrics.bounding_boxes[0].label == "person"
+    assert provenance.abstain_reason is None
 
 
 @pytest.mark.asyncio
-async def test_local_edge_vision_provider_pet_and_vehicle_detection() -> None:
-    """TR-13: LocalEdgeVisionProvider detects pet and vehicle from input payload."""
-    provider = LocalEdgeVisionProvider()
+async def test_local_edge_provider_maps_vehicle_and_pet_to_categories() -> None:
+    """TR-2: vehicle, dog, and cat detections map to their categories."""
+    cases = [
+        (_vehicle_box(0.86), EventCategory.VEHICLE, "vehicle"),
+        (_pet_box("dog", 0.77), EventCategory.KNOWN_PET, "dog"),
+        (_pet_box("cat", 0.83), EventCategory.KNOWN_PET, "cat"),
+    ]
+    for box, expected, label in cases:
+        provider = LocalEdgeVisionProvider(detector=_StubDetector(_outcome(box)))
+        category, metrics, _ = await provider.analyze(b"frame")
+        assert category == expected
+        assert metrics.bounding_boxes[0].label == label
+        assert metrics.confidence == box.confidence
 
-    pet_cat, pet_metrics, _ = await provider.analyze(b"frame with dog playing outside")
-    assert pet_cat == EventCategory.KNOWN_PET
-    assert pet_metrics.bounding_boxes[0].label == "dog"
 
-    veh_cat, veh_metrics, _ = await provider.analyze(b"frame with car in driveway")
-    assert veh_cat == EventCategory.VEHICLE
-    assert veh_metrics.bounding_boxes[0].label == "vehicle"
+@pytest.mark.asyncio
+async def test_local_edge_provider_abstains_on_empty_frame() -> None:
+    """TR-3: an empty frame abstains instead of reporting false_positive."""
+    provider = LocalEdgeVisionProvider(detector=_StubDetector(_outcome()))
+    category, metrics, provenance = await provider.analyze(b"frame")
+
+    assert category == EventCategory.ABSTAINED
+    assert category is not EventCategory.FALSE_POSITIVE
+    assert metrics.confidence == 0.5
+    assert metrics.bounding_boxes == []
+    assert provenance.abstain_reason == "no_detections"
+
+
+@pytest.mark.asyncio
+async def test_local_edge_provider_honors_configured_fallback_on_empty_frame() -> None:
+    """TR-4: only the explicit no-detection path honors fallback_category."""
+    provider = LocalEdgeVisionProvider(
+        detector=_StubDetector(_outcome()),
+        fallback_category=EventCategory.FALSE_POSITIVE,
+    )
+    category, _, provenance = await provider.analyze(b"frame")
+
+    assert category == EventCategory.FALSE_POSITIVE
+    assert provenance.abstain_reason == "no_detections"
+
+
+@pytest.mark.asyncio
+async def test_local_edge_provider_abstains_when_model_missing(tmp_path) -> None:
+    """TR-5: a real JPEG with no model abstains with model_not_found."""
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (640, 480), (90, 110, 130)).save(buffer, format="JPEG")
+    provider = LocalEdgeVisionProvider(
+        light_ml_config=LightMLConfig(model_path=str(tmp_path / "absent.onnx"))
+    )
+    category, metrics, provenance = await provider.analyze(buffer.getvalue())
+
+    assert category == EventCategory.ABSTAINED
+    assert provenance.abstain_reason == "model_not_found"
+    assert metrics.confidence == 0.5
+    assert metrics.bounding_boxes == []
+    assert provenance.provider == "local_edge"
+
+
+@pytest.mark.asyncio
+async def test_local_edge_provider_abstains_when_runtime_missing() -> None:
+    """TR-6: a missing runtime abstains even with a configured fallback."""
+    provider = LocalEdgeVisionProvider(
+        detector=_StubDetector(DetectionOutcome([], 0.0, "unavailable", "onnxruntime_unavailable")),
+        fallback_category=EventCategory.FALSE_POSITIVE,
+    )
+    category, metrics, provenance = await provider.analyze(b"frame")
+
+    assert category == EventCategory.ABSTAINED
+    assert provenance.abstain_reason == "onnxruntime_unavailable"
+    assert metrics.bounding_boxes == []
+
+
+@pytest.mark.asyncio
+async def test_local_edge_provider_abstains_when_disabled() -> None:
+    """TR-7: light_ml.enabled = false abstains with detector_disabled."""
+    provider = LocalEdgeVisionProvider(
+        light_ml_config=LightMLConfig(enabled=False),
+        detector=_StubDetector(_outcome(_person_box())),
+    )
+    category, metrics, provenance = await provider.analyze(b"frame")
+
+    assert category == EventCategory.ABSTAINED
+    assert provenance.abstain_reason == "detector_disabled"
+    assert metrics.bounding_boxes == []
+
+
+@pytest.mark.asyncio
+async def test_local_edge_provider_drops_boxes_below_confidence_threshold() -> None:
+    """TR-8: sub-threshold boxes are dropped before category selection."""
+    provider = LocalEdgeVisionProvider(
+        light_ml_config=LightMLConfig(confidence_threshold=0.45),
+        detector=_StubDetector(_outcome(_person_box(0.30))),
+    )
+    category, metrics, provenance = await provider.analyze(b"frame")
+
+    assert category == EventCategory.ABSTAINED
+    assert provenance.abstain_reason == "no_detections"
+    assert metrics.bounding_boxes == []
+
+
+@pytest.mark.asyncio
+async def test_cascade_forwards_light_ml_config_to_local_edge(tmp_path) -> None:
+    """TR-9: the cascade forwards light_ml config and preserves the local reason."""
+    adapter = CascadeVisionAdapter(
+        cascade_config=CascadeConfig(tiers=["local_edge", "offline"]),
+        light_ml_config=LightMLConfig(model_path=str(tmp_path / "absent.onnx")),
+    )
+    category, _, provenance = await adapter.analyze_scene(b"image bytes")
+
+    assert provenance.provider == "local_edge"
+    assert category == EventCategory.ABSTAINED
+    assert provenance.abstain_reason == "model_not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["invalid_image", "inference_failed"])
+async def test_local_edge_provider_abstains_with_backend_failure_reasons(reason: str) -> None:
+    """TR-22: backend failure reasons abstain even with a configured fallback."""
+    provider = LocalEdgeVisionProvider(
+        detector=_StubDetector(DetectionOutcome([], 1.0, "onnx", reason)),
+        fallback_category=EventCategory.FALSE_POSITIVE,
+    )
+    category, metrics, provenance = await provider.analyze(b"frame")
+
+    assert category == EventCategory.ABSTAINED
+    assert provenance.abstain_reason == reason
+    assert metrics.bounding_boxes == []
 
 
 @pytest.mark.asyncio
