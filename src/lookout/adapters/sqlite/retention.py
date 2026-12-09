@@ -10,6 +10,7 @@ from pathlib import Path
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.domain.models import ThreatLevel
+from lookout.media_paths import media_path_candidates
 
 
 @dataclass
@@ -31,12 +32,15 @@ class MediaRetentionWorker:
         critical_retention_days: int = 30,
         audit_logger: AuditLogger | None = None,
         check_interval_seconds: float = 3600.0,
+        *,
+        base_path: str | Path | None = None,
     ) -> None:
         self.repository = repository
         self.routine_retention_days = routine_retention_days
         self.critical_retention_days = critical_retention_days
         self.audit_logger = audit_logger or AuditLogger(connection_manager=repository.manager)
         self.check_interval_seconds = check_interval_seconds
+        self.base_path = base_path
         self._task: asyncio.Task[None] | None = None
         self._running = False
 
@@ -94,21 +98,33 @@ class MediaRetentionWorker:
         # Prune physical files from disk
         deleted_files_count = 0
         bytes_freed = 0
+        seen_paths: set[Path] = set()
 
         for file_path_str in file_candidates:
-            try:
-                # Support file:// URI or plain path
-                raw_path = file_path_str
-                if raw_path.startswith("file://"):
-                    raw_path = raw_path[7:]
-                p = Path(raw_path)
-                if p.is_file():
-                    size = p.stat().st_size
-                    p.unlink(missing_ok=True)
-                    deleted_files_count += 1
-                    bytes_freed += size
-            except OSError:
-                pass
+            if self.base_path is not None:
+                candidates = media_path_candidates(file_path_str, self.base_path)
+            else:
+                # Preserve the historical absolute-only behaviour when no
+                # storage root is wired: skip HTTP-style /media/... URIs.
+                raw_path = (
+                    file_path_str[7:] if file_path_str.startswith("file://") else file_path_str
+                )
+                if raw_path.startswith("/media/"):
+                    continue
+                candidates = [Path(raw_path)]
+
+            for p in candidates:
+                if p in seen_paths:
+                    continue
+                seen_paths.add(p)
+                try:
+                    if p.is_file():
+                        size = p.stat().st_size
+                        p.unlink(missing_ok=True)
+                        deleted_files_count += 1
+                        bytes_freed += size
+                except OSError:
+                    pass
 
         # Delete database records
         events_purged = 0

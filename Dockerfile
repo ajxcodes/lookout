@@ -118,6 +118,7 @@ COPY --from=builder --chown=lookout:lookout /app/package.json /app/package.json
 # Set environment paths and configuration
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
+    LOOKOUT_DATA_DIR=/data \
     LOOKOUT_CONFIG=/data/config.yaml
 
 # Run as non-root user

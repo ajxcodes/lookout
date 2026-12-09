@@ -322,6 +322,69 @@ cameras:
     tier: "standard"
 ```
 
+### Storage path resolution
+
+Lookout resolves `storage.base_path` and `storage.database_path` under a single
+persistent data root so event history survives a container recreate:
+
+1. `LOOKOUT_DATA_DIR`, when set to a non-blank value, wins.
+2. Otherwise `/data` is used when it exists as a directory (the container mount).
+3. Otherwise the local development root `./data` is used.
+
+Relative values are anchored to that root, and a leading `data` / `./data`
+segment denotes the root itself. The legacy defaults therefore resolve to
+`<root>` and `<root>/lookout.db`, not `/app/data`. Absolute per-field overrides
+are preserved unchanged, and `database_path: ":memory:"` stays in memory.
+
+> [!WARNING]
+> Never use `/app/data` for storage. It is the container writable layer: a
+> `docker compose down/up`, image update, or container recreate wipes the SQLite
+> database, event clips, snapshots, and sidecar env files.
+
+### Upgrading from 0.8.5: move data onto `/data`
+
+Versions before 0.8.6 wrote all runtime data to `/app/data`, so a container
+recreate destroyed the event history. The mounted `/data` may also still contain
+a stale database and clips that the API no longer serves. Migrate once:
+
+```bash
+# 1. Stop the old container, then rescue the writable-layer data.
+docker stop lookout
+docker cp lookout:/app/data ./app-data-rescue
+
+# 2. Run the 0.8.6 image one-off against the persistent mount. The migration
+#    backs up the stale /data content first, then installs the rescue copy.
+docker run --rm -it \
+  -v "$PWD/app-data-rescue:/rescue:ro" \
+  -v /opt/lookout/data:/data \
+  --entrypoint lookout ghcr.io/ajxcodes/lookout:0.8.6 \
+  migrate-storage --source /rescue --dest /data
+
+# 3. Verify history, then remove the old container and recreate normally.
+curl -s http://localhost:8000/api/storage/status
+curl -s http://localhost:8000/api/events
+docker rm lookout && docker compose up -d
+```
+
+The migration is stdlib-only and runs standalone inside a container as well:
+`python /tmp/data_migration.py --source /app/data --dest /data`. Use `--dry-run`
+to preview the copy, and `--force` only if you deliberately want a second run.
+
+Pre-existing destination data (the stale `/data` DB, `events/`, `snapshots/`,
+and `sidecars/`) is moved into `/data/backups/pre-migration-<UTC>/` before the
+rescue copy is installed; a `manifest.json` and the `/data/storage-migration.json`
+idempotency marker are written. The source tree is never modified. The stale
+history (about 3,895 events and ~1.7 GB of clips) remains restorable from that
+backup folder; after verifying the new history, delete it to reclaim the space:
+
+```bash
+rm -rf /data/backups/pre-migration-*
+```
+
+`/api/storage/status` includes `events/` clips in its media breakdown, total,
+quota percentage, runway, and FIFO retention, and both `/api/storage/status` and
+`/health` report the resolved `storage_root`.
+
 ### Continuous recording (explicit opt-in)
 
 Continuous recording is **off by default**. Enable it explicitly per camera (or globally) only for supported sources:

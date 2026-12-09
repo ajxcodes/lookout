@@ -106,7 +106,12 @@ def test_runtime_and_http_version_surfaces_match_package_json() -> None:
     health = next(route for route in app.routes if getattr(route, "path", None) == "/health")
     app.state.is_configured = True
     payload = asyncio.run(health.endpoint())
-    assert payload == {"status": "ok", "configured": True, "version": canonical}
+    assert payload == {
+        "status": "ok",
+        "configured": True,
+        "version": canonical,
+        "storage_root": str(Path("./data").resolve()),
+    }
 
 
 def test_sync_script_check_detects_and_repairs_drift(tmp_path: Path) -> None:

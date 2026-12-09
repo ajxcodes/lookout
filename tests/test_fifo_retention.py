@@ -367,6 +367,48 @@ async def test_two_tier_archive_migration_handles_shutil_move_error(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_fifo_eviction_deletes_event_clips_under_events_dir(tmp_path: Path) -> None:
+    """TR-13: /media/events/... clips resolve under the root and are evicted."""
+    data_dir = tmp_path / "data"
+    events_dir = data_dir / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "lookout.db"
+    repo = SqliteEventRepository(db_path=db_path)
+
+    now = datetime.now(UTC)
+    clip = events_dir / "cam_evt.mp4"
+    clip.write_bytes(b"e" * 1024)
+
+    event = CameraEvent(
+        id="evt-media-uri",
+        camera_id="cam-1",
+        timestamp=now - timedelta(days=7),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="Event clip under events dir",
+        media_uri="/media/events/cam_evt.mp4",
+    )
+    await repo.save(event)
+
+    config = StorageConfig(
+        base_path=str(data_dir),
+        database_path=str(db_path),
+        archive_enabled=False,
+    )
+    service = StorageService(config=config, repository=repo)
+
+    result = await service.execute_fifo_eviction(target_bytes=512)
+
+    assert not clip.exists()
+    assert result.files_deleted == 1
+
+    saved = await repo.get_by_id("evt-media-uri")
+    assert saved is not None
+    assert saved.media_uri is None
+    assert saved.metadata.get("media_purged") is True
+
+
+@pytest.mark.asyncio
 async def test_fifo_eviction_handles_unlink_os_error(tmp_path: Path) -> None:
     """Verify unlink OSError is caught and logged gracefully during permanent purge."""
     data_dir = tmp_path / "data"

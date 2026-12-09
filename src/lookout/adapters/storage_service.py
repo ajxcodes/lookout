@@ -11,6 +11,7 @@ from typing import Any
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.config.schema import ContinuousRecordingConfig, StorageConfig
 from lookout.domain.models import CameraEvent, EvictionResult, StorageStatus
+from lookout.media_paths import media_path_candidates
 from lookout.ports.egress import MediaArchivalPort, StorageServicePort
 
 logger = logging.getLogger(__name__)
@@ -56,12 +57,13 @@ class StorageService(StorageServicePort):
         media_breakdown: dict[str, int] = {
             "recordings": 0,
             "snapshots": 0,
+            "events": 0,
             "hls": 0,
             "continuous": 0,
         }
         media_total = 0
         if base_path.exists():
-            for sub in ("recordings", "snapshots", "hls", "continuous"):
+            for sub in ("recordings", "snapshots", "events", "hls", "continuous"):
                 sub_dir = base_path / sub
                 if sub_dir.is_dir():
                     size = sum(f.stat().st_size for f in sub_dir.rglob("*") if f.is_file())
@@ -111,7 +113,7 @@ class StorageService(StorageServicePort):
         arch_vol_avail = 0
         arch_vol_used_pct = 0.0
         arch_media_total = 0
-        arch_breakdown: dict[str, int] = {"recordings": 0, "snapshots": 0}
+        arch_breakdown: dict[str, int] = {"recordings": 0, "snapshots": 0, "events": 0}
         arch_max_storage_bytes = 0
         arch_quota_used_pct = 0.0
         arch_is_warning = False
@@ -133,7 +135,7 @@ class StorageService(StorageServicePort):
                 except Exception:
                     pass
 
-                for sub in ("recordings", "snapshots"):
+                for sub in ("recordings", "snapshots", "events"):
                     s_dir = arch_p / sub
                     if s_dir.is_dir():
                         size = sum(f.stat().st_size for f in s_dir.rglob("*") if f.is_file())
@@ -192,6 +194,7 @@ class StorageService(StorageServicePort):
             volume_used_percent=vol_used_pct,
             media_total_bytes=media_total,
             media_breakdown=media_breakdown,
+            storage_root=str(base_path.expanduser().resolve()),
             max_storage_bytes=max_storage_bytes,
             max_storage_gb=self.config.max_storage_gb,
             max_storage_percent=self.config.max_storage_percent,
@@ -268,12 +271,16 @@ class StorageService(StorageServicePort):
                 event: CameraEvent = cand.get("event", cand)
                 # Find physical files for this event
                 files_found: list[Path] = []
+                seen_files: set[Path] = set()
                 for p_str in (event.media_uri, event.snapshot_uri):
-                    if p_str:
-                        raw = p_str[7:] if p_str.startswith("file://") else p_str
-                        p = Path(raw)
-                        if p.exists() and p.is_file():
-                            files_found.append(p)
+                    for candidate in media_path_candidates(p_str, loc_base):
+                        if not candidate.is_file():
+                            continue
+                        resolved = candidate.resolve()
+                        if resolved not in seen_files:
+                            seen_files.add(resolved)
+                            files_found.append(candidate)
+                        break
 
                 if self.config.archive_enabled and arch_base and status.archive_available:
                     # Migrate to warm archive tier
@@ -281,51 +288,67 @@ class StorageService(StorageServicePort):
                     event_migrated_files = 0
                     new_media_uri = None
                     new_snap_uri = None
+                    moved_files: set[Path] = set()
 
                     for p_str, is_snap in [(event.media_uri, False), (event.snapshot_uri, True)]:
-                        if not p_str:
+                        p = next(
+                            (
+                                candidate
+                                for candidate in media_path_candidates(p_str, loc_base)
+                                if candidate.is_file()
+                            ),
+                            None,
+                        )
+                        if p is None:
                             continue
-                        raw = p_str[7:] if p_str.startswith("file://") else p_str
-                        p = Path(raw)
-                        if p.exists() and p.is_file():
-                            try:
-                                rel = p.resolve().relative_to(loc_base)
-                            except ValueError:
-                                sub = "snapshots" if is_snap else "recordings"
-                                rel = Path(sub) / p.name
-                            dest = arch_base / rel
-                            try:
-                                dest.parent.mkdir(parents=True, exist_ok=True)
-                                f_size = p.stat().st_size
-                                shutil.move(str(p), str(dest))
-                                event_moved_bytes += f_size
-                                event_migrated_files += 1
-                                files_migrated += 1
-                                bytes_migrated += f_size
-                                if is_snap:
-                                    new_snap_uri = str(dest)
-                                else:
-                                    new_media_uri = str(dest)
-                            except (OSError, shutil.Error) as err:
-                                logger.warning(
-                                    "Failed to migrate media file %s to archive destination %s: %s",
-                                    p,
-                                    dest,
-                                    err,
-                                )
+                        resolved = p.resolve()
+                        if resolved in moved_files:
+                            continue
+                        moved_files.add(resolved)
+                        try:
+                            rel = resolved.relative_to(loc_base)
+                        except ValueError:
+                            sub = "snapshots" if is_snap else "recordings"
+                            rel = Path(sub) / p.name
+                        dest = arch_base / rel
+                        try:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            f_size = p.stat().st_size
+                            shutil.move(str(p), str(dest))
+                            event_moved_bytes += f_size
+                            event_migrated_files += 1
+                            files_migrated += 1
+                            bytes_migrated += f_size
+                            if is_snap:
+                                new_snap_uri = str(dest)
+                            else:
+                                new_media_uri = str(dest)
+                        except (OSError, shutil.Error) as err:
+                            logger.warning(
+                                "Failed to migrate media file %s to archive destination %s: %s",
+                                p,
+                                dest,
+                                err,
+                            )
 
                     if (
                         not new_media_uri
                         and event.media_uri
                         and (event_migrated_files > 0 or not files_found)
                     ):
+                        archive_rel: Path | None = None
                         try:
-                            rel = Path(event.media_uri).relative_to(loc_base)
-                            new_media_uri = str(arch_base / rel)
+                            archive_rel = Path(event.media_uri).relative_to(loc_base)
                         except Exception:
-                            new_media_uri = str(
-                                arch_base / "recordings" / Path(event.media_uri).name
-                            )
+                            for candidate in media_path_candidates(event.media_uri, loc_base):
+                                try:
+                                    archive_rel = candidate.relative_to(loc_base)
+                                    break
+                                except ValueError:
+                                    continue
+                        if archive_rel is None:
+                            archive_rel = Path("recordings") / Path(event.media_uri).name
+                        new_media_uri = str(arch_base / archive_rel)
 
                     if event_migrated_files > 0 or (
                         not files_found and (new_media_uri or new_snap_uri)
@@ -378,6 +401,7 @@ class StorageService(StorageServicePort):
                 > (self.config.archive_max_storage_percent or 90.0)
             ):
                 target_archive = int(arch_quota * (self.config.low_watermark_percent / 100.0))
+                archive_root = Path(self.config.archive_path).resolve()
                 arch_candidates: list[dict[str, Any]] = []
                 if hasattr(self.repository, "get_eviction_candidates"):
                     arch_candidates = await self.repository.get_eviction_candidates(
@@ -393,12 +417,16 @@ class StorageService(StorageServicePort):
 
                     event = cand.get("event", cand)
                     files_to_purge: list[Path] = []
+                    seen_purge: set[Path] = set()
                     for p_str in (event.media_uri, event.snapshot_uri):
-                        if p_str:
-                            raw = p_str[7:] if p_str.startswith("file://") else p_str
-                            p = Path(raw)
-                            if p.exists() and p.is_file():
-                                files_to_purge.append(p)
+                        for candidate in media_path_candidates(p_str, archive_root):
+                            if not candidate.is_file():
+                                continue
+                            resolved = candidate.resolve()
+                            if resolved not in seen_purge:
+                                seen_purge.add(resolved)
+                                files_to_purge.append(candidate)
+                            break
 
                     await self.archival_adapter.on_pre_evict(event, files_to_purge)
                     event_deleted = 0

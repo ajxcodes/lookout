@@ -24,6 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Keep Home Assistant add-on data on its persistent media mapping.
+ENV LOOKOUT_DATA_DIR=/media/lookout
+
 # Copy application files and install
 COPY . /app/
 RUN uv pip install --system --no-cache /app

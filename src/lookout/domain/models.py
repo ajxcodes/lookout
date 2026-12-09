@@ -136,6 +136,7 @@ class StorageStatus:
     volume_used_percent: float
     media_total_bytes: int
     media_breakdown: dict[str, int]
+    storage_root: str
     max_storage_bytes: int
     max_storage_gb: float
     max_storage_percent: float
