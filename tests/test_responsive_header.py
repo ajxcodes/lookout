@@ -68,7 +68,9 @@ def test_phone_header_actions_are_icon_only_to_keep_one_row() -> None:
     phone_blocks = _media_blocks(css, "max-width: 480px")
     assert phone_blocks, "missing phone-width icon-only header block"
     block = "\n".join(phone_blocks)
-    assert ".header-actions .btn" in block
+    assert re.search(r"\.header-actions \.btn(?![-\w])", block), (
+        "phone block must target the base .header-actions .btn selector"
+    )
     assert "width: 32px" in block
     assert "font-size: 0" in block
     assert "content: attr(data-icon)" in block

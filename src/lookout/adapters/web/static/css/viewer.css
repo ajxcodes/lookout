@@ -1,21 +1,7 @@
 /* Lookout Modern Web Viewer Stylesheet */
 @import "./tokens.css";
-
-*, *::before, *::after {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
-
-body {
-  font-family: var(--font-sans);
-  background-color: var(--bg-app);
-  color: var(--text-main);
-  line-height: 1.5;
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
+@import "./primitives.css";
+@import "./components.css";
 
 /* Header */
 .app-header {
@@ -49,22 +35,6 @@ body {
   color: var(--accent-primary);
 }
 
-.live-pulse {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  background-color: #ef4444;
-  border-radius: var(--radius-full);
-  box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7);
-  animation: pulse 2s infinite;
-}
-
-@keyframes pulse {
-  0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
-  70% { transform: scale(1); box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); }
-  100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
-}
-
 .header-actions {
   display: flex;
   flex-wrap: wrap;
@@ -82,7 +52,8 @@ body {
   .app-header {
     padding: var(--space-xs) var(--space-sm);
   }
-  .header-actions .btn {
+  .header-actions .btn,
+  .header-actions .btn-sm {
     padding: var(--space-2xs) var(--space-xs);
   }
   #grid-density-controls {
@@ -111,7 +82,8 @@ body {
   .header-actions {
     gap: var(--space-2xs);
   }
-  .header-actions .btn {
+  .header-actions .btn,
+  .header-actions .btn-sm {
     width: 32px;
     min-width: 32px;
     height: 32px;
@@ -148,47 +120,7 @@ body {
   display: none;
 }
 
-/* Base Buttons */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-xs);
-  padding: var(--space-xs) var(--space-md);
-  border-radius: var(--radius-md);
-  font-size: 0.875rem;
-  font-weight: 500;
-  border: 1px solid transparent;
-  cursor: pointer;
-  transition: all var(--transition-fast);
-  background-color: var(--bg-subtle);
-  color: var(--text-main);
-}
-
-/* Compact variant used by the header and the focus bar. Its sizing lives in
-   CSS (not inline styles) so the narrow-screen icon-only rule can override it. */
-.btn-sm {
-  padding: var(--space-2xs) var(--space-xs);
-  font-size: 0.8125rem;
-}
-
-.btn:hover {
-  background-color: var(--border-subtle);
-}
-
-.btn-primary {
-  background-color: var(--accent-primary);
-  color: var(--text-inverse);
-}
-
-.btn-primary:hover {
-  background-color: var(--accent-primary-hover);
-}
-
-.btn-danger {
-  background-color: var(--color-threat);
-  color: #ffffff;
-}
+/* Base buttons, form controls and shared primitives live in primitives.css. */
 
 /* Camera Switcher Toolbar */
 .switcher-bar {
@@ -1180,15 +1112,6 @@ body {
 .setting-desc {
   font-size: 0.75rem;
   color: var(--text-muted);
-}
-
-.select-control {
-  padding: var(--space-xs) var(--space-sm);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-subtle);
-  color: var(--text-main);
-  font-size: 0.875rem;
 }
 
 /* Face Gallery Grid */

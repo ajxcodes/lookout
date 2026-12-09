@@ -25,8 +25,8 @@
       </div>
       <button class="btn btn-sm" id="global-pause-btn" type="button" data-icon="⏸" aria-label="Pause all live streams" aria-pressed="false" title="Pause all live streams">⏸ Pause Live</button>
       <div class="grid-density-controls" id="grid-density-controls">
-        <label for="grid-density-select" style="font-size:0.75rem;margin-right:4px;">Grid:</label>
-        <select id="grid-density-select" class="select-density" style="padding:2px 6px;font-size:0.75rem;border-radius:var(--radius-sm);background:var(--color-surface);color:var(--color-text);border:1px solid var(--color-border);">
+        <label for="grid-density-select">Grid:</label>
+        <select id="grid-density-select" class="select-density">
           <option value="auto">Auto-Fit</option>
           <option value="1-col">1-Col</option>
           <option value="2-col">2-Col</option>
@@ -70,11 +70,11 @@
         </div>
       </div>
       <button class="btn" id="open-settings-btn" type="button" data-icon="⚙" aria-label="Settings" title="Settings">⚙ Settings</button>
-      <div class="add-camera-menu-wrapper" style="position:relative;display:inline-block;">
+      <div class="add-camera-menu-wrapper">
     <button class="btn" id="add-camera-dropdown-btn" type="button" data-icon="+" aria-label="Add camera menu" title="Add camera menu">+</button>
-    <div class="add-camera-dropdown" id="add-camera-dropdown" style="display:none;position:absolute;right:0;top:100%;margin-top:4px;background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:var(--radius-md);box-shadow:var(--shadow-lg);min-width:180px;z-index:200;">
-      <button class="dropdown-item" data-action="camera" type="button" style="display:block;width:100%;text-align:left;padding:8px 12px;background:none;border:none;color:inherit;cursor:pointer;font-size:0.875rem;">📷 Add Camera</button>
-      <button class="dropdown-item" data-action="provider" type="button" style="display:block;width:100%;text-align:left;padding:8px 12px;background:none;border:none;color:inherit;cursor:pointer;font-size:0.875rem;">🔌 Connect Provider</button>
+    <div class="add-camera-dropdown" id="add-camera-dropdown">
+      <button class="dropdown-item" data-action="camera" type="button">📷 Add Camera</button>
+      <button class="dropdown-item" data-action="provider" type="button">🔌 Connect Provider</button>
     </div>
   </div>
     </div>
@@ -232,8 +232,8 @@
 
     <!-- Right Drawer: Taxonomy Filters & Chronological Timeline -->
     <aside class="timeline-section">
-      <div class="timeline-section-header" style="display:flex;align-items:center;justify-content:space-between;padding:8px;">
-        <span style="font-weight:600;font-size:0.85rem;">Events</span>
+      <div class="timeline-section-header">
+        <span class="timeline-section-title">Events</span>
       </div>
       <div class="filter-bar" id="filter-bar"></div>
       <div class="timeline-list" id="timeline-list"></div>
@@ -251,17 +251,17 @@
       </div>
 
       <div class="modal-body">
-        <nav class="settings-nav" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border-subtle);">
-          <a href="#section-ai" class="btn btn-sm" style="font-size:0.7rem;">AI</a>
-          <a href="#section-focus" class="btn btn-sm" style="font-size:0.7rem;">Focus view</a>
-          <a href="#section-catalog" class="btn btn-sm" style="font-size:0.7rem;">Catalog</a>
-          <a href="#section-faces" class="btn btn-sm" style="font-size:0.7rem;">Faces</a>
-          <a href="#section-ha" class="btn btn-sm" style="font-size:0.7rem;">HA</a>
-          <a href="#section-cameras" class="btn btn-sm" style="font-size:0.7rem;">Cameras</a>
-          <a href="#section-integrations" class="btn btn-sm" style="font-size:0.7rem;">Integrations</a>
-          <a href="#section-storage" class="btn btn-sm" style="font-size:0.7rem;">Storage</a>
-          <a href="#section-hardware" class="btn btn-sm" style="font-size:0.7rem;">Hardware</a>
-          <a href="#section-reset" class="btn btn-sm" style="font-size:0.7rem;">Reset</a>
+        <nav class="settings-nav">
+          <a href="#section-ai" class="btn btn-sm">AI</a>
+          <a href="#section-focus" class="btn btn-sm">Focus view</a>
+          <a href="#section-catalog" class="btn btn-sm">Catalog</a>
+          <a href="#section-faces" class="btn btn-sm">Faces</a>
+          <a href="#section-ha" class="btn btn-sm">HA</a>
+          <a href="#section-cameras" class="btn btn-sm">Camera Management</a>
+          <a href="#section-integrations" class="btn btn-sm">Integrations</a>
+          <a href="#section-storage" class="btn btn-sm">Storage</a>
+          <a href="#section-hardware" class="btn btn-sm">Hardware</a>
+          <a href="#section-reset" class="btn btn-sm">Reset</a>
         </nav>
         <!-- Runtime AI Mode Toggle -->
         <section class="settings-section" data-section="ai-runtime" id="section-ai">
@@ -352,10 +352,17 @@
 
         <hr style="border:none;border-top:1px solid var(--border-subtle);">
 
-        <!-- Per-Camera Notification Granularity -->
-        <section class="settings-section" data-section="camera-notifications" id="section-cameras">
-          <h3 class="settings-section-title">Camera Notifications</h3>
+        <!-- Camera Management: native discovery + per-camera notification cards -->
+        <section class="settings-section" data-section="camera-management" id="section-cameras">
+          <h3 class="settings-section-title">Camera Management</h3>
         </section>
+        <div class="setting-group" id="native-discovery-setting-group">
+          <label class="setting-label">Native Camera Discovery</label>
+          <p class="setting-desc">Discover the cameras on your authenticated Wyze/Ring accounts and adopt the selected devices. Adopting enables native ingestion for that provider.</p>
+          <div id="native-discovery-panel"></div>
+        </div>
+
+        <h4 class="settings-subsection-title">Camera Notifications</h4>
         <div class="setting-group" id="camera-notifications-setting-group">
           <label class="setting-label">Camera Notification Granularity</label>
           <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
@@ -373,12 +380,6 @@
           <p class="setting-desc">Authenticate, rotate, log out, or test your Wyze and Ring provider accounts.</p>
           <div id="sidecar-integrations-list" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;"></div>
           <a class="btn btn-sm" id="open-credential-manager" href="/setup?source=admin" style="align-self:flex-start;margin-top:8px;">Manage provider credentials ↗</a>
-        </div>
-
-        <div class="setting-group" id="native-discovery-setting-group">
-          <label class="setting-label">Native Camera Discovery</label>
-          <p class="setting-desc">Discover the cameras on your authenticated Wyze/Ring accounts and adopt the selected devices. Adopting enables native ingestion for that provider.</p>
-          <div id="native-discovery-panel"></div>
         </div>
 
         <hr style="border:none;border-top:1px solid var(--border-subtle);">
@@ -512,32 +513,32 @@
           <label class="setting-label">Reset &amp; Factory Restore</label>
           <p class="setting-desc">Selective reset actions. Each requires multiple confirmation steps.</p>
 
-          <div class="reset-option" data-scope="camera_config" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+          <div class="reset-option" data-scope="camera_config">
             <span>Reset camera configuration (remove all cameras, keep provider auth)</span>
             <button class="btn reset-btn" data-scope="camera_config" type="button">Reset</button>
           </div>
-          <div class="reset-option" data-scope="provider_auth" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+          <div class="reset-option" data-scope="provider_auth">
             <span>Reset provider authentication (logout all providers)</span>
             <button class="btn reset-btn" data-scope="provider_auth" type="button">Reset</button>
           </div>
-          <div class="reset-option" data-scope="notification_settings" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+          <div class="reset-option" data-scope="notification_settings">
             <span>Reset notification settings (restore defaults)</span>
             <button class="btn reset-btn" data-scope="notification_settings" type="button">Reset</button>
           </div>
-          <div class="reset-option" data-scope="storage_settings" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+          <div class="reset-option" data-scope="storage_settings">
             <span>Reset storage settings (restore defaults)</span>
             <button class="btn reset-btn" data-scope="storage_settings" type="button">Reset</button>
           </div>
-          <div class="reset-option" data-scope="event_history" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+          <div class="reset-option" data-scope="event_history">
             <span>Clear all event history</span>
             <button class="btn reset-btn" data-scope="event_history" type="button">Reset</button>
           </div>
-          <div class="reset-option" data-scope="media_files" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;">
+          <div class="reset-option" data-scope="media_files">
             <span>Clear all media files</span>
             <button class="btn reset-btn" data-scope="media_files" type="button">Reset</button>
           </div>
 
-          <div id="reset-impact-summary" class="reset-impact-summary" style="margin-top:10px;font-size:0.8rem;color:var(--text-muted);"></div>
+          <div id="reset-impact-summary" class="reset-impact-summary"></div>
           <div id="reset-confirm-wrap" style="display:none;margin-top:10px;">
             <p class="setting-desc">Type "RESET" to confirm, then confirm again.</p>
             <input id="reset-confirm-input" type="text" placeholder="RESET" style="padding:4px 8px;">
@@ -566,6 +567,11 @@
           <input class="form-input" id="cs-cam-location" type="text" placeholder="Location">
         </div>
         <div class="setting-group">
+          <label class="setting-label" for="cs-cam-icon">Camera Emoji</label>
+          <input class="input-control emoji-input" id="cs-cam-icon" type="text" maxlength="16" placeholder="📷" autocomplete="off">
+          <p class="setting-desc">Optional viewer emoji. Leave blank to infer one from the name or location.</p>
+        </div>
+        <div class="setting-group">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
             <input type="checkbox" id="cs-cam-enabled"> Enabled
           </label>
@@ -585,11 +591,11 @@
         </div>
         <div class="setting-group">
           <label class="setting-label">Event Types</label>
-          <div id="cs-cam-event-types" class="cs-cam-event-types notification_event_types" style="display:flex;flex-wrap:wrap;gap:8px;">
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" class="cs-cam-event-type" value="motion" checked> motion</label>
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" class="cs-cam-event-type" value="sound" checked> sound</label>
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" class="cs-cam-event-type" value="person" checked> person</label>
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" class="cs-cam-event-type" value="ding" checked> ding</label>
+          <div id="cs-cam-event-types" class="cs-cam-event-types notification_event_types">
+            <label><input type="checkbox" class="cs-cam-event-type" value="motion" checked> motion</label>
+            <label><input type="checkbox" class="cs-cam-event-type" value="sound" checked> sound</label>
+            <label><input type="checkbox" class="cs-cam-event-type" value="person" checked> person</label>
+            <label><input type="checkbox" class="cs-cam-event-type" value="ding" checked> ding</label>
           </div>
         </div>
         <div class="setting-group" style="display:flex;gap:12px;flex-wrap:wrap;">

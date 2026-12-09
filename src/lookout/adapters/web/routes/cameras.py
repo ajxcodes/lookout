@@ -464,6 +464,7 @@ class CameraSettingsRequest(BaseModel):
     ha_icon: str | None = None
     ha_event_types: list[str] | None = None
     continuous_recording: bool | None = None
+    icon: str | None = Field(default=None, max_length=16)
 
 
 class MotionTagRequest(BaseModel):
@@ -642,6 +643,10 @@ async def camera_settings(
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
     service: Any = getattr(request.app.state, "ptz_service", None)
     settings = payload.model_dump(exclude_none=True)
+    # `exclude_none` drops an explicit null, so re-add the icon tri-state: omitted
+    # leaves it unchanged, blank/null clears it, non-blank sets it after trimming.
+    if "icon" in payload.model_fields_set:
+        settings["icon"] = (payload.icon or "").strip() or None
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:
@@ -694,6 +699,8 @@ async def camera_settings(
             "enabled": getattr(cam, "enabled", None),
             "notifications_enabled": getattr(cam, "notifications_enabled", True),
             "ha_enabled": getattr(cam, "ha_enabled", None),
+            "icon": (getattr(cam, "icon", None) or "").strip()
+            or infer_camera_icon(getattr(cam, "name", None) or getattr(cam, "location", None)),
         },
     }
 

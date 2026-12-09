@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from lookout.adapters.native_stream_manager import redact_error
+from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.config.native_adoption import (
     adopt_native_cameras,
     discovery_catalog,
@@ -60,6 +61,10 @@ class NativeAdoptRequest(BaseModel):
         default_factory=list, description="Discovered device ids to adopt"
     )
     enabled: bool = Field(default=True, description="Whether the adopted cameras start enabled")
+    icons: dict[str, str] | None = Field(
+        default=None,
+        description="Optional per-device display emoji overrides keyed by discovered device id",
+    )
 
 
 def _persist_config(request: Request) -> None:
@@ -274,10 +279,17 @@ async def native_discover(
     catalog = discovery_catalog(provider, devices)
     active_config = getattr(request.app.state, "config", None)
     for entry in catalog:
-        adopted = False
+        adopted_camera = None
         if active_config is not None:
-            adopted = find_native_camera(active_config, provider, entry["id"]) is not None
-        entry["adopted"] = adopted
+            adopted_camera = find_native_camera(active_config, provider, entry["id"])
+        entry["adopted"] = adopted_camera is not None
+        if adopted_camera is not None:
+            card = build_camera_card_data(adopted_camera)
+            entry["icon"] = card["icon"]
+            entry["icon_custom"] = card["icon_custom"]
+        else:
+            entry["icon"] = infer_camera_icon(entry["name"])
+            entry["icon_custom"] = None
     return {
         "status": "ok",
         "provider": provider,
@@ -345,6 +357,29 @@ async def native_adopt(request: Request, payload: NativeAdoptRequest) -> dict[st
             status_code=400,
             detail=f"Unknown device id(s) for {provider}: {', '.join(unknown)}",
         )
+
+    # Normalize per-device emoji overrides. Only selected, account-known ids are
+    # applied; anything else is ignored (never a 400, never a config change).
+    applied_icons: dict[str, str] = {}
+    ignored_icon_ids: set[str] = set()
+    for raw_key, raw_value in (payload.icons or {}).items():
+        key = str(raw_key).strip()
+        if not isinstance(raw_value, str):
+            raise HTTPException(
+                status_code=422,
+                detail="icons values must be strings",
+            )
+        value = raw_value.strip()
+        if len(value) > 16:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Emoji override for '{key}' exceeds 16 characters",
+            )
+        if key in device_ids and key in account_ids:
+            applied_icons[key] = value
+        else:
+            ignored_icon_ids.add(key)
+
     # Pass the raw (already account-validated) device documents so the pure
     # helper can read Ring's hardware device_id and Wyze's stream_source.
     selected = [devices_by_id[device_id] for device_id in device_ids]
@@ -356,7 +391,9 @@ async def native_adopt(request: Request, payload: NativeAdoptRequest) -> dict[st
     persisted = False
 
     try:
-        outcome = adopt_native_cameras(active_config, provider, selected, enabled=payload.enabled)
+        outcome = adopt_native_cameras(
+            active_config, provider, selected, enabled=payload.enabled, icons=applied_icons
+        )
         provider_cfg.native_ingestion = True
         merged_ids = list(old_ids)
         for device_id in outcome.native_device_ids:
@@ -405,6 +442,8 @@ async def native_adopt(request: Request, payload: NativeAdoptRequest) -> dict[st
         "persisted": persisted,
         "activation": activation,
         "restart_required": restart_required,
+        "icons_applied": applied_icons,
+        "ignored_icon_ids": sorted(ignored_icon_ids),
     }
 
 

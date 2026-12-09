@@ -41,28 +41,8 @@ export class ZoomController {
     this.hudBadge = document.createElement("button");
     this.hudBadge.className = "video-zoom-badge";
     this.hudBadge.type = "button";
-    this.hudBadge.style.cssText = `
-      position: absolute;
-      top: 14px;
-      right: 14px;
-      z-index: 25;
-      display: none;
-      align-items: center;
-      gap: 6px;
-      background: rgba(15, 23, 42, 0.75);
-      backdrop-filter: blur(8px);
-      -webkit-backdrop-filter: blur(8px);
-      color: #f8fafc;
-      font-size: 0.75rem;
-      font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 9999px;
-      border: 1px solid rgba(255, 255, 255, 0.15);
-      cursor: pointer;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-      transition: background 0.15s ease, transform 0.15s ease;
-    `;
-    this.hudBadge.innerHTML = `<span>🔍</span> <span class="zoom-text">1.0x</span> <span style="font-size:0.65rem;opacity:0.8;">↺ Reset</span>`;
+    this.hudBadge.style.display = "none";
+    this.hudBadge.innerHTML = `<span>🔍</span> <span class="zoom-text">1.0x</span> <span class="zoom-reset">↺ Reset</span>`;
     this.hudBadge.addEventListener("click", (e) => {
       e.stopPropagation();
       this.resetZoom(true);
