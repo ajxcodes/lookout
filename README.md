@@ -439,6 +439,19 @@ Continuous recording is **off by default**. Enable it explicitly per camera (or 
 ```yaml
 continuous_recording:
   enabled: false          # global default (off)
+  segment_seconds: 60     # on-disk FFmpeg segment length
+  buffer_enabled: true    # in-memory rolling frame buffer
+  buffer_seconds: 45      # memory retention per camera (>= pre + max side)
+  buffer_fps: 2.0         # frames sampled per second
+  buffer_max_bytes: 50331648
+  buffer_max_staleness_seconds: 5.0
+  window_pre_seconds: 5.0
+  window_post_seconds: 5.0
+  window_max_side_seconds: 30.0
+  window_step_seconds: 5.0
+  window_quiet_seconds: 5.0
+  window_max_samples: 12
+  local_detection_enabled: false
 
 cameras:
   - id: "front-porch"
@@ -447,6 +460,11 @@ cameras:
     continuous_recording: true   # explicit per-camera opt-in
 ```
 
+In-memory frame retention is controlled by `buffer_seconds` / `buffer_max_bytes`
+(the ring evicts oldest frames under age, count, or byte pressure). On-disk
+segment retention remains `retention_days` / `max_storage_gb` with the existing
+FIFO sweep.
+
 Provider support matrix:
 
 | Provider/source | Continuous recording | Notes |
@@ -454,7 +472,9 @@ Provider support matrix:
 | Generic / Wyze / RTSP cameras | Supported (opt-in) | Requires ffmpeg to segment the camera's RTSP source. |
 | Ring | Unsupported | Ring live bridge sessions are on-demand and cannot be continuously segmented safely. Ring cameras are never preloaded/retried for continuous recording. |
 
-Status is reported by `GET /api/continuous/status` (aliases: `/api/recordings/status`). The status shows real segment path/bytes/time when healthy, and a clear `unsupported`/`unhealthy` state with `last_error` when not. Unhealthy or unsupported cameras are not preloaded and are not retried in a loop.
+Status is reported by `GET /api/continuous/status` (aliases: `/api/recordings/status`). The status shows real segment path/bytes/time when healthy, and a clear `unsupported`/`unhealthy` state with `last_error` when not. Each entry also reports `buffer` (frames, bytes, pressure, latest frame age) and `local_detection` (candidates, deduped) counters. Unhealthy or unsupported cameras are not preloaded and are not retried in a loop.
+
+When the buffer is fresh, `GET/POST /api/cameras/{id}/snapshot` serves the newest buffered JPEG (falling back to the on-demand path) and `POST /api/cameras/{id}/record` returns an MP4 assembled from the buffered 5 s pre + 5 s post window. Local motion candidates are deduped against provider cloud events by camera and time.
 
 ---
 

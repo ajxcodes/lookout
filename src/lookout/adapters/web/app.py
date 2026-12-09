@@ -5,9 +5,9 @@ import inspect
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator, MutableMapping
+from collections.abc import AsyncGenerator, Callable, MutableMapping
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -76,9 +76,10 @@ from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
+from lookout.domain.local_detection import choose_dedupe_target
 from lookout.domain.models import ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
-from lookout.domain.service import EventProcessingService
+from lookout.domain.service import EventProcessingService, parse_event_timestamp
 from lookout.ports.egress import EventRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
 from lookout.storage_paths import resolve_lookout_storage
@@ -414,6 +415,35 @@ def rebind_native_runtime(app: FastAPI) -> None:
         poller.config = config
 
 
+def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> Any:
+    """Construct the continuous recorder with buffer + candidate injection."""
+    from lookout.adapters.continuous_recorder import ContinuousRecorderService
+
+    def _on_continuous_preload_change(ids: set[str]) -> None:
+        nm = getattr(app.state, "native_stream_manager", None)
+        if nm is not None and hasattr(nm, "set_recorded_cameras"):
+            nm.set_recorded_cameras(ids)
+
+    manager = getattr(app.state, "native_stream_manager", None)
+    frame_provider: Callable[[str], Any] | None = None
+    if manager is not None and hasattr(manager, "frame"):
+
+        def _provider(camera_id: str) -> Any:
+            return manager.frame(camera_id)
+
+        frame_provider = _provider
+
+    return ContinuousRecorderService(
+        config=config,
+        cameras=(config.cameras if config is not None else []),
+        storage_base_path=media_dir,
+        native_rtsp_port=getattr(getattr(config, "go2rtc", None), "native_rtsp_port", None),
+        on_preload_change=_on_continuous_preload_change,
+        frame_provider=frame_provider,
+        on_local_candidate=getattr(app.state, "on_local_candidate", None),
+    )
+
+
 def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
     """Build the native event poller from the app-state dependencies."""
     config = getattr(app.state, "config", None)
@@ -424,7 +454,7 @@ def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
     event_service = getattr(app.state, "event_service", None)
     if event_service is None:
         raise RuntimeError("Native event poller requires an event service")
-    ingest = event_service.ingest_raw_event
+    ingest = getattr(app.state, "ingest_native_event", None) or event_service.ingest_raw_event
     return NativeEventPoller(
         config=config,
         wyze=getattr(app.state, "wyze_native", None),
@@ -717,22 +747,7 @@ def create_app(
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is None:
             try:
-                from lookout.adapters.continuous_recorder import ContinuousRecorderService
-
-                def _on_continuous_preload_change(ids: set[str]) -> None:
-                    nm = getattr(app.state, "native_stream_manager", None)
-                    if nm is not None and hasattr(nm, "set_recorded_cameras"):
-                        nm.set_recorded_cameras(ids)
-
-                recorder = ContinuousRecorderService(
-                    config=active_config,
-                    cameras=(active_config.cameras if active_config is not None else []),
-                    storage_base_path=media_dir,
-                    native_rtsp_port=getattr(
-                        getattr(active_config, "go2rtc", None), "native_rtsp_port", None
-                    ),
-                    on_preload_change=_on_continuous_preload_change,
-                )
+                recorder = _build_continuous_recorder(app, active_config, media_dir)
                 app.state.continuous_recorder = recorder
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Continuous recorder unavailable: %s", exc)
@@ -861,6 +876,30 @@ def create_app(
                 frame_samples = evt.metadata.pop("clip_frame_samples", None) or []
                 if frame_samples:
                     evt.metadata["clip_frame_samples_count"] = len(frame_samples)
+            if not frame_samples:
+                recorder = getattr(app.state, "continuous_recorder", None)
+                if recorder is not None:
+                    try:
+                        max_samples = int(
+                            getattr(
+                                getattr(active_config, "continuous_recording", None),
+                                "window_max_samples",
+                                12,
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        max_samples = 12
+                    try:
+                        frame_samples = list(
+                            recorder.window_frames(
+                                evt.camera_id, evt.timestamp, max_samples=max_samples
+                            )
+                        )
+                    except Exception as buffer_err:  # noqa: BLE001 - buffer is best effort
+                        logger.debug("Buffered story frames unavailable: %s", buffer_err)
+                        frame_samples = []
+                if frame_samples and isinstance(getattr(evt, "metadata", None), dict):
+                    evt.metadata["clip_frame_samples_count"] = len(frame_samples)
             if active_repo is not None:
                 await active_repo.save(evt)
             await app.state.broadcast_hub.broadcast_event(evt)
@@ -912,6 +951,114 @@ def create_app(
                     )
         except Exception as clip_err:  # pragma: no cover - defensive
             logger.warning("Clip-ready handling failed: %s", clip_err)
+
+    def _persist_local_snapshot(camera_id: str, at: datetime, frame: bytes) -> str | None:
+        try:
+            dest_dir = Path(media_dir) / "snapshots" / "events"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / f"{camera_id}_local_{at.strftime('%Y%m%d_%H%M%S_%f')}.jpg"
+            dest.write_bytes(frame)
+            return str(dest)
+        except OSError as exc:
+            logger.debug("Local candidate snapshot write failed: %s", exc)
+            return None
+
+    def _dedupe_window() -> float:
+        return float(
+            getattr(
+                getattr(active_config, "continuous_recording", None),
+                "dedupe_window_seconds",
+                60.0,
+            )
+        )
+
+    async def _on_local_candidate(candidate: Any) -> None:
+        """Persist a buffered local candidate, deduped against provider events."""
+        try:
+            camera_id = str(getattr(candidate, "camera_id", "") or "")
+            at = getattr(candidate, "at", None)
+            if not camera_id or not isinstance(at, datetime) or active_event_service is None:
+                return
+            window = _dedupe_window()
+            recorder = getattr(app.state, "continuous_recorder", None)
+            recent: list[Any] = []
+            if active_repo is not None:
+                try:
+                    recent = await active_repo.find(
+                        camera_id=camera_id,
+                        start_time=at - timedelta(seconds=window),
+                        end_time=at + timedelta(seconds=window),
+                        limit=20,
+                    )
+                except Exception as find_err:  # noqa: BLE001 - dedupe is best effort
+                    logger.debug("Local candidate lookup failed: %s", find_err)
+            target = choose_dedupe_target(recent, at=at, window_seconds=window, source="local")
+            if target is not None:
+                if recorder is not None:
+                    recorder.note_candidate_suppressed(camera_id, "provider_event_in_window")
+                return
+
+            frame = getattr(candidate, "frame", b"")
+            frame = frame if isinstance(frame, bytes) else b""
+            snapshot_path = _persist_local_snapshot(camera_id, at, frame) if frame else None
+            payload: dict[str, Any] = {
+                "image": frame,
+                "event_id": getattr(candidate, "candidate_id", None),
+                "metadata": {
+                    "kind": "local_motion",
+                    "local_candidate": True,
+                    "motion_score": getattr(candidate, "motion_score", 0.0),
+                    "timestamp": at.isoformat(),
+                },
+            }
+            if snapshot_path is not None:
+                payload["snapshot_uri"] = snapshot_path
+            event = await active_event_service.ingest_raw_event(camera_id, payload)
+            await app.state.broadcast_hub.broadcast_event(event)
+            if recorder is not None:
+                try:
+                    clip = recorder.clip_window(camera_id, at)
+                    if inspect.isawaitable(clip):
+                        clip = await clip
+                    if clip is not None:
+                        event.media_uri = str(clip)
+                        if active_repo is not None:
+                            await active_repo.save(event)
+                except Exception as clip_err:  # noqa: BLE001 - clip is best effort
+                    logger.debug("Local candidate clip failed: %s", clip_err)
+            await app.state.on_clip_ready(event)
+        except Exception as candidate_err:  # noqa: BLE001 - candidate handling is best effort
+            logger.warning("Local candidate handling failed: %s", candidate_err)
+
+    async def ingest_native_event(camera_id: str, payload: dict[str, Any]) -> Any:
+        """Ingest a provider event, adopting a recent local candidate id when present."""
+        service = getattr(app.state, "event_service", None)
+        if service is None:
+            raise RuntimeError("Native event ingestion requires an event service")
+        if isinstance(payload, dict):
+            metadata = payload.get("metadata")
+            raw_ts = metadata.get("timestamp") if isinstance(metadata, dict) else None
+            at = parse_event_timestamp(raw_ts)
+            window = _dedupe_window()
+            repo = getattr(app.state, "repository", None)
+            recent: list[Any] = []
+            if repo is not None:
+                try:
+                    recent = await repo.find(
+                        camera_id=camera_id,
+                        start_time=at - timedelta(seconds=window),
+                        end_time=at + timedelta(seconds=window),
+                        limit=20,
+                    )
+                except Exception as find_err:  # noqa: BLE001 - dedupe is best effort
+                    logger.debug("Native event dedupe lookup failed: %s", find_err)
+            target = choose_dedupe_target(recent, at=at, window_seconds=window, source="provider")
+            if target is not None:
+                payload["event_id"] = target.id
+        return await service.ingest_raw_event(camera_id, payload)
+
+    app.state.on_local_candidate = _on_local_candidate
+    app.state.ingest_native_event = ingest_native_event
 
     # Attach application state
     app.state.config = active_config
@@ -1185,23 +1332,7 @@ def create_app(
 
     # Continuous recorder service (instantiated eagerly so status/endpoints work).
     try:
-        from lookout.adapters.continuous_recorder import ContinuousRecorderService
-
-        def _on_continuous_preload_change(ids: set[str]) -> None:
-            nm = getattr(app.state, "native_stream_manager", None)
-            if nm is not None and hasattr(nm, "set_recorded_cameras"):
-                nm.set_recorded_cameras(ids)
-
-        recorder = ContinuousRecorderService(
-            config=active_config,
-            cameras=(active_config.cameras if active_config is not None else []),
-            storage_base_path=media_dir,
-            native_rtsp_port=getattr(
-                getattr(active_config, "go2rtc", None), "native_rtsp_port", None
-            ),
-            on_preload_change=_on_continuous_preload_change,
-        )
-        app.state.continuous_recorder = recorder
+        app.state.continuous_recorder = _build_continuous_recorder(app, active_config, media_dir)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Continuous recorder unavailable: %s", exc)
         app.state.continuous_recorder = None

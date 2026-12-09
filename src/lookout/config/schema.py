@@ -11,6 +11,11 @@ from lookout.domain.acoustic import (
 )
 from lookout.domain.models import EventCategory, ThreatLevel
 
+RING_CONTINUOUS_UNSUPPORTED_REASON = (
+    "Ring continuous recording is unsupported: Ring live bridge sessions "
+    "are on-demand and cannot be continuously segmented safely."
+)
+
 
 class ResidentConfig(BaseModel):
     """Configuration for an enrolled household resident."""
@@ -143,6 +148,93 @@ class ContinuousRecordingConfig(BaseModel):
     max_storage_gb: float = Field(
         default=50.0, gt=0.0, description="Shared storage cap in gigabytes"
     )
+    buffer_enabled: bool = Field(
+        default=True,
+        description="Whether the in-memory rolling frame buffer is maintained per camera",
+    )
+    buffer_seconds: int = Field(
+        default=45,
+        ge=35,
+        le=600,
+        description="In-memory frame retention window in seconds",
+    )
+    buffer_fps: float = Field(
+        default=2.0,
+        ge=0.5,
+        le=10.0,
+        description="Frames sampled per second into the rolling buffer",
+    )
+    buffer_max_bytes: int = Field(
+        default=48 * 1024 * 1024,
+        ge=1024 * 1024,
+        description="Hard in-memory byte cap for one camera's frame buffer",
+    )
+    buffer_max_staleness_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description="Newest buffered frame older than this is not served as a snapshot",
+    )
+    window_pre_seconds: float = Field(
+        default=5.0, gt=0.0, description="Base pre-trigger window in seconds"
+    )
+    window_post_seconds: float = Field(
+        default=5.0, gt=0.0, description="Base post-trigger window in seconds"
+    )
+    window_max_side_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Maximum extension of either side of the window in seconds",
+    )
+    window_step_seconds: float = Field(
+        default=5.0, gt=0.0, description="Extension increment while activity continues"
+    )
+    window_quiet_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description="Quiet time at the window edge before extension stops",
+    )
+    window_max_samples: int = Field(
+        default=12,
+        ge=2,
+        le=60,
+        description="Maximum number of frames sampled from a buffered window",
+    )
+    local_detection_enabled: bool = Field(
+        default=False,
+        description="Whether buffered frames are scored locally to create candidates",
+    )
+    motion_threshold: float = Field(
+        default=0.015,
+        ge=0.0,
+        le=1.0,
+        description="Normalized frame-difference score that counts as motion",
+    )
+    motion_min_frames: int = Field(
+        default=2,
+        ge=1,
+        le=30,
+        description="Consecutive motion frames required before a candidate is emitted",
+    )
+    candidate_cooldown_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        description="Minimum seconds between local candidate emissions per camera",
+    )
+    dedupe_window_seconds: float = Field(
+        default=60.0,
+        ge=0.0,
+        description="Proximity window for cross-source local/provider event dedupe",
+    )
+
+    @model_validator(mode="after")
+    def _validate_buffer_coverage(self) -> Self:
+        if self.buffer_enabled and self.buffer_seconds < (
+            self.window_pre_seconds + self.window_max_side_seconds
+        ):
+            raise ValueError(
+                "buffer_seconds must cover window_pre_seconds + window_max_side_seconds"
+            )
+        return self
 
 
 class CameraConfig(BaseModel):

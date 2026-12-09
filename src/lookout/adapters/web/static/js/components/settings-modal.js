@@ -814,6 +814,8 @@ export class SettingsModal {
         const pass1 = cam.notify_pass1 !== false;
         const pass2 = cam.notify_pass2 !== false;
         const continuousRecording = cam.continuous_recording === true;
+        const continuousSupported = cam.continuous_recording_supported !== false;
+        const continuousReason = cam.continuous_recording_reason || "";
 
         card.innerHTML = `
           <div class="cam-notif-header">
@@ -853,10 +855,11 @@ export class SettingsModal {
               <span>Pass 2 (Enriched Clip)</span>
             </label>
             <label>
-              <input type="checkbox" class="cam-continuous-recording" ${continuousRecording ? "checked" : ""}>
+              <input type="checkbox" class="cam-continuous-recording" ${continuousRecording ? "checked" : ""}${continuousSupported ? "" : " disabled"}>
               <span>Record continuously</span>
             </label>
           </div>
+          ${continuousSupported ? "" : `<span class="cam-continuous-recording-reason">${continuousReason}</span>`}
           <div class="camera-ha-section">
             <div class="cam-ha-title">Home Assistant</div>
             <label>
@@ -885,7 +888,9 @@ export class SettingsModal {
             ),
             notifyPass1: card.querySelector(".cam-notif-pass1").checked,
             notifyPass2: card.querySelector(".cam-notif-pass2").checked,
-            continuousRecording: card.querySelector(".cam-continuous-recording").checked,
+            continuousRecording: continuousSupported
+              ? card.querySelector(".cam-continuous-recording").checked
+              : undefined,
             icon: card.querySelector(".cam-notif-icon")?.value,
           });
           try {

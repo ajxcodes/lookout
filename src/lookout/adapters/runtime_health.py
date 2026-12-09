@@ -391,6 +391,90 @@ class RuntimeHealthProbe:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    async def _recording_health(self, recorder: Any) -> dict[str, Any]:
+        """Summarize per-camera recorder buffer pressure and local detection."""
+        block: dict[str, Any] = {
+            "ok": True,
+            "required": False,
+            "cameras": {},
+            "buffer_bytes": 0,
+            "buffer_pressure_cameras": [],
+            "local_candidates": 0,
+            "deduped": 0,
+            "unhealthy_cameras": [],
+        }
+        if recorder is None:
+            return block
+        try:
+            status = recorder.status()
+            if inspect.isawaitable(status):
+                status = await status
+        except Exception as exc:  # noqa: BLE001 - health must never fail
+            logger.debug("Recorder status collection failed: %s", exc)
+            return block
+        if not isinstance(status, dict) or not status:
+            return block
+
+        cameras: dict[str, Any] = {}
+        pressure_cameras: list[str] = []
+        unhealthy: list[str] = []
+        total_bytes = 0
+        total_candidates = 0
+        total_deduped = 0
+        for camera_id, entry in status.items():
+            if not isinstance(entry, dict):
+                continue
+            cid = str(camera_id)
+            buffer: dict[str, Any] = (
+                entry["buffer"] if isinstance(entry.get("buffer"), dict) else {}
+            )
+            local: dict[str, Any] = (
+                entry["local_detection"] if isinstance(entry.get("local_detection"), dict) else {}
+            )
+            frames = int(buffer.get("frames") or 0)
+            buffer_bytes = int(buffer.get("bytes") or 0)
+            candidates = int(local.get("candidates") or 0)
+            deduped = int(local.get("deduped") or 0)
+            cameras[cid] = {
+                "state": entry.get("state"),
+                "running": bool(entry.get("running", False)),
+                "buffer_frames": frames,
+                "buffer_bytes": buffer_bytes,
+                "pressure": bool(buffer.get("pressure", False)),
+                "latest_frame_age_seconds": buffer.get("latest_frame_age_seconds"),
+                "local_candidates": candidates,
+                "deduped": deduped,
+            }
+            total_bytes += buffer_bytes
+            total_candidates += candidates
+            total_deduped += deduped
+            if buffer.get("pressure"):
+                pressure_cameras.append(cid)
+            if (
+                entry.get("enabled")
+                and entry.get("supported", True)
+                and entry.get("state") == "unhealthy"
+            ):
+                unhealthy.append(cid)
+
+        block.update(
+            {
+                "ok": not unhealthy,
+                "required": any(
+                    bool(entry.get("enabled"))
+                    for entry in status.values()
+                    if isinstance(entry, dict)
+                ),
+                "cameras": cameras,
+                "buffer_bytes": total_bytes,
+                "buffer_pressure_cameras": sorted(pressure_cameras),
+                "local_candidates": total_candidates,
+                "deduped": total_deduped,
+                "unhealthy_cameras": sorted(unhealthy),
+            }
+        )
+        return block
+
     async def collect(self) -> dict[str, Any]:
         config = getattr(self.state, "config", None)
         cameras = self._cameras()
@@ -525,6 +609,10 @@ class RuntimeHealthProbe:
                 f"(threshold {self.config.max_event_age_seconds:.0f}s)"
             )
 
+        recording = await self._recording_health(getattr(self.state, "continuous_recorder", None))
+        for camera_id in recording.pop("unhealthy_cameras", []):
+            reasons.append(f"continuous_recording_unhealthy:{camera_id}")
+
         payload: dict[str, Any] = {
             "status": "unhealthy" if reasons else "ok",
             "configured": bool(getattr(self.state, "is_configured", False)),
@@ -574,6 +662,7 @@ class RuntimeHealthProbe:
                     "threshold_seconds": self.config.max_event_age_seconds,
                     "silent_cameras": silent_cameras,
                 },
+                "recording": recording,
             },
             "cameras": camera_payload,
             "watchdog": {

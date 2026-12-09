@@ -762,3 +762,36 @@ def test_api_health_alias_matches_health_status_and_payload() -> None:
     assert health.status_code == 200
     assert alias.status_code == 200
     assert alias.json() == health.json()
+
+
+class _RecordingRecorder:
+    def status(self) -> dict[str, Any]:
+        return {
+            "cam1": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+                "buffer": {
+                    "frames": 12,
+                    "bytes": 1234,
+                    "pressure": True,
+                    "latest_frame_age_seconds": 0.4,
+                },
+                "local_detection": {"candidates": 2, "deduped": 1},
+            }
+        }
+
+
+async def test_health_reports_recording_and_buffer_pressure() -> None:
+    now = datetime.now(UTC)
+    state = _state(now=now)
+    state.continuous_recorder = _RecordingRecorder()
+    payload = await _collect(state, now=now)
+
+    recording = payload["checks"]["recording"]
+    assert payload["checks"]["recording"]["buffer_bytes"] == 1234
+    assert recording["buffer_pressure_cameras"] == ["cam1"]
+    assert recording["local_candidates"] == 2
+    assert recording["deduped"] == 1
+    assert recording["cameras"]["cam1"]["buffer_frames"] == 12

@@ -879,6 +879,13 @@
   cursor: pointer;
 }
 
+.cam-continuous-recording-reason {
+  display: block;
+  margin-top: var(--space-1);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
 .cam-ha-fields {
   display: grid;
   grid-template-columns: 1fr 1fr;

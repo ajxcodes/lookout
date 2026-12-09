@@ -19,7 +19,11 @@ from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsNotFoundError,
 )
 from lookout.adapters.web.errors import http_exception_from
-from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
+from lookout.adapters.web.helpers import (
+    build_camera_card_data,
+    continuous_recording_support,
+    infer_camera_icon,
+)
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
@@ -318,6 +322,20 @@ async def get_camera_snapshot(camera_id: str, request: Request) -> Response:
         native_provider = str(getattr(cam_obj, "native_provider", "") or "").lower()
         is_native = native_provider in ("wyze", "ring")
 
+        # Buffered snapshot first: the rolling frame buffer is fresher than disk.
+        recorder = getattr(request.app.state, "continuous_recorder", None)
+        if recorder is not None:
+            try:
+                buffered = recorder.latest_frame(camera_id)
+            except Exception:  # noqa: BLE001 - buffer is best effort
+                buffered = None
+            if isinstance(buffered, (bytes, bytearray)) and bytes(buffered).startswith(b"\xff\xd8"):
+                return Response(
+                    content=bytes(buffered),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"},
+                )
+
         base_path = Path(config.storage.base_path)
         snapshot_file = base_path / "snapshots" / f"{camera_id}.jpg"
 
@@ -580,6 +598,35 @@ async def camera_snapshot(camera_id: str, request: Request) -> dict[str, Any]:
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    recorder = getattr(request.app.state, "continuous_recorder", None)
+    if recorder is not None:
+        try:
+            buffered = recorder.latest_frame(camera_id)
+        except Exception:  # noqa: BLE001 - buffer is best effort
+            buffered = None
+        if isinstance(buffered, (bytes, bytearray)) and bytes(buffered).startswith(b"\xff\xd8"):
+            data = bytes(buffered)
+            if config is not None and getattr(config, "storage", None) is not None:
+                try:
+                    base_path = Path(config.storage.base_path)
+                    event_dir = base_path / "snapshots" / "events"
+                    event_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+                    dest = event_dir / f"{camera_id}_manual_{stamp}.jpg"
+                    dest.write_bytes(data)
+                    canonical = base_path / "snapshots" / f"{camera_id}.jpg"
+                    canonical.parent.mkdir(parents=True, exist_ok=True)
+                    canonical.write_bytes(data)
+                    return {
+                        "status": "ok",
+                        "result": {"path": str(dest), "source": "buffer"},
+                    }
+                except OSError:
+                    pass
+            return {
+                "status": "ok",
+                "result": {"source": "buffer", "bytes": len(data)},
+            }
     service: Any = getattr(request.app.state, "ptz_service", None)
     try:
         res = await service.capture_snapshot(camera_id)
@@ -624,6 +671,42 @@ async def camera_record(camera_id: str, request: Request) -> dict[str, Any]:
     except Exception:
         body = {}
     duration = body.get("duration") if isinstance(body, dict) else None
+    recorder = getattr(request.app.state, "continuous_recorder", None)
+    if recorder is not None:
+        cam = _get_camera(config, camera_id)
+        try:
+            requested = float(duration or getattr(cam, "record_duration", 10.0) or 10.0)
+        except (TypeError, ValueError):
+            requested = float(getattr(cam, "record_duration", 10.0) or 10.0)
+        try:
+            clip = recorder.clip_window(
+                camera_id,
+                datetime.now(UTC),
+                duration=requested,
+                wait_for_post=True,
+            )
+            if inspect.isawaitable(clip):
+                clip = await clip
+        except Exception:  # noqa: BLE001 - buffer is best effort
+            clip = None
+        if clip is not None and Path(clip).is_file():
+            try:
+                policy = recorder.window_policy()
+                window = {
+                    "pre": getattr(policy, "pre_seconds", requested / 2.0),
+                    "post": getattr(policy, "post_seconds", requested / 2.0),
+                }
+            except Exception:  # noqa: BLE001 - metadata is best effort
+                window = {"pre": requested / 2.0, "post": requested / 2.0}
+            return {
+                "status": "ok",
+                "result": {
+                    "path": str(clip),
+                    "bytes": Path(clip).stat().st_size,
+                    "source": "buffer",
+                    "window": window,
+                },
+            }
     service: Any = getattr(request.app.state, "ptz_service", None)
     try:
         res = await service.record_clip(camera_id, duration=duration)
@@ -641,6 +724,14 @@ async def camera_settings(
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    camera_before = _get_camera(config, camera_id)
+    if payload.continuous_recording is True:
+        supported, reason = continuous_recording_support(camera_before)
+        if not supported:
+            raise HTTPException(
+                status_code=400,
+                detail=reason or "Continuous recording is unsupported for this camera",
+            ) from None
     service: Any = getattr(request.app.state, "ptz_service", None)
     settings = payload.model_dump(exclude_none=True)
     # `exclude_none` drops an explicit null, so re-add the icon tri-state: omitted
@@ -651,6 +742,22 @@ async def camera_settings(
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:
         raise http_exception_from(exc) from None
+
+    recorder = getattr(request.app.state, "continuous_recorder", None)
+    if recorder is not None and ("continuous_recording" in settings or "enabled" in settings):
+        supported, _reason = continuous_recording_support(cam)
+        wants_recording = (
+            bool(getattr(cam, "enabled", True))
+            and supported
+            and getattr(cam, "continuous_recording", None) is not False
+        )
+        try:
+            if wants_recording:
+                await recorder.start_camera(camera_id)
+            else:
+                await recorder.stop_camera(camera_id)
+        except Exception as rec_err:  # noqa: BLE001 - settings still persist
+            logger.warning("Continuous recorder update failed for %s: %s", camera_id, rec_err)
 
     # Apply HA-specific fields (not handled by ptz_service)
     ha_fields = (
