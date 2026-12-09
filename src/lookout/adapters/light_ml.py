@@ -3,14 +3,384 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Protocol, cast, runtime_checkable
 
-from lookout.config.schema import PolygonZoneConfig
+from lookout.config.schema import LightMLConfig, PolygonZoneConfig
 from lookout.domain.models import BoundingBox
 
 logger = logging.getLogger(__name__)
+
+
+YOLO_NUM_CLASSES = 80
+YOLO_CHANNELS = 4 + YOLO_NUM_CLASSES  # 84
+
+YOLO_EVENT_LABELS: dict[int, str] = {
+    0: "person",
+    1: "vehicle",  # bicycle
+    2: "vehicle",  # car
+    3: "vehicle",  # motorcycle
+    5: "vehicle",  # bus
+    7: "vehicle",  # truck
+    15: "cat",
+    16: "dog",
+}
+
+_ORT_PROVIDER_NAMES = {
+    "cpu": "CPUExecutionProvider",
+    "cuda": "CUDAExecutionProvider",
+    "tensorrt": "TensorrtExecutionProvider",
+    "openvino": "OpenVINOExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
+    "rocm": "ROCMExecutionProvider",
+    "directml": "DmlExecutionProvider",
+}
+_AUTO_PROVIDER_ORDER = (
+    "TensorrtExecutionProvider",
+    "CUDAExecutionProvider",
+    "OpenVINOExecutionProvider",
+    "CoreMLExecutionProvider",
+    "ROCMExecutionProvider",
+    "DmlExecutionProvider",
+    "CPUExecutionProvider",
+)
+
+# Sessions are cached by (resolved model path, provider tuple) so the service,
+# benchmark, and cascade share one 12 MB model instead of loading three copies.
+_SESSION_CACHE: dict[tuple[str, tuple[str, ...]], Any] = {}
+
+
+class DetectorUnavailableError(RuntimeError):
+    """Raised when no ONNX/NPU backend can run inference."""
+
+
+class ImageDecodeError(ValueError):
+    """Raised when frame bytes are not a decodable image."""
+
+
+@dataclass(frozen=True)
+class DetectionOutcome:
+    """Result of a local detector run, including stable abstention reasons."""
+
+    boxes: list[BoundingBox]
+    latency_ms: float
+    backend: str  # "onnx" | "npu" | "unavailable"
+    unavailable_reason: str | None = None
+
+
+@runtime_checkable
+class ObjectDetectorProtocol(Protocol):
+    """Structural contract consumed by the cascade's local edge tier."""
+
+    def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome: ...
+
+
+def resolve_model_path(model_path: str) -> Path:
+    """Resolve a configured model path against env dirs, cwd, and the repo root."""
+    candidate = Path(model_path)
+    if candidate.is_absolute():
+        return candidate
+
+    name = candidate.name
+    candidates: list[Path] = []
+    model_dir = os.environ.get("LOOKOUT_MODEL_DIR")
+    if model_dir:
+        candidates.append(Path(model_dir) / name)
+    data_dir = os.environ.get("LOOKOUT_DATA_DIR")
+    if data_dir:
+        candidates.append(Path(data_dir) / "models" / name)
+    candidates.append(Path.cwd() / candidate)
+    candidates.append(Path(__file__).resolve().parents[3] / candidate)
+
+    for option in candidates:
+        if option.exists():
+            return option
+    return candidates[0]
+
+
+def _letterbox_image(
+    image_bytes: bytes, input_size: int = 640
+) -> tuple[Any, float, float, float, int, int]:
+    """Decode and letterbox a frame into a normalized NCHW float32 tensor."""
+    import numpy as np  # type: ignore[import-not-found, unused-ignore]
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(image_bytes)) as image:
+            rgb = image.convert("RGB")
+            rgb.load()
+    except Exception as exc:
+        raise ImageDecodeError(str(exc)) from exc
+
+    width, height = rgb.size
+    scale = min(input_size / width, input_size / height)
+    new_width = max(1, int(round(width * scale)))
+    new_height = max(1, int(round(height * scale)))
+    resized = rgb.resize((new_width, new_height), Image.Resampling.BILINEAR)
+    pad_x = (input_size - new_width) / 2.0
+    pad_y = (input_size - new_height) / 2.0
+
+    canvas = Image.new("RGB", (input_size, input_size), (114, 114, 114))
+    canvas.paste(resized, (int(round(pad_x)), int(round(pad_y))))
+
+    array = np.asarray(canvas, dtype=np.float32) / 255.0
+    tensor = np.transpose(array, (2, 0, 1))[np.newaxis, ...]
+    return tensor, scale, pad_x, pad_y, width, height
+
+
+def preprocess_image(image_bytes: bytes, input_size: int = 640) -> tuple[Any, float, float, float]:
+    """Letterbox and normalize frame bytes, returning tensor, scale, pad_x, pad_y."""
+    tensor, scale, pad_x, pad_y, _, _ = _letterbox_image(image_bytes, input_size)
+    return tensor, scale, pad_x, pad_y
+
+
+def _box_iou(a: BoundingBox, b: BoundingBox) -> float:
+    inter_x_min = max(a.x_min, b.x_min)
+    inter_y_min = max(a.y_min, b.y_min)
+    inter_x_max = min(a.x_max, b.x_max)
+    inter_y_max = min(a.y_max, b.y_max)
+    inter = max(0.0, inter_x_max - inter_x_min) * max(0.0, inter_y_max - inter_y_min)
+    area_a = max(0.0, a.x_max - a.x_min) * max(0.0, a.y_max - a.y_min)
+    area_b = max(0.0, b.x_max - b.x_min) * max(0.0, b.y_max - b.y_min)
+    union = area_a + area_b - inter
+    if union <= 0.0:
+        return 0.0
+    return inter / union
+
+
+def postprocess_yolo_output(
+    rows: Sequence[Sequence[float]],
+    *,
+    scale: float,
+    pad_x: float,
+    pad_y: float,
+    original_width: int,
+    original_height: int,
+    confidence_threshold: float,
+    iou_threshold: float = 0.45,
+    max_entities: int = 20,
+    num_classes: int = YOLO_NUM_CLASSES,
+) -> list[BoundingBox]:
+    """Decode YOLOv8 output, map COCO classes, NMS, and un-letterbox boxes."""
+    channels = 4 + num_classes
+    if rows is None or len(rows) == 0 or len(rows[0]) == 0:
+        return []
+    if len(rows[0]) != channels and len(rows) == channels:
+        # [1, 84, 8400] channel-first layout -> one row per candidate.
+        rows = [list(column) for column in zip(*rows, strict=False)]
+    if scale <= 0.0 or original_width <= 0 or original_height <= 0:
+        return []
+
+    candidates: list[BoundingBox] = []
+    for row in rows:
+        if len(row) < channels:
+            continue
+        best_score = -1.0
+        class_id = -1
+        for index in range(4, channels):
+            score = float(row[index])
+            if score > best_score:
+                best_score = score
+                class_id = index - 4
+        if best_score < confidence_threshold or class_id not in YOLO_EVENT_LABELS:
+            continue
+
+        cx = float(row[0])
+        cy = float(row[1])
+        width = float(row[2])
+        height = float(row[3])
+        x_min = min(1.0, max(0.0, (cx - width / 2.0 - pad_x) / scale / original_width))
+        y_min = min(1.0, max(0.0, (cy - height / 2.0 - pad_y) / scale / original_height))
+        x_max = min(1.0, max(0.0, (cx + width / 2.0 - pad_x) / scale / original_width))
+        y_max = min(1.0, max(0.0, (cy + height / 2.0 - pad_y) / scale / original_height))
+        if x_max <= x_min or y_max <= y_min:
+            continue
+
+        candidates.append(
+            BoundingBox(
+                label=YOLO_EVENT_LABELS[class_id],
+                confidence=best_score,
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+            )
+        )
+
+    candidates.sort(key=lambda box: box.confidence, reverse=True)
+    kept: list[BoundingBox] = []
+    kept_by_label: dict[str, list[BoundingBox]] = {}
+    for candidate in candidates:
+        peers = kept_by_label.setdefault(candidate.label, [])
+        if any(_box_iou(candidate, peer) >= iou_threshold for peer in peers):
+            continue
+        kept.append(candidate)
+        peers.append(candidate)
+        if len(kept) >= max_entities:
+            break
+    return kept
+
+
+def _select_ort_providers(execution_provider: str, ort: Any) -> list[str]:
+    available = list(ort.get_available_providers())
+    requested = execution_provider.lower()
+    if requested == "auto":
+        selected = [name for name in _AUTO_PROVIDER_ORDER if name in available]
+        if "CPUExecutionProvider" not in selected:
+            selected.append("CPUExecutionProvider")
+        return selected
+
+    desired = _ORT_PROVIDER_NAMES.get(requested)
+    if desired is None or desired not in available:
+        logger.warning(
+            "Requested ONNX execution provider '%s' is unavailable; falling back to CPU",
+            execution_provider,
+        )
+        return ["CPUExecutionProvider"]
+    if desired == "CPUExecutionProvider":
+        return [desired]
+    return [desired, "CPUExecutionProvider"]
+
+
+class YoloOnnxDetector:
+    """YOLOv8 ONNX detector with letterbox preprocessing and NaN-free abstention."""
+
+    def __init__(
+        self,
+        model_path: str = "models/yolov8n.onnx",
+        confidence_threshold: float = 0.45,
+        iou_threshold: float = 0.45,
+        input_size: int = 640,
+        execution_provider: str = "auto",
+        max_entities: int = 20,
+        session: Any = None,
+    ) -> None:
+        self.model_path = model_path
+        self.confidence_threshold = confidence_threshold
+        self.iou_threshold = iou_threshold
+        self.input_size = input_size
+        self.execution_provider = execution_provider
+        self.max_entities = max_entities
+        self._session: Any = None
+        self._input_name: str = "images"
+        self._resolved_model_path: Path | None = None
+        self._available = False
+        self._unavailable_reason: str | None = None
+        self._active_provider: str | None = None
+
+        if session is not None:
+            self._session = session
+            self._available = True
+            self._active_provider = "CPUExecutionProvider"
+            self._bind_input(session)
+            return
+
+        resolved = resolve_model_path(model_path)
+        self._resolved_model_path = resolved
+        if not resolved.exists():
+            self._unavailable_reason = "model_not_found"
+            return
+
+        try:
+            import importlib.util
+
+            if importlib.util.find_spec("numpy") is None:
+                raise ImportError("numpy is not installed")
+            import onnxruntime as ort
+        except Exception as exc:
+            logger.debug("ONNX runtime unavailable: %s", exc)
+            self._unavailable_reason = "onnxruntime_unavailable"
+            return
+
+        providers = _select_ort_providers(execution_provider, ort)
+        cache_key = (str(resolved), tuple(providers))
+        try:
+            cached = _SESSION_CACHE.get(cache_key)
+            if cached is None:
+                sess_options = ort.SessionOptions()
+                sess_options.intra_op_num_threads = 1
+                cached = ort.InferenceSession(str(resolved), sess_options, providers=providers)
+                _SESSION_CACHE[cache_key] = cached
+        except Exception as exc:
+            logger.warning("Failed to load ONNX model %s: %s", resolved, exc)
+            self._unavailable_reason = "inference_failed"
+            return
+
+        self._session = cached
+        self._available = True
+        try:
+            active = cached.get_providers()
+            self._active_provider = active[0] if active else providers[0]
+        except Exception:
+            self._active_provider = providers[0] if providers else None
+        self._bind_input(cached)
+
+    def _bind_input(self, session: Any) -> None:
+        get_inputs = getattr(session, "get_inputs", None)
+        if not callable(get_inputs):
+            return
+        try:
+            inputs = get_inputs()
+        except Exception:
+            return
+        if not inputs:
+            return
+        spec = inputs[0]
+        name = getattr(spec, "name", None)
+        if isinstance(name, str) and name:
+            self._input_name = name
+        shape = getattr(spec, "shape", None)
+        if isinstance(shape, (list, tuple)) and len(shape) == 4:
+            height = shape[2]
+            width = shape[3]
+            if isinstance(height, int) and isinstance(width, int) and width > 0:
+                self.input_size = width
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        return self._unavailable_reason
+
+    @property
+    def active_provider(self) -> str | None:
+        return self._active_provider
+
+    @property
+    def resolved_model_path(self) -> Path | None:
+        return self._resolved_model_path
+
+    def detect(self, frame_bytes: bytes) -> tuple[list[BoundingBox], float]:
+        """Run inference on a frame, returning mapped boxes and wall-clock latency."""
+        if not self._available or self._session is None:
+            raise DetectorUnavailableError(self._unavailable_reason or "inference_failed")
+
+        start = time.perf_counter()
+        tensor, scale, pad_x, pad_y, width, height = _letterbox_image(frame_bytes, self.input_size)
+        outputs = self._session.run(None, {self._input_name: tensor})
+        if not outputs:
+            return [], (time.perf_counter() - start) * 1000.0
+
+        boxes = postprocess_yolo_output(
+            outputs[0][0],
+            scale=scale,
+            pad_x=pad_x,
+            pad_y=pad_y,
+            original_width=width,
+            original_height=height,
+            confidence_threshold=self.confidence_threshold,
+            iou_threshold=self.iou_threshold,
+            max_entities=self.max_entities,
+        )
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        return boxes, latency_ms
 
 
 @dataclass
@@ -57,7 +427,14 @@ class LightMLObjectDetector:
         zone_evaluator: SpatialZoneEvaluator | None = None,
         entity_matcher: Any = None,
         npu_runtime: Any = None,
+        config: LightMLConfig | None = None,
+        onnx: YoloOnnxDetector | None = None,
     ) -> None:
+        self.config = config
+        if config is not None:
+            model_path = config.model_path
+            confidence_threshold = config.confidence_threshold
+            max_entities = config.max_entities
         self.model_path = model_path
         self.confidence_threshold = confidence_threshold
         self.max_entities = max_entities
@@ -65,26 +442,47 @@ class LightMLObjectDetector:
         self.zone_evaluator = zone_evaluator
         self.entity_matcher = entity_matcher
         self.npu_runtime = npu_runtime
-        self._session = None
+        self.onnx = onnx or YoloOnnxDetector(
+            model_path=model_path,
+            confidence_threshold=confidence_threshold,
+            iou_threshold=config.iou_threshold if config else 0.45,
+            input_size=config.input_size if config else 640,
+            execution_provider=config.execution_provider if config else "auto",
+            max_entities=max_entities,
+        )
 
-        try:
-            import os
+    def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome:
+        """Run the real detector and report a stable outcome without raising."""
+        if self.config is not None and self.config.enabled is False:
+            return DetectionOutcome([], 0.0, "unavailable", "detector_disabled")
 
-            import onnxruntime as ort  # type: ignore[import-not-found]
+        if self.onnx.available:
+            try:
+                boxes, latency_ms = self.onnx.detect(frame_bytes)
+            except ImageDecodeError as exc:
+                logger.debug("Local detector could not decode frame: %s", exc)
+                return DetectionOutcome([], 0.0, "onnx", "invalid_image")
+            except Exception as exc:
+                logger.warning("Local detector inference failed: %s", exc)
+                return DetectionOutcome([], 0.0, "onnx", "inference_failed")
+            return DetectionOutcome(boxes, latency_ms, "onnx")
 
-            if os.path.exists(model_path):
-                sess_options = ort.SessionOptions()
-                sess_options.intra_op_num_threads = 1
-                self._session = ort.InferenceSession(
-                    model_path, sess_options, providers=["CPUExecutionProvider"]
-                )
-        except Exception as e:
-            logger.debug("ONNX runtime not available or model missing, using CPU heuristics: %s", e)
+        if self.npu_runtime is not None and self.npu_runtime.is_available():
+            boxes, latency_ms = cast(
+                tuple[list[BoundingBox], float], self.npu_runtime.infer(frame_bytes)
+            )
+            return DetectionOutcome(boxes, latency_ms, "npu")
+
+        return DetectionOutcome([], 0.0, "unavailable", self.onnx.unavailable_reason)
 
     def detect_objects(self, frame_bytes: bytes) -> tuple[list[BoundingBox], float]:
         """Detect objects in raw image frame bytes, returning bounding boxes and latency."""
-        if self.npu_runtime is not None and self.npu_runtime.is_available():
-            return cast(tuple[list[BoundingBox], float], self.npu_runtime.infer(frame_bytes))
+        if self.config is not None and self.config.enabled is False:
+            return [], 0.0
+
+        outcome = self.detect_outcome(frame_bytes)
+        if outcome.backend != "unavailable" and outcome.unavailable_reason != "invalid_image":
+            return outcome.boxes, outcome.latency_ms
 
         start = time.perf_counter()
         boxes: list[BoundingBox] = []

@@ -317,9 +317,24 @@ storage:
   retention_days: 30
 
 cascade:
-  local_edge_model: "local-edge-vision-cpu"
-  ollama_model: "moondream"
-  confidence_threshold: 0.85
+  tiers:
+    - "ollama"
+    - "opencode_go"
+    - "gemini"
+    - "opencode_free"
+    - "local_edge"
+    - "offline"
+  total_timeout_seconds: 25.0
+  fallback_category: "abstained"
+
+light_ml:
+  enabled: true
+  model_path: "models/yolov8n.onnx"
+  confidence_threshold: 0.45
+  iou_threshold: 0.45
+  input_size: 640
+  execution_provider: "auto"
+  max_entities: 20
 
 cameras:
   - id: "front-porch"
@@ -337,6 +352,12 @@ cameras:
     enabled: true
     tier: "standard"
 ```
+
+The cascade's `local_edge` tier runs a YOLOv8 ONNX model in-process, so it needs no
+cloud account or network access. Provision `models/yolov8n.onnx` (or point
+`light_ml.model_path` at a mounted file such as `/data/models/yolov8n.onnx`); when the
+model or the `ml` runtime extra is missing, the tier abstains with a stable reason
+instead of guessing `false_positive`.
 
 ### Storage path resolution
 

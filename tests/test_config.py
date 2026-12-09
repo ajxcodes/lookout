@@ -14,6 +14,7 @@ from lookout.config.schema import (
     AudioClassifierConfig,
     CameraConfig,
     CascadeConfig,
+    LightMLConfig,
     NotificationTargetConfig,
     RuntimeHealthConfig,
     WyzeConfig,
@@ -95,6 +96,35 @@ def test_load_example_config_file() -> None:
     assert len(config.notification_targets) == 1
     assert config.residents[0].name == "Alice"
     assert config.cameras[0].id == "front-porch"
+
+
+def test_light_ml_config_defaults_and_example_documentation() -> None:
+    """TR-18: LightMLConfig defaults are documented by config.example.yaml."""
+    defaults = LightMLConfig()
+    assert defaults.model_path == "models/yolov8n.onnx"
+    assert defaults.confidence_threshold == 0.45
+    assert defaults.iou_threshold == 0.45
+    assert defaults.input_size == 640
+    assert defaults.execution_provider == "auto"
+    assert defaults.enabled is True
+    assert defaults.max_entities == 20
+
+    example = load_config(Path(__file__).parent.parent / "config.example.yaml").light_ml
+    assert example.model_path == defaults.model_path
+    assert example.confidence_threshold == defaults.confidence_threshold
+    assert example.iou_threshold == defaults.iou_threshold
+    assert example.input_size == defaults.input_size
+    assert example.execution_provider == defaults.execution_provider
+    assert example.enabled is defaults.enabled
+    assert example.max_entities == defaults.max_entities
+
+
+def test_light_ml_config_rejects_unknown_provider_and_bad_iou() -> None:
+    """TR-19: invalid execution providers and IoU bounds fail validation."""
+    with pytest.raises(ValidationError):
+        LightMLConfig(execution_provider="tpu")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        LightMLConfig(iou_threshold=1.5)
 
 
 def test_duplicate_resident_id_fails() -> None:

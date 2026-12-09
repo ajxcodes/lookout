@@ -100,6 +100,18 @@ class LightMLConfig(BaseModel):
     max_entities: int = Field(
         default=20, ge=1, description="Maximum concurrent bounding box detections"
     )
+    iou_threshold: float = Field(
+        default=0.45, ge=0.0, le=1.0, description="NMS IoU threshold for overlapping detections"
+    )
+    input_size: int = Field(
+        default=640, ge=64, le=1280, description="Square ONNX input size (must match the export)"
+    )
+    execution_provider: Literal[
+        "auto", "cpu", "cuda", "tensorrt", "openvino", "coreml", "rocm", "directml"
+    ] = Field(
+        default="auto",
+        description="onnxruntime execution provider; auto prefers NPU/GPU providers then CPU",
+    )
 
 
 class PtzPresetConfig(BaseModel):
