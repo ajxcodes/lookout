@@ -23,7 +23,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-tags: true
+          # fetch-depth: 0 fetches all history AND tags. Combining
+          # fetch-tags: true with the default shallow depth makes
+          # actions/checkout emit both the commit SHA and the tag ref as
+          # sources for the same destination on a tag push, which git rejects
+          # ("Cannot fetch both <sha> and refs/tags/<tag> to refs/tags/<tag>").
+          fetch-depth: 0
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -220,6 +225,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up QEMU multi-architecture emulation
         uses: docker/setup-qemu-action@v3
