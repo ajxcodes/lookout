@@ -1,4 +1,5 @@
 /* Lookout Onboarding Setup Wizard Stylesheet */
+@layer tokens, primitives, components;
 @import "./tokens.css";
 @import "./primitives.css";
 @import "./components.css";
@@ -164,4 +165,20 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+/* Configured camera rows (rendered by setup-wizard.js) */
+.setup-camera-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-xs) var(--space-sm);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  font-size: 0.8125rem;
+}
+
+.setup-camera-remove {
+  padding: var(--space-0-5) var(--space-2);
+  font-size: 0.75rem;
 }

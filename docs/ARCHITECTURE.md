@@ -241,3 +241,37 @@ fails until the register and this document are updated.
 4. Never import an outer layer from `domain`/`ports`; if the core needs new
    behaviour, add a port in `lookout.ports` and implement it in an adapter.
 5. Update a ratchet register only with a documented reason in this section.
+
+## 7. Presentation Boundary (Issue #174)
+
+The CSS design system is **not** a hexagonal layer. The hexagon (domain <- ports
+<- config <- adapters) describes where behaviour lives; the presentation
+boundary describes how the web adapter paints itself. `lookout.domain` and
+`lookout.ports` never know that CSS, classes or static files exist.
+
+```
+tokens.css -> primitives.css -> components.css -> viewer.css / setup.css
+```
+
+| Layer | File | Owns | May consume |
+|---|---|---|---|
+| tokens | tokens.css | custom properties only | nothing |
+| primitives | primitives.css | unstyled building blocks (.btn, .badge, .status-pill) | tokens |
+| components | components.css | composed widgets (provider auth, discovery, timeline) | tokens + primitive classes |
+| page | viewer.css / setup.css (unlayered) | page composition and page-only overrides | all three layers |
+
+`viewer.css` and `setup.css` declare `@layer tokens, primitives, components;`
+before their imports, and each layer file wraps its rules in one matching
+`@layer <name> { }` block. Page rules stay unlayered, so a page override still
+wins over a layered component rule, matching the pre-existing cascade order.
+Components consume tokens; they never declare custom properties.
+
+The boundary is enforced by `tests/test_presentation_boundary.py`:
+
+- layer order and wrapper shape (`test_entry_stylesheets_declare_layer_order`, `test_design_system_files_are_wrapped_in_their_layer`);
+- token-only primitives/components (`test_components_and_primitives_have_no_raw_token_values`, `test_design_system_layers_only_use_tokens_defined_in_tokens_css`);
+- no new inline layout (`test_no_undeclared_inline_layout_assignments`); the 127 legacy `style.display` toggles are a frozen debt register;
+- domain/ports asset isolation (`test_domain_and_ports_do_not_reference_web_assets`).
+
+`tests/test_css_class_coverage.py` remains the rendered-class coverage guard from
+issue #173, and `tests/test_architecture.py` remains the hexagon guard.

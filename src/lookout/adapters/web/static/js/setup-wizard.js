@@ -754,21 +754,13 @@ export class SetupWizard {
 
     this.configData.cameras.forEach((c, idx) => {
       const item = document.createElement("div");
-      item.style.display = "flex";
-      item.style.alignItems = "center";
-      item.style.justifyContent = "space-between";
-      item.style.padding = "var(--space-xs) var(--space-sm)";
-      item.style.background = "var(--bg-subtle)";
-      item.style.borderRadius = "var(--radius-md)";
-      item.style.fontSize = "0.8125rem";
+      item.className = "setup-camera-row";
 
       const label = document.createElement("span");
       label.innerHTML = `<strong>${c.name}</strong> (${c.id}) - <code>${c.stream_url}</code>`;
 
       const removeBtn = document.createElement("button");
-      removeBtn.className = "btn btn-danger";
-      removeBtn.style.padding = "2px 8px";
-      removeBtn.style.fontSize = "0.75rem";
+      removeBtn.className = "btn btn-danger setup-camera-remove";
       removeBtn.textContent = "Remove";
       removeBtn.addEventListener("click", () => {
         this.configData.cameras.splice(idx, 1);

@@ -167,10 +167,7 @@ export class TimelineList {
 
     if (this.events.length === 0) {
       const emptyCard = document.createElement("div");
-      emptyCard.className = "text-muted";
-      emptyCard.style.padding = "var(--space-lg)";
-      emptyCard.style.textAlign = "center";
-      emptyCard.style.fontSize = "0.875rem";
+      emptyCard.className = "text-muted timeline-empty-message";
       emptyCard.textContent = "No events match current filter";
       this.container.appendChild(emptyCard);
       return;
