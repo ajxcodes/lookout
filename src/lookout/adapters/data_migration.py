@@ -145,9 +145,9 @@ def _remove_path(path: Path) -> None:
 
 
 def _copy_metadata(source: Path, destination: Path) -> None:
-    """Preserve mode and timestamps, plus ownership when permitted."""
-    shutil.copystat(source, destination)
+    """Best-effort preservation of mode, timestamps, and ownership."""
     try:
+        shutil.copystat(source, destination)
         stat = source.stat()
         os.chown(destination, stat.st_uid, stat.st_gid)
     except OSError:
@@ -157,7 +157,7 @@ def _copy_metadata(source: Path, destination: Path) -> None:
 def _copy_file(source: Path, destination: Path) -> None:
     """Copy one file preserving mode, timestamps, and best-effort ownership."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+    shutil.copyfile(source, destination)
     _copy_metadata(source, destination)
 
 
