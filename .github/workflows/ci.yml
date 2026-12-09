@@ -28,6 +28,7 @@ jobs:
           # actions/checkout emit both the commit SHA and the tag ref as
           # sources for the same destination on a tag push, which git rejects
           # ("Cannot fetch both <sha> and refs/tags/<tag> to refs/tags/<tag>").
+          fetch-tags: true
           fetch-depth: 0
 
       - name: Set up uv
