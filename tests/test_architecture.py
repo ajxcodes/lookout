@@ -218,7 +218,16 @@ def test_ai_adapters_do_not_cross_import_siblings() -> None:
                 ):
                     forbidden_imports.append(f"{py_file.name} -> {mod}")
 
-    assert forbidden_imports == []
+    # Issue #179: ai_cascade composes light_ml for the cascade's local ONNX
+    # tier. That composition edge is frozen in TRACKED_SIBLING_ADAPTER_IMPORTS
+    # (and the architecture guide), so defer to that register here instead of
+    # keeping a second, drifting allow-list.
+    tracked_edges = {
+        f"{importer}.py -> lookout.adapters.{imported}"
+        for imported, importers in TRACKED_SIBLING_ADAPTER_IMPORTS.items()
+        for importer in importers
+    }
+    assert [entry for entry in forbidden_imports if entry not in tracked_edges] == []
 
 
 def test_phase3_adapters_implement_egress_ports() -> None:
@@ -351,12 +360,12 @@ def test_npu_adapters_and_hwaccel_maintain_hexagonal_boundaries() -> None:
 # ----------------------------------------------------------------------
 
 # Frozen by issue #157. Each key is an imported top-level adapter module and
-# each value is the set of top-level adapters importing it (24 keys / 44
+# each value is the set of top-level adapters importing it (24 keys / 45
 # edges). These are intra-vendor composition, shared utility leaves and thin
 # alias modules; see docs/ARCHITECTURE.md §6 "Tracked exceptions".
 TRACKED_SIBLING_ADAPTER_IMPORTS: dict[str, frozenset[str]] = {
     "ffmpeg": frozenset({"benchmark"}),
-    "light_ml": frozenset({"benchmark"}),
+    "light_ml": frozenset({"benchmark", "ai_cascade"}),
     "subprocess_utils": frozenset({"continuous_recorder", "ffmpeg", "native_stream_manager"}),
     "native_event_poller": frozenset({"continuous_recorder", "ring_native", "wyze_native"}),
     "memory": frozenset({"fastapi_ingress"}),

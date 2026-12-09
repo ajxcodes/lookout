@@ -317,9 +317,24 @@ storage:
   retention_days: 30
 
 cascade:
-  local_edge_model: "local-edge-vision-cpu"
-  ollama_model: "moondream"
-  confidence_threshold: 0.85
+  tiers:
+    - "ollama"
+    - "opencode_go"
+    - "gemini"
+    - "opencode_free"
+    - "local_edge"
+    - "offline"
+  total_timeout_seconds: 25.0
+  fallback_category: "abstained"
+
+light_ml:
+  enabled: true
+  model_path: "models/yolov8n.onnx"
+  confidence_threshold: 0.45
+  iou_threshold: 0.45
+  input_size: 640
+  execution_provider: "auto"
+  max_entities: 20
 
 cameras:
   - id: "front-porch"
@@ -337,6 +352,12 @@ cameras:
     enabled: true
     tier: "standard"
 ```
+
+The cascade's `local_edge` tier runs a YOLOv8 ONNX model in-process, so it needs no
+cloud account or network access. Provision `models/yolov8n.onnx` (or point
+`light_ml.model_path` at a mounted file such as `/data/models/yolov8n.onnx`); when the
+model or the `ml` runtime extra is missing, the tier abstains with a stable reason
+instead of guessing `false_positive`.
 
 ### Storage path resolution
 
@@ -368,12 +389,12 @@ a stale database and clips that the API no longer serves. Migrate once:
 docker stop lookout
 docker cp lookout:/app/data ./app-data-rescue
 
-# 2. Run the 0.8.6 image one-off against the persistent mount. The migration
+# 2. Run the 0.9.0 image one-off against the persistent mount. The migration
 #    backs up the stale /data content first, then installs the rescue copy.
 docker run --rm -it \
   -v "$PWD/app-data-rescue:/rescue:ro" \
   -v /opt/lookout/data:/data \
-  --entrypoint lookout ghcr.io/ajxcodes/lookout:0.8.6 \
+  --entrypoint lookout ghcr.io/ajxcodes/lookout:0.9.0 \
   migrate-storage --source /rescue --dest /data
 
 # 3. Verify history, then remove the old container and recreate normally.
@@ -387,11 +408,21 @@ The migration is stdlib-only and runs standalone inside a container as well:
 to preview the copy, and `--force` only if you deliberately want a second run.
 
 Pre-existing destination data (the stale `/data` DB, `events/`, `snapshots/`,
-and `sidecars/`) is moved into `/data/backups/pre-migration-<UTC>/` before the
-rescue copy is installed; a `manifest.json` and the `/data/storage-migration.json`
-idempotency marker are written. The source tree is never modified. The stale
-history (about 3,895 events and ~1.7 GB of clips) remains restorable from that
-backup folder; after verifying the new history, delete it to reclaim the space:
+and `sidecars/`) is copied into `/data/backups/pre-migration-<UTC>/` before any
+destination entry is replaced; a `manifest.json` and the
+`/data/storage-migration.json` idempotency marker are written. The source tree is
+never modified. If any step fails, the migration restores the destination and
+removes its partial backup, staging, and displaced state, so the destination is
+left as it was. Because the safe transaction keeps the destination backup, the
+staged rescue copy, and the displaced originals at the same time, make sure the
+volume temporarily has room for roughly twice the data size.
+
+An unreadable source file (for example a mode-600 sidecar) does not abort the
+migration: it is skipped, listed in the backup `manifest.json`, and reported with
+a non-zero exit. Fix the permissions and re-run with `--force` to pick it up. The
+stale history (about 3,895 events and ~1.7 GB of clips) remains restorable from
+that backup folder; after verifying the new history, delete it to reclaim the
+space:
 
 ```bash
 rm -rf /data/backups/pre-migration-*

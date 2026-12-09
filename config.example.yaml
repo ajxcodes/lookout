@@ -149,6 +149,21 @@ gemini:
   timeout_seconds: 8.0
   enabled: true
 
+light_ml:
+  # In-process YOLOv8 ONNX detector backing the cascade's local_edge tier.
+  # Relative paths resolve under $LOOKOUT_MODEL_DIR, then
+  # $LOOKOUT_DATA_DIR/models/ (i.e. /data/models/yolov8n.onnx in the container).
+  # Provision the weights by exporting:
+  #   uv run --with ultralytics yolo export model=yolov8n.pt format=onnx imgsz=640
+  # Without the model the local tier abstains rather than guessing a category.
+  enabled: true
+  model_path: "models/yolov8n.onnx"
+  confidence_threshold: 0.45
+  iou_threshold: 0.45
+  input_size: 640
+  execution_provider: "auto"
+  max_entities: 20
+
 face_recognition:
   similarity_threshold: 0.6
   model_name: "facenet-light"

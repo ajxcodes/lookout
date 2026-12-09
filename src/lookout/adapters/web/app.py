@@ -660,6 +660,7 @@ def create_app(
             ollama_config=active_config.ollama if active_config else None,
             opencode_config=active_config.opencode if active_config else None,
             gemini_config=active_config.gemini if active_config else None,
+            light_ml_config=active_config.light_ml if active_config else None,
         )
     )
 
@@ -834,7 +835,9 @@ def create_app(
             audio_classifier=active_audio,
             notification_threshold=notify_threshold,
             notification_target=notify_target,
-            light_ml_detector=LightMLObjectDetector(),
+            light_ml_detector=LightMLObjectDetector(
+                config=active_config.light_ml if active_config else None
+            ),
             pet_classifier=PetPostureClassifier(),
             zone_evaluator=SpatialZoneEvaluator(zones=active_config.zones if active_config else []),
             entity_matcher=EntityCatalogMatcher(

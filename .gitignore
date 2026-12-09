@@ -17,6 +17,9 @@ data/sidecars/
 dist/
 build/
 
+# Local ONNX model weights (provisioned, never committed)
+/models/
+
 # Runtime config and its timestamped backups (keep config.example.yaml tracked)
 config.yaml
 config.yaml.bak.*

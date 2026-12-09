@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from lookout.adapters.native_event_poller import NativeEventPoller, PollEventsResult
@@ -73,7 +74,9 @@ def _events() -> list[dict[str, Any]]:
     ]
 
 
-async def test_poller_ingests_each_event_once_and_dedupes() -> None:
+async def test_poller_ingests_each_event_once_and_dedupes(tmp_path: Path) -> None:
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
     adapter = FakeAdapter({"door": _events()})
     other = FakeAdapter()
     manager = FakeFrameManager()
@@ -89,7 +92,7 @@ async def test_poller_ingests_each_event_once_and_dedupes() -> None:
         broadcast.append(event)
 
     poller = NativeEventPoller(
-        config=_config(),
+        config=cfg,
         wyze=other,
         ring=adapter,
         ingest=ingest,
