@@ -181,10 +181,21 @@ docker compose up -d
 runtime check trips: native event poller missing/not running, a stale last poll
 or success, a camera backing off/at its failure threshold, an unwritable SQLite
 database, PID usage over `runtime_health.max_pid_percent`, zombie processes over
-`runtime_health.max_zombie_processes`, or no event ingested for
-`runtime_health.max_event_age_seconds`. The response includes non-secret
-per-camera ages, failure counts and process/PID totals (never tokens or provider
-URLs). Unconfigured installs keep the shallow three-key liveness contract.
+`runtime_health.max_zombie_processes`, no event ingested for
+`runtime_health.max_event_age_seconds`, or a single native camera silent for
+`runtime_health.max_camera_silence_seconds` (default 4 hours). The response
+includes non-secret per-camera ages, failure counts and process/PID totals
+(never tokens or provider URLs). Unconfigured installs keep the shallow
+three-key liveness contract.
+
+Per-camera silence uses `runtime_health.max_camera_silence_seconds` (default
+`14400.0`), is measured from the camera's last ingested event (falling back to
+its first poll attempt), and adds a `camera_silent:<camera_id>` reason plus a
+`watchdog.cameras` entry to the payload. The existing global no-event watchdog
+is unchanged.
+
+`GET /health` and `GET /api/health` are equivalent: the alias returns the exact
+same status code and JSON payload, so monitors can point at either path.
 
 ```bash
 # Inspect the healthcheck baked into the image and the live container status
@@ -226,7 +237,9 @@ default because Ring history can appear about 70 seconds (or more) after the eve
 Use the `native:` section of `config.example.yaml` to tune `poll_interval_seconds` (15 s),
 `lookback_seconds` (600 s), provider page sizes, and the bounded event queue; per-camera
 fetched/deduped/filtered/ingested/dropped counters are reported by `/health` and
-`/api/native/status`. `runtime_health.max_poll_age_seconds` is independent of the lookback: it
+`/api/native/status`, where `filtered` is split into `filtered_stale` (rows older than the
+lookback window) and `filtered_kind` (rows rejected by kind or as live sessions).
+`runtime_health.max_poll_age_seconds` is independent of the lookback: it
 only flags stale poll attempts.
 
 Sidecars remain supported as an optional fallback for deployments that already run them. Use

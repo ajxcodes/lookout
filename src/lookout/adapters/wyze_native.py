@@ -661,7 +661,8 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
                 raise
 
         fetched_count = len(events)
-        filtered_count = 0
+        filtered_stale_count = 0
+        filtered_kind_count = 0
         payloads: list[dict[str, Any]] = []
         for event in events:
             event_time = getattr(event, "time", None)
@@ -670,7 +671,7 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
                 and since is not None
                 and _as_utc(event_time) < _as_utc(since)
             ):
-                filtered_count += 1
+                filtered_stale_count += 1
                 continue
             alarm_type = getattr(event, "alarm_type", None)
             alarm_description = getattr(alarm_type, "description", None)
@@ -706,7 +707,8 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
         return PollEventsResult(
             payloads,
             fetched_count=fetched_count,
-            filtered_count=filtered_count,
+            filtered_stale_count=filtered_stale_count,
+            filtered_kind_count=filtered_kind_count,
             page_full=bool(page_state["page_full"]),
         )
 

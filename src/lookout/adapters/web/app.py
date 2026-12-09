@@ -1381,6 +1381,11 @@ def create_app(
             return JSONResponse(status_code=503, content=payload)
         return payload
 
+    @app.get("/api/health", include_in_schema=False)
+    async def api_health_alias() -> Any:
+        """Exact alias of ``/health`` (same status code and payload)."""
+        return await health_check()
+
     @app.get("/api/config/public")
     async def public_viewer_config() -> dict[str, Any]:
         """Non-secret viewer preferences only; never expose the raw config.

@@ -91,9 +91,11 @@ docker run -d --init --restart unless-stopped --name lookout \
 ```
 
 `GET /health` returns `503` when a configured deployment has a missing or
-stalled native event poller, stale polls, a camera in backoff, an unwritable
-database, high PID usage, zombie processes, or no ingested event for
-`runtime_health.max_event_age_seconds`. The payload carries non-secret
+stalled native event poller, stale polls, a camera in backoff, a camera silent
+for `runtime_health.max_camera_silence_seconds`, an unwritable database, high PID
+usage, zombie processes, or no ingested event for
+`runtime_health.max_event_age_seconds`. `GET /api/health` is an exact alias of
+`GET /health` (same status code and payload). The payload carries non-secret
 per-camera ages plus PID/zombie counts. Inspect the baked healthcheck and the
 running status:
 

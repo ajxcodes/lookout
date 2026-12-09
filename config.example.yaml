@@ -217,6 +217,7 @@ runtime_health:
   max_zombie_processes: 25
   max_poll_age_seconds: 120.0
   max_event_age_seconds: 43200.0  # 12 hours
+  max_camera_silence_seconds: 14400.0  # 4 hours; per-camera silence alert
   max_consecutive_failures: 3
   max_concurrent_clips: 2
   db_check_timeout_seconds: 2.0

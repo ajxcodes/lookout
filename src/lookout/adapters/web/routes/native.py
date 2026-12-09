@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from lookout.adapters.native_stream_manager import redact_error
+from lookout.adapters.runtime_health import camera_silence
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.config.native_adoption import (
     adopt_native_cameras,
@@ -20,14 +22,22 @@ from lookout.config.native_adoption import (
     find_native_camera,
     normalize_discovered_device,
 )
-from lookout.config.schema import RingConfig, WyzeConfig
+from lookout.config.schema import RingConfig, RuntimeHealthConfig, WyzeConfig
 from lookout.providers.config_io import atomic_write_config
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/native", tags=["native"])
 
-_EVENT_COUNTERS = ("fetched", "deduped", "filtered", "ingested", "dropped")
+_EVENT_COUNTERS = (
+    "fetched",
+    "deduped",
+    "filtered",
+    "filtered_stale",
+    "filtered_kind",
+    "ingested",
+    "dropped",
+)
 
 
 def _event_poller_counters(poller_status: Any) -> dict[str, int]:
@@ -555,10 +565,81 @@ async def native_status(request: Request) -> dict[str, Any]:
         for container_key in ("cameras", "health", "per_camera"):
             container = poller_status.get(container_key)
             if isinstance(container, dict):
-                for cam_id, health in container.items():
-                    if isinstance(health, dict) and health.get("last_error"):
-                        event_poller_errors.append(str(health["last_error"]))
-                        event_poller_errors_by_camera[str(cam_id)] = health.get("last_error")
+                for cam_id, camera_health in container.items():
+                    if isinstance(camera_health, dict) and camera_health.get("last_error"):
+                        event_poller_errors.append(str(camera_health["last_error"]))
+                        event_poller_errors_by_camera[str(cam_id)] = camera_health.get("last_error")
+
+    # Per-camera ingestion silence (issue #176): derive the same state the
+    # runtime-health probe uses, from the poller's per-camera timestamps.
+    runtime_health_cfg = getattr(active_config, "runtime_health", None)
+    silence_threshold = getattr(runtime_health_cfg, "max_camera_silence_seconds", None)
+    if not isinstance(silence_threshold, (int, float)) or float(silence_threshold) <= 0:
+        silence_threshold = RuntimeHealthConfig().max_camera_silence_seconds
+    threshold_seconds = float(silence_threshold)
+    cameras_by_id = {
+        str(getattr(camera, "id", "")): camera
+        for camera in (getattr(active_config, "cameras", None) or [])
+    }
+    paused_providers: set[str] = set()
+    if isinstance(poller_status, dict):
+        paused_providers = {
+            str(provider).lower() for provider in (poller_status.get("paused_providers") or [])
+        }
+    if isinstance(health, dict):
+        paused_providers |= {
+            str(provider).lower() for provider in (health.get("paused_providers") or [])
+        }
+    poller_cameras: dict[str, dict[str, Any]] = {}
+    if isinstance(poller_status, dict):
+        poller_container = poller_status.get("cameras")
+        if isinstance(poller_container, dict):
+            poller_cameras = {
+                str(cam_id): cam_health
+                for cam_id, cam_health in poller_container.items()
+                if isinstance(cam_health, dict)
+            }
+    silence_now = datetime.now(UTC)
+    silence_started_at = getattr(request.app.state, "started_at", None)
+    camera_silence_states: dict[str, dict[str, Any]] = {}
+    for cam_id, cam_health in poller_cameras.items():
+        camera = cameras_by_id.get(cam_id)
+        provider = (
+            str(getattr(camera, "native_provider", "") or "").lower() if camera is not None else ""
+        )
+        applies = provider in ("wyze", "ring") and provider not in paused_providers
+        camera_silence_states[cam_id] = camera_silence(
+            cam_id,
+            cam_health,
+            now=silence_now,
+            started_at=silence_started_at,
+            threshold_seconds=threshold_seconds,
+            applies=applies,
+        )
+    if isinstance(poller_status, dict) and camera_silence_states:
+        enriched_status = dict(poller_status)
+        for container_key in ("cameras", "health", "per_camera"):
+            container = enriched_status.get(container_key)
+            if not isinstance(container, dict):
+                continue
+            enriched_container: dict[str, Any] = {}
+            for cam_id, cam_health in container.items():
+                entry = dict(cam_health) if isinstance(cam_health, dict) else cam_health
+                state = camera_silence_states.get(str(cam_id))
+                if isinstance(entry, dict) and state is not None:
+                    entry.update(state)
+                enriched_container[cam_id] = entry
+            enriched_status[container_key] = enriched_container
+        for cam_id, state in camera_silence_states.items():
+            entry = enriched_status.get(cam_id)
+            if isinstance(entry, dict):
+                merged = dict(entry)
+                merged.update(state)
+                enriched_status[cam_id] = merged
+        poller_status = enriched_status
+    silent_cameras = [
+        cam_id for cam_id, state in camera_silence_states.items() if state.get("silent")
+    ]
     return {
         "status": "ok",
         "wyze_native_ingestion": bool(getattr(wyze_cfg, "native_ingestion", False)),
@@ -588,6 +669,9 @@ async def native_status(request: Request) -> dict[str, Any]:
         "event_poller_last_event_count": event_poller_last_event_count,
         "event_poller_errors": event_poller_errors,
         "event_poller_errors_by_camera": event_poller_errors_by_camera,
+        "event_poller_silent_cameras": silent_cameras,
+        "event_poller_camera_silence": camera_silence_states,
+        "event_poller_camera_silence_threshold_seconds": threshold_seconds,
         "event_poller_counters": _event_poller_counters(poller_status),
     }
 

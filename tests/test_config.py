@@ -464,6 +464,18 @@ def test_runtime_health_config_defaults_and_nonzero_event_age() -> None:
         RuntimeHealthConfig(max_event_age_seconds=0)
 
 
+def test_runtime_health_camera_silence_threshold_defaults_and_validation() -> None:
+    """TR-12: the per-camera silence threshold is configurable and positive."""
+    assert RuntimeHealthConfig().max_camera_silence_seconds == 14400.0
+
+    example_path = Path(__file__).parent.parent / "config.example.yaml"
+    config = load_config(example_path)
+    assert config.runtime_health.max_camera_silence_seconds == 14400.0
+
+    with pytest.raises(ValidationError):
+        RuntimeHealthConfig(max_camera_silence_seconds=0)
+
+
 def test_native_polling_config_defaults_and_overrides() -> None:
     """TR-16 (AC4): native polling defaults are configurable."""
     from lookout.config.schema import LookoutConfig, NativeConfig
