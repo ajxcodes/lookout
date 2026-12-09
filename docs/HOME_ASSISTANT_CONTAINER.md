@@ -65,7 +65,7 @@ docker cp lookout:/app/data ./app-data-rescue
 docker run --rm -it \
   -v "$PWD/app-data-rescue:/rescue:ro" \
   -v /opt/lookout/data:/data \
-  --entrypoint lookout ghcr.io/ajxcodes/lookout:0.8.6 \
+  --entrypoint lookout ghcr.io/ajxcodes/lookout:latest \
   migrate-storage --source /rescue --dest /data
 ```
 
