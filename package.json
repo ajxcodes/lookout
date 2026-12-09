@@ -1,6 +1,6 @@
 {
   "name": "lookout",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "dependencies": {
     "ring-client-api": "14.3.0"
