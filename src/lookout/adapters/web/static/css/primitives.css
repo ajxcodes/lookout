@@ -1,6 +1,8 @@
 /* Lookout Shared Primitives (layer 1: tokens -> primitives -> components) */
 /* tokens.css is imported by each page stylesheet before this layer. */
 
+@layer primitives {
+
 *, *::before, *::after {
   box-sizing: border-box;
   margin: 0;
@@ -63,7 +65,7 @@ button {
 
 .btn-danger {
   background-color: var(--color-threat);
-  color: #ffffff;
+  color: var(--text-on-emphasis);
 }
 
 /* Form Controls */
@@ -114,8 +116,8 @@ button {
 .status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0.2rem 0.6rem;
+  gap: var(--space-1);
+  padding: var(--space-0-2) var(--space-0-6);
   border-radius: var(--radius-full);
   font-size: 0.75rem;
   font-weight: 600;
@@ -150,7 +152,7 @@ button {
 .dropzone:hover,
 .dropzone.dragover {
   border-color: var(--accent-primary);
-  background-color: rgba(37, 99, 235, 0.05);
+  background-color: var(--accent-subtle-bg);
 }
 
 .dropzone-icon {
@@ -167,15 +169,15 @@ button {
 .dropzone-hint {
   font-size: 0.75rem;
   color: var(--text-muted);
-  margin-top: 4px;
+  margin-top: var(--space-1);
 }
 
 /* Badge primitive (provider chips, model labels, status chips) */
 .badge {
   display: inline-flex;
   align-items: center;
-  gap: 0.25rem;
-  padding: 0.125rem 0.5rem;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-full);
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
@@ -200,7 +202,7 @@ button {
   width: 1px;
   height: 1px;
   padding: 0;
-  margin: -1px;
+  margin: calc(-1 * var(--space-px));
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
@@ -218,7 +220,7 @@ button {
 .metric-item {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: var(--space-0-75);
   white-space: nowrap;
 }
 
@@ -231,7 +233,7 @@ button {
 .focus-clock-local {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
 }
 
 .tier-title {
@@ -244,4 +246,5 @@ button {
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
+}
 }
