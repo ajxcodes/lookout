@@ -72,6 +72,27 @@ continuous_recording:
   segment_seconds: 60
   retention_days: 1
   max_storage_gb: 50.0
+  # In-memory rolling frame buffer used for instant snapshots, pre/post clips,
+  # local candidate detection, and the story pass. Retention here is memory
+  # only; disk retention remains retention_days / max_storage_gb.
+  buffer_enabled: true
+  buffer_seconds: 45
+  buffer_fps: 2.0
+  buffer_max_bytes: 50331648
+  buffer_max_staleness_seconds: 5.0
+  window_pre_seconds: 5.0
+  window_post_seconds: 5.0
+  window_max_side_seconds: 30.0
+  window_step_seconds: 5.0
+  window_quiet_seconds: 5.0
+  window_max_samples: 12
+  # Local motion candidates from buffered frames (off by default). Candidates
+  # are deduped against provider cloud events within dedupe_window_seconds.
+  local_detection_enabled: false
+  motion_threshold: 0.015
+  motion_min_frames: 2
+  candidate_cooldown_seconds: 30.0
+  dedupe_window_seconds: 60.0
 
 # Per-camera opt-in example:
 # cameras:

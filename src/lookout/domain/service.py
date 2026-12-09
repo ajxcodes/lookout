@@ -28,6 +28,39 @@ from lookout.ports.ingress import EventIngressPort
 logger = logging.getLogger(__name__)
 
 
+def parse_event_timestamp(raw_ts: Any) -> datetime:
+    """Normalize an optional ISO string, epoch number, or datetime to UTC datetime."""
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return datetime.now(UTC)
+    if isinstance(raw_ts, datetime):
+        return raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
+    if isinstance(raw_ts, (int, float)):
+        try:
+            num = float(raw_ts)
+            if abs(num) >= 1e12:
+                num /= 1000.0
+            return datetime.fromtimestamp(num, tz=UTC)
+        except (ValueError, OSError, OverflowError):
+            return datetime.now(UTC)
+    if isinstance(raw_ts, str):
+        stripped = raw_ts.strip()
+        if not stripped:
+            return datetime.now(UTC)
+        try:
+            dt = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        except ValueError:
+            pass
+        try:
+            num = float(stripped)
+            if abs(num) >= 1e12:
+                num /= 1000.0
+            return datetime.fromtimestamp(num, tz=UTC)
+        except (ValueError, OSError, OverflowError):
+            return datetime.now(UTC)
+    return datetime.now(UTC)
+
+
 try:
     from lookout.domain.ptz_service import PtzControlService as PtzControlService
 except Exception:  # pragma: no cover
@@ -364,8 +397,15 @@ class EventProcessingService(EventIngressPort):
             metadata["abstain_reason"] = reason
             logger.info("Abstained event on camera %s: %s", camera_id, reason)
 
+        explicit_event_id = payload.get("event_id") if isinstance(payload, dict) else None
+        event_id = (
+            explicit_event_id.strip()
+            if isinstance(explicit_event_id, str) and explicit_event_id.strip()
+            else str(uuid4())
+        )
+
         event = CameraEvent(
-            id=str(uuid4()),
+            id=event_id,
             camera_id=camera_id,
             timestamp=event_ts,
             category=category,
@@ -390,35 +430,7 @@ class EventProcessingService(EventIngressPort):
     @staticmethod
     def _parse_event_timestamp(raw_ts: Any) -> datetime:
         """Normalize an optional ISO string, epoch number, or datetime to UTC datetime."""
-        if raw_ts is None or isinstance(raw_ts, bool):
-            return datetime.now(UTC)
-        if isinstance(raw_ts, datetime):
-            return raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
-        if isinstance(raw_ts, (int, float)):
-            try:
-                num = float(raw_ts)
-                if abs(num) >= 1e12:
-                    num /= 1000.0
-                return datetime.fromtimestamp(num, tz=UTC)
-            except (ValueError, OSError, OverflowError):
-                return datetime.now(UTC)
-        if isinstance(raw_ts, str):
-            stripped = raw_ts.strip()
-            if not stripped:
-                return datetime.now(UTC)
-            try:
-                dt = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
-                return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-            except ValueError:
-                pass
-            try:
-                num = float(stripped)
-                if abs(num) >= 1e12:
-                    num /= 1000.0
-                return datetime.fromtimestamp(num, tz=UTC)
-            except (ValueError, OSError, OverflowError):
-                pass
-        return datetime.now(UTC)
+        return parse_event_timestamp(raw_ts)
 
     def get_camera(self, camera_id: str) -> Any | None:
         """Look up a configured camera by its ID."""

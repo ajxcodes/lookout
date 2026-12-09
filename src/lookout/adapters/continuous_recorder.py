@@ -5,19 +5,42 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import io
 import logging
 import os
-from collections.abc import Awaitable, Callable
+import subprocess
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from PIL import Image
 
 from lookout.adapters.subprocess_utils import terminate_and_reap
-from lookout.config.schema import ContinuousRecordingConfig, TranscodeConfig, resolve_record_audio
+from lookout.config.schema import (
+    RING_CONTINUOUS_UNSUPPORTED_REASON,
+    ContinuousRecordingConfig,
+    TranscodeConfig,
+    resolve_record_audio,
+)
+from lookout.domain.frame_window import (
+    TimeWindow,
+    WindowPolicy,
+    evenly_spaced,
+    resolve_window,
+    sampling_interval,
+)
+from lookout.domain.local_detection import MotionGate
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_STDERR_DRAIN_TIMEOUT_SECONDS = 5.0
+_MAX_CANDIDATE_TASKS = 2
+_MOTION_THUMBNAIL_SIZE = (64, 64)
 
 
 def _awaitable_dict_cls() -> Any:
@@ -41,6 +64,144 @@ class _AwaitableResult(dict[str, Any]):
 
 
 PreloadCallback = Callable[[set[str]], None | Awaitable[None]]
+
+
+@dataclass
+class FrameSample:
+    """One buffered JPEG frame with wall-clock and monotonic timestamps."""
+
+    at: datetime
+    mono: float
+    data: bytes
+
+
+@dataclass
+class LocalCandidate:
+    """A motion candidate derived from the rolling frame buffer."""
+
+    camera_id: str
+    candidate_id: str
+    at: datetime
+    frame: bytes
+    motion_score: float
+
+
+@dataclass
+class _LocalDetectionMetrics:
+    candidates: int = 0
+    deduped: int = 0
+    dropped_busy: int = 0
+    sampling_errors: int = 0
+    last_candidate_at: datetime | None = None
+    last_suppressed_reason: str | None = None
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+_PathBase = type(Path())
+
+
+class _AwaitablePath(_PathBase):  # type: ignore[misc, valid-type]
+    """A ``Path`` that can also be awaited, so sync and async callers agree."""
+
+    def __await__(self) -> Any:
+        async def _coro() -> _AwaitablePath:
+            return self
+
+        return _coro().__await__()
+
+
+class FrameRing:
+    """Bounded rolling deque of JPEG frames (age + count + byte bounded)."""
+
+    def __init__(self, max_seconds: float, max_frames: int, max_bytes: int) -> None:
+        self.max_seconds = max(0.0, float(max_seconds))
+        self.max_frames = max(1, int(max_frames))
+        self.max_bytes = max(1, int(max_bytes))
+        self._samples: deque[FrameSample] = deque()
+        self._bytes = 0
+        self.dropped_age = 0
+        self.dropped_pressure = 0
+
+    def push(
+        self,
+        data: bytes,
+        *,
+        at: datetime | None = None,
+        mono: float | None = None,
+    ) -> FrameSample:
+        """Append a frame and evict the oldest samples that violate the bounds."""
+        moment = _utc(at) if isinstance(at, datetime) else datetime.now(UTC)
+        sample = FrameSample(
+            at=moment,
+            mono=float(mono) if mono is not None else time.monotonic(),
+            data=bytes(data),
+        )
+        self._samples.append(sample)
+        self._bytes += len(sample.data)
+
+        newest = self._samples[-1].at
+        while len(self._samples) > 1:
+            oldest = self._samples[0]
+            if (newest - oldest.at).total_seconds() <= self.max_seconds:
+                break
+            self._evict(oldest, pressure=False)
+        while len(self._samples) > self.max_frames:
+            self._evict(self._samples[0], pressure=True)
+        while self._bytes > self.max_bytes and len(self._samples) > 1:
+            self._evict(self._samples[0], pressure=True)
+        return sample
+
+    def _evict(self, sample: FrameSample, *, pressure: bool) -> None:
+        with contextlib.suppress(ValueError):
+            self._samples.remove(sample)
+        self._bytes = max(0, self._bytes - len(sample.data))
+        if pressure:
+            self.dropped_pressure += 1
+        else:
+            self.dropped_age += 1
+
+    def latest(self) -> FrameSample | None:
+        """Return the newest buffered sample."""
+        return self._samples[-1] if self._samples else None
+
+    def between(self, start: datetime, end: datetime) -> list[FrameSample]:
+        """Return samples with ``start <= at <= end`` in buffer order."""
+        lower = _utc(start)
+        upper = _utc(end)
+        return [sample for sample in self._samples if lower <= sample.at <= upper]
+
+    def stats(self) -> dict[str, Any]:
+        """Describe occupancy and pressure for status/health reporting."""
+        latest = self.latest()
+        oldest = self._samples[0] if self._samples else None
+        seconds = 0.0
+        if latest is not None and oldest is not None:
+            seconds = max(0.0, (latest.at - oldest.at).total_seconds())
+        latest_age: float | None = None
+        if latest is not None:
+            latest_age = max(0.0, (datetime.now(UTC) - latest.at).total_seconds())
+        return {
+            "frames": len(self._samples),
+            "bytes": self._bytes,
+            "max_seconds": self.max_seconds,
+            "max_bytes": self.max_bytes,
+            "capacity_used_percent": min(100.0, (self._bytes / self.max_bytes) * 100.0),
+            "seconds": seconds,
+            "latest_age_seconds": latest_age,
+            "dropped_age": self.dropped_age,
+            "dropped_pressure": self.dropped_pressure,
+            "pressure": self._bytes >= 0.9 * self.max_bytes,
+        }
+
+    def clear(self) -> None:
+        """Drop every buffered frame."""
+        self._samples.clear()
+        self._bytes = 0
 
 
 class ContinuousRecorderService:
@@ -126,6 +287,13 @@ class ContinuousRecorderService:
             float(kwargs.get("stderr_drain_timeout", _DEFAULT_STDERR_DRAIN_TIMEOUT_SECONDS)),
         )
         self.on_preload_change: PreloadCallback | None = kwargs.get("on_preload_change")
+        self.frame_provider: Callable[[str], Awaitable[bytes] | bytes] | None = kwargs.get(
+            "frame_provider"
+        )
+        self.on_local_candidate: Callable[[LocalCandidate], Awaitable[None]] | None = kwargs.get(
+            "on_local_candidate"
+        )
+        self.pressure_provider: Callable[[], bool] | None = kwargs.get("pressure_provider")
 
         # Optional config path for persistence (not required here).
         self.config_path = kwargs.get("config_path")
@@ -136,6 +304,12 @@ class ContinuousRecorderService:
         self._processes: dict[str, Any] = {}
         self._state: dict[str, dict[str, Any]] = {}
         self._healthy_ids: set[str] = set()
+        self._rings: dict[str, FrameRing] = {}
+        self._samplers: dict[str, asyncio.Task[None]] = {}
+        self._candidate_tasks: set[asyncio.Task[None]] = set()
+        self._motion_gates: dict[str, MotionGate] = {}
+        self._local_metrics: dict[str, _LocalDetectionMetrics] = {}
+        self._previous_thumbs: dict[str, bytes] = {}
         self.restart_count: int = 0
         self.backoff_seconds: int = 1
 
@@ -178,11 +352,7 @@ class ContinuousRecorderService:
         if not self._effective_enabled(cam):
             return (False, None)
         if self._is_ring(cam):
-            return (
-                False,
-                "Ring continuous recording is unsupported: Ring live bridge sessions "
-                "are on-demand and cannot be continuously segmented safely.",
-            )
+            return (False, RING_CONTINUOUS_UNSUPPORTED_REASON)
         return (True, None)
 
     def is_supported(self, cam: Any) -> bool:
@@ -356,6 +526,408 @@ class ContinuousRecorderService:
         state["last_segment_at"] = last_at
         state["segments_written"] = len(segments)
         state["bytes_written"] = total_bytes
+
+    # ------------------------------------------------------------------
+    # Rolling frame buffer
+    # ------------------------------------------------------------------
+    def _cfg(self, name: str, default: Any) -> Any:
+        value = getattr(self.continuous_config, name, None)
+        return default if value is None else value
+
+    def _buffer_enabled(self) -> bool:
+        return bool(self._cfg("buffer_enabled", True))
+
+    def _buffer_fps(self) -> float:
+        return max(0.5, float(self._cfg("buffer_fps", 2.0)))
+
+    def _window_policy(self) -> WindowPolicy:
+        return WindowPolicy(
+            pre_seconds=float(self._cfg("window_pre_seconds", 5.0)),
+            post_seconds=float(self._cfg("window_post_seconds", 5.0)),
+            max_side_seconds=float(self._cfg("window_max_side_seconds", 30.0)),
+            step_seconds=float(self._cfg("window_step_seconds", 5.0)),
+            quiet_seconds=float(self._cfg("window_quiet_seconds", 5.0)),
+        )
+
+    def _dedupe_window_seconds(self) -> float:
+        return float(self._cfg("dedupe_window_seconds", 60.0))
+
+    def _local_detection_enabled(self) -> bool:
+        return bool(self._cfg("local_detection_enabled", False))
+
+    def _ring_for(self, camera_id: str) -> FrameRing | None:
+        """Return the camera's frame ring only when the camera is buffer-eligible."""
+        cam = self._camera_by_id(str(camera_id))
+        if cam is None or not self._buffer_enabled():
+            return None
+        if not self._is_recorded(cam) or self._is_ring(cam):
+            return None
+        return self._rings.get(str(camera_id))
+
+    def _ensure_ring(self, camera_id: str) -> FrameRing:
+        ring = self._rings.get(camera_id)
+        if ring is None:
+            seconds = max(35, int(self._cfg("buffer_seconds", 45)))
+            fps = self._buffer_fps()
+            max_frames = max(2, int(seconds * fps * 2))
+            ring = FrameRing(
+                seconds,
+                max_frames,
+                int(self._cfg("buffer_max_bytes", 48 * 1024 * 1024)),
+            )
+            self._rings[camera_id] = ring
+        return ring
+
+    def _metrics_for(self, camera_id: str) -> _LocalDetectionMetrics:
+        return self._local_metrics.setdefault(camera_id, _LocalDetectionMetrics())
+
+    def ingest_frame(self, camera_id: str, frame: bytes, *, at: datetime | None = None) -> bool:
+        """Push one frame into the camera's rolling buffer (synchronous)."""
+        cid = str(camera_id)
+        cam = self._camera_by_id(cid)
+        if cam is None or not self._buffer_enabled() or not self._is_recorded(cam):
+            return False
+        if self._is_ring(cam) or not frame:
+            return False
+        ring = self._ensure_ring(cid)
+        moment = _utc(at) if isinstance(at, datetime) else datetime.now(UTC)
+        try:
+            ring.push(frame, at=moment)
+        except Exception as exc:  # noqa: BLE001 - buffering is best effort
+            logger.debug("Frame buffer push failed for %s: %s", cid, exc)
+            return False
+
+        if not self._local_detection_enabled() or self.on_local_candidate is None:
+            return True
+        score = self._motion_score(cid, frame)
+        if score is None:
+            return True
+        gate = self._motion_gates.get(cid)
+        if gate is None:
+            gate = MotionGate(
+                threshold=float(self._cfg("motion_threshold", 0.015)),
+                min_frames=int(self._cfg("motion_min_frames", 2)),
+                cooldown_seconds=float(self._cfg("candidate_cooldown_seconds", 30.0)),
+            )
+            self._motion_gates[cid] = gate
+        if not gate.observe(cid, score, moment):
+            return True
+        bucket = int(moment.timestamp() // max(1.0, self._dedupe_window_seconds()))
+        candidate = LocalCandidate(
+            camera_id=cid,
+            candidate_id=str(uuid5(NAMESPACE_URL, f"local:{cid}:{bucket}")),
+            at=moment,
+            frame=bytes(frame),
+            motion_score=score,
+        )
+        metrics = self._metrics_for(cid)
+        metrics.candidates += 1
+        metrics.last_candidate_at = moment
+        if len(self._candidate_tasks) >= _MAX_CANDIDATE_TASKS:
+            metrics.dropped_busy += 1
+            return True
+        try:
+            task = asyncio.create_task(self._deliver_candidate(candidate))
+        except RuntimeError:
+            metrics.dropped_busy += 1
+            return True
+        self._candidate_tasks.add(task)
+        task.add_done_callback(self._candidate_tasks.discard)
+        return True
+
+    def _motion_score(self, camera_id: str, frame: bytes) -> float | None:
+        """Return a normalized 0..1 frame-difference score, or ``None`` on error."""
+        try:
+            with Image.open(io.BytesIO(frame)) as image:
+                thumb = image.convert("L").resize(_MOTION_THUMBNAIL_SIZE)
+                pixels = thumb.tobytes()
+        except Exception as exc:  # noqa: BLE001 - a bad frame is not fatal
+            logger.debug("Motion scoring failed for %s: %s", camera_id, exc)
+            return None
+        previous = self._previous_thumbs.get(camera_id)
+        self._previous_thumbs[camera_id] = pixels
+        if previous is None or len(previous) != len(pixels):
+            return 0.0
+        total = sum(abs(current - prior) for current, prior in zip(pixels, previous, strict=False))
+        return total / (255.0 * len(pixels))
+
+    async def _deliver_candidate(self, candidate: LocalCandidate) -> None:
+        callback = self.on_local_candidate
+        if callback is None:
+            return
+        try:
+            await callback(candidate)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - delivery must not break the sampler
+            logger.warning("Local candidate delivery failed for %s: %s", candidate.camera_id, exc)
+
+    async def _sample_loop(self, camera_id: str) -> None:
+        """Sample frames from the injected provider into the camera's ring."""
+        provider = self.frame_provider
+        if provider is None:
+            return
+        base_interval = 1.0 / self._buffer_fps()
+        failures = 0
+        while not self._stop_event.is_set():
+            ring = self._rings.get(camera_id)
+            if ring is None:
+                return
+            pressure = bool(ring.stats()["pressure"])
+            if not pressure and self.pressure_provider is not None:
+                with contextlib.suppress(Exception):
+                    pressure = bool(self.pressure_provider())
+            interval = sampling_interval(base_interval, pressure=pressure)
+            if failures:
+                interval = min(interval * 2 ** min(failures, 4), 30.0)
+            try:
+                result = provider(camera_id)
+                frame = await result if inspect.isawaitable(result) else result
+                if frame:
+                    self.ingest_frame(camera_id, bytes(frame))
+                    failures = 0
+                else:
+                    failures += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - sampling is best effort
+                failures += 1
+                self._metrics_for(camera_id).sampling_errors += 1
+                logger.debug("Frame sampling failed for %s: %s", camera_id, exc)
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+
+    def _start_sampler(self, camera_id: str) -> None:
+        if self.frame_provider is None or not self._buffer_enabled():
+            return
+        cam = self._camera_by_id(camera_id)
+        if cam is None or not self._is_recorded(cam) or self._is_ring(cam):
+            return
+        self._ensure_ring(camera_id)
+        existing = self._samplers.get(camera_id)
+        if existing is not None and not existing.done():
+            return
+        self._samplers[camera_id] = asyncio.create_task(self._sample_loop(camera_id))
+
+    async def _stop_sampler(self, camera_id: str) -> None:
+        task = self._samplers.pop(camera_id, None)
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    def buffer_stats(self, camera_id: str) -> dict[str, Any]:
+        """Return buffer occupancy for one camera (empty when unbuffered)."""
+        ring = self._rings.get(str(camera_id))
+        if ring is None:
+            return {
+                "frames": 0,
+                "bytes": 0,
+                "max_seconds": float(self._cfg("buffer_seconds", 45)),
+                "max_bytes": int(self._cfg("buffer_max_bytes", 48 * 1024 * 1024)),
+                "capacity_used_percent": 0.0,
+                "seconds": 0.0,
+                "latest_age_seconds": None,
+                "dropped_age": 0,
+                "dropped_pressure": 0,
+                "pressure": False,
+            }
+        return ring.stats()
+
+    def window_policy(self) -> WindowPolicy:
+        """Return the configured relative pre/post window policy."""
+        return self._window_policy()
+
+    def window_bounds(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        activity: Sequence[datetime] = (),
+    ) -> TimeWindow:
+        """Resolve the absolute window around ``anchor`` for a camera."""
+        return resolve_window(anchor, activity, self._window_policy())
+
+    def window_frames(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        activity: Sequence[datetime] = (),
+        max_samples: int | None = None,
+    ) -> list[bytes]:
+        """Return evenly-spaced buffered frames across the resolved window."""
+        cid = str(camera_id)
+        if not isinstance(anchor, datetime):
+            return []
+        window = self.window_bounds(cid, _utc(anchor), activity=activity)
+        ring = self._ring_for(cid)
+        if ring is None:
+            ring = self._rings.get(cid)
+        if ring is None:
+            return []
+        samples = [sample.data for sample in ring.between(window.start, window.end)]
+        count = (
+            int(max_samples)
+            if max_samples is not None
+            else int(self._cfg("window_max_samples", 12))
+        )
+        return evenly_spaced(samples, count)
+
+    def latest_frame(self, camera_id: str) -> bytes | None:
+        """Return the newest fresh buffered frame, else ``None``."""
+        ring = self._rings.get(str(camera_id))
+        if ring is None:
+            return None
+        latest = ring.latest()
+        if latest is None:
+            return None
+        staleness = float(self._cfg("buffer_max_staleness_seconds", 5.0))
+        if (datetime.now(UTC) - latest.at).total_seconds() > staleness:
+            return None
+        return latest.data
+
+    def note_candidate_suppressed(self, camera_id: str, reason: str | None = None) -> None:
+        """Count a local candidate that was suppressed by provider dedupe."""
+        metrics = self._metrics_for(str(camera_id))
+        metrics.deduped += 1
+        metrics.last_suppressed_reason = reason
+
+    def _local_detection_stats(self, camera_id: str) -> dict[str, Any]:
+        metrics = self._metrics_for(str(camera_id))
+        return {
+            "enabled": self._local_detection_enabled(),
+            "candidates": metrics.candidates,
+            "deduped": metrics.deduped,
+            "dropped_busy": metrics.dropped_busy,
+            "sampling_errors": metrics.sampling_errors,
+            "last_candidate_at": metrics.last_candidate_at.isoformat()
+            if metrics.last_candidate_at is not None
+            else None,
+            "last_suppressed_reason": metrics.last_suppressed_reason,
+        }
+
+    # ------------------------------------------------------------------
+    # Buffered clip encoding
+    # ------------------------------------------------------------------
+    def build_frame_clip_command(self, fps: float, output: Path) -> list[str]:
+        """Build the FFmpeg command that encodes piped MJPEG frames to H.264 MP4."""
+        rate = max(1.0, float(fps))
+        return [
+            str(self.ffmpeg_path),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-framerate",
+            f"{rate:g}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-y",
+            str(output),
+        ]
+
+    def clip_window(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        duration: float | None = None,
+        activity: Sequence[datetime] = (),
+        wait_for_post: bool = True,
+    ) -> Any:
+        """Encode the buffered pre/post window into an MP4 (best effort).
+
+        Returns a ``Path`` when the window can be encoded immediately, ``None``
+        when there is not enough buffered media, or an awaitable that waits for
+        the future post window before encoding. Callers reconcile the two with
+        ``inspect.isawaitable``.
+        """
+        cid = str(camera_id)
+        ring = self._rings.get(cid)
+        if ring is None or not isinstance(anchor, datetime):
+            return None
+        base_policy = self._window_policy()
+        if duration is not None and float(duration) > 0:
+            span = float(duration)
+            pre = min(base_policy.pre_seconds, span / 2.0)
+            policy = WindowPolicy(
+                pre_seconds=pre,
+                post_seconds=span - pre,
+                max_side_seconds=base_policy.max_side_seconds,
+                step_seconds=base_policy.step_seconds,
+                quiet_seconds=base_policy.quiet_seconds,
+            )
+        else:
+            policy = base_policy
+        anchor_utc = _utc(anchor)
+        window = resolve_window(anchor_utc, activity, policy)
+        timeout = max(10.0, 3.0 * max(1.0, float(duration or window.duration_seconds)))
+
+        def _encode() -> Path | None:
+            samples = ring.between(window.start, window.end)
+            if len(samples) < 2:
+                return None
+            output_dir = self.storage_base_path / "events"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+            output = output_dir / f"{cid}_buffered_{stamp}.mp4"
+            span = (samples[-1].at - samples[0].at).total_seconds()
+            fps = min(30.0, max(1.0, (len(samples) - 1) / span)) if span > 0 else self._buffer_fps()
+            cmd = self.build_frame_clip_command(fps, output)
+            try:
+                completed = subprocess.run(
+                    cmd,
+                    input=b"".join(sample.data for sample in samples),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning("Buffered clip encode timed out for %s", cid)
+                return None
+            except Exception as exc:  # noqa: BLE001 - clip encoding is best effort
+                logger.warning("Buffered clip encode failed for %s: %s", cid, exc)
+                return None
+            if completed.returncode != 0:
+                logger.warning(
+                    "Buffered clip encode failed for %s (code %s): %s",
+                    cid,
+                    completed.returncode,
+                    completed.stderr.decode("utf-8", errors="replace").strip()[:500],
+                )
+                return None
+            if not output.is_file() or output.stat().st_size == 0:
+                return None
+            return output
+
+        now = datetime.now(UTC)
+        delay = (window.end - now).total_seconds()
+        if wait_for_post and delay > 0:
+            wait_seconds = min(delay, max(0.0, policy.max_side_seconds))
+
+            async def _deferred() -> Path | None:
+                await asyncio.sleep(wait_seconds)
+                return _encode()
+
+            return _deferred()
+        encoded = _encode()
+        if encoded is None:
+            return None
+        return _AwaitablePath(encoded)
 
     # ------------------------------------------------------------------
     # FFmpeg command
@@ -711,6 +1283,7 @@ class ContinuousRecorderService:
             state["last_error"] = None
             self._set_healthy(cid, True)
             self._refresh_segment_stats(cid)
+            self._start_sampler(cid)
             await self._notify_preload_change()
 
             # Wait for process exit. No auto-restart (prevents retry/live-session loops).
@@ -861,8 +1434,34 @@ class ContinuousRecorderService:
                 return cam
         return None
 
+    async def stop_camera(self, camera_id: Any, *args: Any, **kwargs: Any) -> None:
+        """Stop one camera's segment recorder and frame sampler."""
+        cid = str(camera_id)
+        await self._stop_sampler(cid)
+        task = self._tasks.pop(cid, None)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        proc = self._processes.pop(cid, None)
+        await terminate_and_reap(proc, cleanup_group=True)
+        self._healthy_ids.discard(cid)
+        state = self._state.get(cid)
+        if state is not None:
+            cam = self._camera_by_id(cid)
+            state["running"] = False
+            state["healthy"] = False
+            if cam is not None and not self._effective_enabled(cam):
+                state["state"] = "disabled"
+            else:
+                state["state"] = "stopped"
+        await self._notify_preload_change()
+
     async def stop(self, *args: Any, **kwargs: Any) -> None:
         self._stop_event.set()
+        # Stop frame samplers before reaping children.
+        for cid in list(self._samplers):
+            await self._stop_sampler(cid)
         # Terminate and reap every tracked child first (while supervise tasks
         # are still alive).
         for _cid, proc in list(self._processes.items()):
@@ -876,6 +1475,12 @@ class ContinuousRecorderService:
         self._tasks.clear()
         self._processes.clear()
         self._healthy_ids.clear()
+        for task in list(self._candidate_tasks):
+            task.cancel()
+        for task in list(self._candidate_tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._candidate_tasks.clear()
         for state in self._state.values():
             if state.get("running"):
                 state["running"] = False
@@ -952,6 +1557,8 @@ class ContinuousRecorderService:
             if per is None and not self._effective_enabled(cam):
                 continue
             entry = dict(st)
+            entry["buffer"] = self.buffer_stats(cid)
+            entry["local_detection"] = self._local_detection_stats(cid)
             # Never expose template.
             if isinstance(entry.get("last_segment"), str) and "%" in entry["last_segment"]:
                 entry["last_segment"] = None

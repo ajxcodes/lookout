@@ -4,8 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from lookout.config.schema import CameraConfig
+from lookout.config.schema import RING_CONTINUOUS_UNSUPPORTED_REASON, CameraConfig
 from lookout.domain.models import ThreatLevel
+
+
+def continuous_recording_support(cam: CameraConfig) -> tuple[bool, str | None]:
+    """Return whether continuous recording is supported and an explanatory reason."""
+    provider = ""
+    for attr in ("native_provider", "provider", "camera_type"):
+        value = getattr(cam, attr, None)
+        if isinstance(value, str) and value.strip():
+            provider = value.strip().lower()
+            break
+    if provider == "ring":
+        return (False, RING_CONTINUOUS_UNSUPPORTED_REASON)
+    return (True, None)
 
 
 def infer_camera_icon(name_or_location: str | None) -> str:
@@ -88,6 +101,8 @@ def build_camera_card_data(
     elif isinstance(min_threat, str):
         threat_name = min_threat
 
+    continuous_supported, continuous_reason = continuous_recording_support(cam)
+
     card: dict[str, Any] = {
         "id": cam.id,
         "name": cam.name,
@@ -100,6 +115,9 @@ def build_camera_card_data(
         "icon_custom": custom_icon,
         "provider_badge": provider_badge,
         "stream_mode": stream_mode,
+        "continuous_recording": getattr(cam, "continuous_recording", None),
+        "continuous_recording_supported": continuous_supported,
+        "continuous_recording_reason": continuous_reason,
         "event_count": event_count,
         "timestamp_overlay": timestamp_overlay,
         "ptz_enabled": getattr(cam, "ptz_enabled", False),
