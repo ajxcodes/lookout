@@ -983,7 +983,7 @@ class RingNativeAdapter(VideoRecorderPort):
         started = event.started_at
         if since is not None and started is not None and started < _as_utc(since):
             if counters is not None:
-                counters["filtered"] = counters.get("filtered", 0) + 1
+                counters["filtered_stale"] = counters.get("filtered_stale", 0) + 1
             return None
         event_id = str(event.event_id or "")
         if not event_id:
@@ -992,7 +992,7 @@ class RingNativeAdapter(VideoRecorderPort):
         detection_type = cv.detection_type if cv is not None else None
         if not is_ingestible_ring_event(event.event_type, detection_type):
             if counters is not None:
-                counters["filtered"] = counters.get("filtered", 0) + 1
+                counters["filtered_kind"] = counters.get("filtered_kind", 0) + 1
             return None
         media = event.primary_media()
         if media is not None:
@@ -1177,7 +1177,7 @@ class RingNativeAdapter(VideoRecorderPort):
         camera_id = str(camera_id)
         resolved_device: Any | None = None
 
-        async def _attempt() -> tuple[list[dict[str, Any]], int, int, bool, bool]:
+        async def _attempt() -> tuple[list[dict[str, Any]], int, int, int, bool, bool]:
             nonlocal resolved_device
             device = await self._resolve_ring_device(camera_id)
             resolved_device = device
@@ -1231,7 +1231,8 @@ class RingNativeAdapter(VideoRecorderPort):
                 older_than = oldest_id
 
             fetched_count = len(raw_history)
-            filtered_count = 0
+            filtered_stale_count = 0
+            filtered_kind_count = 0
             # Track raw emptiness for caller's retry decision.
             raw_empty = not raw_history
 
@@ -1239,13 +1240,13 @@ class RingNativeAdapter(VideoRecorderPort):
             for item in raw_history:
                 created = _parse_datetime(item.get("created_at"))
                 if since_moment is not None and created is not None and created < since_moment:
-                    filtered_count += 1
+                    filtered_stale_count += 1
                     continue
                 cv_properties = _cv_properties(item.get("cv_properties"))
                 detection_type = cv_properties["detection_type"]
                 kind = item.get("kind")
                 if not is_ingestible_ring_event(kind, detection_type):
-                    filtered_count += 1
+                    filtered_kind_count += 1
                     continue
                 event_id = str(item.get("id") or item.get("ding_id") or "")
                 snapshot_url = _sanitise_metadata_value(item.get("snapshot_url"))
@@ -1269,11 +1270,19 @@ class RingNativeAdapter(VideoRecorderPort):
                         "metadata": metadata,
                     }
                 )
-            return payloads, fetched_count, filtered_count, page_full, raw_empty
+            return (
+                payloads,
+                fetched_count,
+                filtered_stale_count,
+                filtered_kind_count,
+                page_full,
+                raw_empty,
+            )
 
         payloads: list[dict[str, Any]] = []
         fetched_count = 0
-        filtered_count = 0
+        filtered_stale_count = 0
+        filtered_kind_count = 0
         page_full = False
         raw_empty = True
         legacy_error: Exception | None = None
@@ -1281,7 +1290,14 @@ class RingNativeAdapter(VideoRecorderPort):
         denials = 0
         for attempt in range(max_attempts):
             try:
-                payloads, fetched_count, filtered_count, page_full, raw_empty = await _attempt()
+                (
+                    payloads,
+                    fetched_count,
+                    filtered_stale_count,
+                    filtered_kind_count,
+                    page_full,
+                    raw_empty,
+                ) = await _attempt()
             except Exception as exc:  # noqa: BLE001 - caller handles
                 self.consecutive_failures += 1
                 self._last_error = redact_error(f"{type(exc).__name__}: {exc}")
@@ -1317,7 +1333,7 @@ class RingNativeAdapter(VideoRecorderPort):
 
         # The EVM lane fetches exactly once per tick, after the legacy retry
         # decision, so a quiet camera no longer issues two EVM requests.
-        evm_counters: dict[str, int] = {"fetched": 0, "filtered": 0}
+        evm_counters: dict[str, int] = {"fetched": 0, "filtered_stale": 0, "filtered_kind": 0}
         if getattr(self.config, "evm_history", False):
             try:
                 evm_payloads = await self._poll_evm(
@@ -1333,7 +1349,8 @@ class RingNativeAdapter(VideoRecorderPort):
             if evm_payloads:
                 payloads = self._merge_payloads(payloads, evm_payloads)
         fetched_count += int(evm_counters.get("fetched") or 0)
-        filtered_count += int(evm_counters.get("filtered") or 0)
+        filtered_stale_count += int(evm_counters.get("filtered_stale") or 0)
+        filtered_kind_count += int(evm_counters.get("filtered_kind") or 0)
 
         if legacy_error is not None and not payloads:
             raise legacy_error
@@ -1356,7 +1373,8 @@ class RingNativeAdapter(VideoRecorderPort):
         return PollEventsResult(
             payloads,
             fetched_count=fetched_count,
-            filtered_count=filtered_count,
+            filtered_stale_count=filtered_stale_count,
+            filtered_kind_count=filtered_kind_count,
             page_full=page_full,
         )
 

@@ -19,6 +19,7 @@ from lookout.config.schema import RuntimeHealthConfig
 logger = logging.getLogger(__name__)
 
 WATCHDOG_MESSAGE_PREFIX = "Lookout watchdog: no events ingested for"
+CAMERA_WATCHDOG_MESSAGE_PREFIX = "Lookout watchdog: camera"
 
 REASON_PID_LIMIT = "pid_limit"
 REASON_ZOMBIE_LIMIT = "zombie_limit"
@@ -54,6 +55,51 @@ def _age_seconds(value: Any, now: datetime) -> float | None:
     if moment is None:
         return None
     return max(0.0, (now - moment).total_seconds())
+
+
+def camera_silence(
+    camera_id: str,
+    poller_health: dict[str, Any],
+    *,
+    now: datetime,
+    started_at: Any,
+    threshold_seconds: float,
+    applies: bool = True,
+) -> dict[str, Any]:
+    """Evaluate one camera's ingestion silence.
+
+    The silence anchor is ``last_ingested_at``, else ``first_poll_at``, else the
+    process ``started_at``, else ``now``. A camera that has never ingested is
+    therefore measured from its first poll attempt (falling back to process
+    start), so a newly adopted camera gets a full threshold of grace. The result
+    is advisory unless ``applies`` is true (native provider, not paused, seen by
+    the poller).
+    """
+    health = poller_health if isinstance(poller_health, dict) else {}
+    last_fetched = _as_utc(health.get("last_fetched_at"))
+    last_ingested = _as_utc(health.get("last_ingested_at"))
+    first_poll = _as_utc(health.get("first_poll_at"))
+    anchor = last_ingested or first_poll or _as_utc(started_at) or now
+    silence_age = max(0.0, (now - anchor).total_seconds())
+    silent = bool(applies) and silence_age > float(threshold_seconds)
+    message = None
+    if silent:
+        message = (
+            f"{CAMERA_WATCHDOG_MESSAGE_PREFIX} '{camera_id}' has not ingested an event for "
+            f"{int(silence_age)}s (threshold {float(threshold_seconds):.0f}s)"
+        )
+    return {
+        "silent": silent,
+        "alert": silent,
+        "last_fetched_at": last_fetched.isoformat() if last_fetched is not None else None,
+        "last_fetched_age_seconds": _age_seconds(last_fetched, now),
+        "last_ingested_at": last_ingested.isoformat() if last_ingested is not None else None,
+        "last_ingested_age_seconds": _age_seconds(last_ingested, now),
+        "silence_age_seconds": silence_age,
+        "threshold_seconds": float(threshold_seconds),
+        "silence_threshold_seconds": float(threshold_seconds),
+        "message": message,
+    }
 
 
 def _read_text(path: Path) -> str | None:
@@ -288,6 +334,10 @@ class RuntimeHealthProbe:
         stream_health: dict[str, Any],
         last_event_at: Any,
         now: datetime,
+        *,
+        started_at: Any = None,
+        silence_threshold: float = 14400.0,
+        silence_applies: bool = False,
     ) -> dict[str, Any]:
         last_poll = _as_utc(poller_health.get("last_poll_at"))
         last_success = _as_utc(poller_health.get("last_success_at"))
@@ -303,7 +353,7 @@ class RuntimeHealthProbe:
         retry_after = float(stream_health.get("retry_after_seconds") or poller_retry or 0.0)
         backoff_active = retry_after > 0.0 or (next_retry is not None and next_retry > now)
         raw_error = stream_health.get("error")
-        return {
+        entry = {
             "camera_id": camera_id,
             "last_poll_at": last_poll.isoformat() if last_poll is not None else None,
             "last_poll_age_seconds": _age_seconds(last_poll, now),
@@ -320,9 +370,23 @@ class RuntimeHealthProbe:
             "fetched": int(poller_health.get("fetched") or 0),
             "deduped": int(poller_health.get("deduped") or 0),
             "filtered": int(poller_health.get("filtered") or 0),
+            "filtered_stale": int(poller_health.get("filtered_stale") or 0),
+            "filtered_kind": int(poller_health.get("filtered_kind") or 0),
             "ingested": int(poller_health.get("ingested") or 0),
             "dropped": int(poller_health.get("dropped") or 0),
         }
+        silence = camera_silence(
+            camera_id,
+            poller_health,
+            now=now,
+            started_at=started_at,
+            threshold_seconds=silence_threshold,
+            applies=silence_applies,
+        )
+        entry.update(silence)
+        if not silence_applies:
+            entry["silent"] = False
+        return entry
 
     # ------------------------------------------------------------------
     # Public API
@@ -398,18 +462,43 @@ class RuntimeHealthProbe:
                 reasons.append("last_success_stale")
 
         poller_cameras = self._camera_health(poller_health)
+        paused_providers = {
+            str(provider).lower() for provider in (poller_health.get("paused_providers") or [])
+        }
         camera_payload: dict[str, Any] = {}
+        watchdog_cameras: dict[str, Any] = {}
+        silent_cameras: list[str] = []
         latest_event: datetime | None = None
         for camera in cameras:
             camera_id = str(getattr(camera, "id", camera))
             camera_poller = poller_cameras.get(camera_id, {})
+            provider = str(getattr(camera, "native_provider", "") or "").lower()
+            silence_applies = (
+                provider in ("wyze", "ring")
+                and provider not in paused_providers
+                and bool(camera_poller)
+            )
             stream = self._stream_health(camera_id)
             event_at = await self._latest_event(camera_id)
             event_moment = _as_utc(event_at)
             if event_moment is not None and (latest_event is None or event_moment > latest_event):
                 latest_event = event_moment
-            entry = self._camera_entry(camera_id, camera_poller, stream, event_at, now)
+            entry = self._camera_entry(
+                camera_id,
+                camera_poller,
+                stream,
+                event_at,
+                now,
+                started_at=started_at,
+                silence_threshold=self.config.max_camera_silence_seconds,
+                silence_applies=silence_applies,
+            )
             camera_payload[camera_id] = entry
+            if silence_applies:
+                watchdog_cameras[camera_id] = entry
+                if entry["silent"]:
+                    silent_cameras.append(camera_id)
+                    reasons.append(f"camera_silent:{camera_id}")
             if (
                 entry["consecutive_failures"] >= self.config.max_consecutive_failures
                 or entry["backoff_active"]
@@ -427,7 +516,7 @@ class RuntimeHealthProbe:
         if no_events:
             reasons.append(REASON_NO_EVENTS_INGESTED)
 
-        ingest_ok = not no_events
+        ingest_ok = not no_events and not silent_cameras
         watchdog_message = None
         if no_events:
             measured = int(event_age) if event_age is not None else "unknown"
@@ -467,7 +556,15 @@ class RuntimeHealthProbe:
                         counter: sum(
                             int(camera.get(counter) or 0) for camera in poller_cameras.values()
                         )
-                        for counter in ("fetched", "deduped", "filtered", "ingested", "dropped")
+                        for counter in (
+                            "fetched",
+                            "deduped",
+                            "filtered",
+                            "filtered_stale",
+                            "filtered_kind",
+                            "ingested",
+                            "dropped",
+                        )
                     },
                 },
                 "ingest": {
@@ -475,14 +572,17 @@ class RuntimeHealthProbe:
                     "last_event_at": latest_event.isoformat() if latest_event is not None else None,
                     "last_event_age_seconds": event_age,
                     "threshold_seconds": self.config.max_event_age_seconds,
+                    "silent_cameras": silent_cameras,
                 },
             },
             "cameras": camera_payload,
             "watchdog": {
                 "no_events": no_events,
-                "alert": no_events,
+                "alert": no_events or bool(silent_cameras),
                 "threshold_seconds": self.config.max_event_age_seconds,
                 "message": watchdog_message,
+                "cameras": watchdog_cameras,
+                "silent_cameras": silent_cameras,
             },
             "reasons": reasons,
         }
@@ -510,6 +610,7 @@ class RuntimeHealthMonitor:
         self._stop_event = asyncio.Event()
         self._last_status: str | None = None
         self._last_alert_at: datetime | None = None
+        self._camera_alert_at: dict[str, datetime] = {}
 
     @property
     def running(self) -> bool:
@@ -565,13 +666,42 @@ class RuntimeHealthMonitor:
                 message = watchdog.get("message") or WATCHDOG_MESSAGE_PREFIX
                 logger.error("%s", message)
                 self._last_alert_at = now
+        if isinstance(watchdog, dict):
+            self._log_camera_silence(watchdog.get("cameras"))
         return payload
+
+    def _log_camera_silence(self, cameras: Any) -> None:
+        """Log each newly silent camera at most once per alert interval.
+
+        Recovered cameras are dropped from the rate-limit map so a later
+        recurrence logs again immediately.
+        """
+        if not isinstance(cameras, dict):
+            return
+        now = _as_utc(self.clock()) or datetime.now(UTC)
+        for camera_id, state in cameras.items():
+            silent = isinstance(state, dict) and bool(state.get("silent"))
+            if not silent:
+                self._camera_alert_at.pop(camera_id, None)
+                continue
+            last_alert = self._camera_alert_at.get(camera_id)
+            if last_alert is not None and (
+                (now - last_alert).total_seconds() < self.alert_interval_seconds
+            ):
+                continue
+            message = (
+                state.get("message") if isinstance(state, dict) else None
+            ) or f"{CAMERA_WATCHDOG_MESSAGE_PREFIX} '{camera_id}' is silent"
+            logger.error("%s", message)
+            self._camera_alert_at[camera_id] = now
 
 
 __all__ = [
+    "CAMERA_WATCHDOG_MESSAGE_PREFIX",
     "RuntimeHealthConfig",
     "RuntimeHealthMonitor",
     "RuntimeHealthProbe",
     "WATCHDOG_MESSAGE_PREFIX",
+    "camera_silence",
     "read_process_metrics",
 ]

@@ -835,6 +835,11 @@ class RuntimeHealthConfig(BaseModel):
     max_event_age_seconds: float = Field(
         default=43200.0, gt=0.0, description="Alert when no event has been ingested for this long"
     )
+    max_camera_silence_seconds: float = Field(
+        default=14400.0,
+        gt=0.0,
+        description="Alert when a single camera has not ingested an event for this long",
+    )
     max_consecutive_failures: int = Field(
         default=3, ge=1, description="Consecutive camera failures before /health reports unhealthy"
     )

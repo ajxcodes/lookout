@@ -991,3 +991,81 @@ async def test_tick_rolls_back_dedup_when_queue_put_times_out() -> None:
 
     release.set()
     await asyncio.wait_for(tick, 2)
+
+
+async def test_poller_tracks_last_fetched_and_last_ingested_per_camera() -> None:
+    """TR-5: per-camera fetch/ingest timestamps survive stale-only polls."""
+    ring = FakeAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-1",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+
+    class _StaleOnlyAdapter(FakeAdapter):
+        async def poll_events(
+            self, camera_id: str, since: datetime | None = None
+        ) -> PollEventsResult:
+            self.since_calls.append(since)
+            return PollEventsResult([], fetched_count=1, filtered_stale_count=1)
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=_StaleOnlyAdapter(),
+        ring=ring,
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    await poller._tick()
+
+    cameras = poller.status()["cameras"]
+    assert cameras["door"]["last_fetched_at"] is not None
+    assert cameras["door"]["last_ingested_at"] is not None
+    assert cameras["office"]["last_fetched_at"] is not None
+    assert cameras["office"]["last_ingested_at"] is None
+
+
+async def test_poller_splits_filtered_stale_and_kind_counts() -> None:
+    """TR-6: adapter rejects and live-session rows land in the split counters."""
+    adapter = FakeAdapter(
+        {
+            "door": PollEventsResult(
+                [{"event_id": "live-1", "kind": "live_view"}],
+                fetched_count=1,
+                filtered_stale_count=2,
+                filtered_kind_count=1,
+            )
+        }
+    )
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        record_clip=False,
+    )
+
+    await poller._tick()
+
+    status = poller.status()["cameras"]["door"]
+    assert status["filtered_stale"] == 2
+    assert status["filtered_kind"] == 2
+    assert status["filtered"] == 4
+
+    legacy = PollEventsResult([], filtered_count=3)
+    assert legacy.filtered_kind_count == 3
+    assert legacy.filtered_count == 3
