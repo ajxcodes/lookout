@@ -18,6 +18,7 @@ Image=localhost/lookout:latest
 ContainerName=lookout
 PublishPort=8000:8000
 Environment=LOOKOUT_CONFIG=/data/config.yaml
+Environment=LOOKOUT_DATA_DIR=/data
 Environment=PYTHONUNBUFFERED=1
 Volume=%h/lookout/data:/data:Z
 PodmanArgs=--init

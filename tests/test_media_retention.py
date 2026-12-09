@@ -128,6 +128,42 @@ async def test_retention_deletes_physical_media_files(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_retention_deletes_event_clip_resolved_from_media_uri(tmp_path: Path) -> None:
+    """TR-12: a /media/events/... URI resolves under the root and is deleted."""
+    data_dir = tmp_path / "data"
+    events_dir = data_dir / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    db_file = data_dir / "lookout.db"
+    repo = SqliteEventRepository(db_path=db_file)
+    worker = MediaRetentionWorker(
+        repository=repo,
+        base_path=data_dir,
+        routine_retention_days=7,
+        critical_retention_days=30,
+    )
+    now = datetime.now(UTC)
+
+    clip = events_dir / "cam_old.mp4"
+    clip.write_bytes(b"x" * 2048)
+
+    event = CameraEvent(
+        id="event-media-uri-clip",
+        camera_id="cam-1",
+        timestamp=now - timedelta(days=10),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="Old event clip",
+        media_uri="/media/events/cam_old.mp4",
+    )
+    await repo.save(event)
+
+    result = await worker.purge_expired(now=now)
+
+    assert not clip.exists()
+    assert result.files_deleted == 1
+
+
+@pytest.mark.asyncio
 async def test_retention_logs_audit_record(tmp_path: Path) -> None:
     """TR-20: Verify retention worker logs structured audit record upon purge."""
     db_file = tmp_path / "retention_test.db"

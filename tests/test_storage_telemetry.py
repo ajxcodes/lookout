@@ -63,6 +63,43 @@ def test_archive_volume_telemetry(tmp_path: Path) -> None:
     assert status.archive_media_breakdown["recordings"] == 4096
 
 
+def test_event_clips_included_in_media_breakdown(tmp_path: Path) -> None:
+    """TR-10: event clips under <base>/events count toward the media breakdown."""
+    base_dir = tmp_path / "data"
+    events_dir = base_dir / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    (events_dir / "clip.mp4").write_bytes(b"e" * 4096)
+
+    config = StorageConfig(base_path=str(base_dir))
+    service = StorageService(config=config, repository=InMemoryEventRepository())
+    status = service.get_storage_status()
+
+    assert status.media_breakdown["events"] == 4096
+    assert status.media_total_bytes >= 4096
+    assert status.storage_root == str(base_dir.resolve())
+
+
+def test_archive_breakdown_includes_event_clips(tmp_path: Path) -> None:
+    """TR-11: archived event clips count toward the archive breakdown."""
+    base_dir = tmp_path / "local"
+    archive_dir = tmp_path / "archive"
+    events_dir = archive_dir / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    (events_dir / "archived.mp4").write_bytes(b"a" * 2048)
+
+    config = StorageConfig(
+        base_path=str(base_dir),
+        archive_enabled=True,
+        archive_path=str(archive_dir),
+        archive_max_storage_gb=50.0,
+    )
+    service = StorageService(config=config, repository=InMemoryEventRepository())
+    status = service.get_storage_status()
+
+    assert status.archive_media_breakdown["events"] == 2048
+    assert status.archive_media_total_bytes >= 2048
+
+
 def test_retention_runway_estimation(tmp_path: Path) -> None:
     """TR-11: Verify retention runway returns positive hours when storage headroom exists."""
     base_dir = tmp_path / "data"

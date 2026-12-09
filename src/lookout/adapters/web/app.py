@@ -81,8 +81,22 @@ from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService
 from lookout.ports.egress import EventRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
+from lookout.storage_paths import resolve_lookout_storage
 
 logger = logging.getLogger(__name__)
+
+
+def _resolved_storage_root(app: FastAPI) -> str:
+    """Return the resolved storage root reported by health and status endpoints."""
+    service = getattr(app.state, "storage_service", None)
+    service_config = getattr(service, "config", None) if service is not None else None
+    base = getattr(service_config, "base_path", None)
+    if not base:
+        app_config = getattr(app.state, "config", None)
+        base = getattr(getattr(app_config, "storage", None), "base_path", None)
+    if not base:
+        base = getattr(app.state, "media_dir", None) or "./data"
+    return str(Path(base).expanduser().resolve())
 
 
 class IngressSimulationMiddleware:
@@ -591,6 +605,25 @@ def create_app(
                 "Failed to load existing configuration at %s: %s", resolved_config_path, exc
             )
             is_configured = False
+
+    # Resolve relative storage defaults under the persistent data root before
+    # the SQLite repository is constructed, so a container mount is never
+    # bypassed by a writable-layer fallback.
+    if active_config is not None:
+        active_config = resolve_lookout_storage(active_config)
+        storage_config = getattr(active_config, "storage", None)
+        if storage_config is not None:
+            directories = [Path(storage_config.base_path)]
+            if storage_config.database_path and storage_config.database_path != ":memory:":
+                directories.append(Path(storage_config.database_path).expanduser().parent)
+            for directory in directories:
+                try:
+                    directory.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    logger.warning(
+                        "Could not create storage directory at %s due to permissions",
+                        directory,
+                    )
 
     # Partial/mocked configs without a native section still get sane defaults.
     native_settings = getattr(active_config, "native", None)
@@ -1324,12 +1357,14 @@ def create_app(
     @app.get("/health")
     async def health_check() -> Any:
         """Deep health check: 503 when runtime/ingestion checks fail."""
+        storage_root = _resolved_storage_root(app)
         probe = getattr(app.state, "runtime_health_probe", None)
         if probe is None:
             return {
                 "status": "ok",
                 "configured": app.state.is_configured,
                 "version": __version__,
+                "storage_root": storage_root,
             }
         # The monitor probes in the background (interval = check_interval_seconds),
         # so serving its cached snapshot keeps this endpoint well inside the
@@ -1338,6 +1373,10 @@ def create_app(
         payload = getattr(app.state, "runtime_health_snapshot", None)
         if not isinstance(payload, dict):
             payload = await probe.collect()
+        else:
+            # Never mutate the cached snapshot dict.
+            payload = dict(payload)
+        payload["storage_root"] = storage_root
         if payload.get("status") != "ok":
             return JSONResponse(status_code=503, content=payload)
         return payload
