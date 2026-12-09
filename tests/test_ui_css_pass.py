@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).parents[1]
+PACKAGE_VERSION = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 
 STATIC = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
 CSS_DIR = STATIC / "css"
@@ -122,7 +126,7 @@ def test_listed_inline_styled_classes_and_missing_utilities_have_rules() -> None
 
 def test_cache_buster_contract_stays_three_tokens() -> None:
     index_html = INDEX.read_text(encoding="utf-8")
-    assert index_html.count("?v=0.8.6") == 3 and index_html.count("?v=") == 3
+    assert index_html.count(f"?v={PACKAGE_VERSION}") == 3 and index_html.count("?v=") == 3
 
 
 def test_one_shared_emoji_renderer_is_used_by_entities_cameras_and_discovery() -> None:
