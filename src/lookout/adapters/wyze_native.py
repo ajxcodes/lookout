@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import os
@@ -77,6 +78,32 @@ def _as_utc(value: Any) -> datetime:
         except ValueError:
             pass
     raise ValueError(f"Cannot normalize value to UTC datetime: {value!r}")
+
+
+@functools.lru_cache(maxsize=1)
+def _known_camera_models() -> frozenset[str]:
+    """Product models the pinned SDK treats as cameras (empty when unavailable)."""
+    try:
+        from wyze_sdk.models.devices import DeviceModels  # type: ignore[import-untyped]
+    except ImportError:  # pragma: no cover - wyze-sdk installs on >=3.12 only
+        return frozenset()
+    return frozenset(str(model) for model in DeviceModels.CAMERA)
+
+
+_CAMERA_PRODUCT_TYPE = "Camera"
+
+
+def _is_camera_device(device: dict[str, Any]) -> bool:
+    """Return True for camera devices, including models absent from the SDK catalog."""
+    product_type = device.get("product_type")
+    if isinstance(product_type, str) and product_type.strip():
+        # The cloud ``product_type`` is authoritative and covers models the pinned
+        # SDK has never heard of (e.g. ``HL_PAN3``, product_type ``Camera``).
+        return product_type.strip().casefold() == _CAMERA_PRODUCT_TYPE.casefold()
+    model = device.get("product_model") or device.get("model")
+    # Fixtures and older payloads may omit ``product_type``; fall back to the SDK
+    # catalog so known cameras keep discovering exactly as before.
+    return isinstance(model, str) and model in _known_camera_models()
 
 
 class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
@@ -245,13 +272,18 @@ class WyzeNativeAdapter(VideoRecorderPort, PtzControlPort):
     def _raw_cameras(self) -> list[dict[str, Any]]:
         client = self._client()
         cameras_client = getattr(client, "cameras", None)
-        if cameras_client is None or not hasattr(cameras_client, "_list_cameras"):
+        if cameras_client is None:
             raise WyzeApiError("Wyze client does not expose camera listing")
-        # The raw list is intentionally unfiltered: unknown product models (for
-        # example ``HL_PAN3``) are missing from ``DeviceModels.CAMERA`` in the
-        # pinned SDK but must still be discoverable.
-        raw = cameras_client._list_cameras()
-        return [dict(item) for item in raw if isinstance(item, dict)]
+        # ``CamerasClient._list_cameras()`` filters on ``DeviceModels.CAMERA`` and
+        # silently drops models the pinned SDK does not know (e.g. ``HL_PAN3``).
+        # Prefer the unfiltered device listing and keep camera devices ourselves.
+        lister = getattr(cameras_client, "_list_devices", None)
+        if not callable(lister):
+            lister = getattr(cameras_client, "_list_cameras", None)
+        if not callable(lister):
+            raise WyzeApiError("Wyze client does not expose camera listing")
+        raw = lister()
+        return [dict(item) for item in raw if isinstance(item, dict) and _is_camera_device(item)]
 
     async def test_connection(self) -> dict[str, Any]:
         """Validate credentials against the Wyze cloud and list cameras."""
