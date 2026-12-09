@@ -69,13 +69,18 @@ docker run --rm -it \
   migrate-storage --source /rescue --dest /data
 ```
 
-The migration backs up pre-existing `/data` content into
-`/data/backups/pre-migration-<UTC>/` before installing the rescue copy, writes a
-`/data/storage-migration.json` marker, and never modifies the source. Verify the
-history via `/api/events` and delete the backup folder to reclaim space once the
-new history looks right. `/api/storage/status` and `/health` both report the
-resolved `storage_root`, and event clips under `events/` count toward the media
-breakdown, quota, and retention.
+The migration copies pre-existing `/data` content into
+`/data/backups/pre-migration-<UTC>/` before any destination entry is replaced,
+writes a `/data/storage-migration.json` marker, and never modifies the source. If
+a step fails it restores the destination and removes the partial backup, staging,
+and displaced state, so the destination is left as it was; the safe transaction
+needs temporary room for the backup, the staged rescue copy, and the displaced
+originals. An unreadable source file is skipped, listed in the backup
+`manifest.json`, and reported with a non-zero exit; fix the permissions and re-run
+with `--force`. Verify the history via `/api/events` and delete the backup folder
+to reclaim space once the new history looks right. `/api/storage/status` and
+`/health` both report the resolved `storage_root`, and event clips under `events/`
+count toward the media breakdown, quota, and retention.
 
 ---
 
