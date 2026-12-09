@@ -16,6 +16,7 @@ from lookout.domain.models import (
     InferenceProvenance,
     ThreatLevel,
 )
+from lookout.domain.replay_merge import merge_replay_state
 from lookout.ports.egress import EventRepositoryPort
 from lookout.ports.ingress import ViewerApiPort
 
@@ -221,13 +222,18 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
 
             if event.native_provider and event.native_event_id:
                 cursor.execute(
-                    "SELECT id FROM camera_events "
+                    "SELECT * FROM camera_events "
                     "WHERE native_provider = ? AND native_event_id = ? LIMIT 1;",
                     (event.native_provider, event.native_event_id),
                 )
                 existing = cursor.fetchone()
                 if existing is not None:
-                    event.id = str(existing["id"])
+                    stored = _row_to_event(existing)
+                    event.id = str(stored.id)
+                    event.metadata, is_bm = merge_replay_state(
+                        stored.metadata, stored.bookmarked, event.metadata, is_bm
+                    )
+                    event.bookmarked = is_bm
 
             cursor.execute(
                 """
