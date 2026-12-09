@@ -14,7 +14,15 @@ class InMemoryEventRepository(EventRepositoryPort):
         self._events: dict[str, CameraEvent] = {}
 
     async def save(self, event: CameraEvent) -> None:
-        """Persist event in memory dictionary."""
+        """Persist event in memory dictionary, canonicalizing native replays."""
+        if event.native_provider and event.native_event_id:
+            for existing in self._events.values():
+                if (
+                    existing.native_provider == event.native_provider
+                    and existing.native_event_id == event.native_event_id
+                ):
+                    event.id = existing.id
+                    break
         self._events[event.id] = event
 
     async def get_by_id(self, event_id: str) -> CameraEvent | None:

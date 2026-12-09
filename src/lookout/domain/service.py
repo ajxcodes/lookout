@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
 from lookout.domain.models import (
@@ -114,6 +114,44 @@ class EventProcessingService(EventIngressPort):
             case _:
                 return ThreatLevel.LOW
 
+    @staticmethod
+    def _native_identity(metadata: dict[str, Any]) -> tuple[str | None, str | None]:
+        """Extract the durable native provider/id pair from adapter metadata."""
+        nested = metadata.get("metadata")
+        provider: Any = nested.get("provider") if isinstance(nested, dict) else None
+        if not isinstance(provider, str) or not provider.strip():
+            provider = metadata.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            provider = metadata.get("native_provider")
+        if not isinstance(provider, str):
+            return None, None
+        native_provider = provider.strip().lower()
+        if native_provider not in ("wyze", "ring"):
+            return None, None
+
+        native_event_id: Any = metadata.get("event_id")
+        if not isinstance(native_event_id, str) or not native_event_id:
+            native_event_id = nested.get("event_id") if isinstance(nested, dict) else None
+        if not isinstance(native_event_id, str) or not native_event_id:
+            native_event_id = metadata.get("native_event_id")
+        if not isinstance(native_event_id, str) or not native_event_id:
+            raw_id = metadata.get("id")
+            if (
+                isinstance(raw_id, str)
+                and raw_id.startswith("ring-")
+                and len(raw_id) > len("ring-")
+            ):
+                native_event_id = raw_id[len("ring-") :]
+        if not isinstance(native_event_id, str) or not native_event_id:
+            kind = metadata.get("kind") or metadata.get("alarm_type") or ""
+            native_event_id = str(
+                uuid5(
+                    NAMESPACE_URL,
+                    f"{native_provider}:{metadata.get('timestamp')}:{kind}",
+                )
+            )
+        return native_provider, native_event_id
+
     async def ingest_raw_event(
         self, camera_id: str, payload: bytes | dict[str, Any]
     ) -> CameraEvent:
@@ -134,6 +172,8 @@ class EventProcessingService(EventIngressPort):
                 metadata = raw_meta
         elif isinstance(payload, bytes):
             image_bytes = payload
+
+        native_provider, native_event_id = self._native_identity(metadata)
 
         snapshot_uri: str | None = None
         media_uri: str | None = None
@@ -341,6 +381,8 @@ class EventProcessingService(EventIngressPort):
             zone_id=zone_id,
             vehicle_id=vehicle_id,
             matched_entities=matched_entities,
+            native_provider=native_provider,
+            native_event_id=native_event_id,
         )
 
         return await self.process_event(event)

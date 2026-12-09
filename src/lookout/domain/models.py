@@ -97,6 +97,8 @@ class CameraEvent:
     vehicle_id: str | None = None
     matched_entities: list[str] = field(default_factory=list)
     bookmarked: bool = False
+    native_provider: str | None = None
+    native_event_id: str | None = None
 
     def is_threat(self) -> bool:
         """Evaluate if the event represents an actionable threat."""
