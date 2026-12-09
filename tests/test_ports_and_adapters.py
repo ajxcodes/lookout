@@ -335,3 +335,36 @@ async def test_in_memory_save_is_idempotent_on_native_identity() -> None:
         )
     )
     assert await generic_repo.count() == 2
+
+
+@pytest.mark.asyncio
+async def test_in_memory_replay_preserves_bookmark_and_metadata_enrichment() -> None:
+    """TR-3: the in-memory repository preserves a bookmark and metadata enrichment on replay."""
+    now = datetime.now(UTC)
+    repo = InMemoryEventRepository()
+
+    def native(event_id: str, metadata: dict[str, object]) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person at the door",
+            metadata=metadata,
+            native_provider="wyze",
+            native_event_id="evt-185",
+        )
+
+    await repo.save(native("mem-1", {"enrichment": "matched:alice", "kind": "motion"}))
+    assert await repo.bookmark_event("mem-1", bookmarked=True) is True
+    await repo.save(native("mem-2", {"kind": "person"}))
+
+    stored = await repo.get_by_id("mem-1")
+    assert stored is not None
+    assert await repo.count() == 1
+    assert stored.id == "mem-1"
+    assert stored.bookmarked is True
+    assert stored.metadata["bookmarked"] is True
+    assert stored.metadata["enrichment"] == "matched:alice"
+    assert stored.metadata["kind"] == "person"

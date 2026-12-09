@@ -3,6 +3,7 @@
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -564,3 +565,86 @@ async def test_native_replay_does_not_duplicate_media_assets(tmp_path: Path) -> 
 
     assert total == 2
     assert dict(rows) == {"clip": 1, "snapshot": 1}
+
+
+@pytest.mark.asyncio
+async def test_native_replay_preserves_bookmark_and_metadata_after_restart(
+    tmp_path: Path,
+) -> None:
+    """TR-1: a bookmark and metadata enrichment survive a native replay after restart."""
+    db_file = tmp_path / "test.db"
+    now = datetime.now(UTC)
+
+    def native(event_id: str, metadata: dict[str, Any]) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person at the door",
+            metadata=metadata,
+            native_provider="ring",
+            native_event_id="evt-185",
+        )
+
+    first = SqliteEventRepository(db_path=db_file)
+    await first.save(native("run-1", {"enrichment": "matched:alice", "kind": "motion"}))
+    assert await first.bookmark_event("run-1", bookmarked=True) is True
+    first.manager.close()
+
+    # A fresh repository on the same file models a restart inside the lookback.
+    reopened = SqliteEventRepository(db_path=db_file)
+    await reopened.save(native("run-2", {"kind": "person"}))
+    stored = await reopened.get_by_id("run-1")
+
+    assert stored is not None
+    assert await reopened.count() == 1
+    assert stored.bookmarked is True
+    assert stored.metadata["bookmarked"] is True
+    assert stored.metadata["enrichment"] == "matched:alice"
+    assert stored.metadata["kind"] == "person"
+    reopened.manager.close()
+
+
+@pytest.mark.asyncio
+async def test_first_ingest_and_non_native_replace_keep_today_semantics(
+    tmp_path: Path,
+) -> None:
+    """TR-2: first ingest stores incoming metadata and a non-native re-save still replaces it."""
+    db_file = tmp_path / "test.db"
+    now = datetime.now(UTC)
+
+    def event(
+        event_id: str, metadata: dict[str, Any], *, native: bool, bookmarked: bool = False
+    ) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person at the door",
+            metadata=metadata,
+            bookmarked=bookmarked,
+            native_provider="ring" if native else None,
+            native_event_id="evt-185" if native else None,
+        )
+
+    repo = SqliteEventRepository(db_path=db_file)
+    await repo.save(
+        event("run-1", {"tags": ["mail"], "kind": "motion"}, native=True, bookmarked=True)
+    )
+    stored = await repo.get_by_id("run-1")
+    assert stored is not None
+    assert stored.bookmarked is True
+    assert stored.metadata["tags"] == ["mail"]
+    assert stored.metadata["kind"] == "motion"
+
+    await repo.save(event("generic-1", {"stage": "first"}, native=False))
+    await repo.save(event("generic-1", {"stage": "second"}, native=False))
+    generic = await repo.get_by_id("generic-1")
+    repo.manager.close()
+
+    assert generic is not None
+    assert generic.metadata == {"stage": "second"}
