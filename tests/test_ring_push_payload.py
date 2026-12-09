@@ -426,3 +426,13 @@ def test_sent_at_datetime_accepts_epoch_seconds_and_milliseconds() -> None:
     assert millis.analytics.sent_at_datetime() is not None
     assert seconds.analytics.sent_at_datetime() == millis.analytics.sent_at_datetime()
     assert garbage.analytics.sent_at_datetime() is None
+
+
+def test_push_camera_event_carries_native_identity() -> None:
+    """TR-9: a push-mapped CameraEvent carries Ring native identity without changing its id."""
+    event_id = "SYNTHETIC-NOT-A-REAL-PUSH-EVENT-1"
+    event = to_camera_event(_parsed_flat(), camera_id="front_door", event_id=event_id)
+
+    assert event.native_provider == "ring"
+    assert event.native_event_id == event_id
+    assert event.id == f"ring-push-{event_id}"

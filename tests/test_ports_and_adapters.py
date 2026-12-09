@@ -279,3 +279,59 @@ async def test_event_processing_service_payload_variations() -> None:
     # Payload as arbitrary type (neither dict nor bytes)
     event2 = await service.ingest_raw_event("cam-2", 12345)  # type: ignore[arg-type]
     assert event2.camera_id == "cam-2"
+
+
+@pytest.mark.asyncio
+async def test_in_memory_save_is_idempotent_on_native_identity() -> None:
+    """TR-8: the in-memory repository canonicalizes native replays like SQLite does."""
+    now = datetime.now(UTC)
+    repo = InMemoryEventRepository()
+
+    first = CameraEvent(
+        id="mem-1",
+        camera_id="door",
+        timestamp=now,
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="First native event",
+        native_provider="wyze",
+        native_event_id="evt-mem",
+    )
+    second = CameraEvent(
+        id="mem-2",
+        camera_id="door",
+        timestamp=now,
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="Replayed native event",
+        native_provider="wyze",
+        native_event_id="evt-mem",
+    )
+    await repo.save(first)
+    await repo.save(second)
+
+    assert await repo.count() == 1
+    assert second.id == "mem-1"
+
+    generic_repo = InMemoryEventRepository()
+    await generic_repo.save(
+        CameraEvent(
+            id="gen-1",
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Generic event one",
+        )
+    )
+    await generic_repo.save(
+        CameraEvent(
+            id="gen-2",
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Generic event two",
+        )
+    )
+    assert await generic_repo.count() == 2

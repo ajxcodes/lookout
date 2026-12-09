@@ -232,7 +232,10 @@ and streams media through an embedded go2rtc process that ships with the contain
 is required, and `go2rtc.binary_path` / `LOOKOUT_GO2RTC_BINARY` can point at another binary.
 
 Native polling re-queries a configurable history window on every tick and deduplicates events by
-provider event id, so delayed cloud rows are ingested exactly once. The window is 600 seconds by
+provider event id, so delayed cloud rows are ingested exactly once. Native idempotency is also
+durable at the storage layer: `camera_events` carries a partial unique index on
+`(native_provider, native_event_id)`, so a restart that replays the lookback overwrites the same
+media instead of adding duplicate rows or files. The window is 600 seconds by
 default because Ring history can appear about 70 seconds (or more) after the event timestamp.
 Use the `native:` section of `config.example.yaml` to tune `poll_interval_seconds` (15 s),
 `lookback_seconds` (600 s), provider page sizes, and the bounded event queue; per-camera

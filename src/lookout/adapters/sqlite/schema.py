@@ -1,6 +1,7 @@
 """SQLite database schema, DDL statements, FTS5 virtual tables, and initialization."""
 
 import contextlib
+import json
 import sqlite3
 
 SCHEMA_DDL = """
@@ -23,7 +24,9 @@ CREATE TABLE IF NOT EXISTS camera_events (
     vehicle_id TEXT,
     matched_entities_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
-    bookmarked INTEGER NOT NULL DEFAULT 0
+    bookmarked INTEGER NOT NULL DEFAULT 0,
+    native_provider TEXT,
+    native_event_id TEXT
 );
 
 -- Indexes for performance
@@ -135,6 +138,51 @@ END;
 """
 
 
+def _backfill_native_identity(cursor: sqlite3.Cursor) -> None:
+    """Backfill canonical native identity from existing metadata without touching history."""
+    cursor.execute(
+        "SELECT native_provider, native_event_id FROM camera_events "
+        "WHERE native_provider IS NOT NULL AND native_event_id IS NOT NULL;"
+    )
+    seen: set[tuple[str, str]] = {(str(row[0]), str(row[1])) for row in cursor.fetchall()}
+    cursor.execute(
+        "SELECT rowid, metadata_json FROM camera_events WHERE native_event_id IS NULL "
+        "AND metadata_json LIKE '%\"event_id\"%' ORDER BY rowid;"
+    )
+    for rowid, raw_metadata in cursor.fetchall():
+        try:
+            metadata = json.loads(raw_metadata or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        provider: object = None
+        nested = metadata.get("metadata")
+        if isinstance(nested, dict):
+            provider = nested.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            provider = metadata.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            provider = metadata.get("native_provider")
+        if not isinstance(provider, str) or not provider.strip():
+            continue
+        native_provider = provider.strip().lower()
+
+        native_event_id: object = metadata.get("event_id")
+        if not isinstance(native_event_id, str) or not native_event_id:
+            native_event_id = metadata.get("native_event_id")
+        if not isinstance(native_event_id, str) or not native_event_id:
+            continue
+        key = (native_provider, native_event_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        cursor.execute(
+            "UPDATE camera_events SET native_provider = ?, native_event_id = ? WHERE rowid = ?;",
+            (native_provider, native_event_id, rowid),
+        )
+
+
 def initialize_database(
     connection: sqlite3.Connection,
     wal_mode: bool = True,
@@ -155,10 +203,19 @@ def initialize_database(
         "ALTER TABLE camera_events ADD COLUMN vehicle_id TEXT;",
         "ALTER TABLE camera_events ADD COLUMN matched_entities_json TEXT NOT NULL DEFAULT '[]';",
         "ALTER TABLE camera_events ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE camera_events ADD COLUMN native_provider TEXT;",
+        "ALTER TABLE camera_events ADD COLUMN native_event_id TEXT;",
         "ALTER TABLE household_members ADD COLUMN attributes_json TEXT NOT NULL DEFAULT '{}';",
         "CREATE INDEX IF NOT EXISTS idx_camera_events_bookmarked ON camera_events(bookmarked);",
     ]:
         with contextlib.suppress(sqlite3.OperationalError):
             cursor.execute(col_ddl)
+
+    _backfill_native_identity(cursor)
+    cursor.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_camera_events_native_identity "
+        "ON camera_events(native_provider, native_event_id) "
+        "WHERE native_event_id IS NOT NULL;"
+    )
 
     connection.commit()

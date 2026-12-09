@@ -1069,3 +1069,140 @@ async def test_poller_splits_filtered_stale_and_kind_counts() -> None:
     legacy = PollEventsResult([], filtered_count=3)
     assert legacy.filtered_kind_count == 3
     assert legacy.filtered_count == 3
+
+
+async def test_ingest_raw_event_populates_native_identity() -> None:
+    """TR-3: ingestion derives provider/id from native metadata and uses a UUID5 fallback."""
+    from uuid import NAMESPACE_URL, uuid5
+
+    from lookout.adapters.memory import InMemoryEventRepository
+    from lookout.domain.service import EventProcessingService
+
+    repo = InMemoryEventRepository()
+    service = EventProcessingService(repository=repo)
+
+    identified = await service.ingest_raw_event(
+        "door",
+        {
+            "metadata": {
+                "event_id": "evt-1",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "kind": "motion",
+                "metadata": {"provider": "Ring"},
+            }
+        },
+    )
+    assert identified.native_provider == "ring"
+    assert identified.native_event_id == "evt-1"
+
+    fallback = await service.ingest_raw_event(
+        "door",
+        {
+            "metadata": {
+                "provider": "wyze",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "kind": "motion",
+            }
+        },
+    )
+    assert fallback.native_provider == "wyze"
+    assert fallback.native_event_id == str(
+        uuid5(NAMESPACE_URL, "wyze:2026-01-01T00:00:00+00:00:motion")
+    )
+
+    generic = await service.ingest_raw_event("door", {})
+    assert generic.native_provider is None
+    assert generic.native_event_id is None
+
+
+async def test_event_snapshot_filename_is_stable_per_native_event(tmp_path: Any) -> None:
+    """TR-6: a native id yields one stable snapshot path; the no-id path stays timestamped."""
+    from pathlib import Path
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    manager = FakeFrameManager()
+    manager.streams["door"] = "ring:?camera_id=1&device_id=abc&snapshot"
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=FakeAdapter(),
+        ingest=lambda cid, p: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        stream_manager=manager,
+        storage_base_path=tmp_path,
+    )
+
+    first = poller._persist_snapshot_bytes("door", "motion", JPEG, native_event_id="evt-1")
+    second = poller._persist_snapshot_bytes("door", "motion", JPEG, native_event_id="evt-1")
+
+    assert first is not None
+    assert first == second
+    assert first.startswith("/media/events/door_motion_")
+    assert len(list((Path(tmp_path) / "snapshots" / "events").glob("door_motion_*.jpg"))) == 1
+
+    image, uri = await poller._capture_image("door", "ring", kind="ding")
+    assert image == JPEG
+    assert uri is not None
+    assert uri.rsplit("/", 1)[-1].startswith("door_ding_")
+    assert uri.endswith(".jpg")
+
+
+async def test_replay_after_restart_is_idempotent(tmp_path: Any) -> None:
+    """TR-7: a fresh poller replaying the lookback keeps one row, one asset, and one file."""
+    import sqlite3
+    from pathlib import Path
+
+    from lookout.adapters.sqlite.repository import SqliteEventRepository
+    from lookout.domain.service import EventProcessingService
+
+    db_file = Path(tmp_path) / "lookout.db"
+    timestamp = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
+
+    def make_adapter() -> FakeAdapter:
+        return FakeAdapter(
+            {
+                "door": [
+                    {
+                        "event_id": "evt-177",
+                        "camera_id": "door",
+                        "kind": "motion",
+                        "timestamp": timestamp,
+                        "metadata": {"provider": "ring"},
+                    }
+                ]
+            }
+        )
+
+    async def run_once() -> int:
+        cfg = _config()
+        cfg.storage.base_path = str(tmp_path)
+        manager = FakeFrameManager()
+        manager.streams["door"] = "ring:?camera_id=1&device_id=abc&snapshot"
+        repo = SqliteEventRepository(db_path=db_file)
+        service = EventProcessingService(repository=repo)
+        poller = NativeEventPoller(
+            config=cfg,
+            wyze=FakeAdapter(),
+            ring=make_adapter(),
+            ingest=service.ingest_raw_event,
+            stream_manager=manager,
+            record_clip=False,
+            storage_base_path=tmp_path,
+        )
+        await poller._tick()
+        count = await repo.count()
+        repo.manager.close()
+        return count
+
+    assert await run_once() == 1
+    assert len(list((Path(tmp_path) / "snapshots" / "events").glob("*.jpg"))) == 1
+
+    assert await run_once() == 1
+    assert len(list((Path(tmp_path) / "snapshots" / "events").glob("*.jpg"))) == 1
+
+    conn = sqlite3.connect(db_file)
+    try:
+        assets = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+    finally:
+        conn.close()
+    assert assets == 1
