@@ -5,6 +5,7 @@ from pathlib import Path
 
 TOKENS = Path("src/lookout/adapters/web/static/css/tokens.css")
 CSS = Path("src/lookout/adapters/web/static/css/viewer.css")
+COMPONENTS = Path("src/lookout/adapters/web/static/css/components.css")
 
 BADGES = ("ring", "wyze", "generic", "live", "ondemand")
 RULE_SELECTORS = (
@@ -100,4 +101,20 @@ def test_event_time_rule_uses_aa_token_not_legacy_muted() -> None:
     assert "var(--text-muted-aa)" in body, ".event-time must use --text-muted-aa"
     assert not re.search(r"var\(--text-muted\)", body), (
         ".event-time must not fall back to legacy --text-muted"
+    )
+
+
+def test_btn_link_on_dark_modal_meets_wcag_aa() -> None:
+    """.btn-link only renders inside the always-dark provider-auth modal (#1e293b)."""
+    modal_bg = "#1e293b"
+    tokens = TOKENS.read_text(encoding="utf-8")
+    for theme, block in (("light", _root_block(tokens)), ("dark", _dark_block(tokens))):
+        fg = _named_token(block, "link-on-dark")
+        ratio = _contrast(fg, modal_bg)
+        assert ratio >= 4.5, f"{theme}: {fg} on {modal_bg} = {ratio:.2f}:1"
+
+    body = _rule(COMPONENTS.read_text(encoding="utf-8"), ".btn-link")
+    assert "var(--link-on-dark)" in body, ".btn-link must use --link-on-dark"
+    assert "var(--accent-primary)" not in body, (
+        ".btn-link sits on a dark surface; --accent-primary fails AA there"
     )

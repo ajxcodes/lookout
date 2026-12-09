@@ -1581,3 +1581,52 @@ async def test_poll_events_uses_configured_history_limit_and_paginates_until_sin
     await adapter.poll_events("front_door", since=since)
 
     assert device.history_calls[0]["limit"] == 200 and len(device.history_calls) > 1
+
+
+async def test_poll_events_splits_stale_and_kind_filters() -> None:
+    """TR-7: legacy history separates stale rows from kind rejects."""
+    now = datetime.now(UTC)
+    stale = now - timedelta(hours=2)
+    created = now - timedelta(minutes=1)
+    device = FakeRingDevice(
+        history=[
+            {"id": 1, "created_at": stale, "kind": "motion", "cv_properties": {}},
+            {"id": 2, "created_at": stale, "kind": "motion", "cv_properties": {}},
+            {"id": 3, "created_at": created, "kind": "on_demand", "cv_properties": {}},
+            {"id": 4, "created_at": created, "kind": "live_view", "cv_properties": {}},
+            {"id": 5, "created_at": created, "kind": "motion", "cv_properties": {}},
+        ]
+    )
+    adapter = RingNativeAdapter(
+        config=RingConfig(refresh_token=RAW_TOKEN),
+        client=FakeRingClient([device]),
+        cameras=[_camera()],
+    )
+
+    payloads = await adapter.poll_events("front_door", since=now - timedelta(minutes=10))
+
+    assert len(payloads) == 1
+    assert payloads.filtered_stale_count == 2
+    assert payloads.filtered_kind_count == 2
+    assert payloads.filtered_count == 4
+
+
+async def test_poll_events_splits_evm_stale_and_kind_filters() -> None:
+    """TR-8: EVM history separates stale rows from kind rejects."""
+    now = datetime.now(UTC)
+    since = now - timedelta(minutes=10)
+    evm = FakeEvmClient(
+        events=[
+            _evm_event("evm-stale", start=now - timedelta(hours=2)),
+            _evm_event("evm-live", start=now - timedelta(minutes=1), event_type="on_demand"),
+            _evm_event("evm-ok", start=now - timedelta(minutes=1)),
+        ]
+    )
+    adapter, _ = _evm_adapter(evm)
+
+    payloads = await adapter.poll_events("front_door", since=since)
+
+    assert [payload["event_id"] for payload in payloads] == ["evm-ok"]
+    assert payloads.fetched_count == 3
+    assert payloads.filtered_stale_count == 1
+    assert payloads.filtered_kind_count == 1

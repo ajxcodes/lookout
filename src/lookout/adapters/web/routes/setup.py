@@ -25,6 +25,7 @@ from lookout.providers.config_io import (
     atomic_write_document,
     read_config_document,
 )
+from lookout.storage_paths import resolve_lookout_storage
 
 logger = logging.getLogger(__name__)
 
@@ -385,7 +386,7 @@ async def finalize_setup(request: Request) -> dict[str, Any]:
         atomic_write_document(merged, target_path, preserved_blocks=preserved)
 
     # Update runtime state
-    request.app.state.config = validated_config
+    request.app.state.config = resolve_lookout_storage(validated_config)
     request.app.state.is_configured = True
 
     try:

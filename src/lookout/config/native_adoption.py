@@ -172,15 +172,29 @@ def _should_refresh_stream_url(camera: CameraConfig) -> bool:
     return url == f"rtsp://localhost:8554/{camera.id}"
 
 
+def _normalize_icon(value: Any) -> str | None:
+    """Trim a per-device emoji override; blank/non-string values mean "no override"."""
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 def adopt_native_cameras(
     config: Any,
     provider: str,
     devices: Iterable[Any],
     *,
     enabled: bool = True,
+    icons: Mapping[str, str] | None = None,
 ) -> AdoptionOutcome:
-    """Create or update native cameras for ``devices`` and replace the list in place."""
+    """Create or update native cameras for ``devices`` and replace the list in place.
+
+    ``icons`` is an optional per-device display-emoji override map keyed by the
+    discovered device id. A present (possibly blank) value sets or clears the
+    resulting camera icon; an absent key leaves an existing icon untouched.
+    """
     provider_id = str(provider or "").lower()
+    icon_overrides: Mapping[str, str] = icons or {}
     new_cameras = list(getattr(config, "cameras", None) or [])
     created: list[str] = []
     updated: list[str] = []
@@ -218,6 +232,8 @@ def adopt_native_cameras(
             }
             if _should_refresh_stream_url(existing):
                 updates["stream_url"] = native_stream_url(provider_id, normalized, camera_id)
+            if device_id in icon_overrides:
+                updates["icon"] = _normalize_icon(icon_overrides[device_id])
             replacement = existing.model_copy(update=updates)
             index = new_cameras.index(existing)
             new_cameras[index] = replacement
@@ -239,6 +255,7 @@ def adopt_native_cameras(
             native_device_id=device_id,
             native_model=normalized.get("model"),
             enabled=enabled,
+            icon=_normalize_icon(icon_overrides.get(device_id)),
         )
         new_cameras.append(camera)
         created.append(camera_id)

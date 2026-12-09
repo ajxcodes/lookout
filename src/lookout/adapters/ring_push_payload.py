@@ -1016,4 +1016,6 @@ def to_camera_event(
         media_uri=_local_media_uri(media_uri),
         snapshot_uri=_local_media_uri(snapshot_uri),
         metadata=metadata,
+        native_provider="ring",
+        native_event_id=event_id,
     )

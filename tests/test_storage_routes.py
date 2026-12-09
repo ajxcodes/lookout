@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.web.app import create_app
 from lookout.config.schema import LookoutConfig, StorageConfig
@@ -47,6 +48,29 @@ def test_get_storage_status_endpoint(app_and_client) -> None:
         and "volume_total_bytes" in data
         and "archive_volume_total_bytes" in data
     )
+
+
+def test_storage_status_and_health_report_resolved_storage_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """TR-14: both endpoints report the persistent storage root."""
+    persist = tmp_path / "persist"
+    persist.mkdir()
+    monkeypatch.setenv("LOOKOUT_DATA_DIR", str(persist))
+
+    config = LookoutConfig(
+        storage=StorageConfig(base_path="./data", database_path="./data/lookout.db")
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    client = TestClient(app)
+    expected = str(persist.resolve())
+
+    status = client.get("/api/storage/status")
+    assert status.status_code == 200, status.text
+    assert status.json()["storage_root"] == expected
+
+    health = client.get("/health")
+    assert health.json()["storage_root"] == expected
 
 
 def test_get_and_post_storage_config_endpoints(app_and_client) -> None:
@@ -117,11 +141,13 @@ async def test_event_bookmark_endpoint(app_and_client) -> None:
     assert saved.bookmarked is True
 
 
-def test_create_app_repository_defaults(tmp_path: Path) -> None:
+def test_create_app_repository_defaults(tmp_path: Path, monkeypatch) -> None:
     """Verify create_app defaults to SqliteEventRepository when configured."""
     from unittest.mock import patch
 
     from lookout.adapters.memory import InMemoryEventRepository
+
+    monkeypatch.setenv("LOOKOUT_DATA_DIR", str(tmp_path / "persist"))
 
     # 1. Configured SQLite database
     db_file = tmp_path / "lookout_test.db"
@@ -144,7 +170,8 @@ def test_create_app_repository_defaults(tmp_path: Path) -> None:
         fallback_app = create_app(config=config)
         assert isinstance(fallback_app.state.repository, InMemoryEventRepository)
 
-    # 3. Unconfigured / no storage database path falls back to InMemoryEventRepository
+    # 3. An empty database path resolves under the persistent root instead of
+    #    silently falling back to an in-memory repository.
     no_db_config = LookoutConfig(
         system_name="Test Lookout",
         storage=StorageConfig(
@@ -152,8 +179,9 @@ def test_create_app_repository_defaults(tmp_path: Path) -> None:
             database_path="",
         ),
     )
-    inmem_app = create_app(config=no_db_config)
-    assert isinstance(inmem_app.state.repository, InMemoryEventRepository)
+    resolved_app = create_app(config=no_db_config)
+    assert isinstance(resolved_app.state.repository, SqliteEventRepository)
+    assert resolved_app.state.repository.manager.db_path == str(tmp_path / "persist" / "lookout.db")
 
 
 def test_serve_media_multi_directory_fallback_resolution(tmp_path: Path) -> None:

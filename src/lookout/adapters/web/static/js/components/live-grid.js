@@ -166,8 +166,6 @@ export class LiveGrid {
     if (visibleCameras.length === 0) {
       const emptyDiv = document.createElement("div");
       emptyDiv.className = "text-muted grid-empty-message";
-      emptyDiv.style.padding = "var(--space-xl)";
-      emptyDiv.style.textAlign = "center";
       emptyDiv.textContent = "No camera feeds selected in Live Grid";
       this.container.appendChild(emptyDiv);
       return;
@@ -309,18 +307,13 @@ export class LiveGrid {
       // Manual + PTZ controls (gated on ptz_enabled for PTZ)
       const controls = document.createElement("div");
       controls.className = "tile-controls";
-      controls.style.display = "flex";
-      controls.style.gap = "4px";
-      controls.style.padding = "4px";
-      controls.style.flexWrap = "wrap";
 
       const mkBtn = (label, onClick, title) => {
         const b = document.createElement("button");
         b.type = "button";
+        b.className = "tile-control-btn";
         b.textContent = label;
         b.title = title || label;
-        b.style.fontSize = "0.7rem";
-        b.style.padding = "2px 6px";
         b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
         return b;
       };

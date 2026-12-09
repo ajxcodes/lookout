@@ -109,3 +109,15 @@ def test_quadlet_unit_enables_restart_and_init() -> None:
     assert "systemctl --user daemon-reload" in installer_text
     assert "systemctl --user start lookout.service" in installer_text
     assert "enable --now" not in installer_text
+
+
+def test_dockerfile_sets_persistent_data_root_env() -> None:
+    """TR-19: container defaults point storage at the persistent /data root."""
+    for name in (
+        "Dockerfile",
+        "docker-compose.yml",
+        "docker-compose.sidecar.yml",
+        "deploy/quadlet/lookout.container",
+    ):
+        content = Path(name).read_text(encoding="utf-8")
+        assert "LOOKOUT_DATA_DIR=/data" in content, name

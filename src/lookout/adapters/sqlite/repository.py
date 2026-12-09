@@ -16,6 +16,7 @@ from lookout.domain.models import (
     InferenceProvenance,
     ThreatLevel,
 )
+from lookout.domain.replay_merge import merge_replay_state
 from lookout.ports.egress import EventRepositoryPort
 from lookout.ports.ingress import ViewerApiPort
 
@@ -162,6 +163,8 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
     )
     if is_bookmarked:
         metadata["bookmarked"] = True
+    native_provider = row["native_provider"] if "native_provider" in keys else None
+    native_event_id = row["native_event_id"] if "native_event_id" in keys else None
 
     return CameraEvent(
         id=row["id"],
@@ -181,6 +184,8 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
         vehicle_id=vehicle_id,
         matched_entities=matched_entities,
         bookmarked=is_bookmarked,
+        native_provider=native_provider,
+        native_event_id=native_event_id,
     )
 
 
@@ -215,14 +220,30 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
                 event.bookmarked = True
                 event.metadata["bookmarked"] = True
 
+            if event.native_provider and event.native_event_id:
+                cursor.execute(
+                    "SELECT * FROM camera_events "
+                    "WHERE native_provider = ? AND native_event_id = ? LIMIT 1;",
+                    (event.native_provider, event.native_event_id),
+                )
+                existing = cursor.fetchone()
+                if existing is not None:
+                    stored = _row_to_event(existing)
+                    event.id = str(stored.id)
+                    event.metadata, is_bm = merge_replay_state(
+                        stored.metadata, stored.bookmarked, event.metadata, is_bm
+                    )
+                    event.bookmarked = is_bm
+
             cursor.execute(
                 """
                 INSERT INTO camera_events (
                     id, camera_id, timestamp, category, threat_level, summary,
                     metrics_json, provenance_json, resident_id, pet_id,
                     media_uri, snapshot_uri, metadata_json, zone_id, vehicle_id,
-                    matched_entities_json, created_at, bookmarked
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    matched_entities_json, created_at, bookmarked,
+                    native_provider, native_event_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     camera_id = excluded.camera_id,
                     timestamp = excluded.timestamp,
@@ -233,8 +254,8 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
                     provenance_json = excluded.provenance_json,
                     resident_id = excluded.resident_id,
                     pet_id = excluded.pet_id,
-                    media_uri = excluded.media_uri,
-                    snapshot_uri = excluded.snapshot_uri,
+                    media_uri = COALESCE(excluded.media_uri, camera_events.media_uri),
+                    snapshot_uri = COALESCE(excluded.snapshot_uri, camera_events.snapshot_uri),
                     metadata_json = excluded.metadata_json,
                     zone_id = excluded.zone_id,
                     vehicle_id = excluded.vehicle_id,
@@ -260,6 +281,8 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
                     json.dumps(event.matched_entities),
                     datetime.now(UTC).isoformat(),
                     1 if is_bm else 0,
+                    event.native_provider,
+                    event.native_event_id,
                 ),
             )
 

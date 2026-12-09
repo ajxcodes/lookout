@@ -69,10 +69,44 @@ def main() -> None:
     # benchmark command
     subparsers.add_parser("benchmark", help="Run hardware diagnostics and edge sizing benchmark")
 
+    # migrate-storage command
+    migrate_parser = subparsers.add_parser(
+        "migrate-storage",
+        help="Back up and migrate legacy data onto the persistent storage root",
+    )
+    migrate_parser.add_argument("--source", default=None, help="Legacy data directory")
+    migrate_parser.add_argument("--dest", default=None, help="Persistent destination root")
+    migrate_parser.add_argument("--database", default=None, help="Database filename")
+    migrate_parser.add_argument(
+        "--dry-run", action="store_true", help="Report the plan without writing"
+    )
+    migrate_parser.add_argument(
+        "--force", action="store_true", help="Re-run despite the idempotency marker"
+    )
+
     args = parser.parse_args()
 
     if args.command == "benchmark":
         run_benchmark()
+    elif args.command == "migrate-storage":
+        from lookout.adapters.data_migration import main as migrate_storage_main
+
+        migrate_argv: list[str] = []
+        if args.source is not None:
+            migrate_argv.extend(["--source", args.source])
+        if args.dest is not None:
+            migrate_argv.extend(["--dest", args.dest])
+        else:
+            from lookout.storage_paths import resolve_data_root
+
+            migrate_argv.extend(["--dest", str(resolve_data_root())])
+        if args.database is not None:
+            migrate_argv.extend(["--database", args.database])
+        if args.dry_run:
+            migrate_argv.append("--dry-run")
+        if args.force:
+            migrate_argv.append("--force")
+        raise SystemExit(migrate_storage_main(migrate_argv))
     else:
         # Default action is serve
         run_serve(

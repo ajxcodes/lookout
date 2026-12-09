@@ -1,21 +1,8 @@
 /* Lookout Onboarding Setup Wizard Stylesheet */
+@layer tokens, primitives, components;
 @import "./tokens.css";
-
-*, *::before, *::after {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
-
-body {
-  font-family: var(--font-sans);
-  background-color: var(--bg-app);
-  color: var(--text-main);
-  line-height: 1.5;
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
+@import "./primitives.css";
+@import "./components.css";
 
 .setup-container {
   max-width: 760px;
@@ -147,34 +134,6 @@ body {
   padding-top: var(--space-md);
 }
 
-/* Form Controls */
-.form-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
-}
-
-.form-label {
-  font-size: 0.875rem;
-  font-weight: 500;
-}
-
-.form-input, .form-select, .form-textarea {
-  padding: var(--space-xs) var(--space-sm);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-subtle);
-  color: var(--text-main);
-  font-family: inherit;
-  font-size: 0.875rem;
-  transition: border-color var(--transition-fast);
-}
-
-.form-input:focus, .form-select:focus, .form-textarea:focus {
-  outline: none;
-  border-color: var(--accent-primary);
-}
-
 /* Action Rows & Testing Status */
 .test-row {
   display: flex;
@@ -183,63 +142,7 @@ body {
   margin-top: var(--space-xs);
 }
 
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0.2rem 0.6rem;
-  border-radius: var(--radius-full);
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-
-.status-pill.success {
-  background-color: var(--color-pet-bg);
-  color: var(--color-pet);
-}
-
-.status-pill.error {
-  background-color: var(--color-threat-bg);
-  color: var(--color-threat);
-}
-
-.status-pill.loading {
-  background-color: var(--color-neutral-bg);
-  color: var(--text-muted);
-}
-
-/* Dropzone for Face Upload */
-.dropzone {
-  border: 2px dashed var(--border-strong);
-  border-radius: var(--radius-lg);
-  padding: var(--space-lg);
-  text-align: center;
-  background-color: var(--bg-subtle);
-  cursor: pointer;
-  transition: all var(--transition-fast);
-}
-
-.dropzone:hover, .dropzone.dragover {
-  border-color: var(--accent-primary);
-  background-color: rgba(37, 99, 235, 0.05);
-}
-
-.dropzone-icon {
-  font-size: 2rem;
-  color: var(--text-muted);
-  margin-bottom: var(--space-xs);
-}
-
-.dropzone-text {
-  font-size: 0.875rem;
-  font-weight: 500;
-}
-
-.dropzone-hint {
-  font-size: 0.75rem;
-  color: var(--text-muted);
-  margin-top: 4px;
-}
+/* Status pills and the face dropzone are shared primitives (primitives.css). */
 
 /* YAML Preview Box */
 .yaml-preview {
@@ -262,4 +165,20 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+/* Configured camera rows (rendered by setup-wizard.js) */
+.setup-camera-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-xs) var(--space-sm);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  font-size: 0.8125rem;
+}
+
+.setup-camera-remove {
+  padding: var(--space-0-5) var(--space-2);
+  font-size: 0.75rem;
 }

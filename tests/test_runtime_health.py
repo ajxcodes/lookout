@@ -504,3 +504,261 @@ async def test_health_payload_includes_native_event_counters() -> None:
         payload["cameras"]["door"]["fetched"] == 5
         and payload["checks"]["poller"]["event_counters"]["ingested"] == 2
     )
+
+
+def _native_camera_poller(
+    *,
+    now: datetime,
+    cameras: dict[str, Any],
+    paused_providers: list[str] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        running=True,
+        health={
+            "running": True,
+            "last_poll": now.isoformat(),
+            "last_success": now.isoformat(),
+            "started_at": (now - timedelta(hours=6)).isoformat(),
+            "consecutive_failures": 0,
+            "paused_providers": list(paused_providers or []),
+            "cameras": cameras,
+        },
+    )
+
+
+async def test_health_flags_per_camera_silence_while_another_camera_is_active() -> None:
+    """TR-1: one silent camera is unhealthy even when another camera is active."""
+    now = datetime.now(UTC)
+    poller = _native_camera_poller(
+        now=now,
+        cameras={
+            "door": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "first_poll_at": (now - timedelta(hours=5, minutes=55)).isoformat(),
+                "last_fetched_at": now.isoformat(),
+                "last_ingested_at": now.isoformat(),
+                "filtered_stale": 1,
+                "filtered_kind": 2,
+            },
+            "office": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "first_poll_at": (now - timedelta(hours=5, minutes=55)).isoformat(),
+                "last_fetched_at": (now - timedelta(minutes=1)).isoformat(),
+                "last_ingested_at": (now - timedelta(hours=5)).isoformat(),
+                "filtered_stale": 3,
+                "filtered_kind": 4,
+            },
+        },
+    )
+    config = SimpleNamespace(
+        cameras=[_camera("door"), _camera("office")],
+        wyze=SimpleNamespace(native_ingestion=False),
+        ring=SimpleNamespace(native_ingestion=True),
+        runtime_health=RuntimeHealthConfig(max_camera_silence_seconds=14400.0),
+    )
+    payload = await _collect(
+        _state(poller=poller, now=now, config=config),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert payload["status"] == "unhealthy"
+    assert "camera_silent:office" in payload["reasons"]
+    assert payload["watchdog"]["cameras"]["office"]["silent"] is True
+    assert payload["watchdog"]["cameras"]["door"]["silent"] is False
+    assert payload["watchdog"]["silent_cameras"] == ["office"]
+    assert payload["watchdog"]["no_events"] is False
+    assert payload["watchdog"]["alert"] is True
+
+
+async def test_per_camera_silence_anchors_to_first_poll_and_skips_rtsp_and_paused_cameras() -> None:
+    """TR-2: never-ingested anchors to first poll; RTSP and paused are exempt."""
+    now = datetime.now(UTC)
+    poller = _native_camera_poller(
+        now=now,
+        paused_providers=["wyze"],
+        cameras={
+            "door": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "first_poll_at": (now - timedelta(hours=5)).isoformat(),
+            },
+            "office": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "first_poll_at": (now - timedelta(hours=1)).isoformat(),
+            },
+            "paused": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "last_ingested_at": (now - timedelta(hours=5)).isoformat(),
+            },
+        },
+    )
+    config = SimpleNamespace(
+        cameras=[
+            _camera("door", "ring"),
+            _camera("office", "ring"),
+            _camera("rtsp", None),
+            _camera("paused", "wyze"),
+        ],
+        wyze=SimpleNamespace(native_ingestion=True),
+        ring=SimpleNamespace(native_ingestion=True),
+        runtime_health=RuntimeHealthConfig(max_camera_silence_seconds=14400.0),
+    )
+    state = SimpleNamespace(
+        config=config,
+        is_configured=True,
+        native_event_poller=poller,
+        native_stream_manager=None,
+        started_at=now - timedelta(hours=6),
+    )
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert payload["cameras"]["door"]["silent"] is True
+    assert payload["cameras"]["office"]["silent"] is False
+    assert payload["cameras"]["rtsp"]["silent"] is False
+    assert "camera_silent:rtsp" not in payload["reasons"]
+    assert payload["cameras"]["paused"]["silent"] is False
+    assert "camera_silent:paused" not in payload["reasons"]
+    assert "camera_silent:door" in payload["reasons"]
+
+
+async def test_monitor_logs_per_camera_silence_once_per_alert_interval(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TR-3: per-camera silence is rate-limited to one alert per interval."""
+    now = datetime.now(UTC)
+
+    class _Probe:
+        clock = staticmethod(lambda: now)
+
+        async def collect(self) -> dict[str, Any]:
+            return {
+                "status": "unhealthy",
+                "watchdog": {
+                    "no_events": False,
+                    "alert": True,
+                    "cameras": {
+                        "office": {
+                            "silent": True,
+                            "message": (
+                                "Lookout watchdog: camera 'office' has not ingested an event "
+                                "for 18000s (threshold 14400s)"
+                            ),
+                        }
+                    },
+                    "silent_cameras": ["office"],
+                },
+            }
+
+    monitor = RuntimeHealthMonitor(
+        _Probe(),  # type: ignore[arg-type]
+        check_interval_seconds=30.0,
+        alert_interval_seconds=3600.0,
+        clock=lambda: now,
+    )
+    with caplog.at_level(logging.ERROR):
+        await monitor.check_once()
+        await monitor.check_once()
+
+    assert caplog.text.lower().count("camera 'office'") == 1
+
+
+async def test_health_event_counters_include_filtered_split() -> None:
+    """TR-4: aggregate event counters expose filtered_stale/filtered_kind."""
+    now = datetime.now(UTC)
+    poller = _native_camera_poller(
+        now=now,
+        cameras={
+            "door": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "last_ingested_at": now.isoformat(),
+                "filtered": 3,
+                "filtered_stale": 1,
+                "filtered_kind": 2,
+            },
+            "office": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "last_ingested_at": now.isoformat(),
+                "filtered": 7,
+                "filtered_stale": 3,
+                "filtered_kind": 4,
+            },
+        },
+    )
+    config = SimpleNamespace(
+        cameras=[_camera("door"), _camera("office")],
+        wyze=SimpleNamespace(native_ingestion=False),
+        ring=SimpleNamespace(native_ingestion=True),
+        runtime_health=RuntimeHealthConfig(),
+    )
+    payload = await _collect(
+        _state(poller=poller, now=now, config=config),
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    counters = payload["checks"]["poller"]["event_counters"]
+    assert counters["filtered_stale"] == 4
+    assert counters["filtered_kind"] == 6
+    assert counters["filtered"] == 10
+
+
+def _alias_app(
+    *,
+    snapshot: dict[str, Any] | None = None,
+    healthy_probe: bool = False,
+) -> Any:
+    now = datetime.now(UTC)
+    config = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="rtsp://example/door",
+                native_provider="ring",
+            )
+        ]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    app.state.started_at = now - timedelta(seconds=300)
+    if snapshot is not None:
+        app.state.runtime_health_probe = SimpleNamespace()
+        app.state.runtime_health_snapshot = snapshot
+    if healthy_probe:
+        app.state.runtime_health_probe = RuntimeHealthProbe(
+            config=config.runtime_health,
+            state=app.state,
+            repository=_Repo([SimpleNamespace(timestamp=now)]),
+            clock=lambda: now,
+            process_reader=_healthy_metrics,
+        )
+        app.state.native_event_poller = _running_poller(last_poll=now, last_success=now)
+    return app
+
+
+def test_api_health_alias_matches_health_status_and_payload() -> None:
+    """TR-10: /api/health is an exact alias of /health for both status paths."""
+    unhealthy_app = _alias_app(snapshot={"status": "unhealthy", "reasons": ["pid_limit"]})
+    unhealthy_client = TestClient(unhealthy_app)
+    health = unhealthy_client.get("/health")
+    alias = unhealthy_client.get("/api/health")
+    assert health.status_code == 503
+    assert alias.status_code == 503
+    assert alias.json() == health.json()
+
+    healthy_client = TestClient(_alias_app(healthy_probe=True))
+    health = healthy_client.get("/health")
+    alias = healthy_client.get("/api/health")
+    assert health.status_code == 200
+    assert alias.status_code == 200
+    assert alias.json() == health.json()

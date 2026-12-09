@@ -490,6 +490,29 @@ async def test_poll_events_handles_epoch_ms_time() -> None:
     assert payloads[0]["timestamp"] == datetime.fromtimestamp(1700000000, tz=UTC).isoformat()
 
 
+async def test_poll_events_counts_stale_rows_separately() -> None:
+    """TR-9: lookback rejects count as filtered_stale, not filtered_kind."""
+    event = SimpleNamespace(
+        id="evt-old",
+        mac="A1B2C3D4E5F6",
+        time=datetime(2023, 1, 1, tzinfo=UTC),
+        alarm_type=SimpleNamespace(description="Motion"),
+        tags=[],
+        category="motion",
+        parameters={},
+    )
+    raw = FakeWyzeRawClient([WYZE_DEVICE], events=[event])
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), client=raw, cameras=[_camera()])
+    adapter.cache_devices([{**WYZE_DEVICE}])
+
+    payloads = await adapter.poll_events("office_cam", since=datetime(2024, 1, 1, tzinfo=UTC))
+
+    assert list(payloads) == []
+    assert payloads.filtered_stale_count == 1
+    assert payloads.filtered_kind_count == 0
+    assert payloads.filtered_count == 1
+
+
 async def test_discover_devices_includes_model_missing_from_sdk_catalog() -> None:
     """TR-26: raw product models absent from the SDK catalog stay discoverable."""
     from wyze_sdk.models.devices import DeviceModels

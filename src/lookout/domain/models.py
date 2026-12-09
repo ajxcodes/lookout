@@ -97,6 +97,8 @@ class CameraEvent:
     vehicle_id: str | None = None
     matched_entities: list[str] = field(default_factory=list)
     bookmarked: bool = False
+    native_provider: str | None = None
+    native_event_id: str | None = None
 
     def is_threat(self) -> bool:
         """Evaluate if the event represents an actionable threat."""
@@ -136,6 +138,7 @@ class StorageStatus:
     volume_used_percent: float
     media_total_bytes: int
     media_breakdown: dict[str, int]
+    storage_root: str
     max_storage_bytes: int
     max_storage_gb: float
     max_storage_percent: float

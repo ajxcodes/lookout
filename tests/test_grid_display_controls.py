@@ -11,7 +11,9 @@ import re
 from pathlib import Path
 
 INDEX = Path("src/lookout/adapters/web/static/index.html")
-CSS = Path("src/lookout/adapters/web/static/css/viewer.css")
+CSS_DIR = Path("src/lookout/adapters/web/static/css")
+CSS = CSS_DIR / "viewer.css"
+PRIMITIVES = CSS_DIR / "primitives.css"
 APP = Path("src/lookout/adapters/web/static/js/app.js")
 SWITCHER = Path("src/lookout/adapters/web/static/js/components/switcher.js")
 UX_SUITE = Path("scripts/lookout_ux_suite.py")
@@ -107,7 +109,7 @@ def test_view_state_controls_are_hosted_once_in_the_shared_popover() -> None:
 
 def test_phone_header_has_no_inline_font_override_and_popover_is_reset() -> None:
     html = INDEX.read_text(encoding="utf-8")
-    css = CSS.read_text(encoding="utf-8")
+    css = PRIMITIVES.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
 
     for control_id in ("view-grid-btn", "view-focus-btn"):
         start = html.index(f'id="{control_id}"')
@@ -117,7 +119,9 @@ def test_phone_header_has_no_inline_font_override_and_popover_is_reset() -> None
         assert "data-icon=" in button and "aria-label=" in button and "title=" in button
 
     phone = "\n".join(_media_blocks(css, "max-width: 480px"))
-    assert ".header-actions .btn" in phone
+    assert re.search(r"\.header-actions \.btn(?![-\w])", phone), (
+        "phone block must target the base .header-actions .btn selector"
+    )
     assert "width: 32px" in phone
     assert "font-size: 0" in phone
     assert "content: attr(data-icon)" in phone
@@ -129,7 +133,7 @@ def test_phone_header_has_no_inline_font_override_and_popover_is_reset() -> None
 
 
 def test_grid_density_is_not_hidden_on_phones() -> None:
-    css = CSS.read_text(encoding="utf-8")
+    css = PRIMITIVES.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
     html = INDEX.read_text(encoding="utf-8")
 
     small_blocks = _media_blocks(css, "max-width: 640px")
@@ -150,7 +154,7 @@ def test_grid_density_is_not_hidden_on_phones() -> None:
 
 
 def test_switcher_chips_are_non_shrinking_and_scroll_affordance_intact() -> None:
-    css = CSS.read_text(encoding="utf-8")
+    css = PRIMITIVES.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
     js = SWITCHER.read_text(encoding="utf-8")
 
     assert "flex-shrink: 0" in _rule(css, ".cam-tab")

@@ -181,10 +181,21 @@ docker compose up -d
 runtime check trips: native event poller missing/not running, a stale last poll
 or success, a camera backing off/at its failure threshold, an unwritable SQLite
 database, PID usage over `runtime_health.max_pid_percent`, zombie processes over
-`runtime_health.max_zombie_processes`, or no event ingested for
-`runtime_health.max_event_age_seconds`. The response includes non-secret
-per-camera ages, failure counts and process/PID totals (never tokens or provider
-URLs). Unconfigured installs keep the shallow three-key liveness contract.
+`runtime_health.max_zombie_processes`, no event ingested for
+`runtime_health.max_event_age_seconds`, or a single native camera silent for
+`runtime_health.max_camera_silence_seconds` (default 4 hours). The response
+includes non-secret per-camera ages, failure counts and process/PID totals
+(never tokens or provider URLs). Unconfigured installs keep the shallow
+three-key liveness contract.
+
+Per-camera silence uses `runtime_health.max_camera_silence_seconds` (default
+`14400.0`), is measured from the camera's last ingested event (falling back to
+its first poll attempt), and adds a `camera_silent:<camera_id>` reason plus a
+`watchdog.cameras` entry to the payload. The existing global no-event watchdog
+is unchanged.
+
+`GET /health` and `GET /api/health` are equivalent: the alias returns the exact
+same status code and JSON payload, so monitors can point at either path.
 
 ```bash
 # Inspect the healthcheck baked into the image and the live container status
@@ -221,12 +232,17 @@ and streams media through an embedded go2rtc process that ships with the contain
 is required, and `go2rtc.binary_path` / `LOOKOUT_GO2RTC_BINARY` can point at another binary.
 
 Native polling re-queries a configurable history window on every tick and deduplicates events by
-provider event id, so delayed cloud rows are ingested exactly once. The window is 600 seconds by
+provider event id, so delayed cloud rows are ingested exactly once. Native idempotency is also
+durable at the storage layer: `camera_events` carries a partial unique index on
+`(native_provider, native_event_id)`, so a restart that replays the lookback overwrites the same
+media instead of adding duplicate rows or files. The window is 600 seconds by
 default because Ring history can appear about 70 seconds (or more) after the event timestamp.
 Use the `native:` section of `config.example.yaml` to tune `poll_interval_seconds` (15 s),
 `lookback_seconds` (600 s), provider page sizes, and the bounded event queue; per-camera
 fetched/deduped/filtered/ingested/dropped counters are reported by `/health` and
-`/api/native/status`. `runtime_health.max_poll_age_seconds` is independent of the lookback: it
+`/api/native/status`, where `filtered` is split into `filtered_stale` (rows older than the
+lookback window) and `filtered_kind` (rows rejected by kind or as live sessions).
+`runtime_health.max_poll_age_seconds` is independent of the lookback: it
 only flags stale poll attempts.
 
 Sidecars remain supported as an optional fallback for deployments that already run them. Use
@@ -311,6 +327,9 @@ cameras:
     stream_url: "rtsp://localhost:8554/front_porch"
     enabled: true
     tier: "critical"
+    # Optional viewer-only display emoji (distinct from `ha_icon`, the Home
+    # Assistant `mdi:` icon). Blank/missing falls back to name/location inference.
+    icon: "🚪"
 
   - id: "backyard"
     name: "Backyard"
@@ -318,6 +337,69 @@ cameras:
     enabled: true
     tier: "standard"
 ```
+
+### Storage path resolution
+
+Lookout resolves `storage.base_path` and `storage.database_path` under a single
+persistent data root so event history survives a container recreate:
+
+1. `LOOKOUT_DATA_DIR`, when set to a non-blank value, wins.
+2. Otherwise `/data` is used when it exists as a directory (the container mount).
+3. Otherwise the local development root `./data` is used.
+
+Relative values are anchored to that root, and a leading `data` / `./data`
+segment denotes the root itself. The legacy defaults therefore resolve to
+`<root>` and `<root>/lookout.db`, not `/app/data`. Absolute per-field overrides
+are preserved unchanged, and `database_path: ":memory:"` stays in memory.
+
+> [!WARNING]
+> Never use `/app/data` for storage. It is the container writable layer: a
+> `docker compose down/up`, image update, or container recreate wipes the SQLite
+> database, event clips, snapshots, and sidecar env files.
+
+### Upgrading from 0.8.5: move data onto `/data`
+
+Versions before 0.8.6 wrote all runtime data to `/app/data`, so a container
+recreate destroyed the event history. The mounted `/data` may also still contain
+a stale database and clips that the API no longer serves. Migrate once:
+
+```bash
+# 1. Stop the old container, then rescue the writable-layer data.
+docker stop lookout
+docker cp lookout:/app/data ./app-data-rescue
+
+# 2. Run the 0.8.6 image one-off against the persistent mount. The migration
+#    backs up the stale /data content first, then installs the rescue copy.
+docker run --rm -it \
+  -v "$PWD/app-data-rescue:/rescue:ro" \
+  -v /opt/lookout/data:/data \
+  --entrypoint lookout ghcr.io/ajxcodes/lookout:0.8.6 \
+  migrate-storage --source /rescue --dest /data
+
+# 3. Verify history, then remove the old container and recreate normally.
+curl -s http://localhost:8000/api/storage/status
+curl -s http://localhost:8000/api/events
+docker rm lookout && docker compose up -d
+```
+
+The migration is stdlib-only and runs standalone inside a container as well:
+`python /tmp/data_migration.py --source /app/data --dest /data`. Use `--dry-run`
+to preview the copy, and `--force` only if you deliberately want a second run.
+
+Pre-existing destination data (the stale `/data` DB, `events/`, `snapshots/`,
+and `sidecars/`) is moved into `/data/backups/pre-migration-<UTC>/` before the
+rescue copy is installed; a `manifest.json` and the `/data/storage-migration.json`
+idempotency marker are written. The source tree is never modified. The stale
+history (about 3,895 events and ~1.7 GB of clips) remains restorable from that
+backup folder; after verifying the new history, delete it to reclaim the space:
+
+```bash
+rm -rf /data/backups/pre-migration-*
+```
+
+`/api/storage/status` includes `events/` clips in its media breakdown, total,
+quota percentage, runway, and FIFO retention, and both `/api/storage/status` and
+`/health` report the resolved `storage_root`.
 
 ### Continuous recording (explicit opt-in)
 

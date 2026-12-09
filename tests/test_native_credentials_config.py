@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import stat
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -305,3 +307,63 @@ def test_native_status_preserves_stream_shape_and_fields(tmp_path: Path) -> None
     assert "binary" in body["stream_manager"]
     assert isinstance(body["ring_configured"], bool)
     assert isinstance(body["wyze_configured"], bool)
+
+
+def test_native_status_surfaces_per_camera_silence(tmp_path: Path) -> None:
+    """TR-11: /api/native/status exposes per-camera silence and split counters."""
+    now = datetime.now(UTC)
+    cameras = [
+        CameraConfig(
+            id=camera_id,
+            name=camera_id.title(),
+            stream_url=f"ring:?camera_id={index}&device_id=abc{index}",
+            native_provider="ring",
+        )
+        for index, camera_id in enumerate(("door", "office"), start=1)
+    ]
+    status_payload = {
+        "running": True,
+        "consecutive_failures": 0,
+        "cameras": {
+            "door": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "last_fetched_at": now.isoformat(),
+                "last_ingested_at": now.isoformat(),
+                "filtered_stale": 0,
+                "filtered_kind": 0,
+            },
+            "office": {
+                "last_poll_at": now.isoformat(),
+                "last_success_at": now.isoformat(),
+                "last_fetched_at": (now - timedelta(minutes=1)).isoformat(),
+                "last_ingested_at": (now - timedelta(hours=5)).isoformat(),
+                "filtered_stale": 2,
+                "filtered_kind": 1,
+            },
+        },
+    }
+    poller = SimpleNamespace(
+        running=True,
+        health=status_payload,
+        last_error=None,
+        last_success=None,
+        last_event_count=0,
+        status=lambda: status_payload,
+    )
+    app = create_app(
+        config=LookoutConfig(cameras=cameras),
+        repository=InMemoryEventRepository(),
+        config_path=tmp_path / "config.yaml",
+    )
+    app.state.started_at = now - timedelta(hours=6)
+    app.state.native_event_poller = poller
+
+    response = TestClient(app).get("/api/native/status")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["event_poller_silent_cameras"] == ["office"]
+    assert body["event_poller_camera_silence"]["office"]["silent"] is True
+    assert body["event_poller"]["cameras"]["office"]["silent"] is True
+    assert body["event_poller_counters"]["filtered_stale"] == 2

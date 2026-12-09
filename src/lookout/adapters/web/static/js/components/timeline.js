@@ -167,10 +167,7 @@ export class TimelineList {
 
     if (this.events.length === 0) {
       const emptyCard = document.createElement("div");
-      emptyCard.className = "text-muted";
-      emptyCard.style.padding = "var(--space-lg)";
-      emptyCard.style.textAlign = "center";
-      emptyCard.style.fontSize = "0.875rem";
+      emptyCard.className = "text-muted timeline-empty-message";
       emptyCard.textContent = "No events match current filter";
       this.container.appendChild(emptyCard);
       return;
@@ -249,7 +246,7 @@ export class TimelineList {
         : "";
 
       card.innerHTML = `
-        <div class="thumb-wrap" style="position:relative;">
+        <div class="thumb-wrap">
           <img class="event-thumb" src="${thumbUrl}" alt="Event poster" onerror="this.src='${placeholderUrl}'" />
           ${mediaTypeBadge}
         </div>

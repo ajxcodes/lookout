@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -44,7 +46,15 @@ _LIVE_SESSION_KINDS = frozenset(
     }
 )
 
-_EVENT_COUNTERS = ("fetched", "deduped", "filtered", "ingested", "dropped")
+_EVENT_COUNTERS = (
+    "fetched",
+    "deduped",
+    "filtered",
+    "filtered_stale",
+    "filtered_kind",
+    "ingested",
+    "dropped",
+)
 
 
 class PollEventsResult(list[dict[str, Any]]):
@@ -53,6 +63,11 @@ class PollEventsResult(list[dict[str, Any]]):
     A list subclass keeps backward compatibility for callers/tests that expect
     ``poll_events()`` to return a plain list, while letting the poller attribute
     counters to the specific call (safe under concurrent camera polls).
+
+    ``filtered_count`` is always the sum of ``filtered_stale_count`` (rows older
+    than the lookback window) and ``filtered_kind_count`` (rows rejected by kind
+    or as live sessions). Legacy callers that pass only ``filtered_count`` have
+    the unsplit remainder attributed to ``filtered_kind_count``.
     """
 
     def __init__(
@@ -60,12 +75,25 @@ class PollEventsResult(list[dict[str, Any]]):
         events: list[dict[str, Any]] | None = None,
         *,
         fetched_count: int = 0,
-        filtered_count: int = 0,
+        filtered_count: int | None = None,
+        filtered_stale_count: int = 0,
+        filtered_kind_count: int = 0,
         page_full: bool = False,
     ) -> None:
         super().__init__(events or [])
         self.fetched_count = int(fetched_count)
-        self.filtered_count = int(filtered_count)
+        self.filtered_stale_count = int(filtered_stale_count)
+        self.filtered_kind_count = int(filtered_kind_count)
+        split_total = self.filtered_stale_count + self.filtered_kind_count
+        if filtered_count is None:
+            total = split_total
+        else:
+            total = int(filtered_count)
+            if total > split_total:
+                self.filtered_kind_count += total - split_total
+            else:
+                total = split_total
+        self.filtered_count = total
         self.page_full = bool(page_full)
 
 
@@ -80,6 +108,13 @@ class _AwaitableDict(dict[str, Any]):
 
 
 _DEFAULT_DEDUP_SIZE = 500
+
+
+def _safe_event_token(value: str) -> str:
+    """Return a filesystem-safe, collision-resistant token for a native event id."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(value))[:48]
+    digest = hashlib.sha1(str(value).encode("utf-8")).hexdigest()[:8]
+    return f"{safe}-{digest}"
 
 
 class NativeEventPoller:
@@ -268,6 +303,9 @@ class NativeEventPoller:
             health = {
                 "last_poll_at": None,
                 "last_success_at": None,
+                "first_poll_at": None,
+                "last_fetched_at": None,
+                "last_ingested_at": None,
                 "last_event_count": 0,
                 "last_error": None,
                 "consecutive_failures": 0,
@@ -387,14 +425,24 @@ class NativeEventPoller:
             return Path(base_path)
         return None
 
-    def _persist_snapshot_bytes(self, camera_id: str, kind: str, content: bytes) -> str | None:
+    def _persist_snapshot_bytes(
+        self,
+        camera_id: str,
+        kind: str,
+        content: bytes,
+        *,
+        native_event_id: str | None = None,
+    ) -> str | None:
         base_path = self._storage_base_path()
         if base_path is None or not content:
             return None
         try:
-            stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
             safe_kind = (kind or "motion").replace("/", "_")
-            name = f"{camera_id}_{safe_kind}_{stamp}.jpg"
+            if native_event_id is not None:
+                name = f"{camera_id}_{safe_kind}_{_safe_event_token(native_event_id)}.jpg"
+            else:
+                stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+                name = f"{camera_id}_{safe_kind}_{stamp}.jpg"
             event_snap_dir = base_path / "snapshots" / "events"
             event_snap_dir.mkdir(parents=True, exist_ok=True)
             (event_snap_dir / name).write_bytes(content)
@@ -470,6 +518,8 @@ class NativeEventPoller:
                 # Inside the per-camera cooldown: skip without another log line.
                 return False
         health["last_poll_at"] = tick_now
+        if health.get("first_poll_at") is None:
+            health["first_poll_at"] = tick_now
         self._last_attempt[camera_id] = tick_now
         # Record poll start for health/reporting. The `since` window is derived
         # from tick_now - lookback_seconds (not this timestamp) so overlapping
@@ -527,12 +577,23 @@ class NativeEventPoller:
         # counters (not shared mutable adapter state), so concurrent camera polls
         # cannot misattribute counts.
         raw_count = getattr(events, "fetched_count", None)
-        health["fetched"] = int(health.get("fetched") or 0) + int(
-            raw_count if raw_count is not None else count
-        )
+        rows_examined = int(raw_count if raw_count is not None else count)
+        health["fetched"] = int(health.get("fetched") or 0) + rows_examined
+        if rows_examined > 0:
+            health["last_fetched_at"] = datetime.now(UTC)
         filtered_count = getattr(events, "filtered_count", None)
         if filtered_count is not None:
             health["filtered"] = int(health.get("filtered") or 0) + int(filtered_count)
+        filtered_stale = getattr(events, "filtered_stale_count", None)
+        filtered_kind = getattr(events, "filtered_kind_count", None)
+        if filtered_stale is not None:
+            health["filtered_stale"] = int(health.get("filtered_stale") or 0) + int(filtered_stale)
+        if filtered_kind is not None:
+            health["filtered_kind"] = int(health.get("filtered_kind") or 0) + int(filtered_kind)
+        if filtered_stale is None and filtered_kind is None and filtered_count is not None:
+            # Legacy unsplit total: attribute it to the kind bucket so the split
+            # counters always sum back to ``filtered``.
+            health["filtered_kind"] = int(health.get("filtered_kind") or 0) + int(filtered_count)
 
         for event in returned:
             if not isinstance(event, dict):
@@ -541,18 +602,9 @@ class NativeEventPoller:
             kind = str(event.get("kind") or event.get("alarm_type") or "")
             if self._is_live_session(kind):
                 self._bump(camera_id, "filtered")
+                self._bump(camera_id, "filtered_kind")
                 continue
-            event_id = str(event.get("event_id") or "")
-            if not event_id:
-                # Push-shaped payloads carry the native id under metadata.
-                event_id = str(self._native_event_id(event) or "")
-            if not event_id:
-                event_id = str(
-                    uuid.uuid5(
-                        uuid.NAMESPACE_URL,
-                        f"{provider}:{event.get('timestamp')}:{event.get('kind')}",
-                    )
-                )
+            event_id = self._event_key(provider, event)
             key = (provider, event_id)
             if key in self._seen:
                 self._bump(camera_id, "deduped")
@@ -605,9 +657,13 @@ class NativeEventPoller:
         # Defence in depth: a live-session row never reaches capture or ingest.
         if self._is_live_session(kind):
             self._bump(camera_id, "filtered")
+            self._bump(camera_id, "filtered_kind")
             return
+        native_event_id = self._event_key(provider, event)
         try:
-            image, snapshot_uri = await self._capture_image(camera_id, provider, kind=kind)
+            image, snapshot_uri = await self._capture_image(
+                camera_id, provider, kind=kind, native_event_id=native_event_id
+            )
         except Exception as exc:  # noqa: BLE001 - metadata-only ingest is acceptable
             logger.info(
                 "Snapshot capture failed for native event on '%s' (%s): %s",
@@ -632,6 +688,7 @@ class NativeEventPoller:
             )
             return
         self._bump(camera_id, "ingested")
+        self._ensure_health(camera_id)["last_ingested_at"] = datetime.now(UTC)
         if self.on_event is not None:
             try:
                 await self.on_event(result)
@@ -657,7 +714,12 @@ class NativeEventPoller:
         task.add_done_callback(self._clip_tasks.discard)
 
     async def _capture_image(
-        self, camera_id: str, provider: str, *, kind: str = "motion"
+        self,
+        camera_id: str,
+        provider: str,
+        *,
+        kind: str = "motion",
+        native_event_id: str | None = None,
     ) -> tuple[bytes | None, str | None]:
         """Best-effort snapshot capture for an event.
 
@@ -670,7 +732,9 @@ class NativeEventPoller:
             if streams is not None and camera_id in streams:
                 try:
                     content = await manager.frame(camera_id)
-                    uri = self._persist_snapshot_bytes(camera_id, kind, content)
+                    uri = self._persist_snapshot_bytes(
+                        camera_id, kind, content, native_event_id=native_event_id
+                    )
                     return content, uri
                 except Exception as exc:  # noqa: BLE001 - try adapter fallback
                     logger.debug("Stream frame failed for '%s': %s", camera_id, exc)
@@ -679,7 +743,9 @@ class NativeEventPoller:
             path = await adapter.capture_snapshot(camera_id)
             try:
                 content = Path(path).read_bytes()
-                uri = self._persist_snapshot_bytes(camera_id, kind, content)
+                uri = self._persist_snapshot_bytes(
+                    camera_id, kind, content, native_event_id=native_event_id
+                )
                 with contextlib.suppress(OSError):
                     if uri is not None:
                         Path(path).unlink(missing_ok=True)
@@ -688,6 +754,18 @@ class NativeEventPoller:
                 logger.debug("Could not read snapshot '%s': %s", path, exc)
                 return None, str(path)
         return None, None
+
+    @classmethod
+    def _event_key(cls, provider: str, event: dict[str, Any]) -> str:
+        """Resolve the stable native event key used for dedup and snapshot naming."""
+        event_id = event.get("event_id")
+        if event_id:
+            return str(event_id)
+        native_event_id = cls._native_event_id(event)
+        if native_event_id:
+            return native_event_id
+        kind = event.get("kind") or event.get("alarm_type") or ""
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{provider}:{event.get('timestamp')}:{kind}"))
 
     @staticmethod
     def _native_event_id(event: Any) -> str | None:

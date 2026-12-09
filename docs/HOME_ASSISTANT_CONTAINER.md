@@ -28,9 +28,10 @@ services:
     environment:
       - LOOKOUT_HOST=0.0.0.0
       - LOOKOUT_PORT=8000
+      - LOOKOUT_DATA_DIR=/data
     volumes:
-      - /opt/lookout/data:/app/data
-      - /opt/lookout/config.yaml:/app/config.yaml:ro
+      - /opt/lookout/data:/data
+      - /opt/lookout/config.yaml:/data/config.yaml:ro
       - /dev/shm:/dev/shm
     devices:
       - /dev/dri/renderD128:/dev/dri/renderD128 # Intel VAAPI QSV offload
@@ -47,6 +48,35 @@ services:
 `latest` tracks the newest CI-published release; operators who need
 reproducibility may pin a release tag such as `vX.Y.Z` instead.
 
+### Persistent storage root
+
+The image sets `LOOKOUT_DATA_DIR=/data`, so the relative `./data` storage
+defaults in `config.yaml` resolve under the mounted `/data` volume, never the
+`/app/data` writable layer. Set `LOOKOUT_DATA_DIR` to another mounted path to
+relocate the root, or use absolute `storage.base_path` / `storage.database_path`
+values to override either field independently.
+
+If an older container wrote data to `/app/data`, rescue it before recreating the
+container and migrate it onto the mount:
+
+```bash
+docker stop lookout
+docker cp lookout:/app/data ./app-data-rescue
+docker run --rm -it \
+  -v "$PWD/app-data-rescue:/rescue:ro" \
+  -v /opt/lookout/data:/data \
+  --entrypoint lookout ghcr.io/ajxcodes/lookout:latest \
+  migrate-storage --source /rescue --dest /data
+```
+
+The migration backs up pre-existing `/data` content into
+`/data/backups/pre-migration-<UTC>/` before installing the rescue copy, writes a
+`/data/storage-migration.json` marker, and never modifies the source. Verify the
+history via `/api/events` and delete the backup folder to reclaim space once the
+new history looks right. `/api/storage/status` and `/health` both report the
+resolved `storage_root`, and event clips under `events/` count toward the media
+breakdown, quota, and retention.
+
 ---
 
 ## 1a. Runtime Health, Init and Autostart
@@ -61,9 +91,11 @@ docker run -d --init --restart unless-stopped --name lookout \
 ```
 
 `GET /health` returns `503` when a configured deployment has a missing or
-stalled native event poller, stale polls, a camera in backoff, an unwritable
-database, high PID usage, zombie processes, or no ingested event for
-`runtime_health.max_event_age_seconds`. The payload carries non-secret
+stalled native event poller, stale polls, a camera in backoff, a camera silent
+for `runtime_health.max_camera_silence_seconds`, an unwritable database, high PID
+usage, zombie processes, or no ingested event for
+`runtime_health.max_event_age_seconds`. `GET /api/health` is an exact alias of
+`GET /health` (same status code and payload). The payload carries non-secret
 per-camera ages plus PID/zombie counts. Inspect the baked healthcheck and the
 running status:
 

@@ -71,7 +71,8 @@ def build_camera_card_data(
             inferred_stream_mode = "live_rtc"
 
     stream_mode = cam.stream_mode or inferred_stream_mode
-    icon = infer_camera_icon(cam.name or cam.location)
+    custom_icon = (getattr(cam, "icon", None) or "").strip() or None
+    icon = custom_icon or infer_camera_icon(cam.name or cam.location)
     timestamp_overlay = (
         cam.timestamp_overlay
         if cam.timestamp_overlay is not None
@@ -96,6 +97,7 @@ def build_camera_card_data(
         "enabled": cam.enabled,
         "location": cam.location,
         "icon": icon,
+        "icon_custom": custom_icon,
         "provider_badge": provider_badge,
         "stream_mode": stream_mode,
         "event_count": event_count,

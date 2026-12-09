@@ -11,6 +11,7 @@ def test_settings_modal_has_clear_sections() -> None:
         "Face Gallery",
         "Home Assistant",
         "Integrations",
+        "Camera Management",
         "Camera Notifications",
         "Storage",
         "Hardware",

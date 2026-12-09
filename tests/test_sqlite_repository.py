@@ -1,7 +1,9 @@
 """Unit tests for SQLite Event Repository."""
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -391,3 +393,258 @@ async def test_bookmark_event_persistence(tmp_path: Path) -> None:
     event = await repo.get_by_id("evt-1")
     assert event is not None
     assert event.bookmarked is True and (await repo.get_by_id("evt-1")).bookmarked is True
+
+
+@pytest.mark.asyncio
+async def test_schema_exposes_native_identity_columns_and_unique_index(tmp_path: Path) -> None:
+    """TR-1: camera_events exposes the native identity columns and partial unique index."""
+    db_file = tmp_path / "test.db"
+    repo = SqliteEventRepository(db_path=db_file)
+    repo.manager.close()
+
+    conn = sqlite3.connect(db_file)
+    try:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(camera_events)").fetchall()]
+        indexes = {
+            row[1]: row for row in conn.execute("PRAGMA index_list(camera_events)").fetchall()
+        }
+        index = indexes["idx_camera_events_native_identity"]
+        index_columns = [
+            row[2]
+            for row in conn.execute(
+                "PRAGMA index_info(idx_camera_events_native_identity)"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    assert "native_provider" in columns
+    assert "native_event_id" in columns
+    assert index[2] == 1
+    assert index[4] == 1
+    assert index_columns == ["native_provider", "native_event_id"]
+
+
+@pytest.mark.asyncio
+async def test_native_identity_backfill_is_canonical_and_keeps_history(tmp_path: Path) -> None:
+    """TR-2: backfill marks the earliest row canonical and preserves every legacy row."""
+    db_file = tmp_path / "test.db"
+    now = datetime.now(UTC)
+    first = SqliteEventRepository(db_path=db_file)
+    for event_id, minutes in (("legacy-1", 5), ("legacy-2", 4)):
+        await first.save(
+            CameraEvent(
+                id=event_id,
+                camera_id="door",
+                timestamp=now - timedelta(minutes=minutes),
+                category=EventCategory.UNKNOWN_VISITOR,
+                threat_level=ThreatLevel.MEDIUM,
+                summary="legacy native row",
+                metadata={"event_id": "evt-legacy", "metadata": {"provider": "ring"}},
+            )
+        )
+    first.manager.close()
+
+    conn = sqlite3.connect(db_file)
+    before = conn.execute("SELECT id, timestamp FROM camera_events ORDER BY rowid").fetchall()
+    conn.close()
+
+    reopened = SqliteEventRepository(db_path=db_file)
+    assert await reopened.count() == 2
+    reopened.manager.close()
+
+    conn = sqlite3.connect(db_file)
+    try:
+        rows = conn.execute(
+            "SELECT id, native_provider, native_event_id FROM camera_events ORDER BY rowid"
+        ).fetchall()
+        after = conn.execute("SELECT id, timestamp FROM camera_events ORDER BY rowid").fetchall()
+    finally:
+        conn.close()
+
+    assert rows[0] == ("legacy-1", "ring", "evt-legacy")
+    assert rows[1] == ("legacy-2", None, None)
+    assert after == before
+
+
+@pytest.mark.asyncio
+async def test_save_is_idempotent_on_native_identity(tmp_path: Path) -> None:
+    """TR-4: a native replay canonicalizes onto the first stored row and the index enforces it."""
+    db_file = tmp_path / "test.db"
+    repo = SqliteEventRepository(db_path=db_file)
+    now = datetime.now(UTC)
+
+    def native_event(event_id: str) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person on camera door",
+            metadata={"event_id": "evt-177", "kind": "motion", "metadata": {"provider": "ring"}},
+            snapshot_uri="/media/events/door_motion_evt-177.jpg",
+            native_provider="ring",
+            native_event_id="evt-177",
+        )
+
+    await repo.save(native_event("run-1-event"))
+    replay = native_event("run-2-event")
+    await repo.save(replay)
+
+    assert await repo.count() == 1
+    assert replay.id == "run-1-event"
+    assert (await repo.get_by_id("run-1-event")) is not None
+    repo.manager.close()
+
+    conn = sqlite3.connect(db_file)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO camera_events (
+                    id, camera_id, timestamp, category, threat_level, summary,
+                    metrics_json, provenance_json, metadata_json, created_at,
+                    native_provider, native_event_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    "run-3-event",
+                    "door",
+                    now.isoformat(),
+                    EventCategory.UNKNOWN_VISITOR.value,
+                    int(ThreatLevel.MEDIUM),
+                    "duplicate native identity",
+                    "{}",
+                    "[]",
+                    "{}",
+                    now.isoformat(),
+                    "ring",
+                    "evt-177",
+                ),
+            )
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_native_replay_does_not_duplicate_media_assets(tmp_path: Path) -> None:
+    """TR-5: a native replay keeps exactly one snapshot and one clip media asset."""
+    db_file = tmp_path / "test.db"
+    repo = SqliteEventRepository(db_path=db_file)
+    now = datetime.now(UTC)
+
+    def native_event(event_id: str) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person on camera door",
+            metadata={"event_id": "evt-177", "kind": "motion", "metadata": {"provider": "ring"}},
+            media_uri="/media/events/door_motion_evt-177.mp4",
+            snapshot_uri="/media/events/door_motion_evt-177.jpg",
+            native_provider="ring",
+            native_event_id="evt-177",
+        )
+
+    await repo.save(native_event("run-1-event"))
+    await repo.save(native_event("run-2-event"))
+    repo.manager.close()
+
+    conn = sqlite3.connect(db_file)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+        rows = conn.execute(
+            "SELECT asset_type, COUNT(*) FROM media_assets WHERE event_id = ? GROUP BY asset_type;",
+            ("run-1-event",),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert total == 2
+    assert dict(rows) == {"clip": 1, "snapshot": 1}
+
+
+@pytest.mark.asyncio
+async def test_native_replay_preserves_bookmark_and_metadata_after_restart(
+    tmp_path: Path,
+) -> None:
+    """TR-1: a bookmark and metadata enrichment survive a native replay after restart."""
+    db_file = tmp_path / "test.db"
+    now = datetime.now(UTC)
+
+    def native(event_id: str, metadata: dict[str, Any]) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person at the door",
+            metadata=metadata,
+            native_provider="ring",
+            native_event_id="evt-185",
+        )
+
+    first = SqliteEventRepository(db_path=db_file)
+    await first.save(native("run-1", {"enrichment": "matched:alice", "kind": "motion"}))
+    assert await first.bookmark_event("run-1", bookmarked=True) is True
+    first.manager.close()
+
+    # A fresh repository on the same file models a restart inside the lookback.
+    reopened = SqliteEventRepository(db_path=db_file)
+    await reopened.save(native("run-2", {"kind": "person"}))
+    stored = await reopened.get_by_id("run-1")
+
+    assert stored is not None
+    assert await reopened.count() == 1
+    assert stored.bookmarked is True
+    assert stored.metadata["bookmarked"] is True
+    assert stored.metadata["enrichment"] == "matched:alice"
+    assert stored.metadata["kind"] == "person"
+    reopened.manager.close()
+
+
+@pytest.mark.asyncio
+async def test_first_ingest_and_non_native_replace_keep_today_semantics(
+    tmp_path: Path,
+) -> None:
+    """TR-2: first ingest stores incoming metadata and a non-native re-save still replaces it."""
+    db_file = tmp_path / "test.db"
+    now = datetime.now(UTC)
+
+    def event(
+        event_id: str, metadata: dict[str, Any], *, native: bool, bookmarked: bool = False
+    ) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="door",
+            timestamp=now,
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="Person at the door",
+            metadata=metadata,
+            bookmarked=bookmarked,
+            native_provider="ring" if native else None,
+            native_event_id="evt-185" if native else None,
+        )
+
+    repo = SqliteEventRepository(db_path=db_file)
+    await repo.save(
+        event("run-1", {"tags": ["mail"], "kind": "motion"}, native=True, bookmarked=True)
+    )
+    stored = await repo.get_by_id("run-1")
+    assert stored is not None
+    assert stored.bookmarked is True
+    assert stored.metadata["tags"] == ["mail"]
+    assert stored.metadata["kind"] == "motion"
+
+    await repo.save(event("generic-1", {"stage": "first"}, native=False))
+    await repo.save(event("generic-1", {"stage": "second"}, native=False))
+    generic = await repo.get_by_id("generic-1")
+    repo.manager.close()
+
+    assert generic is not None
+    assert generic.metadata == {"stage": "second"}

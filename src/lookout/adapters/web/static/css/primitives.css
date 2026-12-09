@@ -1,0 +1,250 @@
+/* Lookout Shared Primitives (layer 1: tokens -> primitives -> components) */
+/* tokens.css is imported by each page stylesheet before this layer. */
+
+@layer primitives {
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--bg-app);
+  color: var(--text-main);
+  line-height: 1.5;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+input,
+select,
+textarea,
+button {
+  font: inherit;
+}
+
+/* Base Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  padding: var(--space-xs) var(--space-md);
+  border-radius: var(--radius-md);
+  font-size: 0.875rem;
+  font-weight: 500;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+}
+
+/* Compact variant used by the header and the focus bar. Its sizing lives in
+   CSS (not inline styles) so the narrow-screen icon-only rule can override it. */
+.btn-sm {
+  padding: var(--space-2xs) var(--space-xs);
+  font-size: 0.8125rem;
+}
+
+.btn:hover {
+  background-color: var(--border-subtle);
+}
+
+.btn-primary {
+  background-color: var(--accent-primary);
+  color: var(--text-inverse);
+}
+
+.btn-primary:hover {
+  background-color: var(--accent-primary-hover);
+}
+
+.btn-danger {
+  background-color: var(--color-threat);
+  color: var(--text-on-emphasis);
+}
+
+/* Form Controls */
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.form-label {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.form-input,
+.form-select,
+.select-control,
+.input-control {
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 0.875rem;
+  transition: border-color var(--transition-fast);
+}
+
+.form-input:focus,
+.form-select:focus,
+.select-control:focus,
+.input-control:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+}
+
+/* Shared emoji text input (entities, cameras and native discovery rows). */
+.emoji-input {
+  width: 3.25rem;
+  min-width: 3.25rem;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 1rem;
+  padding: var(--space-2xs) var(--space-2xs);
+}
+
+/* Status pills (setup connection tests and discovery feedback) */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-2) var(--space-0-6);
+  border-radius: var(--radius-full);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.status-pill.success {
+  background-color: var(--color-pet-bg);
+  color: var(--color-pet);
+}
+
+.status-pill.error {
+  background-color: var(--color-threat-bg);
+  color: var(--color-threat);
+}
+
+.status-pill.loading {
+  background-color: var(--color-neutral-bg);
+  color: var(--text-muted);
+}
+
+/* Dropzone (setup face upload and the viewer face gallery) */
+.dropzone {
+  border: 2px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: var(--space-lg);
+  text-align: center;
+  background-color: var(--bg-subtle);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+
+.dropzone:hover,
+.dropzone.dragover {
+  border-color: var(--accent-primary);
+  background-color: var(--accent-subtle-bg);
+}
+
+.dropzone-icon {
+  font-size: 2rem;
+  color: var(--text-muted);
+  margin-bottom: var(--space-xs);
+}
+
+.dropzone-text {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.dropzone-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-top: var(--space-1);
+}
+
+/* Badge primitive (provider chips, model labels, status chips) */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-full);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-main);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* Utilities */
+.text-muted {
+  color: var(--text-muted);
+}
+
+.warning-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: calc(-1 * var(--space-px));
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Readouts & telemetry primitives */
+.duration-timer {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.metric-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-75);
+  white-space: nowrap;
+}
+
+.readout-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.focus-clock-local {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.tier-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.tier-stats {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+}

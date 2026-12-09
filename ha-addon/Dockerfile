@@ -3,7 +3,7 @@ FROM ${BUILD_FROM}
 
 ARG RELEASE_VERSION=""
 # BEGIN LOOKOUT VERSION FALLBACK (managed by scripts/sync_version.py)
-ENV RELEASE_VERSION="${RELEASE_VERSION:-0.8.5}"
+ENV RELEASE_VERSION="${RELEASE_VERSION:-0.8.6}"
 # END LOOKOUT VERSION FALLBACK
 LABEL org.opencontainers.image.source="https://github.com/ajxcodes/lookout"
 LABEL org.opencontainers.image.version="${RELEASE_VERSION}"
@@ -23,6 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+# Keep Home Assistant add-on data on its persistent media mapping.
+ENV LOOKOUT_DATA_DIR=/media/lookout
 
 # Copy application files and install
 COPY . /app/

@@ -17,6 +17,7 @@ from lookout.config.profiles import (
     detect_recommended_profile,
 )
 from lookout.config.schema import LookoutConfig
+from lookout.storage_paths import resolve_lookout_storage
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ async def apply_profile(payload: ApplyProfileRequest, request: Request) -> dict[
         )
 
     config: LookoutConfig = getattr(request.app.state, "config", None) or LookoutConfig()
-    updated = apply_edge_profile(config, profile_id)
+    updated = resolve_lookout_storage(apply_edge_profile(config, profile_id))
     request.app.state.config = updated
 
     return {
@@ -227,7 +228,9 @@ async def _execute_reset(scope: Any, request: Request) -> dict[str, Any]:
                     pass
         elif s == "storage_settings":
             if config is not None and hasattr(config, "storage"):
-                config.storage = StorageConfig()
+                config.storage = resolve_lookout_storage(
+                    LookoutConfig(storage=StorageConfig())
+                ).storage
             if config_path and config is not None:
                 try:
                     from lookout.providers import config_io

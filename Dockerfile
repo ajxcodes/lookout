@@ -44,7 +44,7 @@ FROM python:3.12-slim-bookworm AS runtime
 
 ARG RELEASE_VERSION=""
 # BEGIN LOOKOUT VERSION FALLBACK (managed by scripts/sync_version.py)
-ENV RELEASE_VERSION="${RELEASE_VERSION:-0.8.5}"
+ENV RELEASE_VERSION="${RELEASE_VERSION:-0.8.6}"
 # END LOOKOUT VERSION FALLBACK
 ARG GO2RTC_VERSION=1.9.14
 ARG TARGETARCH
@@ -118,6 +118,7 @@ COPY --from=builder --chown=lookout:lookout /app/package.json /app/package.json
 # Set environment paths and configuration
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
+    LOOKOUT_DATA_DIR=/data \
     LOOKOUT_CONFIG=/data/config.yaml
 
 # Run as non-root user
