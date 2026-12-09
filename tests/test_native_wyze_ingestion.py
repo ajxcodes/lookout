@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
+from wyze_sdk.models.devices import DeviceModels
 
 from lookout.adapters.native_stream_manager import MediaCaptureError
 from lookout.adapters.wyze_native import (
@@ -117,15 +118,32 @@ class FakeWyzeRawClient:
         cameras: list[dict[str, Any]] | None = None,
         action_data: dict[str, Any] | None = None,
         events: list[Any] | None = None,
+        devices: list[dict[str, Any]] | None = None,
     ) -> None:
         self.raw_cameras = cameras or []
         self._event_items = events or []
         self.api = FakeApiClient(action_data or {"code": "1", "msg": "SUCCESS", "data": {}})
+        self.raw_devices = list(devices) if devices is not None else list(self.raw_cameras)
+        self.list_devices_calls = 0
+        self.list_cameras_calls = 0
         self.cameras = SimpleNamespace(
-            _list_cameras=lambda: list(self.raw_cameras),
+            _list_devices=self._list_devices,
+            _list_cameras=self._list_cameras,
             _api_client=lambda: self.api,
         )
         self.events = SimpleNamespace(list=self._list_events)
+
+    def _list_devices(self) -> list[dict[str, Any]]:
+        self.list_devices_calls += 1
+        return list(self.raw_devices)
+
+    def _list_cameras(self) -> list[dict[str, Any]]:
+        self.list_cameras_calls += 1
+        return [
+            device
+            for device in self.raw_devices
+            if device.get("product_model") in DeviceModels.CAMERA
+        ]
 
     def _list_events(self, **kwargs: Any) -> list[Any]:
         return list(self._event_items)
@@ -480,6 +498,7 @@ async def test_discover_devices_includes_model_missing_from_sdk_catalog() -> Non
     raw_device = {
         "mac": "AA:BB:CC:DD:EE:FF",
         "product_model": "HL_PAN3",
+        "product_type": "Camera",
         "nickname": "Mochi Pan",
         "ip": "192.168.1.60",
         "p2p_id": "UPE2UNBNWDFAKE02AB",
@@ -491,6 +510,108 @@ async def test_discover_devices_includes_model_missing_from_sdk_catalog() -> Non
 
     assert devices[0]["model"] == "HL_PAN3"
     assert devices[0]["id"] == "AA:BB:CC:DD:EE:FF"
+
+
+def test_raw_cameras_prefers_unfiltered_device_list() -> None:
+    """TR-1: discovery reads ``_list_devices`` and never the SDK camera filter."""
+
+    class EmptyCameraListerClient(FakeWyzeRawClient):
+        def _list_cameras(self) -> list[dict[str, Any]]:
+            self.list_cameras_calls += 1
+            return []
+
+    client = EmptyCameraListerClient(
+        [
+            {
+                "mac": "A1B2C3D4E5F6",
+                "product_model": "WYZECP1_JEF",
+                "nickname": "Office Cam",
+            }
+        ]
+    )
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), client=client)
+
+    cameras = adapter._raw_cameras()
+
+    assert client.list_devices_calls == 1
+    assert client.list_cameras_calls == 0
+    assert [camera["product_model"] for camera in cameras] == ["WYZECP1_JEF"]
+
+
+async def test_discovery_keeps_unknown_camera_model_and_excludes_non_cameras() -> None:
+    """TR-2: unknown camera models survive; non-camera devices stay excluded."""
+    known_camera = {
+        "mac": "778899AABBCC",
+        "product_model": "WYZE_CAKP2JFUS",
+        "product_type": "Camera",
+        "nickname": "Garage Cam",
+        "ip": "192.168.1.70",
+        "p2p_id": "UPE2UNBNWDFAKE03AB",
+        "enr": "mnfNV14qMEFPrcnS/v3",
+    }
+    unknown_camera = {
+        "mac": "AA:BB:CC:DD:EE:FF",
+        "product_model": "HL_PAN3",
+        "product_type": "Camera",
+        "nickname": "Mochi Pan Cam",
+        "device_params": {"ip": "192.168.1.60", "p2p_id": "UPE2UNBNWDFAKE02AB"},
+        "enr": "mnfNV14qMEFPrcnS/pan3",
+        "dtls": True,
+    }
+    plug = {
+        "mac": "112233445566",
+        "product_model": "WLPP1",
+        "product_type": "Plug",
+        "nickname": "Lamp Plug",
+    }
+    client = FakeWyzeRawClient(devices=[known_camera, unknown_camera, plug])
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), client=client)
+
+    devices = await adapter.discover_devices()
+
+    assert [device["model"] for device in devices] == ["WYZE_CAKP2JFUS", "HL_PAN3"]
+    assert len(devices) == len({device["id"] for device in devices}) == 2
+    assert devices[1]["id"] == "AA:BB:CC:DD:EE:FF"
+    assert devices[1]["stream_source"].startswith("wyze://")
+    assert "WLPP1" not in [device["model"] for device in devices]
+
+
+async def test_connection_includes_unknown_camera_model() -> None:
+    """TR-3: the credentials probe agrees with discovery about ``HL_PAN3``."""
+    pan_camera = {
+        "mac": "AA:BB:CC:DD:EE:FF",
+        "product_model": "HL_PAN3",
+        "product_type": "Camera",
+        "nickname": "Mochi Pan Cam",
+        "device_params": {"ip": "192.168.1.60", "p2p_id": "UPE2UNBNWDFAKE02AB"},
+        "enr": "mnfNV14qMEFPrcnS/pan3",
+        "dtls": True,
+    }
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), client=FakeWyzeRawClient(devices=[pan_camera]))
+
+    result = await adapter.test_connection()
+
+    assert result["reachable"] is True
+    assert [device["model"] for device in result["devices"]] == ["HL_PAN3"]
+    assert result["devices"][0]["stream_source"].startswith("wyze://")
+
+
+def test_raw_cameras_falls_back_to_list_cameras_without_device_listing() -> None:
+    """TR-4: legacy clients exposing only ``_list_cameras`` still enumerate."""
+    raw_camera = {
+        "mac": "A1B2C3D4E5F6",
+        "product_model": "WYZECP1_JEF",
+        "nickname": "Office Cam",
+        "ip": "192.168.1.50",
+        "p2p_id": "UPE2UNBNWDFAKE01AB",
+        "enr": "mnfNV14qMEFPrcnS/abc",
+    }
+    client = SimpleNamespace(
+        cameras=SimpleNamespace(_list_cameras=lambda: [dict(raw_camera)]),
+    )
+    adapter = WyzeNativeAdapter(config=WyzeConfig(), client=client)
+
+    assert [item["product_model"] for item in adapter._raw_cameras()] == ["WYZECP1_JEF"]
 
 
 def test_resolve_device_identity_uses_native_model_without_discovery() -> None:

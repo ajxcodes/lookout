@@ -93,6 +93,32 @@ def test_adopt_native_cameras_creates_camera_with_native_identity() -> None:
     assert camera.enabled is True
 
 
+def test_adopt_native_cameras_accepts_hl_pan3_device_document() -> None:
+    """TR-5: adoption has no model allowlist; ``HL_PAN3`` is adopted verbatim."""
+    config = _config()
+    device = {
+        "id": "AA:BB:CC:DD:EE:FF",
+        "mac": "AA:BB:CC:DD:EE:FF",
+        "name": "Mochi Pan Cam",
+        "model": "HL_PAN3",
+        "native_provider": "wyze",
+        "stream_source": (
+            "wyze://192.168.1.60?uid=UPE2UNBNWDFAKE02AB"
+            "&enr=mnfNV14qMEFPrcnS%2Fpan3&mac=AA%3ABB%3ACC%3ADD%3AEE%3AFF"
+            "&model=HL_PAN3&subtype=hd&dtls=true"
+        ),
+    }
+
+    outcome = adopt_native_cameras(config, "wyze", [device])
+
+    assert outcome.created == ("mochi-pan-cam",)
+    camera = config.cameras[0]
+    assert camera.native_model == "HL_PAN3"
+    assert camera.native_device_id == "AA:BB:CC:DD:EE:FF"
+    assert camera.stream_url == device["stream_source"]
+    assert camera.stream_url.startswith("wyze://")
+
+
 def test_adopt_native_cameras_is_idempotent_by_provider_and_device_id() -> None:
     """TR-4: a second adoption updates the existing camera instead of duplicating."""
     config = _config()
