@@ -115,3 +115,47 @@ def test_targeted_notifications_use_neutral_pet_copy() -> None:
     payload = adapter._payload(event, message=None)
     assert payload["message"] == "Pet elimination detected — Mochi in Side Yard"
     assert "pooped" not in payload["message"]
+
+
+class _CaptureHAClient:
+    def __init__(self) -> None:
+        self.posts: list[tuple[str, Any]] = []
+
+    async def post(self, url: str, json: Any = None, headers: Any = None) -> Any:
+        self.posts.append((url, json))
+        return type("_Response", (), {"status_code": 200})()
+
+
+async def test_home_assistant_adapter_refuses_false_positive() -> None:
+    """TR-16 (AC5): ignored events never reach the HA event or logbook API."""
+    from lookout.adapters.home_assistant import HomeAssistantEgressAdapter
+    from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
+
+    capture = _CaptureHAClient()
+    adapter = HomeAssistantEgressAdapter(base_url="http://ha.local", client=capture)
+
+    false_positive = CameraEvent(
+        id="evt-false",
+        camera_id="front-porch",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.FALSE_POSITIVE,
+        threat_level=ThreatLevel.INFO,
+        summary="False positive",
+        metadata={"kind": "motion"},
+    )
+    assert await adapter.send_notification(false_positive) is False
+    assert capture.posts == []
+    assert adapter.event_called is False
+    assert adapter.logbook_called is False
+
+    known_pet = CameraEvent(
+        id="evt-pet",
+        camera_id="front-porch",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.KNOWN_PET,
+        threat_level=ThreatLevel.INFO,
+        summary="Known pet on front porch",
+        metadata={"kind": "motion"},
+    )
+    assert await adapter.send_notification(known_pet) is True
+    assert capture.posts, "a known-pet event must still reach the HA event API"

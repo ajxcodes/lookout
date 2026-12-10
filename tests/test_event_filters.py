@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -363,3 +363,54 @@ def test_counts_respects_camera_scope(tmp_path: Path) -> None:
     unscoped = client.get("/api/events/counts").json()
     assert both == unscoped
     assert both["scope_total"] == 6
+
+
+def test_live_shaped_dataset_hides_false_positives_from_default_surfaces(
+    tmp_path: Path,
+) -> None:
+    """TR-12 (AC6): the live-shaped 277 rows split 173 visible / 104 ignored."""
+    repo = InMemoryEventRepository()
+    base = datetime.now(UTC) - timedelta(minutes=30)
+    categories = [EventCategory.FALSE_POSITIVE] * 104 + [EventCategory.UNKNOWN_VISITOR] * 173
+    for index, category in enumerate(categories):
+        asyncio.run(
+            repo.save(
+                CameraEvent(
+                    id=f"live-{index}",
+                    camera_id="front-porch",
+                    timestamp=base + timedelta(seconds=index),
+                    category=category,
+                    threat_level=ThreatLevel.INFO,
+                    summary=f"{category.value} {index}",
+                )
+            )
+        )
+    client = _client(repo, tmp_path)
+
+    default = client.get("/api/events", params={"limit": 500}).json()
+    assert default["total"] == 173
+    assert all(event["category"] != "false_positive" for event in default["events"])
+
+    ignored = client.get("/api/events", params={"filter": "ignored", "limit": 500}).json()
+    assert ignored["total"] == 104
+    assert {event["category"] for event in ignored["events"]} == {"false_positive"}
+
+    everything = client.get("/api/events", params={"filter": "all_events", "limit": 500}).json()
+    assert everything["total"] == 277
+
+    counts_body = client.get("/api/events/counts").json()
+    counts = counts_body["counts"]
+    assert (counts["all"], counts["ignored"], counts["all_events"]) == (173, 104, 277)
+    assert counts_body["scope_total"] == 277
+
+    window = {
+        "start_time": (base - timedelta(seconds=1)).isoformat(),
+        "end_time": (base + timedelta(seconds=400)).isoformat(),
+        "buckets": 10,
+    }
+    visible_histogram = client.get("/api/events/histogram", params=window).json()
+    all_histogram = client.get(
+        "/api/events/histogram", params={**window, "filter": "all_events"}
+    ).json()
+    assert visible_histogram["total"] == 173
+    assert all_histogram["total"] == 277

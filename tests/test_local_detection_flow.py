@@ -14,7 +14,12 @@ from lookout.adapters.continuous_recorder import ContinuousRecorderService, Loca
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.web.app import create_app
 from lookout.config.schema import CameraConfig, LookoutConfig, StorageConfig
-from lookout.domain.models import DetectionMetrics, EventCategory, InferenceProvenance
+from lookout.domain.models import (
+    BoundingBox,
+    DetectionMetrics,
+    EventCategory,
+    InferenceProvenance,
+)
 from lookout.domain.service import EventProcessingService
 from lookout.media_paths import media_path_candidates
 
@@ -54,8 +59,16 @@ def _config(
 
 
 class _FakeVision:
-    def __init__(self, category: EventCategory = EventCategory.UNKNOWN_VISITOR) -> None:
+    def __init__(
+        self,
+        category: EventCategory = EventCategory.UNKNOWN_VISITOR,
+        *,
+        abstain_reason: str | None = None,
+        boxes: list[BoundingBox] | None = None,
+    ) -> None:
         self.category = category
+        self.abstain_reason = abstain_reason
+        self.boxes = list(boxes or [])
         self.calls: list[bytes] = []
 
     async def analyze_scene(
@@ -64,12 +77,13 @@ class _FakeVision:
         self.calls.append(image_bytes)
         return (
             self.category,
-            DetectionMetrics(confidence=0.9),
+            DetectionMetrics(confidence=0.9, bounding_boxes=list(self.boxes)),
             InferenceProvenance(
                 provider="fake",
                 model_name="fake-vision",
                 latency_ms=1.0,
                 confidence=0.9,
+                abstain_reason=self.abstain_reason,
             ),
         )
 
@@ -256,3 +270,92 @@ async def test_two_local_candidates_in_one_window_do_not_overwrite(tmp_path: Pat
         candidates[0].candidate_id,
         candidates[1].candidate_id,
     }
+
+
+class _BroadcastCapture:
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    async def broadcast_event(self, event: Any) -> None:
+        self.events.append(event)
+
+
+async def test_no_detection_local_candidate_is_not_persisted(tmp_path: Path) -> None:
+    """TR-8 (AC2): a no-evidence abstention leaves no row, snapshot or clip."""
+    vision = _FakeVision(EventCategory.ABSTAINED, abstain_reason="no_detections")
+    app, repo, recorder, _ = _build(tmp_path, vision=vision)
+    candidate = LocalCandidate(
+        camera_id="cam1",
+        candidate_id="local-nodetect",
+        at=datetime.now(UTC),
+        frame=_jpeg(),
+        motion_score=0.4,
+    )
+
+    await app.state.on_local_candidate(candidate)
+
+    assert await repo.find(camera_id="cam1") == []
+    snapshots = tmp_path / "media" / "snapshots" / "events"
+    assert not snapshots.exists() or not list(snapshots.iterdir())
+    events_dir = tmp_path / "media" / "events"
+    assert not events_dir.exists() or not list(events_dir.iterdir())
+    detection = recorder.status()["cam1"]["local_detection"]
+    assert detection["ai_runs"] == 1
+    assert detection["ai_classified"] == 0
+    assert vision.calls, "classification must run before the drop decision"
+
+
+async def test_no_detection_local_candidate_does_not_broadcast(tmp_path: Path) -> None:
+    """TR-9 (AC2): a dropped candidate is silent; an accepted one still broadcasts."""
+    drop_root = tmp_path / "drop"
+    drop_root.mkdir()
+    vision = _FakeVision(EventCategory.ABSTAINED, abstain_reason="no_detections")
+    app, repo, _recorder, _ = _build(drop_root, vision=vision)
+    broadcasts = _BroadcastCapture()
+    clip_ready: list[Any] = []
+    app.state.broadcast_hub = broadcasts
+
+    async def capture_clip_ready(event: Any) -> None:
+        clip_ready.append(event)
+
+    app.state.on_clip_ready = capture_clip_ready
+
+    await app.state.on_local_candidate(
+        LocalCandidate(
+            camera_id="cam1",
+            candidate_id="local-nodetect",
+            at=datetime.now(UTC),
+            frame=_jpeg(),
+            motion_score=0.4,
+        )
+    )
+
+    assert await repo.find(camera_id="cam1") == []
+    assert broadcasts.events == []
+    assert clip_ready == []
+
+    accept_root = tmp_path / "accept"
+    accept_root.mkdir()
+    accepted, accepted_repo, _recorder, _ = _build(accept_root)
+    accepted_broadcasts = _BroadcastCapture()
+    accepted.state.broadcast_hub = accepted_broadcasts
+    accepted_clip_ready: list[Any] = []
+
+    async def capture_accepted_clip_ready(event: Any) -> None:
+        accepted_clip_ready.append(event)
+
+    accepted.state.on_clip_ready = capture_accepted_clip_ready
+
+    await accepted.state.on_local_candidate(
+        LocalCandidate(
+            camera_id="cam1",
+            candidate_id="local-1",
+            at=datetime.now(UTC),
+            frame=_jpeg(),
+            motion_score=0.4,
+        )
+    )
+
+    assert len(await accepted_repo.find(camera_id="cam1")) == 1
+    assert len(accepted_broadcasts.events) == 1
+    assert len(accepted_clip_ready) == 1

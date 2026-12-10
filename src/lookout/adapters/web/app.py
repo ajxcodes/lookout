@@ -78,6 +78,7 @@ from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
+from lookout.domain.evidence import should_persist_local_candidate
 from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.local_detection import choose_dedupe_target, resolve_detection_mode
 from lookout.domain.models import EventCategory, ThreatLevel
@@ -1627,9 +1628,6 @@ def create_app(
 
             frame = getattr(candidate, "frame", b"")
             frame = frame if isinstance(frame, bytes) else b""
-            snapshot_uri = (
-                _persist_local_snapshot(camera_id, at, frame, candidate_id) if frame else None
-            )
             payload: dict[str, Any] = {
                 "image": frame,
                 "event_id": candidate_id,
@@ -1643,8 +1641,6 @@ def create_app(
                     "ai_enabled": ai_enabled,
                 },
             }
-            if snapshot_uri is not None:
-                payload["snapshot_uri"] = snapshot_uri
             if not ai_enabled:
                 payload["skip_ai"] = True
 
@@ -1666,12 +1662,37 @@ def create_app(
                     )
                 )
 
-            event = await active_event_service.ingest_raw_event(camera_id, payload)
+            event = await active_event_service.classify_raw_event(camera_id, payload)
+            if not should_persist_local_candidate(event, ai_enabled=ai_enabled):
+                # No-detection abstention: drop before any row, snapshot,
+                # broadcast or clip is written. A pre-started Ring clip is
+                # cancelled and any file it produced is removed.
+                if ring_clip_task is not None:
+                    ring_clip_task.cancel()
+                    dropped_media: Any = None
+                    with suppress(asyncio.CancelledError, Exception):
+                        dropped_media = await ring_clip_task
+                    if isinstance(dropped_media, str):
+                        for path in media_path_candidates(dropped_media, media_dir):
+                            with suppress(OSError):
+                                await asyncio.to_thread(path.unlink)
+                if recorder is not None:
+                    try:
+                        recorder.note_candidate_ai(camera_id, classified=False)
+                    except Exception as note_err:  # noqa: BLE001 - counters are best effort
+                        logger.debug("Local detection AI counter failed: %s", note_err)
+                return
+
+            if frame:
+                snapshot_uri = _persist_local_snapshot(camera_id, at, frame, candidate_id)
+                if snapshot_uri is not None:
+                    event.snapshot_uri = snapshot_uri
             if isinstance(event.metadata, dict):
                 # Persist the resolved window so `_on_clip_ready` analyses the
                 # exact same span that the clip encoder used.
                 event.metadata["story_window"] = _window_payload(story_window)
                 event.metadata["story_activity"] = [moment.isoformat() for moment in story_activity]
+            await active_event_service.process_event(event)
             await app.state.broadcast_hub.broadcast_event(event)
 
             if recorder is not None:

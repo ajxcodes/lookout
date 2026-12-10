@@ -177,6 +177,7 @@ class StoryCorrection:
     summary: str
     reason: str
     evidence_frames: int
+    provenance: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe correction record."""
@@ -193,6 +194,7 @@ class StoryCorrection:
             },
             "reason": self.reason,
             "evidence_frames": self.evidence_frames,
+            "provenance": self.provenance or {},
         }
 
 
@@ -438,13 +440,16 @@ def story_is_candidate(
     category: Any,
     min_detections: int = 1,
     min_confidence: float = 0.0,
+    review_ignored: bool = False,
 ) -> tuple[bool, str | None]:
     """Apply the candidate gate that skips empty scenes and known false positives.
 
     ``min_confidence`` and ``min_detections`` are applied to the qualifying
     observations so a scene full of low-confidence noise is still a skip.
+    ``review_ignored`` lets Pass 2 analyse an ignored row instead of rejecting
+    it outright; the observation checks still decide whether it is a candidate.
     """
-    if _category_value(category) == "false_positive":
+    if _category_value(category) == "false_positive" and not review_ignored:
         return (False, "false_positive")
     if not observations:
         return (False, "empty_scene")
@@ -487,6 +492,29 @@ def _consecutive_elimination_frames(observations: Sequence[FrameObservation]) ->
     return longest
 
 
+def _ignored_label_target(label: str) -> tuple[str, str, str] | None:
+    """Map one track label onto the corrected category, threat and summary."""
+    if label in PET_LABELS:
+        return (
+            "known_pet",
+            "INFO",
+            "Known pet activity confirmed by sustained object detection",
+        )
+    if label in VEHICLE_LABELS:
+        return (
+            "vehicle",
+            "LOW",
+            "Vehicle activity confirmed by sustained object detection",
+        )
+    if label == "person":
+        return (
+            "unknown_visitor",
+            "MEDIUM",
+            "Person activity confirmed by sustained object detection",
+        )
+    return None
+
+
 def decide_correction(
     event_category: Any,
     observations: Sequence[FrameObservation],
@@ -495,6 +523,7 @@ def decide_correction(
     *,
     posture_min_frames: int,
     sustained_elimination: bool,
+    backend: str | None = None,
 ) -> StoryCorrection | None:
     """Decide whether temporal evidence justifies an additive correction."""
     if not observations:
@@ -537,10 +566,40 @@ def decide_correction(
             evidence_frames=consecutive,
         )
 
-    # A false positive is never produced from footage that contains sustained
-    # detections, and unresolved motion stays unresolved without stronger
-    # temporal evidence. Nothing else is reclassified here.
-    if category == "false_positive" and any(track.frame_count >= 2 for track in tracks):
+    # An ignored (false positive) or abstained row is repaired only by sustained
+    # multi-frame object evidence. The row is never deleted: the caller records
+    # the correction additively and keeps the immutable Pass 1 snapshot.
+    if category in ("false_positive", "abstained"):
+        sustained_tracks = [track for track in tracks if track.frame_count >= 2]
+        if len(observations) < 2 or not sustained_tracks:
+            return None
+        sustained_tracks.sort(
+            key=lambda track: (track.frame_count, track.max_confidence), reverse=True
+        )
+        for track in sustained_tracks:
+            target = _ignored_label_target(str(track.label).lower())
+            if target is None:
+                continue
+            corrected_category, corrected_threat, corrected_summary = target
+            return StoryCorrection(
+                original_category=category,
+                original_threat="INFO",
+                original_summary=(
+                    "False positive" if category == "false_positive" else "Unclassified activity"
+                ),
+                category=corrected_category,
+                threat=corrected_threat,
+                summary=corrected_summary,
+                reason="sustained_object_detection",
+                evidence_frames=track.frame_count,
+                provenance={
+                    "source": "pass2_story",
+                    "backend": backend or "unknown",
+                    "entity": track.entity,
+                    "frames": track.frame_count,
+                    "max_confidence": round(float(track.max_confidence), 3),
+                },
+            )
         return None
 
     return None
