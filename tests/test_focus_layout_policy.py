@@ -173,8 +173,9 @@ def test_snapshot_overlay_contains_and_never_crops() -> None:
     assert "cover" not in overlay
 
     assert "object-fit: contain" in _rule_body(css, ".video-player")
-    # Grid thumbnails stay an intentional crop; this is the regression boundary.
-    assert "background-size: cover" in _rule_body(css, ".tile-overlay")
+    # #200 reverses the old grid-thumbnail crop: a 3:2 Ring frame is letterboxed
+    # inside its uniform tile, never cropped to fill a 16:9 stage.
+    assert "background-size: contain" in _rule_body(css, ".tile-overlay")
 
 
 # --- AI details drawer -------------------------------------------------------
