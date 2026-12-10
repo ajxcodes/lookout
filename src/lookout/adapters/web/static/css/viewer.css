@@ -1324,7 +1324,8 @@
 }
 
 /* Storage Warning Banner */
-.storage-warning-banner {
+.storage-warning-banner,
+.ai-degraded-banner {
   background-color: var(--color-threat-bg, rgba(239, 68, 68, 0.15));
   border-bottom: 1px solid var(--color-threat, #ef4444);
   color: var(--color-threat, #ef4444);
@@ -1340,6 +1341,53 @@
 
 .storage-warning-banner .warning-icon {
   font-size: 1rem;
+}
+
+.ai-degraded-banner {
+  background-color: var(--color-warning-bg, rgba(245, 158, 11, 0.18));
+  border-bottom-color: var(--color-warning, #f59e0b);
+  color: var(--color-warning, #f59e0b);
+}
+
+.ai-degraded-banner[hidden] {
+  display: none;
+}
+
+.ai-degraded-banner .warning-icon {
+  font-size: 1rem;
+}
+
+.ai-degraded-settings-link {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.cam-health {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--color-text-muted, #94a3b8);
+}
+
+.cam-health[data-health="ok"] {
+  color: #10b981;
+}
+
+.cam-health[data-health="degraded"] {
+  color: var(--color-warning, #f59e0b);
+}
+
+.cam-health[data-health="backoff"] {
+  color: var(--color-threat, #ef4444);
+}
+
+.cam-health[data-health="silent"] {
+  color: var(--color-text-muted, #94a3b8);
 }
 
 /* Tier Badges on Timeline Cards */

@@ -1,6 +1,7 @@
 """REST API endpoints for first-run onboarding setup wizard."""
 
 import copy
+import importlib.util
 import logging
 import shutil
 import socket
@@ -13,6 +14,7 @@ import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, ValidationError
 
+from lookout.adapters.light_ml import resolve_model_path
 from lookout.config.schema import LookoutConfig
 from lookout.config.setup_wizard import (
     is_blank_secret_value,
@@ -176,15 +178,57 @@ async def get_setup_config(request: Request) -> dict[str, Any]:
 
 
 @router.post("/setup/test-ai")
-async def test_ai_connection(payload: AiTestRequest) -> dict[str, Any]:
-    """Probe AI inference provider connectivity and authentication."""
+async def test_ai_connection(payload: AiTestRequest, request: Request) -> dict[str, Any]:
+    """Probe AI inference provider connectivity and authentication truthfully."""
     provider = payload.provider.lower()
 
-    if provider in ("mock", "local_edge", "offline"):
+    if provider == "mock":
         return {
             "status": "ok",
             "provider": provider,
             "message": "AI provider connection verified",
+        }
+
+    if provider == "offline":
+        return {
+            "status": "ok",
+            "provider": provider,
+            "message": "Offline fallback is always available",
+        }
+
+    if provider == "local_edge":
+        config = getattr(request.app.state, "config", None)
+        light_ml = getattr(config, "light_ml", None)
+        if light_ml is None or not getattr(light_ml, "enabled", True):
+            return {
+                "status": "error",
+                "provider": provider,
+                "message": "Local edge detector is disabled",
+            }
+        model = payload.model or getattr(light_ml, "model_path", None) or "models/yolov8n.onnx"
+        if not Path(resolve_model_path(model)).exists():
+            return {
+                "status": "error",
+                "provider": provider,
+                "message": f"Local edge model not found: {model}",
+            }
+        if importlib.util.find_spec("onnxruntime") is None:
+            return {
+                "status": "error",
+                "provider": provider,
+                "message": "onnxruntime is not importable",
+            }
+        return {
+            "status": "ok",
+            "provider": provider,
+            "message": "Local edge detector ready",
+        }
+
+    if provider not in ("ollama", "opencode", "gemini"):
+        return {
+            "status": "error",
+            "provider": provider,
+            "message": f"Unknown AI provider '{payload.provider}'",
         }
 
     try:
@@ -192,24 +236,34 @@ async def test_ai_connection(payload: AiTestRequest) -> dict[str, Any]:
             url = f"{(payload.host or 'http://localhost:11434').rstrip('/')}/api/tags"
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(url)
-                if resp.status_code < 400:
+                if resp.status_code >= 400:
                     return {
-                        "status": "ok",
+                        "status": "error",
                         "provider": provider,
-                        "message": "Ollama server reachable",
+                        "message": f"{provider} returned HTTP {resp.status_code}",
                     }
+                return {
+                    "status": "ok",
+                    "provider": provider,
+                    "message": "Ollama server reachable",
+                }
         elif provider == "opencode":
             url = f"{(payload.host or 'https://api.opencode.ai/v1').rstrip('/')}/models"
             headers = {"Authorization": f"Bearer {payload.api_key}"} if payload.api_key else {}
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(url, headers=headers)
-                if resp.status_code < 400:
+                if resp.status_code >= 400:
                     return {
-                        "status": "ok",
+                        "status": "error",
                         "provider": provider,
-                        "message": "OpenCode API reachable",
+                        "message": f"{provider} returned HTTP {resp.status_code}",
                     }
-        elif provider == "gemini":
+                return {
+                    "status": "ok",
+                    "provider": provider,
+                    "message": "OpenCode API reachable",
+                }
+        else:  # gemini
             if not payload.api_key:
                 return {
                     "status": "error",
@@ -219,18 +273,17 @@ async def test_ai_connection(payload: AiTestRequest) -> dict[str, Any]:
             url = f"https://generativelanguage.googleapis.com/v1beta/models?key={payload.api_key}"
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(url)
-                if resp.status_code < 400:
+                if resp.status_code >= 400:
                     return {
-                        "status": "ok",
+                        "status": "error",
                         "provider": provider,
-                        "message": "Gemini API reachable",
+                        "message": f"{provider} returned HTTP {resp.status_code}",
                     }
-        else:
-            return {
-                "status": "ok",
-                "provider": provider,
-                "message": f"Provider '{provider}' accepted",
-            }
+                return {
+                    "status": "ok",
+                    "provider": provider,
+                    "message": "Gemini API reachable",
+                }
     except Exception as exc:
         logger.warning("AI connection test failed: %s", exc)
         return {"status": "error", "provider": provider, "message": str(exc)}

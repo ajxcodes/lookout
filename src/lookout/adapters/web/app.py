@@ -686,6 +686,12 @@ def create_app(
     if native_settings is None:
         native_settings = NativeConfig()
 
+    # Resolve runtime health settings before the vision adapter so the cascade
+    # shares the same failure threshold and alert interval as the health probe.
+    runtime_health_config = (
+        getattr(active_config, "runtime_health", None) if active_config is not None else None
+    ) or RuntimeHealthConfig()
+
     active_repo: EventRepositoryPort
     repository_fallback_error: str | None = None
     if repository is not None:
@@ -717,6 +723,8 @@ def create_app(
             opencode_config=active_config.opencode if active_config else None,
             gemini_config=active_config.gemini if active_config else None,
             light_ml_config=active_config.light_ml if active_config else None,
+            alert_interval_seconds=runtime_health_config.alert_interval_seconds,
+            failure_threshold=runtime_health_config.ai_failure_threshold,
         )
     )
 
@@ -1786,9 +1794,6 @@ def create_app(
     app.state.custom_entities = {}
     app.state.sd_coverage = None
 
-    runtime_health_config = (
-        getattr(active_config, "runtime_health", None) if active_config is not None else None
-    ) or RuntimeHealthConfig()
     app.state.repository_fallback_error = repository_fallback_error
     app.state.runtime_health_config = runtime_health_config
     app.state.started_at = datetime.now(UTC)
@@ -2223,7 +2228,7 @@ def create_app(
             # Never mutate the cached snapshot dict.
             payload = dict(payload)
         payload["storage_root"] = storage_root
-        if payload.get("status") != "ok":
+        if payload.get("status") == "unhealthy":
             return JSONResponse(status_code=503, content=payload)
         return payload
 

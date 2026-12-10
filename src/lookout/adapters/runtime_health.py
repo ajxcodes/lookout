@@ -27,6 +27,7 @@ REASON_ZOMBIE_LIMIT = "zombie_limit"
 REASON_DATABASE_UNWRITABLE = "database_unwritable"
 REASON_DATABASE_PROBE_TIMEOUT = "database_probe_timeout"
 REASON_NO_EVENTS_INGESTED = "no_events_ingested"
+REASON_AI_CASCADE_DEGRADED = "ai_cascade_degraded"
 
 Clock = Callable[[], datetime]
 ProcessReader = Callable[[], Any]
@@ -220,6 +221,22 @@ class RuntimeHealthProbe:
         config = getattr(self.state, "config", None)
         cameras = getattr(config, "cameras", None) or []
         return [camera for camera in cameras if getattr(camera, "enabled", True)]
+
+    def _ai_health(self) -> dict[str, Any] | None:
+        """Return the cascade adapter's health snapshot when it exposes one.
+
+        Duck-typed on purpose: a deployment with no AI adapter, or one whose
+        probe raises, must never break ``/health``.
+        """
+        adapter = getattr(self.state, "vision_adapter", None)
+        health = getattr(adapter, "health", None)
+        if not callable(health):
+            return None
+        try:
+            snapshot = health()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
 
     def _native_required(self, cameras: list[Any]) -> bool:
         config = getattr(self.state, "config", None)
@@ -649,8 +666,14 @@ class RuntimeHealthProbe:
                 if isinstance(camera_entry, dict) and isinstance(detection, dict):
                     camera_entry["local_detection"] = dict(detection)
 
+        ai_health = self._ai_health()
+        if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
+            reasons.append(REASON_AI_CASCADE_DEGRADED)
+        hard_reasons = [reason for reason in reasons if reason != REASON_AI_CASCADE_DEGRADED]
+        status = "unhealthy" if hard_reasons else ("degraded" if reasons else "ok")
+
         payload: dict[str, Any] = {
-            "status": "unhealthy" if reasons else "ok",
+            "status": status,
             "configured": bool(getattr(self.state, "is_configured", False)),
             "version": __version__,
             "checks": {
@@ -711,6 +734,8 @@ class RuntimeHealthProbe:
             },
             "reasons": reasons,
         }
+        if isinstance(ai_health, dict):
+            payload["checks"]["ai"] = ai_health
         return payload
 
 
@@ -777,8 +802,10 @@ class RuntimeHealthMonitor:
                 self.state.runtime_health_snapshot = payload
 
         status = str(payload.get("status") or "ok")
-        if status == "unhealthy" and self._last_status != "unhealthy":
+        if status in ("unhealthy", "degraded") and status != self._last_status:
             logger.warning("Lookout runtime health degraded: %s", payload.get("reasons"))
+        elif status == "ok" and self._last_status in ("unhealthy", "degraded"):
+            logger.info("Lookout runtime health recovered")
         self._last_status = status
 
         watchdog = payload.get("watchdog")

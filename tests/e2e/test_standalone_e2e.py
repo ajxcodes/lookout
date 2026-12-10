@@ -22,7 +22,17 @@ def test_standalone_onboarding_wizard_redirect_and_finalization(
     expect(page.locator("#step-1")).to_be_visible()
     assert "/setup" in page.url and page.locator("#step-1").is_visible()
 
-    # Step 1: AI Inference Provider
+    # Step 1: AI Inference Provider. The e2e environment has no ONNX model, so
+    # the real local_edge probe correctly reports unavailable; stub the probe to
+    # keep the wizard flow covered while provider truth lives in unit tests.
+    page.route(
+        "**/api/setup/test-ai",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"status": "ok", "provider": "local_edge", "message": "stubbed"}),
+        ),
+    )
     page.locator("#ai-provider").select_option("local_edge")
     page.locator("#btn-test-ai").click()
     expect(page.locator("#ai-status-pill.success")).to_be_visible(timeout=5000)

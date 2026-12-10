@@ -1,6 +1,8 @@
 /**
  * AI inference provenance and execution latency telemetry component.
  */
+import { abstainChipLabel } from "./camera-health.js";
+
 export class TelemetryRenderer {
   static getProvenanceBadge(provenanceList) {
     if (!provenanceList || provenanceList.length === 0) {
@@ -10,7 +12,14 @@ export class TelemetryRenderer {
     const latest = provenanceList[provenanceList.length - 1];
     const provider = (latest.provider || "").toLowerCase();
 
+    if (provider.includes("offline")) {
+      return '<span class="provenance-chip tier3">Offline heuristics</span>';
+    }
     if (provider.includes("ollama") || provider.includes("local")) {
+      const abstain = abstainChipLabel(provider, latest.abstain_reason);
+      if (abstain) {
+        return `<span class="provenance-chip tier3">${abstain}</span>`;
+      }
       return `<span class="provenance-chip ollama">Local (${latest.model_name || "moondream"})</span>`;
     }
     if (provider.includes("opencode")) {

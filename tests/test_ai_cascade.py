@@ -251,14 +251,14 @@ async def test_cascade_failover_to_local_edge_tier3() -> None:
             "opencode_go": failing_opencode,
             "gemini": failing_gemini,
             "opencode_free": failing_opencode,
-            "local_edge": LocalEdgeVisionProvider(),
+            "local_edge": LocalEdgeVisionProvider(detector=_StubDetector(_outcome(_person_box()))),
             "offline": OfflineVisionFallbackProvider(),
         },
     )
 
     category, metrics, provenance = await adapter.analyze_scene(b"image bytes")
     assert provenance.provider == "local_edge"
-    assert category == EventCategory.ABSTAINED
+    assert category == EventCategory.UNKNOWN_VISITOR
 
 
 class _StubDetector:
@@ -414,16 +414,16 @@ async def test_local_edge_provider_drops_boxes_below_confidence_threshold() -> N
 
 @pytest.mark.asyncio
 async def test_cascade_forwards_light_ml_config_to_local_edge(tmp_path) -> None:
-    """TR-9: the cascade forwards light_ml config and preserves the local reason."""
+    """TR-9: an unavailable local tier cascades on and reports its own reason."""
     adapter = CascadeVisionAdapter(
         cascade_config=CascadeConfig(tiers=["local_edge", "offline"]),
         light_ml_config=LightMLConfig(model_path=str(tmp_path / "absent.onnx")),
     )
     category, _, provenance = await adapter.analyze_scene(b"image bytes")
 
-    assert provenance.provider == "local_edge"
+    assert provenance.provider == "offline_fallback"
     assert category == EventCategory.ABSTAINED
-    assert provenance.abstain_reason == "model_not_found"
+    assert "local_edge" in adapter.health()["degraded_tiers"]
 
 
 @pytest.mark.asyncio

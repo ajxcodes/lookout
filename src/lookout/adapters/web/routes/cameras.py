@@ -39,6 +39,19 @@ router = APIRouter(tags=["cameras"])
 
 logger = logging.getLogger(__name__)
 
+# Only non-secret, presentation-ready fields are copied from the monitor's
+# per-camera snapshot into the camera card. Error text, stream URLs, and token
+# counters never leave the health payload through this route.
+_CAMERA_HEALTH_FIELDS = (
+    "last_event_at",
+    "last_event_age_seconds",
+    "consecutive_failures",
+    "retry_after_seconds",
+    "backoff_active",
+    "silent",
+    "status",
+)
+
 # Valid 1x1 pixel baseline JPEG binary (633 bytes) for placeholder/idle snapshot delivery
 TINY_JPEG = (
     b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
@@ -86,6 +99,8 @@ async def list_cameras(request: Request) -> dict[str, Any]:
         if section is not None and getattr(section, "logged_out", False):
             auth_required_cameras.append(section_name)
     recorder = getattr(request.app.state, "continuous_recorder", None)
+    snapshot = getattr(request.app.state, "runtime_health_snapshot", None)
+    snapshot_cameras = snapshot.get("cameras") if isinstance(snapshot, dict) else None
     cameras = []
     for cam in config.cameras:
         buffer_frames: int | None = None
@@ -100,6 +115,12 @@ async def list_cameras(request: Request) -> dict[str, Any]:
             in auth_required_cameras,
             buffer_frames=buffer_frames,
         )
+        if isinstance(snapshot_cameras, dict):
+            cam_health = snapshot_cameras.get(cam.id)
+            if isinstance(cam_health, dict):
+                card["health"] = {
+                    key: cam_health.get(key) for key in _CAMERA_HEALTH_FIELDS if key in cam_health
+                }
         if card.get("stream_url"):
             card["stream_url"] = _redact_source(card["stream_url"])
         cameras.append(card)

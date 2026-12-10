@@ -2,6 +2,7 @@
  * Main Single Page Application controller for Lookout Web Viewer.
  */
 import { CameraSwitcher } from "./components/switcher.js";
+import { AiHealthBanner } from "./components/ai-health.js";
 import { LivePlayer } from "./components/live-player.js";
 import { EventPlayer } from "./components/event-player.js";
 import { LiveGrid } from "./components/live-grid.js";
@@ -81,6 +82,9 @@ class LookoutApp {
 
   initElements() {
     this.switcherEl = document.getElementById("switcher-container");
+    this.aiDegradedBannerEl = document.getElementById("ai-degraded-banner");
+    this.aiDegradedTextEl = document.getElementById("ai-degraded-text");
+    this.dismissAiDegradedBtn = document.getElementById("dismiss-ai-degraded");
     this.liveGridSection = document.getElementById("live-grid-section");
     this.liveGridContainer = document.getElementById("live-grid-container");
     this.focusStage = document.getElementById("focus-stage");
@@ -231,6 +235,11 @@ class LookoutApp {
 
   initComponents() {
     this.toastCenter = new ToastCenter({ container: this.toastStack });
+    this.aiHealthBanner = new AiHealthBanner({
+      banner: this.aiDegradedBannerEl,
+      text: this.aiDegradedTextEl,
+      dismissButton: this.dismissAiDegradedBtn,
+    });
     this.captureController = new CaptureController({ toastCenter: this.toastCenter });
     this.captureController.subscribe((cameraId, state) =>
       this.updateCaptureControls(cameraId, state)
@@ -374,6 +383,7 @@ class LookoutApp {
       onClose: () => {},
       onAiModeChanged: (mode) => {
         console.log("Runtime AI mode updated to:", mode);
+        this.refreshAiHealth();
       },
       onFocusViewChanged: (prefs) => this.updateFocusPreferences(prefs),
       onCamerasChanged: () => this.fetchCameras(),
@@ -2129,6 +2139,18 @@ class LookoutApp {
     }
   }
 
+  async refreshAiHealth() {
+    try {
+      const res = await fetch(resolveUrl("/api/health"));
+      // The aggregate status may be HTTP 503 for a hard runtime failure; the
+      // AI block is still worth rendering in that case.
+      const payload = await res.json();
+      if (this.aiHealthBanner) this.aiHealthBanner.update(payload);
+    } catch (err) {
+      console.warn("AI health refresh unavailable:", err);
+    }
+  }
+
   async fetchCameras() {
     try {
       const res = await fetch(resolveUrl("/api/cameras"));
@@ -2584,12 +2606,14 @@ class LookoutApp {
   }
 
   async start() {
+    await this.refreshAiHealth();
     await this.loadPublicConfig();
     await this.fetchCameras();
     await this.fetchEvents();
     this.connectSse();
     this.checkDeepLink();
     await this.openSettingsFromLocation();
+    setInterval(() => this.refreshAiHealth(), 30000);
   }
 }
 
