@@ -1294,6 +1294,10 @@
   gap: var(--space-1);
 }
 
+.grid-density-controls[hidden] {
+  display: none;
+}
+
 .grid-density-controls label {
   font-size: 0.75rem;
   margin-right: var(--space-1);
