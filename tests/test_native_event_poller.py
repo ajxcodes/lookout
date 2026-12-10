@@ -1209,3 +1209,36 @@ async def test_replay_after_restart_is_idempotent(tmp_path: Any) -> None:
     finally:
         conn.close()
     assert assets == 1
+
+
+async def test_local_only_camera_is_not_polled() -> None:
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="ring:?camera_id=1&device_id=abc",
+                native_provider="ring",
+                detection_mode="local",
+            )
+        ]
+    )
+    adapter = FakeAdapter({"door": _events()})
+    ingested: list[tuple[str, dict[str, Any]]] = []
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ingested.append((camera_id, payload))
+        return {"id": "x"}
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        interval=60.0,
+    )
+
+    assert poller._native_cameras() == []
+    await poller._tick()
+    assert adapter.since_calls == []
+    assert ingested == []

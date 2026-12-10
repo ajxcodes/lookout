@@ -34,13 +34,21 @@ from lookout.domain.frame_window import (
     resolve_window,
     sampling_interval,
 )
-from lookout.domain.local_detection import MotionGate
+from lookout.domain.local_detection import (
+    MotionGate,
+    motion_threshold_for_sensitivity,
+    resolve_detection_mode,
+    uses_local_detection,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_STDERR_DRAIN_TIMEOUT_SECONDS = 5.0
 _MAX_CANDIDATE_TASKS = 2
 _MOTION_THUMBNAIL_SIZE = (64, 64)
+_DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
+_DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
+_DEFAULT_CAMERA_SENSITIVITY = 0.5
 
 
 def _awaitable_dict_cls() -> Any:
@@ -84,6 +92,8 @@ class LocalCandidate:
     at: datetime
     frame: bytes
     motion_score: float
+    provider: str = ""
+    clip_seconds: float = 0.0
 
 
 @dataclass
@@ -94,6 +104,14 @@ class _LocalDetectionMetrics:
     sampling_errors: int = 0
     last_candidate_at: datetime | None = None
     last_suppressed_reason: str | None = None
+    ai_runs: int = 0
+    ai_classified: int = 0
+    ai_skipped: int = 0
+    recorded: int = 0
+    last_motion_at: datetime | None = None
+    last_ai_at: datetime | None = None
+    last_recorded_at: datetime | None = None
+    last_sampling_error: str | None = None
 
 
 def _utc(value: datetime) -> datetime:
@@ -204,6 +222,42 @@ class FrameRing:
         self._bytes = 0
 
 
+class MotionScorer:
+    """Per-camera 64x64 grayscale frame-difference scorer.
+
+    The score is the normalized mean absolute difference between consecutive
+    frames for a camera, in the 0..1 range. A camera's first frame scores 0.0.
+    """
+
+    def __init__(self, thumbnail_size: tuple[int, int] = _MOTION_THUMBNAIL_SIZE) -> None:
+        self.thumbnail_size = thumbnail_size
+        self._previous_thumbs: dict[str, bytes] = {}
+
+    def score(self, camera_id: str, frame: bytes) -> float | None:
+        """Return a normalized 0..1 frame-difference score, or ``None`` on error."""
+        try:
+            with Image.open(io.BytesIO(frame)) as image:
+                thumb = image.convert("L").resize(self.thumbnail_size)
+                pixels = thumb.tobytes()
+        except Exception as exc:  # noqa: BLE001 - a bad frame is not fatal
+            logger.debug("Motion scoring failed for %s: %s", camera_id, exc)
+            return None
+        previous = self._previous_thumbs.get(camera_id)
+        self._previous_thumbs[camera_id] = pixels
+        if previous is None or len(previous) != len(pixels):
+            return 0.0
+        total = sum(abs(current - prior) for current, prior in zip(pixels, previous, strict=False))
+        return total / (255.0 * len(pixels))
+
+    def reset(self, camera_id: str) -> None:
+        """Drop the stored previous thumbnail for one camera."""
+        self._previous_thumbs.pop(camera_id, None)
+
+    def reset_all(self) -> None:
+        """Drop every stored previous thumbnail."""
+        self._previous_thumbs.clear()
+
+
 class ContinuousRecorderService:
     """Supervised per-camera FFmpeg continuous segment recorder."""
 
@@ -290,6 +344,9 @@ class ContinuousRecorderService:
         self.frame_provider: Callable[[str], Awaitable[bytes] | bytes] | None = kwargs.get(
             "frame_provider"
         )
+        self.snapshot_provider: Callable[[str], Awaitable[bytes] | bytes] | None = kwargs.get(
+            "snapshot_provider"
+        )
         self.on_local_candidate: Callable[[LocalCandidate], Awaitable[None]] | None = kwargs.get(
             "on_local_candidate"
         )
@@ -308,8 +365,9 @@ class ContinuousRecorderService:
         self._samplers: dict[str, asyncio.Task[None]] = {}
         self._candidate_tasks: set[asyncio.Task[None]] = set()
         self._motion_gates: dict[str, MotionGate] = {}
+        self._motion_gate_signatures: dict[str, tuple[float, int, float]] = {}
         self._local_metrics: dict[str, _LocalDetectionMetrics] = {}
-        self._previous_thumbs: dict[str, bytes] = {}
+        self._motion_scorer = MotionScorer()
         self.restart_count: int = 0
         self.backoff_seconds: int = 1
 
@@ -336,6 +394,93 @@ class ContinuousRecorderService:
 
     def _global_enabled(self) -> bool:
         return bool(getattr(self.continuous_config, "enabled", False))
+
+    def _detection_mode(self, cam: Any) -> str:
+        return resolve_detection_mode(
+            getattr(cam, "detection_mode", None),
+            global_local_enabled=self._local_detection_enabled(),
+        )
+
+    def _detection_enabled(self, cam: Any) -> bool:
+        """Whether the local sampler/motion path runs for this camera."""
+        if not getattr(cam, "enabled", True) or not self._buffer_enabled():
+            return False
+        return uses_local_detection(
+            getattr(cam, "detection_mode", None),
+            global_local_enabled=self._local_detection_enabled(),
+        )
+
+    def _buffer_eligible(self, cam: Any) -> bool:
+        """Whether a camera may own a rolling frame ring and sampler."""
+        if not getattr(cam, "enabled", True) or not self._buffer_enabled():
+            return False
+        return self._is_recorded(cam) or self._detection_enabled(cam)
+
+    def _configured_detection_interval(self, cam: Any) -> float:
+        """Return the explicitly configured interval, or ``0`` when inheriting."""
+        raw = getattr(cam, "detection_interval_seconds", 0.0)
+        try:
+            interval = float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+        return interval if interval > 0 else 0.0
+
+    def _detection_interval_seconds(self, cam: Any) -> float:
+        configured = self._configured_detection_interval(cam)
+        if configured > 0:
+            return configured
+        if self._is_ring(cam):
+            return _DEFAULT_RING_DETECTION_INTERVAL_SECONDS
+        return 1.0 / self._buffer_fps()
+
+    def _detection_cooldown_seconds(self, cam: Any) -> float:
+        raw = getattr(cam, "detection_cooldown_seconds", None)
+        if raw is not None:
+            try:
+                return max(0.0, float(raw))
+            except (TypeError, ValueError):
+                pass
+        return float(self._cfg("candidate_cooldown_seconds", _DEFAULT_CANDIDATE_COOLDOWN_SECONDS))
+
+    def _detection_min_frames(self, cam: Any) -> int:
+        if self._is_ring(cam):
+            return 1
+        return max(1, int(self._cfg("motion_min_frames", 2)))
+
+    def _detection_threshold(self, cam: Any) -> float:
+        sensitivity = getattr(cam, "sensitivity", _DEFAULT_CAMERA_SENSITIVITY)
+        base = float(self._cfg("motion_threshold", 0.015))
+        return motion_threshold_for_sensitivity(sensitivity, base)
+
+    def _detection_clip_seconds(self, cam: Any) -> float:
+        raw = getattr(cam, "detection_clip_seconds", None)
+        if raw is not None:
+            try:
+                value = float(raw)
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+        try:
+            return float(getattr(cam, "record_duration", 10.0) or 10.0)
+        except (TypeError, ValueError):
+            return 10.0
+
+    def _gate_for(self, cam: Any) -> MotionGate:
+        cid = self._camera_id(cam)
+        signature = (
+            self._detection_threshold(cam),
+            self._detection_min_frames(cam),
+            self._detection_cooldown_seconds(cam),
+        )
+        if self._motion_gate_signatures.get(cid) != signature:
+            self._motion_gates[cid] = MotionGate(
+                threshold=signature[0],
+                min_frames=signature[1],
+                cooldown_seconds=signature[2],
+            )
+            self._motion_gate_signatures[cid] = signature
+        return self._motion_gates[cid]
 
     def _effective_enabled(self, cam: Any) -> bool:
         if not getattr(cam, "enabled", True):
@@ -377,7 +522,7 @@ class ContinuousRecorderService:
         result: list[Any] = []
         for cam in self.cameras:
             per = getattr(cam, "continuous_recording", None)
-            if self._effective_enabled(cam) or per is not None:
+            if self._effective_enabled(cam) or per is not None or self._detection_enabled(cam):
                 result.append(cam)
         return result
 
@@ -413,6 +558,11 @@ class ContinuousRecorderService:
                     )
                     st["running"] = False
                     st["healthy"] = False
+            if self._detection_enabled(cam) and not self._is_recorded(cam):
+                st = self._state[cid]
+                st["state"] = "detection"
+                st["running"] = False
+                st["healthy"] = False
 
     def _new_state(
         self,
@@ -558,9 +708,7 @@ class ContinuousRecorderService:
     def _ring_for(self, camera_id: str) -> FrameRing | None:
         """Return the camera's frame ring only when the camera is buffer-eligible."""
         cam = self._camera_by_id(str(camera_id))
-        if cam is None or not self._buffer_enabled():
-            return None
-        if not self._is_recorded(cam) or self._is_ring(cam):
+        if cam is None or not self._buffer_eligible(cam):
             return None
         return self._rings.get(str(camera_id))
 
@@ -585,9 +733,11 @@ class ContinuousRecorderService:
         """Push one frame into the camera's rolling buffer (synchronous)."""
         cid = str(camera_id)
         cam = self._camera_by_id(cid)
-        if cam is None or not self._buffer_enabled() or not self._is_recorded(cam):
+        if cam is None or not self._buffer_eligible(cam):
             return False
-        if self._is_ring(cam) or not frame:
+        if not frame:
+            return False
+        if self._is_ring(cam) and not self._detection_enabled(cam):
             return False
         ring = self._ensure_ring(cid)
         moment = _utc(at) if isinstance(at, datetime) else datetime.now(UTC)
@@ -597,32 +747,33 @@ class ContinuousRecorderService:
             logger.debug("Frame buffer push failed for %s: %s", cid, exc)
             return False
 
-        if not self._local_detection_enabled() or self.on_local_candidate is None:
+        if not self._detection_enabled(cam) or self.on_local_candidate is None:
             return True
         score = self._motion_score(cid, frame)
         if score is None:
             return True
-        gate = self._motion_gates.get(cid)
-        if gate is None:
-            gate = MotionGate(
-                threshold=float(self._cfg("motion_threshold", 0.015)),
-                min_frames=int(self._cfg("motion_min_frames", 2)),
-                cooldown_seconds=float(self._cfg("candidate_cooldown_seconds", 30.0)),
-            )
-            self._motion_gates[cid] = gate
+        gate = self._gate_for(cam)
         if not gate.observe(cid, score, moment):
             return True
-        bucket = int(moment.timestamp() // max(1.0, self._dedupe_window_seconds()))
-        candidate = LocalCandidate(
-            camera_id=cid,
-            candidate_id=str(uuid5(NAMESPACE_URL, f"local:{cid}:{bucket}")),
-            at=moment,
-            frame=bytes(frame),
-            motion_score=score,
-        )
         metrics = self._metrics_for(cid)
         metrics.candidates += 1
         metrics.last_candidate_at = moment
+        metrics.last_motion_at = moment
+        clip_seconds = self._detection_clip_seconds(cam)
+        candidate = LocalCandidate(
+            camera_id=cid,
+            candidate_id=str(
+                uuid5(
+                    NAMESPACE_URL,
+                    f"local:{cid}:{moment.isoformat()}:{metrics.candidates}",
+                )
+            ),
+            at=moment,
+            frame=bytes(frame),
+            motion_score=score,
+            provider=self._provider_of(cam),
+            clip_seconds=clip_seconds,
+        )
         if len(self._candidate_tasks) >= _MAX_CANDIDATE_TASKS:
             metrics.dropped_busy += 1
             return True
@@ -637,19 +788,7 @@ class ContinuousRecorderService:
 
     def _motion_score(self, camera_id: str, frame: bytes) -> float | None:
         """Return a normalized 0..1 frame-difference score, or ``None`` on error."""
-        try:
-            with Image.open(io.BytesIO(frame)) as image:
-                thumb = image.convert("L").resize(_MOTION_THUMBNAIL_SIZE)
-                pixels = thumb.tobytes()
-        except Exception as exc:  # noqa: BLE001 - a bad frame is not fatal
-            logger.debug("Motion scoring failed for %s: %s", camera_id, exc)
-            return None
-        previous = self._previous_thumbs.get(camera_id)
-        self._previous_thumbs[camera_id] = pixels
-        if previous is None or len(previous) != len(pixels):
-            return 0.0
-        total = sum(abs(current - prior) for current, prior in zip(pixels, previous, strict=False))
-        return total / (255.0 * len(pixels))
+        return self._motion_scorer.score(str(camera_id), frame)
 
     async def _deliver_candidate(self, candidate: LocalCandidate) -> None:
         callback = self.on_local_candidate
@@ -662,24 +801,45 @@ class ContinuousRecorderService:
         except Exception as exc:  # noqa: BLE001 - delivery must not break the sampler
             logger.warning("Local candidate delivery failed for %s: %s", candidate.camera_id, exc)
 
+    def _note_sampling_error(self, camera_id: str, token: str) -> None:
+        """Count a failed sample and retain only a safe token/class name."""
+        metrics = self._metrics_for(camera_id)
+        metrics.sampling_errors += 1
+        metrics.last_sampling_error = token
+
     async def _sample_loop(self, camera_id: str) -> None:
-        """Sample frames from the injected provider into the camera's ring."""
-        provider = self.frame_provider
+        """Sample frames from the camera's provider into its ring."""
+        cam = self._camera_by_id(camera_id)
+        if cam is None:
+            return
+        ring_mode = self._is_ring(cam)
+        provider = self.snapshot_provider if ring_mode else self.frame_provider
         if provider is None:
             return
         base_interval = 1.0 / self._buffer_fps()
+        interval = self._detection_interval_seconds(cam)
+        configured_interval = self._configured_detection_interval(cam)
         failures = 0
         while not self._stop_event.is_set():
             ring = self._rings.get(camera_id)
             if ring is None:
                 return
-            pressure = bool(ring.stats()["pressure"])
-            if not pressure and self.pressure_provider is not None:
-                with contextlib.suppress(Exception):
-                    pressure = bool(self.pressure_provider())
-            interval = sampling_interval(base_interval, pressure=pressure)
+            started = time.monotonic()
+            if ring_mode:
+                sleep_after = interval
+            else:
+                pressure = bool(ring.stats()["pressure"])
+                if not pressure and self.pressure_provider is not None:
+                    with contextlib.suppress(Exception):
+                        pressure = bool(self.pressure_provider())
+                if configured_interval > 0:
+                    # A detection-only stream camera honours its configured
+                    # cadence; pressure may only slow the sampler further.
+                    sleep_after = interval * 2.0 if pressure else interval
+                else:
+                    sleep_after = sampling_interval(base_interval, pressure=pressure)
             if failures:
-                interval = min(interval * 2 ** min(failures, 4), 30.0)
+                sleep_after = min(sleep_after * 2 ** min(failures, 4), 30.0)
             try:
                 result = provider(camera_id)
                 frame = await result if inspect.isawaitable(result) else result
@@ -688,22 +848,33 @@ class ContinuousRecorderService:
                     failures = 0
                 else:
                     failures += 1
+                    self._note_sampling_error(camera_id, "empty_frame")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - sampling is best effort
                 failures += 1
-                self._metrics_for(camera_id).sampling_errors += 1
+                self._note_sampling_error(camera_id, type(exc).__name__)
                 logger.debug("Frame sampling failed for %s: %s", camera_id, exc)
+            if ring_mode:
+                # Start-to-start cadence: the ~5.8 s Ring snapshot latency is
+                # part of the interval rather than added on top of it.
+                elapsed = time.monotonic() - started
+                delay = max(0.0, sleep_after - elapsed)
+            else:
+                delay = sleep_after
             try:
-                await asyncio.sleep(interval)
+                await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 raise
 
     def _start_sampler(self, camera_id: str) -> None:
-        if self.frame_provider is None or not self._buffer_enabled():
+        if not self._buffer_enabled():
             return
         cam = self._camera_by_id(camera_id)
-        if cam is None or not self._is_recorded(cam) or self._is_ring(cam):
+        if cam is None or not self._buffer_eligible(cam):
+            return
+        provider = self.snapshot_provider if self._is_ring(cam) else self.frame_provider
+        if provider is None:
             return
         self._ensure_ring(camera_id)
         existing = self._samplers.get(camera_id)
@@ -816,17 +987,65 @@ class ContinuousRecorderService:
         metrics.deduped += 1
         metrics.last_suppressed_reason = reason
 
+    def note_candidate_ai(self, camera_id: str, *, classified: bool) -> None:
+        """Record that AI ran on a local candidate and whether it classified it."""
+        metrics = self._metrics_for(str(camera_id))
+        metrics.ai_runs += 1
+        if classified:
+            metrics.ai_classified += 1
+        metrics.last_ai_at = datetime.now(UTC)
+
+    def note_candidate_ai_skipped(self, camera_id: str) -> None:
+        """Record that a local candidate bypassed AI because the camera disabled it."""
+        metrics = self._metrics_for(str(camera_id))
+        metrics.ai_skipped += 1
+        metrics.last_ai_at = datetime.now(UTC)
+
+    def note_candidate_recorded(self, camera_id: str) -> None:
+        """Record that a local candidate's clip was persisted."""
+        metrics = self._metrics_for(str(camera_id))
+        metrics.recorded += 1
+        metrics.last_recorded_at = datetime.now(UTC)
+
     def _local_detection_stats(self, camera_id: str) -> dict[str, Any]:
         metrics = self._metrics_for(str(camera_id))
+        cam = self._camera_by_id(str(camera_id))
+        enabled = bool(cam is not None and self._detection_enabled(cam))
+        sampler = self._samplers.get(str(camera_id))
+        running = bool(sampler is not None and not sampler.done())
+        threshold = self._detection_threshold(cam) if cam is not None else None
+        min_frames = self._detection_min_frames(cam) if cam is not None else None
+        cooldown = self._detection_cooldown_seconds(cam) if cam is not None else None
+        interval = self._detection_interval_seconds(cam) if cam is not None else None
         return {
-            "enabled": self._local_detection_enabled(),
+            "enabled": enabled,
+            "mode": self._detection_mode(cam) if cam is not None else "cloud",
+            "running": running,
+            "sampling_interval_seconds": interval,
+            "threshold": threshold,
+            "min_frames": min_frames,
+            "cooldown_seconds": cooldown,
             "candidates": metrics.candidates,
             "deduped": metrics.deduped,
             "dropped_busy": metrics.dropped_busy,
             "sampling_errors": metrics.sampling_errors,
+            "ai_runs": metrics.ai_runs,
+            "ai_classified": metrics.ai_classified,
+            "ai_skipped": metrics.ai_skipped,
+            "recorded": metrics.recorded,
             "last_candidate_at": metrics.last_candidate_at.isoformat()
             if metrics.last_candidate_at is not None
             else None,
+            "last_motion_at": metrics.last_motion_at.isoformat()
+            if metrics.last_motion_at is not None
+            else None,
+            "last_ai_at": metrics.last_ai_at.isoformat()
+            if metrics.last_ai_at is not None
+            else None,
+            "last_recorded_at": metrics.last_recorded_at.isoformat()
+            if metrics.last_recorded_at is not None
+            else None,
+            "last_sampling_error": metrics.last_sampling_error,
             "last_suppressed_reason": metrics.last_suppressed_reason,
         }
 
@@ -1378,7 +1597,7 @@ class ContinuousRecorderService:
                 state["running"] = False
                 state["last_error"] = reason
                 logger.warning("Continuous recording unsupported for camera %s: %s", cid, reason)
-            elif not enabled:
+            elif not enabled and not self._detection_enabled(cam):
                 # Disabled cameras are omitted from status by default; keep state minimal.
                 state["state"] = "disabled"
                 state["healthy"] = False
@@ -1389,6 +1608,12 @@ class ContinuousRecorderService:
             if cid in self._tasks and not self._tasks[cid].done():
                 continue
             self._tasks[cid] = asyncio.create_task(self._supervise(cam))
+
+        # Detection sampling is independent of a healthy continuous segment:
+        # detection-only cameras and Ring snapshot cameras own only a sampler.
+        for cam in self.cameras:
+            if self._buffer_eligible(cam):
+                self._start_sampler(self._camera_id(cam))
 
     async def start_all(self, *args: Any, **kwargs: Any) -> None:
         await self.start(*args, **kwargs)
@@ -1419,12 +1644,16 @@ class ContinuousRecorderService:
             state["enabled"] = enabled
             state["supported"] = supported
             state["unsupported_reason"] = reason
-            if enabled and not supported:
+            if self._detection_enabled(cam):
+                state["state"] = "detection"
+                self._start_sampler(cid)
+            elif enabled and not supported:
                 state["state"] = "unsupported"
                 state["last_error"] = reason
             return
         cid = str(camera_id)
         self._refresh_camera_set()
+        self._start_sampler(cid)
         if cid in self._tasks and not self._tasks[cid].done():
             return
         self._tasks[cid] = asyncio.create_task(self._supervise(cam))
@@ -1434,6 +1663,50 @@ class ContinuousRecorderService:
 
     async def ensure_cameras(self, *args: Any, **kwargs: Any) -> None:
         await self.start(*args, **kwargs)
+
+    async def reconcile_camera(self, camera_id: Any) -> None:
+        """Apply a settings change to one camera's sampler and segment supervisor."""
+        cid = str(camera_id)
+        cam = self._find_camera(cid)
+        self._refresh_camera_set()
+        if cam is None:
+            await self.stop_camera(cid)
+            return
+
+        # Settings changed: stop the old sampler and drop per-camera motion
+        # state so a new threshold/min-frame/cooldown cannot inherit stale data.
+        await self._stop_sampler(cid)
+        self._motion_scorer.reset(cid)
+        self._motion_gates.pop(cid, None)
+        self._motion_gate_signatures.pop(cid, None)
+
+        if self._is_recorded(cam):
+            self._start_sampler(cid)
+            if cid not in self._tasks or self._tasks[cid].done():
+                self._tasks[cid] = asyncio.create_task(self._supervise(cam))
+            return
+
+        # No longer continuously recorded: stop the supervisor and any child.
+        task = self._tasks.pop(cid, None)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        proc = self._processes.pop(cid, None)
+        await terminate_and_reap(proc, cleanup_group=True)
+        self._healthy_ids.discard(cid)
+        state = self._state.get(cid)
+        if state is not None:
+            if self._detection_enabled(cam):
+                state["state"] = "detection"
+                state["running"] = False
+                state["healthy"] = False
+                self._start_sampler(cid)
+            else:
+                state["state"] = "disabled"
+                state["running"] = False
+                state["healthy"] = False
+        await self._notify_preload_change()
 
     def _find_camera(self, camera_id: Any) -> Any | None:
         cid = str(camera_id)
@@ -1459,7 +1732,9 @@ class ContinuousRecorderService:
             cam = self._camera_by_id(cid)
             state["running"] = False
             state["healthy"] = False
-            if cam is not None and not self._effective_enabled(cam):
+            if cam is not None and self._detection_enabled(cam) and not self._is_recorded(cam):
+                state["state"] = "detection"
+            elif cam is not None and not self._effective_enabled(cam):
                 state["state"] = "disabled"
             else:
                 state["state"] = "stopped"
@@ -1527,6 +1802,14 @@ class ContinuousRecorderService:
             proc_alive = proc is not None and self._exit_code(proc) is None
             task_alive = task is not None and not task.done()
             st["running"] = bool(proc_alive and task_alive)
+            # Detection-only cameras are neither recording nor disabled: they
+            # own a sampler and buffer but no segment supervisor.
+            detection_only = self._detection_enabled(cam) and not self._is_recorded(cam)
+            if detection_only:
+                st["state"] = "detection"
+                st["running"] = False
+                st["healthy"] = False
+                continue
             # Normalize unsupported/disabled states.
             if not st.get("supported", False):
                 if st.get("enabled") or self._is_ring(cam):
@@ -1557,12 +1840,18 @@ class ContinuousRecorderService:
             if st is None:
                 continue
             per = getattr(cam, "continuous_recording", None)
-            # Report only explicit opt-ins and inherited-on supported cameras.
+            # Report only explicit opt-ins and inherited-on supported cameras,
+            # plus detection-only cameras that own a local sampler.
             # Explicitly opted-out cameras (per False) and disabled inherited
-            # cameras (per None, not effectively enabled) are omitted.
-            if per is False:
+            # cameras (per None, not effectively enabled) are omitted unless
+            # local detection is enabled for them.
+            if per is False and not self._detection_enabled(cam):
                 continue
-            if per is None and not self._effective_enabled(cam):
+            if (
+                per is None
+                and not self._effective_enabled(cam)
+                and not self._detection_enabled(cam)
+            ):
                 continue
             entry = dict(st)
             entry["buffer"] = self.buffer_stats(cid)

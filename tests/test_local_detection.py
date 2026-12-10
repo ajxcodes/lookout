@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from lookout.domain.local_detection import MotionGate, choose_dedupe_target
+from lookout.domain.local_detection import (
+    MotionGate,
+    choose_dedupe_target,
+    motion_threshold_for_sensitivity,
+    resolve_detection_mode,
+)
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
 
 
@@ -79,3 +84,20 @@ def test_choose_dedupe_target_ignores_outside_window_and_wrong_source() -> None:
     far = _event("far", now - timedelta(seconds=120), native_event_id="native-1")
     wrong = _event("wrong", now, local_candidate=True)
     assert choose_dedupe_target([far, wrong], at=now, window_seconds=60.0, source="local") is None
+
+
+def test_detection_mode_resolution_prefers_explicit_override() -> None:
+    assert resolve_detection_mode("local", global_local_enabled=False) == "local"
+    assert resolve_detection_mode("cloud", global_local_enabled=True) == "cloud"
+    assert resolve_detection_mode("both", global_local_enabled=False) == "both"
+    assert resolve_detection_mode(None, global_local_enabled=False) == "cloud"
+    assert resolve_detection_mode(None, global_local_enabled=True) == "both"
+
+
+def test_motion_threshold_scales_with_camera_sensitivity() -> None:
+    base = 0.02
+    assert motion_threshold_for_sensitivity(0.5, base) == base
+    assert motion_threshold_for_sensitivity(1.0, base) < base
+    assert motion_threshold_for_sensitivity(0.0, base) > base
+    assert motion_threshold_for_sensitivity(1.0, 0.0) == 0.0
+    assert motion_threshold_for_sensitivity(0.0, 1.0) == 1.0

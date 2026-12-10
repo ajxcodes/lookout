@@ -61,3 +61,56 @@ async def test_clip_ready_uses_buffered_frames_when_samples_missing() -> None:
     await app.state.on_clip_ready(event)
 
     assert detector.calls and len(detector.calls[0]) == 4
+
+
+def _ai_disabled_both_mode_app() -> tuple[Any, InMemoryEventRepository, _Detector]:
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                detection_mode="both",
+                detection_ai_enabled=False,
+            )
+        ]
+    )
+    repo = InMemoryEventRepository()
+    detector = _Detector()
+    app = create_app(config=cfg, repository=repo, event_service=detector)  # type: ignore[arg-type]
+    app.state.continuous_recorder = _BufferRecorder([b"f1", b"f2"])
+    return app, repo, detector
+
+
+async def test_provider_event_enriches_when_local_ai_disabled() -> None:
+    app, repo, detector = _ai_disabled_both_mode_app()
+    event = CameraEvent(
+        id="evt-provider",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="provider motion",
+        metadata={"kind": "motion", "provider": "ring"},
+    )
+    await repo.save(event)
+    await app.state.on_clip_ready(event)
+
+    assert detector.calls, "provider cloud events must still be enriched"
+
+
+async def test_local_candidate_skips_enrichment_when_local_ai_disabled() -> None:
+    app, repo, detector = _ai_disabled_both_mode_app()
+    event = CameraEvent(
+        id="evt-local",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="local motion",
+        metadata={"kind": "local_motion", "local_candidate": True},
+    )
+    await repo.save(event)
+    await app.state.on_clip_ready(event)
+
+    assert detector.calls == [], "local candidates must honour the AI toggle"

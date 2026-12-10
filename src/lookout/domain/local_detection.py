@@ -8,6 +8,62 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+DetectionMode = Literal["cloud", "local", "both"]
+
+_DETECTION_MODES: frozenset[str] = frozenset({"cloud", "local", "both"})
+_DEFAULT_SENSITIVITY = 0.5
+_SENSITIVITY_FACTOR_INTERCEPT = 1.5
+
+
+def resolve_detection_mode(mode: str | None, *, global_local_enabled: bool) -> DetectionMode:
+    """Resolve a camera's detection mode against the global local-detection flag.
+
+    An explicit ``cloud``/``local``/``both`` always wins. ``None`` inherits the
+    global switch: enabled resolves to ``both`` so provider cloud events keep
+    flowing alongside the new local path, disabled resolves to ``cloud`` so the
+    historical behaviour is preserved exactly.
+    """
+    if isinstance(mode, str) and mode in _DETECTION_MODES:
+        return mode  # type: ignore[return-value]
+    return "both" if global_local_enabled else "cloud"
+
+
+def uses_cloud_events(mode: str | None, *, global_local_enabled: bool) -> bool:
+    """Whether provider cloud history should still be polled for this camera."""
+    return resolve_detection_mode(mode, global_local_enabled=global_local_enabled) in (
+        "cloud",
+        "both",
+    )
+
+
+def uses_local_detection(mode: str | None, *, global_local_enabled: bool) -> bool:
+    """Whether this camera should run the local sampling/detection path."""
+    return resolve_detection_mode(mode, global_local_enabled=global_local_enabled) in (
+        "local",
+        "both",
+    )
+
+
+def motion_threshold_for_sensitivity(sensitivity: float, base_threshold: float) -> float:
+    """Scale the base motion threshold by a camera's 0..1 sensitivity.
+
+    ``0.5`` returns the base unchanged, a higher sensitivity lowers the
+    threshold (smaller frame differences count as motion), and a lower
+    sensitivity raises it. The result is clamped to the normalized 0..1 range.
+    """
+    try:
+        value = float(sensitivity)
+    except (TypeError, ValueError):
+        value = _DEFAULT_SENSITIVITY
+    try:
+        base = float(base_threshold)
+    except (TypeError, ValueError):
+        base = 0.0
+    value = max(0.0, min(1.0, value))
+    base = max(0.0, min(1.0, base))
+    factor = _SENSITIVITY_FACTOR_INTERCEPT - value
+    return max(0.0, min(1.0, base * factor))
+
 
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:

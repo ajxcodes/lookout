@@ -795,3 +795,76 @@ async def test_health_reports_recording_and_buffer_pressure() -> None:
     assert recording["local_candidates"] == 2
     assert recording["deduped"] == 1
     assert recording["cameras"]["cam1"]["buffer_frames"] == 12
+
+
+class _DetectionRecorder:
+    def __init__(self, last_motion: datetime) -> None:
+        self.last_motion = last_motion
+
+    def status(self) -> dict[str, Any]:
+        stamp = self.last_motion.isoformat()
+        return {
+            "door": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+                "buffer": {"frames": 4, "bytes": 512, "pressure": False},
+                "local_detection": {
+                    "enabled": True,
+                    "mode": "both",
+                    "running": True,
+                    "candidates": 3,
+                    "deduped": 1,
+                    "ai_runs": 2,
+                    "ai_classified": 1,
+                    "ai_skipped": 0,
+                    "recorded": 2,
+                    "last_motion_at": stamp,
+                    "last_ai_at": stamp,
+                    "last_recorded_at": stamp,
+                    "last_sampling_error": None,
+                },
+            }
+        }
+
+
+async def test_health_reports_local_detection_counters() -> None:
+    now = datetime.now(UTC)
+    camera = SimpleNamespace(
+        id="door", enabled=True, native_provider="ring", detection_mode="local"
+    )
+    config = SimpleNamespace(
+        cameras=[camera],
+        wyze=SimpleNamespace(native_ingestion=False),
+        ring=SimpleNamespace(native_ingestion=True),
+        runtime_health=RuntimeHealthConfig(),
+    )
+    state = _state(now=now, config=config)
+    state.continuous_recorder = _DetectionRecorder(now)
+
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    recording = payload["checks"]["recording"]
+    camera_block = recording["cameras"]["door"]
+    assert recording["required"] is True
+    assert camera_block["mode"] == "both"
+    assert camera_block["detection_running"] is True
+    assert camera_block["ai_runs"] == 2
+    assert camera_block["ai_classified"] == 1
+    assert camera_block["recorded"] == 2
+    assert camera_block["last_motion_at"] == now.isoformat()
+    assert camera_block["last_ai_at"] == now.isoformat()
+    assert camera_block["last_recorded_at"] == now.isoformat()
+
+    sibling = payload["cameras"]["door"]["local_detection"]
+    assert sibling["mode"] == "both"
+    assert sibling["ai_runs"] == 2
+    assert sibling["recorded"] == 2
+
+    # A local-only native camera must not require a poller.
+    assert payload["checks"]["poller"]["required"] is False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -223,3 +224,217 @@ def test_stop_camera_terminates_process_and_sampler(tmp_path: Path) -> None:
         assert "cam1" not in recorder._samplers
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_ring_detection_sampler_emits_local_candidate(tmp_path: Path) -> None:
+    candidates = []
+    spawned: list[int] = []
+    counter = {"n": 0}
+
+    async def snapshot_provider(_camera_id: str) -> bytes:
+        counter["n"] += 1
+        await asyncio.sleep(0.01)
+        return _jpeg(counter["n"] * 30)
+
+    async def on_candidate(candidate) -> None:
+        candidates.append(candidate)
+
+    async def factory(*_args, **_kwargs):
+        spawned.append(1)
+        raise RuntimeError("Ring must not spawn a segment recorder")
+
+    cfg = LookoutConfig(
+        continuous_recording={
+            "local_detection_enabled": False,
+            "motion_min_frames": 1,
+            "candidate_cooldown_seconds": 0.0,
+        },
+        cameras=[
+            CameraConfig(
+                id="ring1",
+                name="Ring",
+                stream_url="ring://1",
+                provider="ring",
+                native_provider="ring",
+                detection_mode="local",
+                detection_interval_seconds=0.05,
+            )
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        snapshot_provider=snapshot_provider,
+        on_local_candidate=on_candidate,
+        process_factory=factory,
+    )
+    await recorder.start()
+    for _ in range(100):
+        if candidates:
+            break
+        await asyncio.sleep(0.05)
+    await recorder.stop()
+
+    assert candidates
+    assert recorder.buffer_stats("ring1")["frames"] >= 1
+    assert spawned == []
+    assert candidates[0].provider == "ring"
+
+
+@pytest.mark.asyncio
+async def test_detection_only_wyze_camera_buffers_without_continuous_recording(
+    tmp_path: Path,
+) -> None:
+    candidates = []
+    spawned: list[int] = []
+    counter = {"n": 0}
+
+    async def frame_provider(_camera_id: str) -> bytes:
+        counter["n"] += 1
+        await asyncio.sleep(0.01)
+        return _jpeg(counter["n"] * 30)
+
+    async def on_candidate(candidate) -> None:
+        candidates.append(candidate)
+
+    async def factory(*_args, **_kwargs):
+        spawned.append(1)
+        raise RuntimeError("detection-only camera must not spawn a segment recorder")
+
+    cfg = LookoutConfig(
+        continuous_recording={
+            "enabled": False,
+            "local_detection_enabled": False,
+            "motion_min_frames": 1,
+            "candidate_cooldown_seconds": 0.0,
+        },
+        cameras=[
+            CameraConfig(
+                id="wyze1",
+                name="Wyze",
+                stream_url="rtsp://go2rtc.local/wyze1",
+                provider="wyze",
+                native_provider="wyze",
+                detection_mode="local",
+                continuous_recording=False,
+            )
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        frame_provider=frame_provider,
+        on_local_candidate=on_candidate,
+        process_factory=factory,
+    )
+    await recorder.start()
+    for _ in range(100):
+        if candidates:
+            break
+        await asyncio.sleep(0.05)
+    await recorder.stop()
+
+    assert candidates
+    assert recorder.buffer_stats("wyze1")["frames"] >= 1
+    assert spawned == []
+    assert recorder._processes == {}
+
+
+@pytest.mark.asyncio
+async def test_detection_only_wyze_camera_honours_configured_interval(tmp_path: Path) -> None:
+    """The per-camera interval drives stream-camera cadence, not buffer_fps."""
+
+    call_times: list[float] = []
+
+    async def frame_provider(_camera_id: str) -> bytes:
+        call_times.append(time.monotonic())
+        return _jpeg()
+
+    cfg = LookoutConfig(
+        continuous_recording={
+            "enabled": False,
+            # Default buffer cadence would be 2 s; the configured detection
+            # interval is far shorter, so the extra samples prove it is used.
+            "buffer_fps": 0.5,
+            "local_detection_enabled": False,
+            "motion_min_frames": 1,
+            "candidate_cooldown_seconds": 0.0,
+        },
+        cameras=[
+            CameraConfig(
+                id="wyze1",
+                name="Wyze",
+                stream_url="rtsp://go2rtc.local/wyze1",
+                provider="wyze",
+                native_provider="wyze",
+                detection_mode="local",
+                detection_interval_seconds=0.05,
+                continuous_recording=False,
+            )
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        frame_provider=frame_provider,
+    )
+    await recorder.start()
+    await asyncio.sleep(0.35)
+    await recorder.stop()
+
+    cam = cfg.cameras[0]
+    assert recorder._configured_detection_interval(cam) == pytest.approx(0.05)
+    detection = recorder.status()["wyze1"]["local_detection"]
+    assert detection["sampling_interval_seconds"] == pytest.approx(0.05)
+    # A 2 s buffer cadence yields one immediate sample in this window; the
+    # configured 0.05 s cadence yields several.
+    assert len(call_times) >= 3
+    gaps = [later - earlier for earlier, later in zip(call_times, call_times[1:], strict=False)]
+    assert gaps and max(gaps) < 1.0
+
+
+@pytest.mark.asyncio
+async def test_ring_snapshot_failure_records_sampling_error_and_backs_off(
+    tmp_path: Path,
+) -> None:
+    secret = "https://media.example.invalid/snapshot.jpg?sig=SECRET-TOKEN"
+
+    async def snapshot_provider(_camera_id: str) -> bytes:
+        raise ValueError(secret)
+
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="ring1",
+                name="Ring",
+                stream_url="ring://1",
+                provider="ring",
+                native_provider="ring",
+                detection_mode="local",
+                detection_interval_seconds=0.05,
+            )
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        snapshot_provider=snapshot_provider,
+        on_local_candidate=lambda _candidate: asyncio.sleep(0),
+    )
+    await recorder.start()
+    for _ in range(50):
+        if recorder.status()["ring1"]["local_detection"]["sampling_errors"] >= 1:
+            break
+        await asyncio.sleep(0.02)
+    await recorder.stop()
+
+    detection = recorder.status()["ring1"]["local_detection"]
+    assert detection["sampling_errors"] >= 1
+    assert detection["candidates"] == 0
+    assert detection["last_sampling_error"] == "ValueError"
+    assert secret not in str(detection)

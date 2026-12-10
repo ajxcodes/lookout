@@ -18,6 +18,11 @@ export function buildCameraSettingsPayload({
   notificationsEnabled,
   continuousRecording,
   icon,
+  detectionMode,
+  detectionIntervalSeconds,
+  detectionCooldownSeconds,
+  detectionClipSeconds,
+  detectionAiEnabled,
 } = {}) {
   const payload = {};
   if (name !== undefined) payload.name = String(name).trim();
@@ -34,5 +39,22 @@ export function buildCameraSettingsPayload({
     payload.continuous_recording = Boolean(continuousRecording);
   }
   if (icon !== undefined) payload.icon = normalizeEmoji(icon);
+  if (detectionMode !== undefined) payload.detection_mode = detectionMode || null;
+  if (detectionIntervalSeconds !== undefined) {
+    payload.detection_interval_seconds = Number(detectionIntervalSeconds);
+  }
+  if (detectionCooldownSeconds !== undefined) {
+    payload.detection_cooldown_seconds =
+      detectionCooldownSeconds === null || detectionCooldownSeconds === ""
+        ? null
+        : Number(detectionCooldownSeconds);
+  }
+  if (detectionClipSeconds !== undefined) {
+    payload.detection_clip_seconds =
+      detectionClipSeconds === null || detectionClipSeconds === "" ? null : Number(detectionClipSeconds);
+  }
+  if (detectionAiEnabled !== undefined) {
+    payload.detection_ai_enabled = Boolean(detectionAiEnabled);
+  }
   return payload;
 }
