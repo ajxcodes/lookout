@@ -19,12 +19,12 @@
     </div>
 
     <div class="header-actions">
-      <button class="btn btn-sm" id="jump-to-events-btn" type="button" data-icon="🕘" aria-label="Jump to events" title="Jump to events">🕘 Events</button>
+      <button class="btn btn-sm" id="jump-to-events-btn" type="button" data-icon="🕘" aria-label="Jump to events" title="Jump to events"><span aria-hidden="true">🕘</span> Events</button>
       <div class="view-mode-toggles">
-        <button class="btn btn-sm active" id="view-grid-btn" type="button" data-icon="▦" aria-label="All cameras grid" title="All cameras grid">▦ Grid</button>
-        <button class="btn btn-sm" id="view-focus-btn" type="button" data-icon="🔍" aria-label="Focus view" title="Focus view">🔍 Focus</button>
+        <button class="btn btn-sm active" id="view-grid-btn" type="button" data-icon="▦" aria-label="All cameras grid" title="All cameras grid"><span aria-hidden="true">▦</span> Grid</button>
+        <button class="btn btn-sm" id="view-focus-btn" type="button" data-icon="🔍" aria-label="Focus view" title="Focus view"><span aria-hidden="true">🔍</span> Focus</button>
       </div>
-      <button class="btn btn-sm" id="global-pause-btn" type="button" data-icon="⏸" aria-label="Pause all live streams" aria-pressed="false" title="Pause all live streams">⏸ Pause Live</button>
+      <button class="btn btn-sm" id="global-pause-btn" type="button" data-icon="⏸" aria-label="Pause Live" aria-pressed="false" title="Pause Live"><span aria-hidden="true">⏸</span> Pause Live</button>
       <div class="grid-density-controls" id="grid-density-controls">
         <label for="grid-density-select">Grid:</label>
         <select id="grid-density-select" class="select-density">
@@ -89,12 +89,12 @@
         <div class="cameras-menu-list" id="cameras-menu-list"></div>
         <div class="cameras-menu-empty" id="cameras-menu-empty" hidden>No cameras match</div>
       </div>
-      <button class="btn" id="open-settings-btn" type="button" data-icon="⚙" aria-label="Settings" title="Settings">⚙ Settings</button>
+      <button class="btn" id="open-settings-btn" type="button" data-icon="⚙" aria-label="Settings" title="Settings"><span aria-hidden="true">⚙</span> Settings</button>
       <div class="add-camera-menu-wrapper">
-    <button class="btn" id="add-camera-dropdown-btn" type="button" data-icon="+" aria-label="Add camera menu" title="Add camera menu">+</button>
+    <button class="btn" id="add-camera-dropdown-btn" type="button" data-icon="+" aria-label="Add camera menu" title="Add camera menu"><span aria-hidden="true">+</span></button>
     <div class="add-camera-dropdown" id="add-camera-dropdown">
-      <button class="dropdown-item" data-action="camera" type="button">📷 Add Camera</button>
-      <button class="dropdown-item" data-action="provider" type="button">🔌 Connect Provider</button>
+      <button class="dropdown-item" data-action="camera" type="button"><span aria-hidden="true">📷</span> Add Camera</button>
+      <button class="dropdown-item" data-action="provider" type="button"><span aria-hidden="true">🔌</span> Connect Provider</button>
     </div>
   </div>
     </div>
@@ -102,17 +102,17 @@
 
   <!-- Storage Warning Notification Banner -->
   <div class="storage-warning-banner" id="storage-warning-banner" style="display:none;" role="alert">
-    <span class="warning-icon">⚠</span>
+    <span class="warning-icon" aria-hidden="true">⚠</span>
     <span class="warning-text" id="storage-warning-text">Storage utilization exceeds warning threshold (&gt;90%). Oldest media will be automatically pruned.</span>
-    <button class="btn" id="dismiss-storage-warning" type="button" style="padding:2px 8px;font-size:0.75rem;">✕</button>
+    <button class="btn" id="dismiss-storage-warning" type="button" aria-label="Dismiss storage warning" title="Dismiss storage warning" style="padding:2px 8px;font-size:0.75rem;">✕</button>
   </div>
 
   <!-- AI Cascade Degraded Banner -->
   <div class="ai-degraded-banner" id="ai-degraded-banner" hidden role="alert">
-    <span class="warning-icon">⚠</span>
+    <span class="warning-icon" aria-hidden="true">⚠</span>
     <span class="warning-text" id="ai-degraded-text">AI degraded — using offline heuristics</span>
     <a class="ai-degraded-settings-link" id="ai-degraded-settings-link" href="?open=settings&amp;section=ai">AI settings</a>
-    <button class="btn" id="dismiss-ai-degraded" type="button" style="padding:2px 8px;font-size:0.75rem;">✕</button>
+    <button class="btn" id="dismiss-ai-degraded" type="button" aria-label="Dismiss AI status" title="Dismiss AI status" style="padding:2px 8px;font-size:0.75rem;">✕</button>
   </div>
 
   <!-- Camera Switcher Toolbar -->
@@ -145,7 +145,7 @@
 
             <!-- Dedicated Snapshot Card Container -->
             <div class="event-snapshot-card" id="event-snapshot-card" style="display:none;">
-              <span class="snapshot-badge">📸 Snapshot</span>
+              <span class="snapshot-badge"><span aria-hidden="true">📸</span> Snapshot</span>
               <img class="snapshot-card-img" id="snapshot-card-img" alt="Captured snapshot" />
               <div class="snapshot-card-meta" id="snapshot-card-meta"></div>
             </div>
@@ -208,7 +208,7 @@
             <!-- Live Session Duration Overlay HUD (e.g. 🔴 LIVE 00:01:24).
                  Rightmost item in the bar, so it never overlaps a control. -->
             <div class="live-duration-badge" id="live-duration-badge" style="display:none;">
-              <span class="live-indicator-dot">🔴</span> LIVE <span class="duration-timer" id="live-duration-timer">00:00:00</span>
+              <span class="live-indicator-dot" aria-hidden="true">🔴</span> LIVE <span class="duration-timer" id="live-duration-timer">00:00:00</span>
             </div>
 
             <!-- Pinnable time readout. Always rendered; it hides with the bar
@@ -277,7 +277,7 @@
     </section>
 
     <!-- Draggable separator between the stage and the events drawer -->
-    <div class="events-resize-handle" id="events-resize-handle" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize events panel"></div>
+    <div class="events-resize-handle" id="events-resize-handle" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize events panel" aria-valuemin="280" aria-valuemax="900" aria-valuenow="380" aria-valuetext="380 pixels"></div>
 
     <!-- Right Drawer: Taxonomy Filters & Chronological Timeline -->
     <aside class="timeline-section">
@@ -292,11 +292,11 @@
   <!-- (scrubber moved into stage section above) -->
 
   <!-- Admin / Settings Modal Dialog -->
-  <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden inert>
     <div class="modal-box">
       <div class="modal-header">
-        <h2 style="font-size:1.125rem;font-weight:600;">System Administration</h2>
-        <button class="btn" id="modal-close-btn" type="button" style="padding:2px 8px;">✕</button>
+        <h2 id="settings-modal-title" style="font-size:1.125rem;font-weight:600;">System Administration</h2>
+        <button class="btn" id="modal-close-btn" type="button" aria-label="Close settings" title="Close settings" style="padding:2px 8px;"><span aria-hidden="true">✕</span></button>
       </div>
 
       <div class="modal-body">
@@ -536,7 +536,7 @@
           <h3 class="settings-section-title">Hardware</h3>
         </section>
         <div class="setting-group" id="hardware-benchmark-group">
-          <label class="setting-label">Hardware Acceleration & Edge Sizing Profiles</label>
+          <label class="setting-label" for="setting-hardware-profile">Hardware Acceleration & Edge Sizing Profiles</label>
           <p class="setting-desc">Declarative appliance presets for Intel N100, Raspberry Pi 5, HA Green/Yellow, and Apple Silicon with empirical diagnostics.</p>
 
           <div style="display:flex;gap:8px;margin-top:8px;align-items:center;">
@@ -601,11 +601,11 @@
   </div>
 
   <!-- Camera Settings Modal -->
-  <div class="modal-backdrop" id="camera-settings-modal" role="dialog" aria-modal="true" style="display:none;">
+  <div class="modal-backdrop" id="camera-settings-modal" role="dialog" aria-modal="true" aria-labelledby="camera-settings-modal-title" hidden inert style="display:none;">
     <div class="modal-box" style="max-width:520px;">
       <div class="modal-header">
-        <h2 style="font-size:1.125rem;font-weight:600;">Camera Settings</h2>
-        <button class="btn" id="camera-settings-modal-close" type="button" style="padding:2px 8px;">✕</button>
+        <h2 id="camera-settings-modal-title" style="font-size:1.125rem;font-weight:600;">Camera Settings</h2>
+        <button class="btn" id="camera-settings-modal-close" type="button" aria-label="Close camera settings" title="Close camera settings" style="padding:2px 8px;"><span aria-hidden="true">✕</span></button>
       </div>
       <div class="modal-body">
         <div class="setting-group">
@@ -707,11 +707,11 @@
   </div>
 
   <!-- Add Camera Modal -->
-  <div class="modal-backdrop" id="add-camera-modal" role="dialog" aria-modal="true" style="display:none;">
+  <div class="modal-backdrop" id="add-camera-modal" role="dialog" aria-modal="true" aria-labelledby="add-camera-modal-title" hidden inert style="display:none;">
     <div class="modal-box" style="max-width:520px;">
       <div class="modal-header">
-        <h2 style="font-size:1.125rem;font-weight:600;">Add Camera</h2>
-        <button class="btn" id="add-camera-modal-close" type="button" style="padding:2px 8px;">✕</button>
+        <h2 id="add-camera-modal-title" style="font-size:1.125rem;font-weight:600;">Add Camera</h2>
+        <button class="btn" id="add-camera-modal-close" type="button" aria-label="Close add camera" title="Close add camera" style="padding:2px 8px;"><span aria-hidden="true">✕</span></button>
       </div>
       <div class="modal-body">
         <div class="setting-group">

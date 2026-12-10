@@ -389,16 +389,17 @@ export class TimelineList {
 
       const isBookmarked = Boolean(evt.bookmarked || (evt.metadata && evt.metadata.bookmarked));
       const isSnapshotOnly = !evt.media_uri || (evt.metadata && evt.metadata.media_purged);
+      const clipSeconds = evt.duration || 10;
       const mediaTypeBadge = isSnapshotOnly
-        ? '<span class="media-badge media-badge-snapshot">📸 Snapshot</span>'
-        : `<span class="media-badge media-badge-video">▶ ${evt.duration || 10}s</span>`;
+        ? '<span class="media-badge media-badge-snapshot"><span aria-hidden="true">📸</span> Snapshot</span>'
+        : `<span class="media-badge media-badge-video"><span aria-hidden="true">▶</span> ${clipSeconds}s</span>`;
       const isManualCapture =
         evt.category === "manual_capture" ||
         (evt.metadata && evt.metadata.kind === "manual_capture");
       const manualKind =
         evt.metadata && evt.metadata.capture_type === "clip" ? "clip" : "snapshot";
       const manualBadge = isManualCapture
-        ? `<span class="media-badge media-badge-manual">✍ Manual ${manualKind}</span>`
+        ? `<span class="media-badge media-badge-manual"><span aria-hidden="true">✍</span> Manual ${manualKind}</span>`
         : "";
 
       let tierBadge = '<span class="tier-badge local">Local</span>';
@@ -416,7 +417,7 @@ export class TimelineList {
       const camName = cam ? (cam.name || cam.id) : (evt.camera_name || evt.camera_id || "Camera");
       const camIcon = (cam && cam.icon) ? cam.icon : infer_camera_icon(camName);
       const escapedCamName = escapeStoryText(camName);
-      const camBadge = `<span class="event-camera-tag" title="${escapedCamName}">${camIcon} <span class="event-camera-name">${escapedCamName}</span></span>`;
+      const camBadge = `<span class="event-camera-tag" title="${escapedCamName}"><span aria-hidden="true">${camIcon}</span> <span class="event-camera-name">${escapedCamName}</span></span>`;
 
       // Primary timestamp uses the configured display zone; when one is set the
       // browser-local value is also available as a tooltip ("show both").

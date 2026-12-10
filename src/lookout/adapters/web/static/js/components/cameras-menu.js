@@ -230,6 +230,7 @@ export class CamerasMenu {
 
     const icon = document.createElement("span");
     icon.className = "cam-icon";
+    icon.setAttribute("aria-hidden", "true");
     icon.textContent = cam.icon || "📹";
     row.appendChild(icon);
 

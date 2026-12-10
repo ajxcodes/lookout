@@ -127,10 +127,29 @@ export class El {
     delete this[name];
   }
   matches(sel) {
-    if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
-    if (sel.startsWith("#")) return this.id === sel.slice(1);
-    if (sel.startsWith("[")) {
-      const m = sel.match(/^\[data-([a-z-]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
+    const selector = String(sel).trim();
+    if (selector.includes(",")) {
+      return selector
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .some((part) => this.matches(part));
+    }
+    if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
+    if (selector.startsWith("#")) return this.id === selector.slice(1);
+    const tabIndexNot = selector.match(
+      /^\[tabindex\]:not\(\[tabindex="(-?\d+)"\]\)$/
+    );
+    if (tabIndexNot) {
+      return this.tabIndex !== undefined && String(this.tabIndex) !== tabIndexNot[1];
+    }
+    const tagWithAttr = selector.match(/^([A-Za-z][\w-]*)\[([a-z-]+)\]$/);
+    if (tagWithAttr) {
+      const value = this[tagWithAttr[2]];
+      return this.tagName === tagWithAttr[1].toUpperCase() && value !== undefined && value !== null;
+    }
+    if (selector.startsWith("[")) {
+      const m = selector.match(/^\[data-([a-z-]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
       if (m) {
         const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         if (!(key in this.dataset)) return false;
@@ -138,7 +157,7 @@ export class El {
       }
       return false;
     }
-    return this.tagName === sel.toUpperCase();
+    return this.tagName === selector.toUpperCase();
   }
   _walk(out = []) {
     for (const c of this.children) {

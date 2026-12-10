@@ -143,7 +143,7 @@ export class EventPlayer {
         const categoryStr = humanizeCategory(eventItem.category || "Motion");
         const entities = (eventItem.matched_entities || []).join(", ");
         this.snapshotMeta.innerHTML = `
-          <span class="snapshot-badge">📸 Snapshot</span>
+          <span class="snapshot-badge"><span aria-hidden="true">📸</span> Snapshot</span>
           <div class="snapshot-info-overlay">
             <span class="meta-camera">${eventItem.camera_id}</span>
             <span class="meta-time">${timeStr}</span>

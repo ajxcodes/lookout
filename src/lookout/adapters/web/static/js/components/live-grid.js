@@ -464,7 +464,7 @@ export class LiveGrid {
       tile.className = "camera-grid-tile";
       tile.dataset.cameraId = cam.id;
       tile.tabIndex = 0;
-      tile.setAttribute("aria-label", `${cam.name || cam.id} live tile (Space to pause or resume)`);
+      tile.setAttribute("aria-label", `${cam.name || cam.id} live tile (Enter to open, Space to pause or resume)`);
 
       const icon = cam.icon || infer_camera_icon(cam.name || cam.location);
       const provider = (cam.provider_badge || (cam.camera_type === "ring" ? "ring" : (cam.camera_type === "wyze" ? "wyze" : "generic"))).toLowerCase();
@@ -480,6 +480,7 @@ export class LiveGrid {
       const iconEl = document.createElement("span");
       iconEl.className = "cam-icon";
       iconEl.title = "Camera icon (decorative)";
+      iconEl.setAttribute("aria-hidden", "true");
       iconEl.textContent = icon;
       const nameEl = document.createElement("span");
       nameEl.className = "cam-name";
@@ -554,7 +555,7 @@ export class LiveGrid {
       clockBadge.hidden = true;
       const clockSpan = document.createElement("span");
       clockSpan.className = "duration-timer";
-      clockBadge.innerHTML = `<span class="live-indicator-dot" title="Live indicator dot">🔴</span> LIVE `;
+      clockBadge.innerHTML = `<span class="live-indicator-dot" title="Live indicator dot" aria-hidden="true">🔴</span> LIVE `;
       clockBadge.appendChild(clockSpan);
       stage.appendChild(clockBadge);
 
@@ -670,12 +671,20 @@ export class LiveGrid {
         else closeMenu();
       });
 
-      const menuItem = (label, onClick, { close = true, title = label } = {}) => {
+      const menuItem = (label, onClick, { close = true, title = label, glyph = "" } = {}) => {
         const item = document.createElement("button");
         item.type = "button";
         item.className = "tile-menu-item";
         item.setAttribute("role", "menuitem");
-        item.textContent = label;
+        if (glyph) {
+          const glyphEl = document.createElement("span");
+          glyphEl.setAttribute("aria-hidden", "true");
+          glyphEl.textContent = `${glyph} `;
+          item.appendChild(glyphEl);
+        }
+        const textEl = document.createElement("span");
+        textEl.textContent = label;
+        item.appendChild(textEl);
         item.title = title || label;
         item.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -700,11 +709,13 @@ export class LiveGrid {
         }
       };
 
-      const snapshotItem = menuItem("📸 Snapshot", () => triggerCapture("snapshot"), {
+      const snapshotItem = menuItem("Snapshot", () => triggerCapture("snapshot"), {
         title: "Manual snapshot",
+        glyph: "📸",
       });
-      const recordItem = menuItem("⏺ Record clip", () => triggerCapture("clip"), {
+      const recordItem = menuItem("Record clip", () => triggerCapture("clip"), {
         title: "Record clip",
+        glyph: "⏺",
       });
       menu.appendChild(snapshotItem);
       menu.appendChild(recordItem);
@@ -713,16 +724,18 @@ export class LiveGrid {
         const ptzPanel = document.createElement("div");
         ptzPanel.className = "tile-ptz-panel";
         const ptzActions = [
-          ["◀ Left", { action: "step", direction: "left" }, "PTZ left"],
-          ["▲ Up", { action: "step", direction: "up" }, "PTZ up"],
-          ["▼ Down", { action: "step", direction: "down" }, "PTZ down"],
-          ["▶ Right", { action: "step", direction: "right" }, "PTZ right"],
-          ["➕ Zoom in", { action: "step", direction: "zoom_in" }, "Zoom in"],
-          ["➖ Zoom out", { action: "step", direction: "zoom_out" }, "Zoom out"],
-          ["⏹ Stop", { action: "stop" }, "PTZ stop"],
+          ["◀", "Left", { action: "step", direction: "left" }, "PTZ left"],
+          ["▲", "Up", { action: "step", direction: "up" }, "PTZ up"],
+          ["▼", "Down", { action: "step", direction: "down" }, "PTZ down"],
+          ["▶", "Right", { action: "step", direction: "right" }, "PTZ right"],
+          ["➕", "Zoom in", { action: "step", direction: "zoom_in" }, "Zoom in"],
+          ["➖", "Zoom out", { action: "step", direction: "zoom_out" }, "Zoom out"],
+          ["⏹", "Stop", { action: "stop" }, "PTZ stop"],
         ];
-        ptzActions.forEach(([label, body, title]) => {
-          ptzPanel.appendChild(menuItem(label, () => ptzPost(body), { close: false, title }));
+        ptzActions.forEach(([glyph, label, body, title]) => {
+          ptzPanel.appendChild(
+            menuItem(label, () => ptzPost(body), { close: false, title, glyph })
+          );
         });
         menu.appendChild(ptzPanel);
       }
@@ -735,6 +748,18 @@ export class LiveGrid {
       tile.addEventListener("click", () => {
         if (this.onFocusCamera) {
           this.onFocusCamera(cam);
+        }
+      });
+
+      // Keyboard drilldown: Enter opens the camera when the tile itself owns
+      // the event. Nested buttons keep their own Enter/Space actions.
+      tile.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          if (event.target !== tile) return;
+          event.preventDefault();
+          if (this.onFocusCamera) {
+            this.onFocusCamera(cam);
+          }
         }
       });
 

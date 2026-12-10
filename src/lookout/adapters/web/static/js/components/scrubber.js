@@ -60,6 +60,11 @@ export class TimelineScrubber {
 
     const trackContainer = document.createElement("div");
     trackContainer.className = "scrubber-track-container";
+    trackContainer.setAttribute("role", "slider");
+    trackContainer.tabIndex = 0;
+    trackContainer.setAttribute("aria-label", "Event timeline scrubber");
+    trackContainer.setAttribute("aria-valuemin", "0");
+    trackContainer.setAttribute("aria-valuemax", "100");
 
     // Density window: the server histogram owns its own start/end, so the
     // density and the hover-time mapping describe the filtered range rather
@@ -113,7 +118,39 @@ export class TimelineScrubber {
     tooltip.className = "scrubber-preview-tooltip";
     scrubberWrap.appendChild(tooltip);
 
-    // Track interactions
+    // Track interactions. Mouse and keyboard share one selection path so the
+    // playhead, ARIA value and onTimeSelect callback can never disagree.
+    const timeAtFraction = (fraction) =>
+      new Date(windowStart.getTime() + fraction * windowMs);
+    const timeLabel = (targetTime) => {
+      const label = targetTime.toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return label || targetTime.toISOString();
+    };
+    const syncValue = (fraction) => {
+      const targetTime = timeAtFraction(fraction);
+      trackContainer.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+      trackContainer.setAttribute("aria-valuetext", timeLabel(targetTime));
+      return targetTime;
+    };
+    const selectFraction = (fraction, { focus = false } = {}) => {
+      const numeric = Number.isFinite(fraction) ? fraction : 0;
+      const clamped = Math.max(0, Math.min(1, numeric));
+      this.playheadPosition = clamped;
+      playhead.style.left = `${clamped * 100}%`;
+      const targetTime = syncValue(clamped);
+      if (focus && typeof trackContainer.focus === "function") {
+        trackContainer.focus();
+      }
+      if (this.onTimeSelect) {
+        this.onTimeSelect(targetTime);
+      }
+    };
+
+    syncValue(this.playheadPosition);
+
     trackContainer.addEventListener("mousemove", (e) => {
       const rect = trackContainer.getBoundingClientRect();
       const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
@@ -154,15 +191,31 @@ export class TimelineScrubber {
 
     trackContainer.addEventListener("click", (e) => {
       const rect = trackContainer.getBoundingClientRect();
-      const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-      const frac = x / rect.width;
-      this.playheadPosition = frac;
-      playhead.style.left = `${frac * 100}%`;
+      const width = rect.width || 1;
+      const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+      selectFraction(x / width);
+    });
 
-      const targetTime = new Date(windowStart.getTime() + frac * windowMs);
-      if (this.onTimeSelect) {
-        this.onTimeSelect(targetTime);
+    trackContainer.addEventListener("keydown", (e) => {
+      const step = 1 / this.bucketCount;
+      let next = null;
+      if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+        next = this.playheadPosition + step;
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+        next = this.playheadPosition - step;
+      } else if (e.key === "PageUp") {
+        next = this.playheadPosition + step * (this.bucketCount / 8);
+      } else if (e.key === "PageDown") {
+        next = this.playheadPosition - step * (this.bucketCount / 8);
+      } else if (e.key === "Home") {
+        next = 0;
+      } else if (e.key === "End") {
+        next = 1;
+      } else {
+        return;
       }
+      e.preventDefault();
+      selectFraction(next);
     });
 
     scrubberWrap.appendChild(trackContainer);

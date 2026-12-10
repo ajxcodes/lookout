@@ -31,6 +31,7 @@ import {
 } from "./utils/timezone.js";
 import { liveUnavailableControlTitle } from "./utils/live-health.js";
 import { resolveAcousticPresentation } from "./utils/focus-layout.js";
+import { DialogController } from "./utils/dialog-controller.js";
 
 // AC10: labels live here so the viewer keeps a single, explicit vocabulary for
 // the universal camera-management controls rendered by LiveGrid.
@@ -420,6 +421,18 @@ class LookoutApp {
       },
       onFocusViewChanged: (prefs) => this.updateFocusPreferences(prefs),
       onCamerasChanged: () => this.fetchCameras(),
+    });
+
+    this.cameraSettingsDialog = new DialogController({
+      dialog: this.cameraSettingsModal,
+      initialFocus: this.csCamName,
+      onClose: () => this._afterCameraSettingsClosed(),
+    });
+
+    this.addCameraDialog = new DialogController({
+      dialog: this.addCameraModal,
+      initialFocus: this.addCamName,
+      onClose: () => this._afterAddCameraClosed(),
     });
 
     const videoContainer = document.querySelector(".video-container");
@@ -1190,7 +1203,7 @@ class LookoutApp {
     const btn = this.globalPauseBtn;
     if (!btn || !this.liveGrid) return;
     const paused = this.liveGrid.globalPaused;
-    const label = paused ? "Resume all live streams" : "Pause all live streams";
+    const label = paused ? "Resume Live" : "Pause Live";
     // No camera currently has playable live media (e.g. all tiles are in
     // snapshot fallback): the global pause must not pretend to do anything.
     const hasPlayable =
@@ -1570,10 +1583,12 @@ class LookoutApp {
         return Math.max(280, Math.min(max, px));
       };
       const setPanelWidth = (px) => {
-        this.viewerMain.style.setProperty(
-          "--events-panel-width",
-          `${Math.round(clampPanelWidth(px))}px`
-        );
+        const width = Math.round(clampPanelWidth(px));
+        this.viewerMain.style.setProperty("--events-panel-width", `${width}px`);
+        if (this.eventsResizeHandle) {
+          this.eventsResizeHandle.setAttribute("aria-valuenow", String(width));
+          this.eventsResizeHandle.setAttribute("aria-valuetext", `${width} pixels`);
+        }
       };
       let startX = 0;
       let startWidth = 0;
@@ -1604,6 +1619,19 @@ class LookoutApp {
         const current = aside ? aside.getBoundingClientRect().width : 320;
         setPanelWidth(current + (e.key === "ArrowLeft" ? 16 : -16));
       });
+
+      // Seed the separator's value from the measured panel so its first
+      // announced value matches what is on screen. A collapsed panel is
+      // measured at its full width, so leave the stored width untouched then.
+      const initialAside = this.timelineAside || document.querySelector(".timeline-section");
+      const initialWidth = initialAside ? initialAside.getBoundingClientRect().width : 0;
+      if (!this.focusPrefs.eventsCollapsed && window.innerWidth > 960) {
+        // Seed only the announced value; writing the CSS var here would pin the
+        // inline width and stop the panel from tracking viewport resizes.
+        const seededWidth = Math.round(clampPanelWidth(initialWidth || 380));
+        this.eventsResizeHandle.setAttribute("aria-valuenow", String(seededWidth));
+        this.eventsResizeHandle.setAttribute("aria-valuetext", `${seededWidth} pixels`);
+      }
     }
 
     if (this.addCameraBtn) {
@@ -1620,8 +1648,12 @@ class LookoutApp {
       item.addEventListener("click", () => {
         const action = item.dataset.action;
         if (this.addCameraDropdown) this.addCameraDropdown.classList.remove("open");
-        if (action === "camera") this.openAddCameraModal();
-        else if (action === "provider") {
+        if (action === "camera") {
+          // The menu item disappears with the dropdown, so the visible "+"
+          // trigger is the control that can receive focus back on close.
+          if (this.addCameraBtn) this.addCameraBtn.focus();
+          this.openAddCameraModal();
+        } else if (action === "provider") {
           // Route to settings modal integrations tab
           if (this.settingsModal) this.settingsModal.open();
         }
@@ -2047,13 +2079,24 @@ class LookoutApp {
     }
     this.cameraSettingsModal.style.display = "flex";
     this.cameraSettingsModal.classList.add("open");
+    if (this.cameraSettingsDialog) this.cameraSettingsDialog.open();
   }
 
   closeCameraSettings() {
     if (!this.cameraSettingsModal) return;
+    if (this.cameraSettingsDialog) {
+      this.cameraSettingsDialog.close();
+      return;
+    }
     this.cameraSettingsModal.classList.remove("open");
-    this.cameraSettingsModal.style.display = "none";
+    this.cameraSettingsModal.hidden = true;
+    this.cameraSettingsModal.inert = true;
+    this._afterCameraSettingsClosed();
+  }
+
+  _afterCameraSettingsClosed() {
     this.currentSettingsCamera = null;
+    this.cameraSettingsModal.style.display = "none";
   }
 
   async loadMotionTagSupport(cam) {
@@ -2358,7 +2401,7 @@ class LookoutApp {
     this.updateCamTypeFields();
     this.addCameraModal.style.display = "flex";
     this.addCameraModal.classList.add("open");
-    if (this.addCamName) this.addCamName.focus();
+    if (this.addCameraDialog) this.addCameraDialog.open();
     // Track manual ID edits
     if (this.addCamId) {
       this.addCamId.addEventListener("input", () => {
@@ -2369,7 +2412,17 @@ class LookoutApp {
 
   closeAddCameraModal() {
     if (!this.addCameraModal) return;
+    if (this.addCameraDialog) {
+      this.addCameraDialog.close();
+      return;
+    }
     this.addCameraModal.classList.remove("open");
+    this.addCameraModal.hidden = true;
+    this.addCameraModal.inert = true;
+    this._afterAddCameraClosed();
+  }
+
+  _afterAddCameraClosed() {
     this.addCameraModal.style.display = "none";
   }
 
