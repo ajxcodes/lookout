@@ -314,11 +314,24 @@ cached pre-fix viewer keeps filtering. Only the 17 rows above are rendered.
 
 `GET /api/events` returns events matching the active token together with `total`,
 the filtered count for the same predicate (the page size caps the returned rows,
-not the reported total). `GET /api/events/counts` returns
-`{"counts": {<chip>: <int>, ...}, "scope_total": <int>}` for the current camera
+not the reported total). It also returns `has_more` and an opaque `next_cursor`;
+following that cursor yields rows strictly older than the page's last
+`(timestamp, id)`, so an insert at the head or a retention delete cannot shift a
+page. `offset` is still accepted for legacy clients, but `cursor` wins. Row order
+is the total `(timestamp DESC, id DESC)`, so equal timestamps cannot duplicate or
+skip a row across pages. `GET /api/events/camera-counts` takes the same predicate
+parameters (camera scope, chip, time window, query, zone, entity) and returns
+`{"counts": {<camera_id>: <int>, ...}, "total": <int>}`: the switcher badges are
+server-side scope totals, not counts of the loaded page. `GET /api/events/histogram`
+requires `start_time`, `end_time` and an optional `buckets` (1-288, default 48)
+and returns `{"start", "end", "bucket_seconds", "total", "buckets": [...]}`; the
+buckets are half-open `[start, end)` except the last, which includes `end`, so
+their sum equals the filtered window total the scrubber draws. `GET /api/events/counts`
+returns `{"counts": {<chip>: <int>, ...}, "scope_total": <int>}` for the current camera
 (`camera_id` / repeated `camera_ids`), time, query, zone and entity scope. The
 active chip is deliberately not a counts parameter: counts are membership counts,
 so `doorbell` and `threat` can overlap other chips and `all` is not the sum of
 the remaining rows. The stream (`/api/events/stream?filter=<token>`) reconnects
 per filter and drops events that do not match the active predicate, including
-false positives on the default stream.
+false positives on the default stream; it also accepts `camera_id` and repeated
+`camera_ids` and drops events outside that camera scope.

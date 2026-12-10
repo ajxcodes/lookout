@@ -5,7 +5,7 @@ import socket
 import threading
 import time
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -401,7 +401,10 @@ def configured_server(
     event2 = CameraEvent(
         id="evt-002",
         camera_id="front-porch",
-        timestamp=now,
+        # Deliberately older than evt-001: the stable keyset order breaks
+        # (timestamp, id) ties by id DESC, so equal timestamps would put
+        # evt-002 first and its media-less card would own the playback slot.
+        timestamp=now - timedelta(minutes=5),
         category=EventCategory.VERIFIED_RESIDENT,
         threat_level=ThreatLevel.INFO,
         summary="Resident detected near entryway",

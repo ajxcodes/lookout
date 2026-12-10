@@ -33,11 +33,21 @@ const CAMERA_MANAGEMENT_LABELS = {
   authRequired: "Authentication required",
 };
 
+// One server page per request: scrolling asks for the next keyset page rather
+// than one unbounded request, and the cap stays below the route's 500 limit.
+const EVENTS_PAGE_LIMIT = 100;
+
 class LookoutApp {
   constructor() {
     this.cameras = [];
     this.events = [];
     this.eventsTotal = 0; // server total from /api/events (may exceed the loaded page)
+    this.nextCursor = null; // keyset cursor advertising the next older page
+    this.hasMore = false; // server says another page exists
+    this._loadingEvents = false;
+    this.scrubberHistogram = null; // server-side 24h density for the filtered window
+    this.sseScopeKey = null; // scope+chip key so reconnects are idempotent
+    this._sseLoadBuffer = null; // stream rows captured during a first-page load
     this.activeCamera = null;
     this.activeCategory = "all";
     this.viewMode = "grid"; // Default primary main landing view
@@ -354,14 +364,7 @@ class LookoutApp {
       this.scrubber = new TimelineScrubber({
         container: this.scrubberEl,
         onTimeSelect: (selectedTime) => {
-          const target = this.events.find(
-            (e) =>
-              Math.abs(new Date(e.timestamp).getTime() - selectedTime.getTime()) < 30 * 60 * 1000
-          );
-          if (target) {
-            this.timeline.setSelectedEvent(target.id);
-            this.playEvent(target);
-          }
+          this.resolveEventNearTime(selectedTime);
         },
       });
     }
@@ -2177,54 +2180,109 @@ class LookoutApp {
   }
 
   async fetchEvents() {
+    this.nextCursor = null;
+    this.hasMore = false;
+    this.timeline.setOnRequestMore(() => this.loadNextEventsPage());
+    await this._loadEventsPage({ append: false });
+  }
+
+  /**
+   * Load one cursor page. The first page replaces state; later pages append by
+   * cursor so rows fetched before an SSE insert keep their positions.
+   */
+  async _loadEventsPage({ append = false } = {}) {
+    // A first-page response replaces the timeline, so stream rows that arrive
+    // while it is in flight are buffered and merged back after the replace.
+    let sseLoadBuffer = null;
     try {
       if (this._gridSelectionEmpty()) {
         // No camera scope: never issue a global request and label the empty
         // camera selection distinctly from a filter miss.
         this.events = [];
         this.eventsTotal = 0;
+        this.nextCursor = null;
+        this.hasMore = false;
         this.timeline.setFilterContext({
           label: this.categoryFilter.getActiveLabel(),
           cameraSelectionEmpty: true,
         });
+        this.timeline.setHasMore(false);
         this.timeline.setEvents([]);
-        if (this.scrubber) this.scrubber.setEvents([], { total: 0 });
-        this.cameraSwitcher.setEventCounts({});
+        await this.fetchCameraCounts();
+        await this.fetchScrubberHistogram();
+        this._closeSseStream();
         this.categoryFilter.setCounts({});
         return;
       }
 
+      if (!append) {
+        // Subscribe before the page request and its aggregate refreshes: a
+        // pushed event must not be lost while the viewer is still loading.
+        // connectSse() is idempotent on the scope key, so repeated first-page
+        // loads reuse the existing stream instead of opening a second one.
+        this.connectSse();
+        sseLoadBuffer = [];
+        this._sseLoadBuffer = sseLoadBuffer;
+      }
+
       const params = this._cameraScopeParams();
       params.append("filter", this.activeCategory || "all");
-      params.append("limit", "500");
+      params.append("limit", String(EVENTS_PAGE_LIMIT));
+      if (append && this.nextCursor) {
+        params.append("cursor", this.nextCursor);
+      }
 
       const res = await fetch(resolveUrl(`/api/events?${params.toString()}`));
       if (!res.ok) return;
       const data = await res.json();
       const events = data.events || [];
-      this.eventsTotal = Number(data.total) || events.length;
+      this.eventsTotal = Number(data.total) || (append ? this.eventsTotal : events.length);
+      this.nextCursor = data.next_cursor || null;
+      this.hasMore = Boolean(data.has_more);
 
       this.timeline.setFilterContext({
         label: this.categoryFilter.getActiveLabel(),
         cameraSelectionEmpty: false,
       });
-      this.timeline.setEvents(events);
+      if (append) {
+        this.timeline.appendEvents(events);
+      } else {
+        this.timeline.setEvents(events);
+        this._mergeSseLoadBuffer(sseLoadBuffer);
+      }
       this.events = this.timeline.events;
+      this.timeline.setHasMore(this.hasMore);
       if (this.currentEventItem) {
         this.timeline.setSelectedEvent(this.currentEventItem.id);
       }
-      if (this.scrubber) this.scrubber.setEvents(this.events, { total: this.eventsTotal });
 
-      // Compute counts per camera
-      const counts = {};
-      this.events.forEach((e) => {
-        counts[e.camera_id] = (counts[e.camera_id] || 0) + 1;
-      });
-      this.cameraSwitcher.setEventCounts(counts);
-
+      // Badges, chip counts and scrubber density are server aggregates for the
+      // active predicate, never counts of the rows currently in memory.
+      await this.fetchCameraCounts();
+      await this.fetchScrubberHistogram();
       await this.fetchFilterCounts();
     } catch (err) {
       console.warn("Failed to fetch events:", err);
+    } finally {
+      if (this._sseLoadBuffer === sseLoadBuffer) this._sseLoadBuffer = null;
+    }
+  }
+
+  /** Re-apply rows the stream delivered while a first-page replace was in flight. */
+  _mergeSseLoadBuffer(buffer) {
+    if (!Array.isArray(buffer) || buffer.length === 0) return;
+    buffer.forEach((eventData) => {
+      this.timeline.addEvent(eventData);
+    });
+  }
+
+  async loadNextEventsPage() {
+    if (this._loadingEvents || !this.hasMore || !this.nextCursor) return;
+    this._loadingEvents = true;
+    try {
+      await this._loadEventsPage({ append: true });
+    } finally {
+      this._loadingEvents = false;
     }
   }
 
@@ -2244,25 +2302,140 @@ class LookoutApp {
     }
   }
 
-  connectSse() {
+  /** Server-side per-camera scope totals for the active chip. */
+  async fetchCameraCounts() {
+    if (this._gridSelectionEmpty()) {
+      this.cameraSwitcher.setEventCounts({});
+      return;
+    }
+    try {
+      const params = this._cameraScopeParams();
+      params.append("filter", this.activeCategory || "all");
+      const res = await fetch(resolveUrl(`/api/events/camera-counts?${params.toString()}`));
+      if (!res.ok) return;
+      const data = await res.json();
+      this.cameraSwitcher.setEventCounts(data.counts || {});
+      if (Number.isFinite(Number(data.total))) {
+        this.eventsTotal = Number(data.total);
+      }
+    } catch (err) {
+      console.warn("Failed to fetch camera counts:", err);
+    }
+  }
+
+  /** Server-side density for the last 24 hours of the filtered scope. */
+  async fetchScrubberHistogram() {
+    if (this._gridSelectionEmpty()) {
+      this.scrubberHistogram = null;
+      this._syncScrubber();
+      return;
+    }
+    try {
+      const params = this._cameraScopeParams();
+      params.append("filter", this.activeCategory || "all");
+      params.append("buckets", "48");
+      const end = new Date();
+      const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+      params.append("start_time", start.toISOString());
+      params.append("end_time", end.toISOString());
+      const res = await fetch(resolveUrl(`/api/events/histogram?${params.toString()}`));
+      if (res.ok) {
+        this.scrubberHistogram = await res.json();
+      }
+    } catch (err) {
+      console.warn("Failed to fetch scrubber histogram:", err);
+    }
+    this._syncScrubber();
+  }
+
+  _syncScrubber() {
+    if (!this.scrubber) return;
+    if (this.scrubberHistogram) {
+      this.scrubber.setEvents(this.events, {
+        total: this.eventsTotal,
+        histogram: this.scrubberHistogram,
+      });
+    } else {
+      this.scrubber.setEvents(this.events, { total: this.eventsTotal });
+    }
+  }
+
+  _cameraScopeKey() {
+    return this._cameraScopeParams().toString();
+  }
+
+  _closeSseStream() {
     if (this.sseEventSource) {
       this.sseEventSource.close();
+      this.sseEventSource = null;
     }
+    this.sseScopeKey = null;
+  }
+
+  /**
+   * Scrubber clicks resolve through the server so the target event does not
+   * have to be on a loaded page; the loaded array is only a fallback.
+   */
+  async resolveEventNearTime(selectedTime) {
+    const selectedMs = new Date(selectedTime).getTime();
+    const windowMs = 15 * 60 * 1000;
+    try {
+      const params = this._cameraScopeParams();
+      params.append("filter", this.activeCategory || "all");
+      params.append("limit", "50");
+      params.append("start_time", new Date(selectedMs - windowMs).toISOString());
+      params.append("end_time", new Date(selectedMs + windowMs).toISOString());
+      const res = await fetch(resolveUrl(`/api/events?${params.toString()}`));
+      if (res.ok) {
+        const data = await res.json();
+        const candidates = data.events || [];
+        let target = null;
+        let minDiff = Infinity;
+        candidates.forEach((evt) => {
+          const diff = Math.abs(new Date(evt.timestamp).getTime() - selectedMs);
+          if (diff < minDiff) {
+            minDiff = diff;
+            target = evt;
+          }
+        });
+        if (target) {
+          this.timeline.setSelectedEvent(target.id);
+          this.playEvent(target);
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to resolve scrubber time server-side:", err);
+    }
+    const fallback = this.events.find(
+      (e) => Math.abs(new Date(e.timestamp).getTime() - selectedMs) < 30 * 60 * 1000
+    );
+    if (fallback) {
+      this.timeline.setSelectedEvent(fallback.id);
+      this.playEvent(fallback);
+    }
+  }
+
+  connectSse() {
+    const scopeKey = `${this.activeCategory || "all"}|${this._cameraScopeKey()}`;
+    if (this.sseEventSource && this.sseScopeKey === scopeKey) return;
+    this._closeSseStream();
+    this.sseScopeKey = scopeKey;
 
     const params = new URLSearchParams();
     params.append("filter", this.activeCategory || "all");
+    this._cameraScopeParams().forEach((value, name) => params.append(name, value));
     this.sseEventSource = new EventSource(
       `${resolveUrl("/api/events/stream")}?${params.toString()}`
     );
 
-    this.sseEventSource.addEventListener("camera_event", (e) => {
+    this.sseEventSource.addEventListener("camera_event", async (e) => {
       try {
         const eventData = JSON.parse(e.data);
         const isNew = !this.timeline.events.some((ev) => ev.id === eventData.id);
         this.timeline.addEvent(eventData);
+        if (this._sseLoadBuffer) this._sseLoadBuffer.push(eventData);
         this.events = this.timeline.events;
-        if (isNew) this.eventsTotal += 1;
-        if (this.scrubber) this.scrubber.setEvents(this.events, { total: this.eventsTotal });
 
         const isManualCapture =
           eventData.metadata && eventData.metadata.kind === "manual_capture";
@@ -2278,13 +2451,13 @@ class LookoutApp {
         }
 
         if (isNew) {
-          // Update counts only for new events
-          const currentCounts = { ...this.cameraSwitcher.eventCounts };
-          currentCounts[eventData.camera_id] = (currentCounts[eventData.camera_id] || 0) + 1;
-          this.cameraSwitcher.setEventCounts(currentCounts);
-          // Counts are scope-wide membership counts; refresh them so they
-          // include the event the server let through the active predicate.
-          this.fetchFilterCounts();
+          // Never bump counters blind: refresh the server scope aggregates so
+          // eventsTotal, badges and density all describe the same filtered set.
+          await this.fetchCameraCounts();
+          await this.fetchScrubberHistogram();
+          await this.fetchFilterCounts();
+        } else {
+          this._syncScrubber();
         }
         if (this.currentEventItem && this.currentEventItem.id === eventData.id) {
           this.currentEventItem = eventData;
