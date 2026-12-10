@@ -41,7 +41,11 @@ export function authHeaders(extra = {}) {
   return headers;
 }
 
-async function readDetail(response) {
+/**
+ * Read the server's `detail` message without consuming the caller's body.
+ * Shared by `apiFetch()` and the mutation runner so both report one wording.
+ */
+export async function readErrorDetail(response) {
   try {
     const clone = typeof response.clone === "function" ? response.clone() : response;
     const data = await clone.json();
@@ -64,7 +68,7 @@ export async function apiFetch(path, options = {}) {
   let response = await send();
   if (response.status !== 401) return response;
 
-  const detail = await readDetail(response);
+  const detail = await readErrorDetail(response);
   if (detail !== "API key required" && detail !== "Invalid API key") {
     return response;
   }

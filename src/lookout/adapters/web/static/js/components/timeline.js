@@ -26,10 +26,11 @@ function escapeStoryText(value) {
 }
 
 export class TimelineList {
-  constructor({ container, onSelectEvent, onDeleteEvent }) {
+  constructor({ container, onSelectEvent, onDeleteEvent, onToggleBookmark }) {
     this.container = container;
     this.onSelectEvent = onSelectEvent;
     this.onDeleteEvent = onDeleteEvent;
+    this.onToggleBookmark = onToggleBookmark;
     this.events = [];
     this.selectedEventId = null;
     this.cameras = [];
@@ -44,6 +45,8 @@ export class TimelineList {
     this.cameraCount = 0;
     this.enabledCameraCount = 0;
     this.selectedCameraCount = null;
+    this.loadError = null;
+    this._onRetry = null;
   }
 
   /**
@@ -120,6 +123,50 @@ export class TimelineList {
 
   setOnRequestMore(fn) {
     this.onRequestMore = typeof fn === "function" ? fn : null;
+  }
+
+  /** Render a load failure instead of an empty/loading page. */
+  setLoadError(message) {
+    this.loadError = message || null;
+    this.render();
+  }
+
+  setOnRetry(fn) {
+    this._onRetry = typeof fn === "function" ? fn : null;
+  }
+
+  _renderLoadError() {
+    const wrapper = document.createElement("div");
+    wrapper.className = "timeline-load-error";
+    wrapper.setAttribute("role", "alert");
+    const text = document.createElement("span");
+    text.className = "timeline-load-error-text";
+    text.textContent = this.loadError || "Couldn't load events.";
+    wrapper.appendChild(text);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn btn-sm list-error-retry";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => {
+      if (this._onRetry) this._onRetry();
+    });
+    wrapper.appendChild(retry);
+    this.container.appendChild(wrapper);
+  }
+
+  /** Forward the event object and the clicked control to the app action. */
+  async _handleBookmarkClick(evt, bookmarkBtn) {
+    if (typeof this.onToggleBookmark === "function") {
+      return this.onToggleBookmark(evt, { control: bookmarkBtn });
+    }
+    return null;
+  }
+
+  async _handleDeleteClick(evt, delBtn) {
+    if (typeof this.onDeleteEvent === "function") {
+      return this.onDeleteEvent(evt, { control: delBtn });
+    }
+    return null;
   }
 
   addEvent(eventItem) {
@@ -284,6 +331,11 @@ export class TimelineList {
     if (!this.container) return;
     this.container.innerHTML = "";
 
+    if (this.loadError) {
+      this._renderLoadError();
+      if (this.events.length === 0) return;
+    }
+
     if (this.events.length === 0) {
       const emptyCard = document.createElement("div");
       emptyCard.className = "text-muted timeline-empty-message";
@@ -433,23 +485,9 @@ export class TimelineList {
 
       const bookmarkBtn = card.querySelector(".btn-icon-bookmark");
       if (bookmarkBtn) {
-        bookmarkBtn.addEventListener("click", async (e) => {
+        bookmarkBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          const targetBm = !isBookmarked;
-          try {
-            const res = await fetch(resolveUrl(`/api/events/${evt.id}/bookmark`), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ bookmarked: targetBm }),
-            });
-            if (res.ok) {
-              evt.bookmarked = targetBm;
-              if (evt.metadata) evt.metadata.bookmarked = targetBm;
-              this.render();
-            }
-          } catch (err) {
-            console.error("Failed to toggle bookmark:", err);
-          }
+          this._handleBookmarkClick(evt, bookmarkBtn);
         });
       }
 
@@ -457,9 +495,7 @@ export class TimelineList {
       if (delBtn) {
         delBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (this.onDeleteEvent) {
-            this.onDeleteEvent(evt.id);
-          }
+          this._handleDeleteClick(evt, delBtn);
         });
       }
 

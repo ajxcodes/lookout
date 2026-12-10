@@ -89,6 +89,8 @@ export class LiveGrid {
     this.onLiveStateChange = onLiveStateChange || null;
     this.cameras = [];
     this.camerasLoaded = false;
+    this.loadError = null;
+    this._onRetry = null;
     // Close PTZ <details> when clicking outside (critique suggestion).
     if (!LiveGrid._ptzOutsideBound) {
       LiveGrid._ptzOutsideBound = true;
@@ -370,6 +372,35 @@ export class LiveGrid {
     this.render();
   }
 
+  /** Render a load failure instead of the empty/disabled-camera message. */
+  setLoadError(message) {
+    this.loadError = message || null;
+    this.render();
+  }
+
+  setOnRetry(fn) {
+    this._onRetry = typeof fn === "function" ? fn : null;
+  }
+
+  _renderLoadError() {
+    const wrapper = document.createElement("div");
+    wrapper.className = "grid-load-error";
+    wrapper.setAttribute("role", "alert");
+    const text = document.createElement("span");
+    text.className = "grid-load-error-text";
+    text.textContent = this.loadError || "Couldn't load cameras.";
+    wrapper.appendChild(text);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn btn-sm list-error-retry";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => {
+      if (this._onRetry) this._onRetry();
+    });
+    wrapper.appendChild(retry);
+    this.container.appendChild(wrapper);
+  }
+
   render() {
     if (!this.container) return;
     this.cleanup();
@@ -386,6 +417,20 @@ export class LiveGrid {
       this.selectedCameraIds !== null
         ? enabledCameras.filter((c) => this.selectedCameraIds.includes(c.id))
         : enabledCameras;
+
+    if (this.loadError) {
+      this._renderLoadError();
+      if (visibleCameras.length === 0) {
+        this.container.dataset.gridFit = "empty";
+        if (this._fitEnabled) {
+          this.container.style.removeProperty("--grid-cols");
+          this.container.style.removeProperty("--grid-rows");
+          this.container.style.removeProperty("--grid-tile-chrome");
+        }
+        this._gridFitKey = null;
+        return;
+      }
+    }
 
     if (visibleCameras.length === 0) {
       const selectedCameraCount =
