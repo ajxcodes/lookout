@@ -68,6 +68,11 @@
           <span class="display-menu-label">Pin clock</span>
           <button id="display-clock-pin-toggle" class="display-toggle" type="button" data-icon="📌" aria-pressed="false" title="Keep the time readout visible when controls hide">📌 Unpinned</button>
         </div>
+
+        <div class="display-menu-row">
+          <span class="display-menu-label">Clean view</span>
+          <button id="display-clean-view-toggle" class="display-toggle" type="button" data-icon="🫥" aria-pressed="false" aria-keyshortcuts="c" title="Hide all controls for an unobstructed view">🫥 Off</button>
+        </div>
       </div>
       <button class="btn" id="open-settings-btn" type="button" data-icon="⚙" aria-label="Settings" title="Settings">⚙ Settings</button>
       <div class="add-camera-menu-wrapper">
@@ -221,6 +226,13 @@
           </div>
         </div>
 
+        <!-- Always-actionable reveal affordance for a still snapshot. It sits on
+             the bottom edge (never over the frame's top border) and is hidden
+             whenever the control bar is visible or clean view is active. -->
+        <button class="btn btn-sm focus-reveal-controls" id="focus-reveal-controls-btn"
+                type="button" hidden aria-label="Show camera controls"
+                title="Show camera controls">☰</button>
+
         <!-- Focus Mode AI Details & Telemetry Card -->
         <div class="focus-ai-details-card" id="focus-ai-details-card" style="display:none;">
           <div class="ai-details-header">
@@ -233,6 +245,8 @@
               <span class="metric-item">🎬 Media: <span id="metric-clip-ms">--</span>ms (Clip) • <span id="metric-gif-ms">--</span>ms (GIF)</span>
               <span class="metric-item">⚡ Total: <span id="metric-total-ms">--</span>ms</span>
             </div>
+            <button class="btn btn-sm ai-details-close" id="ai-details-close-btn" type="button"
+                    data-icon="✕" aria-label="Close AI details" title="Close AI details">✕</button>
           </div>
           <div class="ai-details-chips" id="ai-details-chips"></div>
           <div class="ai-summary-text" id="ai-summary-text">Select an event from the timeline to view intelligence details.</div>
@@ -241,6 +255,9 @@
             <ol class="ai-story-timeline" id="ai-story-timeline"></ol>
           </div>
         </div>
+        <div class="ai-drawer-scrim" id="ai-drawer-scrim" hidden></div>
+        <button class="btn btn-sm clean-view-exit" id="clean-view-exit-btn" type="button" hidden
+                aria-label="Exit clean view" title="Exit clean view (Esc)">✕</button>
       </div>
     </section>
 

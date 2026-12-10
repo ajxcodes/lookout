@@ -115,6 +115,12 @@ def test_standalone_event_playback_and_canvas(page: Page, standalone_base_url: s
     # Click first event card to play
     page.locator(".event-card").first.click()
 
+    # A silent event now auto-collapses the acoustic panel, so reveal Audio
+    # explicitly through the header-anchored Display popover.
+    page.locator("#display-menu-btn").click()
+    page.locator("#acoustic-mode-below").click()
+    page.locator("#display-menu-btn").click()
+
     expect(page.locator("#event-video")).to_be_visible()
     expect(page.locator("#acoustic-canvas")).to_be_visible()
     expect(page.locator("#focus-ai-details-card")).to_be_visible()

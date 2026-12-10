@@ -6,6 +6,8 @@
  * read from that analyser. Without an analyser the canvas deliberately draws
  * a neutral flat line and reports "-- dB" instead of inventing a level.
  */
+import { SilenceLatch } from "../utils/focus-layout.js";
+
 export class AcousticVisualizer {
   /**
    * @param {object} options
@@ -15,8 +17,17 @@ export class AcousticVisualizer {
    * @param {AnalyserNode|function|null} [options.analyser] An AnalyserNode (or a
    *   provider function returning one) wired to the event video's Web Audio
    *   graph. Optional: analysis stays inert until setAnalyser() is called.
+   * @param {function({audible: boolean, db: number})?} [options.onSignalChange]
+   *   Invoked only when the debounced audible/silent state transitions. The
+   *   focus layout uses it to collapse a silent acoustic panel.
    */
-  constructor({ canvasElement, vuBarElement, vuTextElement, analyser = null } = {}) {
+  constructor({
+    canvasElement,
+    vuBarElement,
+    vuTextElement,
+    analyser = null,
+    onSignalChange = null,
+  } = {}) {
     this.canvas = canvasElement;
     this.vuBar = vuBarElement;
     this.vuText = vuTextElement;
@@ -29,6 +40,9 @@ export class AcousticVisualizer {
     this.currentDb = -60;
     this.hasSignal = false;
     this.isPlaying = false;
+    this.onSignalChange = onSignalChange;
+    this.signalLatch = new SilenceLatch();
+    this._signalState = "silent";
 
     this.resizeCanvas();
     window.addEventListener("resize", () => this.resizeCanvas());
@@ -87,6 +101,39 @@ export class AcousticVisualizer {
     this.audioFrame = null;
     this.hasSignal = false;
     this.currentDb = -60;
+    // Leaving an event collapses immediately instead of waiting out the
+    // release delay of the silence latch.
+    this.signalLatch.reset();
+    this._emitSignal("silent", -60);
+  }
+
+  /** Wall-clock milliseconds, guarded for non-browser harnesses. */
+  _nowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+
+  /** Feed one frame to the latch and publish only real transitions. */
+  _observeSignal(nowMs = this._nowMs()) {
+    const state = this.signalLatch.observe(
+      { hasSignal: this.hasSignal, db: this.currentDb },
+      nowMs
+    );
+    if (state !== this._signalState) {
+      this._emitSignal(state, this.currentDb);
+    }
+  }
+
+  /** Publish one debounced signal state to the layout owner. */
+  _emitSignal(state, db) {
+    this._signalState = state;
+    if (typeof this.onSignalChange === "function") {
+      const signal = state === "audible"
+        ? { audible: true, db: Number(db) }
+        : { audible: false, db: Number(db) };
+      this.onSignalChange(signal);
+    }
   }
 
   renderLoop() {
@@ -167,6 +214,8 @@ export class AcousticVisualizer {
     if (this.vuText) {
       this.vuText.textContent = this.hasSignal ? `${Math.round(this.currentDb)} dB` : "-- dB";
     }
+
+    this._observeSignal();
   }
 
   draw() {

@@ -627,10 +627,13 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background-size: cover;
+  background-size: contain;
   background-position: center;
   background-repeat: no-repeat;
   background-color: #0f172a;
+  /* Decorative layer: never intercept the focus control bar or the
+     video-surface tap target. Its own affordances opt back in below. */
+  pointer-events: none;
 }
 
 .snapshot-overlay::after {
@@ -638,6 +641,16 @@
   position: absolute;
   inset: 0;
   background: rgba(0, 0, 0, 0.4);
+}
+
+/* The snapshot layer is decorative: it must never intercept the focus control
+   bar or the video-surface tap target. Its own affordances opt back in. */
+.snapshot-overlay .start-live-btn {
+  pointer-events: auto;
+}
+
+.snapshot-overlay .live-unavailable-status {
+  pointer-events: auto;
 }
 
 .start-live-btn {
@@ -756,6 +769,13 @@
 }
 
 .video-container.acoustic-hidden .acoustic-panel {
+  display: none;
+}
+
+/* Silent-by-default: with no analyser signal above the audibility floor the
+   panel takes zero layout height. It composes with acoustic-<mode>, so the
+   Display segmented control and every persisted mode keep their meaning. */
+.video-container.acoustic-silent .acoustic-panel {
   display: none;
 }
 
@@ -1735,6 +1755,8 @@
   flex: 1 1 auto;
   min-height: 240px;
   overflow: hidden;
+  /* Anchor for the out-of-flow AI drawer and the clean-view exit control. */
+  position: relative;
 }
 
 /* JS measures the space actually available below the header/switcher/scrubber
@@ -1769,11 +1791,17 @@
   flex: 0 0 auto;
 }
 
+/* AI details are an out-of-flow drawer on desktop: opening or closing it can
+   never change the video's flex box. A bottom sheet takes over at <=640px. */
 .focus-stage > .focus-ai-details-card {
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: 96px;
+  position: absolute;
+  top: calc(44px + var(--space-sm));
+  right: var(--space-sm);
+  width: min(360px, calc(100% - 2 * var(--space-md)));
+  max-height: min(40%, 320px);
   overflow-y: auto;
+  z-index: 25;
+  box-shadow: var(--shadow-lg);
 }
 
 /* Maximized and native fullscreen share one consistent full-width column:
@@ -1804,7 +1832,116 @@
 
 .focus-stage.maximized > .focus-ai-details-card,
 .focus-stage:fullscreen > .focus-ai-details-card {
-  max-height: 120px;
+  max-height: min(45%, 360px);
+}
+
+/* Phone drawer: a fixed bottom sheet above a blocking scrim. `[hidden]` is the
+   only hide mechanism here; no inline layout writes are involved. */
+.ai-drawer-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: rgba(2, 6, 23, 0.55);
+  display: none;
+}
+
+.ai-details-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 0.875rem;
+  line-height: 1;
+  border-radius: var(--radius-full);
+}
+
+.ai-details-close[hidden],
+.clean-view-exit[hidden] {
+  display: none;
+}
+
+/* Explicit clean view: every overlay disappears, the stage box and the
+   scrubber keep their geometry, and the exit control stays reachable. */
+.clean-view-exit {
+  position: absolute;
+  top: var(--space-sm);
+  right: var(--space-sm);
+  z-index: 40;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
+  opacity: 0.35;
+  transition: opacity var(--transition-fast);
+}
+
+.clean-view-exit:hover,
+.clean-view-exit:focus-visible {
+  opacity: 1;
+}
+
+/* On-demand reveal for a hidden control bar. The button is outside the bar
+   (so it is never inert) and anchored to the bottom edge, which keeps the
+   frame's top border clear while still giving pointer and keyboard users a
+   real way back to Settings and the rest of the controls. */
+.focus-reveal-controls {
+  position: absolute;
+  left: var(--space-sm);
+  bottom: var(--space-sm);
+  z-index: 40;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
+  line-height: 1;
+  border-radius: var(--radius-full);
+  opacity: 0.6;
+  transition: opacity var(--transition-fast);
+}
+
+.focus-reveal-controls:hover,
+.focus-reveal-controls:focus-visible {
+  opacity: 1;
+}
+
+.focus-reveal-controls[hidden] {
+  display: none;
+}
+
+.focus-stage.clean-view .focus-control-overlay,
+.focus-stage.clean-view .acoustic-panel,
+.focus-stage.clean-view > .focus-ai-details-card,
+.focus-stage.clean-view .ai-drawer-scrim,
+.focus-stage.clean-view .focus-reveal-controls {
+  display: none !important;
+}
+
+@media (max-width: 640px) {
+  .focus-stage > .focus-ai-details-card {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: auto;
+    max-height: 45dvh;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    padding-bottom: calc(var(--space-md) + env(safe-area-inset-bottom, 0px));
+    z-index: 1200;
+  }
+  .ai-drawer-scrim:not([hidden]) {
+    display: block;
+  }
+}
+
+.ai-drawer-scrim[hidden] {
+  display: none;
 }
 
 /* Compact the secondary panels on phones, fold-inner and tablets (<=960px).
@@ -1815,6 +1952,10 @@
   .focus-stage {
     gap: 4px;
     min-height: 200px;
+  }
+  .focus-stage.is-fitted {
+    height: var(--focus-available-height, 240px);
+    max-height: var(--focus-available-height, 240px);
   }
   .focus-control-overlay {
     flex-wrap: nowrap;
@@ -1911,7 +2052,6 @@
     height: 32px;
   }
   .focus-stage > .focus-ai-details-card {
-    max-height: 56px;
     padding: 4px 8px;
   }
   /* Global header pause control stays icon-only on narrow screens. */
@@ -1929,7 +2069,9 @@
 
 @media (min-width: 641px) and (max-width: 960px) {
   .focus-stage > .focus-ai-details-card {
-    max-height: 72px;
+    /* The drawer keeps its desktop geometry on tablets; it is no longer an
+       in-flow card clamped to 72px of video space. */
+    max-height: min(40%, 320px);
   }
 }
 
@@ -2253,6 +2395,13 @@
   font-size: 0.75rem;
   color: var(--text-muted);
   font-family: var(--font-mono);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ai-metrics-row .metric-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ai-details-chips {

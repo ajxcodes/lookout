@@ -1,5 +1,6 @@
 """Playwright E2E tests for camera management flows."""
 
+import re
 from typing import Any
 
 import pytest
@@ -52,13 +53,37 @@ def test_camera_settings_modal_opens_for_camera(
 
     # Enter focus view so the camera settings control is available for the active camera.
     page.locator("#view-focus-btn").click()
+    focus_overlay = page.locator("#focus-control-overlay")
+    # A generic camera never plays, and a still snapshot fallback starts with
+    # the 43-44px bar hidden so it cannot cover the frame's top border.
+    expect(focus_overlay).to_have_class(re.compile(r"\bcontrols-hidden\b"))
+
+    # The hidden bar is inert, so Settings is reached through the real reveal
+    # affordance: it lives outside the bar and is reachable with the keyboard.
+    # Keyboard activation avoids a pointer move pre-revealing the bar (moving
+    # the pointer over the stage is itself a reveal gesture).
+    reveal_btn = page.locator("#focus-reveal-controls-btn")
+    expect(reveal_btn).to_be_visible()
+    reveal_btn.focus()
+    page.keyboard.press("Enter")
+    expect(focus_overlay).not_to_have_class(re.compile(r"\bcontrols-hidden\b"))
+    expect(reveal_btn).to_be_hidden()
+
     settings_btn = page.locator("#focus-settings-btn")
     expect(settings_btn).to_be_visible()
+    expect(settings_btn).to_be_enabled()
     settings_btn.click()
 
     modal = page.locator("#camera-settings-modal")
     expect(modal).to_be_visible()
     expect(page.locator("#cs-cam-name")).to_be_visible()
+
+    # The global clean-view shortcut must not fire underneath an open modal.
+    page.keyboard.press("c")
+    expect(modal).to_be_visible()
+    focus_stage_class = page.locator("#focus-stage").get_attribute("class") or ""
+    assert "clean-view" not in focus_stage_class
+    expect(page.locator("#clean-view-exit-btn")).to_be_hidden()
 
     page.locator("#camera-settings-modal-close").click()
     expect(modal).to_be_hidden()
