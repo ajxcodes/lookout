@@ -28,7 +28,7 @@ class WyzeProviderDriver(BaseProviderDriver):
     """Driver encapsulating Wyze camera bridge authentication, discovery, and sync."""
 
     provider_id: str = "wyze"
-    display_name: str = "Wyze Cam Bridge"
+    display_name: str = "Wyze"
     default_ports: dict[str, int] = {"http": 5000, "rtsp": 8554}
 
     def __init__(
@@ -239,7 +239,7 @@ class WyzeProviderDriver(BaseProviderDriver):
             StreamDescriptor(
                 stream_url="rtsp://localhost:8554/cam1",
                 camera_id="wyze_cam1",
-                camera_name="Wyze Cam 1",
+                camera_name="Wyze Camera",
             )
         ]
 

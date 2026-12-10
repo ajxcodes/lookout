@@ -64,8 +64,8 @@ const providers = {
   ],
 };
 const statuses = {
-  wyze: { status: "authenticated" },
-  ring: { status: "authenticated" },
+  wyze: "authenticated",
+  ring: "authenticated",
 };
 
 const calls = [];

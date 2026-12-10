@@ -300,145 +300,146 @@
       </div>
 
       <div class="modal-body">
-        <nav class="settings-nav">
-          <a href="#section-ai" class="btn btn-sm">AI</a>
-          <a href="#section-focus" class="btn btn-sm">Focus view</a>
-          <a href="#section-catalog" class="btn btn-sm">Catalog</a>
-          <a href="#section-faces" class="btn btn-sm">Faces</a>
-          <a href="#section-ha" class="btn btn-sm">HA</a>
-          <a href="#section-cameras" class="btn btn-sm">Camera Management</a>
-          <a href="#section-integrations" class="btn btn-sm">Integrations</a>
-          <a href="#section-storage" class="btn btn-sm">Storage</a>
-          <a href="#section-hardware" class="btn btn-sm">Hardware</a>
-          <a href="#section-reset" class="btn btn-sm">Reset</a>
+        <nav class="settings-nav" role="tablist" aria-label="Settings sections">
+          <a href="#section-appearance" class="btn btn-sm settings-tab" id="tab-appearance" role="tab" aria-controls="section-appearance" aria-selected="true" tabindex="0" data-settings-tab="appearance">Appearance</a>
+          <a href="#section-ai" class="btn btn-sm settings-tab" id="tab-ai-runtime" role="tab" aria-controls="section-ai" aria-selected="false" tabindex="-1" data-settings-tab="ai-runtime">AI</a>
+          <a href="#section-focus" class="btn btn-sm settings-tab" id="tab-focus-view" role="tab" aria-controls="section-focus" aria-selected="false" tabindex="-1" data-settings-tab="focus-view">Focus view</a>
+          <a href="#section-catalog" class="btn btn-sm settings-tab" id="tab-entity-catalog" role="tab" aria-controls="section-catalog" aria-selected="false" tabindex="-1" data-settings-tab="entity-catalog">Catalog</a>
+          <a href="#section-faces" class="btn btn-sm settings-tab" id="tab-face-gallery" role="tab" aria-controls="section-faces" aria-selected="false" tabindex="-1" data-settings-tab="face-gallery">Faces</a>
+          <a href="#section-ha" class="btn btn-sm settings-tab" id="tab-home-assistant" role="tab" aria-controls="section-ha" aria-selected="false" tabindex="-1" data-settings-tab="home-assistant">HA</a>
+          <a href="#section-cameras" class="btn btn-sm settings-tab" id="tab-camera-management" role="tab" aria-controls="section-cameras" aria-selected="false" tabindex="-1" data-settings-tab="camera-management">Camera Management</a>
+          <a href="#section-integrations" class="btn btn-sm settings-tab" id="tab-integrations" role="tab" aria-controls="section-integrations" aria-selected="false" tabindex="-1" data-settings-tab="integrations">Integrations</a>
+          <a href="#section-storage" class="btn btn-sm settings-tab" id="tab-storage" role="tab" aria-controls="section-storage" aria-selected="false" tabindex="-1" data-settings-tab="storage">Storage</a>
+          <a href="#section-hardware" class="btn btn-sm settings-tab" id="tab-hardware" role="tab" aria-controls="section-hardware" aria-selected="false" tabindex="-1" data-settings-tab="hardware">Hardware</a>
+          <a href="#section-reset" class="btn btn-sm settings-tab" id="tab-reset" role="tab" aria-controls="section-reset" aria-selected="false" tabindex="-1" data-settings-tab="reset">Reset</a>
         </nav>
-        <!-- Runtime AI Mode Toggle -->
-        <section class="settings-section" data-section="ai-runtime" id="section-ai">
-          <h3 class="settings-section-title">AI Runtime</h3>
+        <!-- Appearance (default panel) -->
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-appearance" id="section-appearance" tabindex="0" data-section="appearance" data-settings-panel="appearance">
+          <h3 class="settings-section-title">Appearance</h3>
+          <div class="setting-group" id="appearance-setting-group">
+            <label class="setting-label" for="setting-theme-mode">Theme</label>
+            <p class="setting-desc">Choose the viewer theme. System follows the operating system preference.</p>
+            <select class="select-control" id="setting-theme-mode">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
         </section>
-        <div class="setting-group">
-          <label class="setting-label" for="setting-ai-mode">Runtime AI Inference Mode</label>
-          <p class="setting-desc">Switch active model cascade dynamically without restarting background services.</p>
-          <select class="select-control" id="setting-ai-mode">
-            <option value="auto">Auto (Tiered Cascade: Ollama → Cloud → Edge)</option>
-            <option value="local_only">Local Only (Private LAN Ollama + Edge CPU)</option>
-            <option value="gemini_only">Google Gemini Only (Direct Cloud Vision)</option>
-            <option value="off">Off (Zero-compute Fallback)</option>
-          </select>
-        </div>
 
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
+        <!-- Runtime AI Mode Toggle -->
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-ai-runtime" id="section-ai" tabindex="0" data-section="ai-runtime" data-settings-panel="ai-runtime" hidden>
+          <h3 class="settings-section-title">AI Runtime</h3>
+          <div class="setting-group">
+            <label class="setting-label" for="setting-ai-mode">Runtime AI Inference Mode</label>
+            <p class="setting-desc">Switch active model cascade dynamically without restarting background services.</p>
+            <select class="select-control" id="setting-ai-mode">
+              <option value="auto">Auto (Tiered Cascade: Ollama → Cloud → Edge)</option>
+              <option value="local_only">Local Only (Private LAN Ollama + Edge CPU)</option>
+              <option value="gemini_only">Google Gemini Only (Direct Cloud Vision)</option>
+              <option value="off">Off (Zero-compute Fallback)</option>
+            </select>
+            <div id="ai-mode-feedback" class="setting-feedback" role="status" aria-live="polite" hidden></div>
+          </div>
+        </section>
 
         <!-- Focus view layout preferences (persisted in localStorage) -->
-        <section class="settings-section" data-section="focus-view" id="section-focus">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-focus-view" id="section-focus" tabindex="0" data-section="focus-view" data-settings-panel="focus-view" hidden>
           <h3 class="settings-section-title">Focus view</h3>
-        </section>
-        <div class="setting-group" id="focus-view-setting-group">
-          <label class="setting-label">Focus Player Layout</label>
-          <p class="setting-desc">Choose where the focus-stage controls sit and how the acoustic visualizer is shown. Changes apply immediately and are remembered.</p>
-          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-            <label style="display:flex;align-items:center;gap:8px;font-size:0.8125rem;cursor:pointer;">
-              <input type="checkbox" id="setting-focus-controls-overlay" checked>
-              <span>Overlay the focus controls at the top of the player</span>
-            </label>
-            <div>
-              <label class="setting-desc" style="font-weight:600;" for="setting-acoustic-mode">Acoustic panel</label>
-              <select class="select-control" id="setting-acoustic-mode">
-                <option value="below">Below the player (normal flow)</option>
-                <option value="overlay">Pinned translucent overlay</option>
-                <option value="hidden">Hidden (more video height)</option>
-              </select>
+          <div class="setting-group" id="focus-view-setting-group">
+            <label class="setting-label">Focus Player Layout</label>
+            <p class="setting-desc">Choose where the focus-stage controls sit and how the acoustic visualizer is shown. Changes apply immediately and are remembered.</p>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.8125rem;cursor:pointer;">
+                <input type="checkbox" id="setting-focus-controls-overlay" checked>
+                <span>Overlay the focus controls at the top of the player</span>
+              </label>
+              <div>
+                <label class="setting-desc" style="font-weight:600;" for="setting-acoustic-mode">Acoustic panel</label>
+                <select class="select-control" id="setting-acoustic-mode">
+                  <option value="below">Below the player (normal flow)</option>
+                  <option value="overlay">Pinned translucent overlay</option>
+                  <option value="hidden">Hidden (more video height)</option>
+                </select>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.8125rem;cursor:pointer;">
+                <input type="checkbox" id="setting-events-collapsed">
+                <span>Collapse the events pane (give the stage full width)</span>
+              </label>
             </div>
-            <label style="display:flex;align-items:center;gap:8px;font-size:0.8125rem;cursor:pointer;">
-              <input type="checkbox" id="setting-events-collapsed">
-              <span>Collapse the events pane (give the stage full width)</span>
-            </label>
           </div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
+        </section>
 
         <!-- Unified Entity Reference Catalog Manager -->
-        <section class="settings-section" data-section="entity-catalog" id="section-catalog">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-entity-catalog" id="section-catalog" tabindex="0" data-section="entity-catalog" data-settings-panel="entity-catalog" hidden>
           <h3 class="settings-section-title">Entity Catalog</h3>
+          <div class="setting-group">
+            <label class="setting-label">Entity Reference Catalog (People, Pets &amp; Vehicles)</label>
+            <p class="setting-desc">Manage enrolled household people, pets, and vehicles for visual matching.</p>
+            <div id="entity-catalog-list" class="entity-catalog-list"></div>
+          </div>
         </section>
-        <div class="setting-group">
-          <label class="setting-label">Entity Reference Catalog (People, Pets & Vehicles)</label>
-          <p class="setting-desc">Manage enrolled household people, pets, and vehicles for visual matching.</p>
-          <div id="entity-catalog-list" class="entity-catalog-list"></div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
 
         <!-- Face Gallery Manager -->
-        <section class="settings-section" data-section="face-gallery" id="section-faces">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-face-gallery" id="section-faces" tabindex="0" data-section="face-gallery" data-settings-panel="face-gallery" hidden>
           <h3 class="settings-section-title">Face Gallery</h3>
-        </section>
-        <div class="setting-group">
-          <label class="setting-label">Face Recognition Gallery</label>
-          <p class="setting-desc">Enrolled reference photos for household resident recognition.</p>
+          <div class="setting-group">
+            <label class="setting-label">Face Recognition Gallery</label>
+            <p class="setting-desc">Enrolled reference photos for household resident recognition.</p>
 
-          <div class="dropzone" id="face-dropzone" style="padding:var(--space-md);">
-            <div style="font-size:1.25rem;">📷</div>
-            <div style="font-size:0.8125rem;font-weight:600;">Click or drag & drop to enroll a face photo</div>
-            <input type="file" id="face-file-input" accept="image/*" style="display:none;">
+            <div class="dropzone" id="face-dropzone" style="padding:var(--space-md);">
+              <div style="font-size:1.25rem;">📷</div>
+              <div style="font-size:0.8125rem;font-weight:600;">Click or drag & drop to enroll a face photo</div>
+              <input type="file" id="face-file-input" accept="image/*" style="display:none;">
+            </div>
+
+            <div class="faces-grid" id="faces-grid"></div>
           </div>
-
-          <div class="faces-grid" id="faces-grid"></div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
+        </section>
 
         <!-- Home Assistant Integration -->
-        <section class="settings-section" data-section="home-assistant" id="section-ha">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-home-assistant" id="section-ha" tabindex="0" data-section="home-assistant" data-settings-panel="home-assistant" hidden>
           <h3 class="settings-section-title">Home Assistant</h3>
+          <div class="setting-group" id="home-assistant-setting-group">
+            <label class="setting-label">Home Assistant</label>
+            <p class="setting-desc">Connection settings, test, and sync status.</p>
+            <div id="home-assistant-settings"></div>
+          </div>
         </section>
-        <div class="setting-group" id="home-assistant-setting-group">
-          <label class="setting-label">Home Assistant</label>
-          <p class="setting-desc">Connection settings, test, and sync status.</p>
-          <div id="home-assistant-settings"></div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
 
         <!-- Camera Management: native discovery + per-camera notification cards -->
-        <section class="settings-section" data-section="camera-management" id="section-cameras">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-camera-management" id="section-cameras" tabindex="0" data-section="camera-management" data-settings-panel="camera-management" hidden>
           <h3 class="settings-section-title">Camera Management</h3>
+          <div class="setting-group" id="native-discovery-setting-group">
+            <label class="setting-label">Native Camera Discovery</label>
+            <p class="setting-desc">Discover the cameras on your authenticated Wyze/Ring accounts and adopt the selected devices. Adopting enables native ingestion for that provider.</p>
+            <div id="native-discovery-panel"></div>
+          </div>
+
+          <h4 class="settings-subsection-title">Camera Notifications</h4>
+          <div class="setting-group" id="camera-notifications-setting-group">
+            <label class="setting-label">Camera Notification Granularity</label>
+            <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
+            <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
+            <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
+          </div>
         </section>
-        <div class="setting-group" id="native-discovery-setting-group">
-          <label class="setting-label">Native Camera Discovery</label>
-          <p class="setting-desc">Discover the cameras on your authenticated Wyze/Ring accounts and adopt the selected devices. Adopting enables native ingestion for that provider.</p>
-          <div id="native-discovery-panel"></div>
-        </div>
-
-        <h4 class="settings-subsection-title">Camera Notifications</h4>
-        <div class="setting-group" id="camera-notifications-setting-group">
-          <label class="setting-label">Camera Notification Granularity</label>
-          <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
-          <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
-          <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
 
         <!-- Provider Accounts & Credentials Manager -->
-        <section class="settings-section" data-section="integrations" id="section-integrations">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-integrations" id="section-integrations" tabindex="0" data-section="integrations" data-settings-panel="integrations" hidden>
           <h3 class="settings-section-title">Integrations</h3>
+          <div class="setting-group" id="integrations-setting-group">
+            <label class="setting-label">Provider Accounts</label>
+            <p class="setting-desc">Connect, rotate, log out, or test your Wyze and Ring provider accounts.</p>
+            <div id="sidecar-integrations-list" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;"></div>
+            <a class="btn btn-sm" id="open-credential-manager" href="/setup?source=admin" style="align-self:flex-start;margin-top:8px;">Manage provider credentials ↗</a>
+          </div>
         </section>
-        <div class="setting-group" id="integrations-setting-group">
-          <label class="setting-label">Provider Accounts</label>
-          <p class="setting-desc">Authenticate, rotate, log out, or test your Wyze and Ring provider accounts.</p>
-          <div id="sidecar-integrations-list" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;"></div>
-          <a class="btn btn-sm" id="open-credential-manager" href="/setup?source=admin" style="align-self:flex-start;margin-top:8px;">Manage provider credentials ↗</a>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
 
         <!-- Two-Tier Media Storage & Looping Retention -->
-        <section class="settings-section" data-section="storage" id="section-storage">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-storage" id="section-storage" tabindex="0" data-section="storage" data-settings-panel="storage" hidden>
           <h3 class="settings-section-title">Storage</h3>
-        </section>
-        <div class="setting-group" id="storage-retention-group">
+          <div class="setting-group" id="storage-retention-group">
           <label class="setting-label">Storage Quotas & Looping Retention Policy</label>
           <p class="setting-desc">Two-tier media management across local hot edge storage and warm network share.</p>
 
@@ -527,15 +528,13 @@
             <button class="btn" id="trigger-eviction-btn" type="button">⚡ Run Eviction / Sync Now</button>
           </div>
           <div id="storage-action-feedback" style="font-size:0.75rem;margin-top:6px;display:none;"></div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
+          </div>
+        </section>
 
         <!-- Edge Hardware Sizing Profiles & Diagnostic Benchmark -->
-        <section class="settings-section" data-section="hardware" id="section-hardware">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-hardware" id="section-hardware" tabindex="0" data-section="hardware" data-settings-panel="hardware" hidden>
           <h3 class="settings-section-title">Hardware</h3>
-        </section>
-        <div class="setting-group" id="hardware-benchmark-group">
+          <div class="setting-group" id="hardware-benchmark-group">
           <label class="setting-label" for="setting-hardware-profile">Hardware Acceleration & Edge Sizing Profiles</label>
           <p class="setting-desc">Declarative appliance presets for Intel N100, Raspberry Pi 5, HA Green/Yellow, and Apple Silicon with empirical diagnostics.</p>
 
@@ -551,15 +550,13 @@
             <button class="btn" id="run-benchmark-btn" type="button">⚡ Run Benchmark</button>
           </div>
           <div id="benchmark-feedback" style="margin-top:10px;font-size:0.75rem;display:none;background:var(--bg-subtle);padding:var(--space-sm);border-radius:var(--radius-sm);border:1px solid var(--border-subtle);"></div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border-subtle);">
+          </div>
+        </section>
 
         <!-- Reset Section -->
-        <section class="settings-section" data-section="reset" id="section-reset">
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-reset" id="section-reset" tabindex="0" data-section="reset" data-settings-panel="reset" hidden>
           <h3 class="settings-section-title">Reset</h3>
-        </section>
-        <div class="setting-group" id="reset-section">
+          <div class="setting-group" id="reset-section">
           <label class="setting-label">Reset &amp; Factory Restore</label>
           <p class="setting-desc">Selective reset actions. Each requires multiple confirmation steps.</p>
 
@@ -595,7 +592,8 @@
             <button id="reset-confirm-btn" class="btn btn-primary" type="button">Confirm</button>
             <button id="reset-cancel-btn" class="btn" type="button">Cancel</button>
           </div>
-        </div>
+          </div>
+        </section>
       </div>
     </div>
   </div>

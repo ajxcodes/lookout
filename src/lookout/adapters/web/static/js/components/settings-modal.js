@@ -10,6 +10,7 @@ import { NativeDiscoveryPanel } from "./native-discovery.js";
 import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
+import { readThemePreference, setThemePreference } from "../utils/theme.js";
 
 export class SettingsModal {
   constructor({
@@ -36,6 +37,9 @@ export class SettingsModal {
     this.eventsCollapsedToggle = this.modal ? this.modal.querySelector("#setting-events-collapsed") : null;
 
     this.aiSelect = this.modal ? this.modal.querySelector("#setting-ai-mode") : null;
+    this.aiFeedback = this.modal ? this.modal.querySelector("#ai-mode-feedback") : null;
+    this.themeSelect = this.modal ? this.modal.querySelector("#setting-theme-mode") : null;
+    this._aiMode = "auto";
     this.dropzone = this.modal ? this.modal.querySelector("#face-dropzone") : null;
     this.facesContainer = this.modal ? (this.modal.querySelector("#face-gallery-list") || this.modal.querySelector("#faces-grid")) : null;
     this.entitiesContainer = this.modal ? this.modal.querySelector("#entity-catalog-list") : null;
@@ -48,6 +52,23 @@ export class SettingsModal {
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
     this.currentResetScope = null;
     this._lastFocused = null;
+    this.activeSection = "appearance";
+    this._loadedSections = new Set();
+    this._loadingSections = new Set();
+    this._pendingSection = null;
+    this.sectionLoaders = {
+      appearance: async () => {},
+      "ai-runtime": () => this.loadSettings(),
+      "focus-view": async () => {},
+      "entity-catalog": () => this.loadEntities(),
+      "face-gallery": () => this.loadFaces(),
+      "home-assistant": () => this.loadHomeAssistant(),
+      "camera-management": () => this.loadCameraManagement(),
+      integrations: () => this.loadIntegrations(),
+      storage: () => this.loadStorage(),
+      hardware: async () => {},
+      reset: async () => {},
+    };
 
     this.archiveToggle = this.modal ? this.modal.querySelector("#setting-archive-enabled") : null;
     this.archiveFields = this.modal ? this.modal.querySelector("#archive-settings-fields") : null;
@@ -78,6 +99,25 @@ export class SettingsModal {
     const closeBtn = this.modal.querySelector("#modal-close-btn");
     if (closeBtn) {
       closeBtn.addEventListener("click", () => this.close());
+    }
+
+    const tabs = this.modal.querySelectorAll("[data-settings-tab]");
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", (event) => {
+        if (event.preventDefault) event.preventDefault();
+        void this.activateSection(tab.dataset.settingsTab);
+      });
+    });
+    const tablist = this.modal.querySelector(".settings-nav");
+    if (tablist) {
+      tablist.addEventListener("keydown", (event) => this._handleTabKeydown(event));
+    }
+
+    if (this.themeSelect) {
+      this.themeSelect.value = readThemePreference();
+      this.themeSelect.addEventListener("change", (event) => {
+        setThemePreference(event.target.value);
+      });
     }
 
     // Focus view preferences apply immediately and are persisted by the app.
@@ -199,6 +239,7 @@ export class SettingsModal {
     if (this.aiSelect) {
       this.aiSelect.addEventListener("change", async (e) => {
         const newMode = e.target.value;
+        const previousMode = this._aiMode;
         const result = await runMutation({
           label: "Update AI mode",
           path: "api/settings/ai-mode",
@@ -213,8 +254,17 @@ export class SettingsModal {
           successMessage: "AI mode updated",
           showProgress: false,
         });
-        if (result.ok && this.onAiModeChanged) {
-          this.onAiModeChanged(newMode);
+        if (result.ok) {
+          this._aiMode = newMode;
+          this._setAiFeedback("AI mode updated.", "success");
+          if (this.onAiModeChanged) {
+            this.onAiModeChanged(newMode);
+          }
+        } else {
+          // Never leave the optimistic value selected after a failed save.
+          this.aiSelect.value = previousMode;
+          const detail = result.error && result.error.message ? ` ${result.error.message}` : "";
+          this._setAiFeedback(`Couldn't update AI mode.${detail}`, "error");
         }
       });
     }
@@ -318,6 +368,131 @@ export class SettingsModal {
     }
   }
 
+  _setAiFeedback(message, tone) {
+    const el = this.aiFeedback;
+    if (!el) return;
+    el.textContent = message || "";
+    el.hidden = !message;
+    el.classList.remove("is-success", "is-error");
+    if (tone === "success") {
+      el.classList.add("is-success");
+    } else if (tone === "error") {
+      el.classList.add("is-error");
+    }
+  }
+
+  _sectionAliases() {
+    return {
+      ai: "ai-runtime",
+      focus: "focus-view",
+      catalog: "entity-catalog",
+      faces: "face-gallery",
+      ha: "home-assistant",
+      cameras: "camera-management",
+    };
+  }
+
+  _normalizeSection(name) {
+    const key = typeof name === "string" ? name.trim().toLowerCase() : "";
+    const aliases = this._sectionAliases();
+    return aliases[key] || key;
+  }
+
+  _allTabs() {
+    return this.modal ? this.modal.querySelectorAll("[data-settings-tab]") : [];
+  }
+
+  _panelFor(key) {
+    return this.modal ? this.modal.querySelector(`[data-settings-panel="${key}"]`) : null;
+  }
+
+  _initialSection() {
+    const requested = this._normalizeSection(this._pendingSection || "");
+    this._pendingSection = null;
+    return requested && this._panelFor(requested) ? requested : "appearance";
+  }
+
+  _showPanel(key) {
+    this._allTabs().forEach((tab) => {
+      const isActive = tab.dataset.settingsTab === key;
+      tab.setAttribute("aria-selected", isActive ? "true" : "false");
+      tab.setAttribute("tabindex", isActive ? "0" : "-1");
+    });
+    const panels = this.modal ? this.modal.querySelectorAll("[data-settings-panel]") : [];
+    panels.forEach((panel) => {
+      panel.hidden = panel.dataset.settingsPanel !== key;
+    });
+  }
+
+  _setPanelStatus(key, message) {
+    const panel = this._panelFor(key);
+    if (!panel) return;
+    let status = panel.querySelector(".settings-panel-status");
+    if (!status) {
+      status = document.createElement("p");
+      status.className = "settings-panel-status";
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      panel.appendChild(status);
+    }
+    status.textContent = message || "";
+    status.hidden = !message;
+  }
+
+  async _ensureSectionLoaded(key) {
+    const loader = this.sectionLoaders[key];
+    if (!loader) return;
+    if (this._loadedSections.has(key) || this._loadingSections.has(key)) return;
+    this._loadingSections.add(key);
+    this._setPanelStatus(key, "Loading…");
+    try {
+      await loader();
+      this._loadedSections.add(key);
+      this._setPanelStatus(key, "");
+    } catch (_err) {
+      this._setPanelStatus(key, "Couldn't load this section.");
+    } finally {
+      this._loadingSections.delete(key);
+    }
+  }
+
+  async activateSection(name) {
+    const key = this._normalizeSection(name);
+    if (!this._panelFor(key)) return this.activeSection;
+    this.activeSection = key;
+    this._showPanel(key);
+    await this._ensureSectionLoaded(key);
+    return key;
+  }
+
+  _handleTabKeydown(event) {
+    if (!event) return;
+    const handled = ["ArrowLeft", "ArrowRight", "Home", "End"];
+    if (!handled.includes(event.key)) return;
+    const tabs = this._allTabs();
+    if (!tabs.length) return;
+    let index = tabs.findIndex((tab) => tab.dataset.settingsTab === this.activeSection);
+    if (index < 0) index = 0;
+    if (event.key === "ArrowRight") {
+      index = (index + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft") {
+      index = (index - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      index = 0;
+    } else if (event.key === "End") {
+      index = tabs.length - 1;
+    }
+    if (event.preventDefault) event.preventDefault();
+    const tab = tabs[index];
+    if (tab && typeof tab.focus === "function") tab.focus();
+    if (tab) void this.activateSection(tab.dataset.settingsTab);
+  }
+
+  openSection(section) {
+    this._pendingSection = section;
+    return this.open();
+  }
+
   async open() {
     if (!this.modal) return;
     this._lastFocused = document.activeElement;
@@ -326,13 +501,9 @@ export class SettingsModal {
     this.modal.inert = false;
     this.modal.removeAttribute("inert");
     this._focusFirst();
-    await this.loadSettings();
-    await this.loadFaces();
-    await this.loadEntities();
-    await this.loadIntegrations();
-    await this.loadCameraNotifications();
-    await this.loadHomeAssistant();
-    await this.loadStorage();
+    this._loadedSections = new Set();
+    this._loadingSections = new Set();
+    await this.activateSection(this._initialSection());
   }
 
   close() {
@@ -603,6 +774,7 @@ export class SettingsModal {
         const data = await res.json();
         if (this.aiSelect && data.active_mode) {
           this.aiSelect.value = data.active_mode;
+          this._aiMode = data.active_mode;
         }
       }
     } catch (err) {
@@ -682,17 +854,18 @@ export class SettingsModal {
     if (result.ok) await this.loadFaces();
   }
 
-  async loadIntegrations() {
+  async loadNativeDiscovery() {
     if (this.nativeDiscoveryContainer && !this.nativeDiscoveryPanel) {
       this.nativeDiscoveryPanel = new NativeDiscoveryPanel({
         container: this.nativeDiscoveryContainer,
         onAdopted: () => this.onCamerasChanged?.(),
       });
     }
-    if (!this.integrationsContainer) {
-      if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
-      return;
-    }
+    if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
+  }
+
+  async loadProviderAccounts() {
+    if (!this.integrationsContainer) return;
     if (!this.providerAuthPanel) {
       this.providerAuthPanel = new ProviderAuthPanel({
         container: this.integrationsContainer,
@@ -701,7 +874,16 @@ export class SettingsModal {
       });
     }
     await this.providerAuthPanel.refresh();
-    if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
+  }
+
+  async loadIntegrations() {
+    await this.loadNativeDiscovery();
+    await this.loadProviderAccounts();
+  }
+
+  async loadCameraManagement() {
+    await this.loadNativeDiscovery();
+    await this.loadCameraNotifications();
   }
 
   async loadStorage() {

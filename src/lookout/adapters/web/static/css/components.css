@@ -8,7 +8,7 @@
 
 .settings-nav {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--space-1-5);
   margin-bottom: var(--space-3);
   padding-bottom: var(--space-2);
@@ -16,6 +16,7 @@
   position: sticky;
   top: 0;
   z-index: 5;
+  overflow-x: auto;
   background-color: var(--bg-surface);
 }
 
@@ -24,10 +25,50 @@
   text-decoration: none;
 }
 
+.settings-tab {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.settings-tab[aria-selected="true"] {
+  background-color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--text-inverse);
+}
+
+.settings-panel {
+  display: block;
+}
+
+.settings-panel[hidden] {
+  display: none;
+}
+
+.settings-panel-status {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-top: var(--space-xs);
+}
+
+.setting-feedback {
+  font-size: 0.75rem;
+  margin-top: var(--space-xs);
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+}
+
+.setting-feedback.is-success {
+  color: var(--status-success-fg);
+  background-color: var(--status-success-bg);
+}
+
+.setting-feedback.is-error {
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+}
+
 .settings-section {
-  display: flex;
-  align-items: center;
-  gap: var(--space-xs);
+  display: block;
   padding-top: var(--space-2xs);
 }
 
@@ -515,7 +556,39 @@
 .provider-auth-card-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-xs);
+}
+
+.provider-auth-card-menu {
+  position: relative;
+}
+
+.provider-auth-card-menu-toggle {
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  padding: var(--space-0-75) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+}
+
+.provider-auth-card-menu-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.provider-auth-card-menu-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface-elevated);
+  box-shadow: var(--shadow-sm);
 }
 
 .provider-auth-card-actions .btn {

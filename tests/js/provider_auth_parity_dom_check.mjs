@@ -28,10 +28,10 @@ const providers = {
   providers: [
     {
       id: "wyze",
-      display_name: "Wyze Cam Bridge",
+      display_name: "Wyze",
       description: "Native Wyze Cloud + embedded go2rtc",
       default_stream_url: "rtsp://localhost:8554/wyze_cam",
-      default_camera_name: "Wyze Cam Bridge",
+      default_camera_name: "Wyze Camera",
       auth_fields: [
         { key: "email", label: "Email", type: "email", required: true },
         { key: "password", label: "Password", type: "password", required: true },
@@ -45,10 +45,10 @@ const providers = {
     },
     {
       id: "ring",
-      display_name: "Ring Video Doorbell",
+      display_name: "Ring",
       description: "Native Ring Cloud + embedded go2rtc",
       default_stream_url: "ring://doorbell_1",
-      default_camera_name: "Ring Doorbell",
+      default_camera_name: "Ring Camera",
       auth_fields: [
         { key: "email", label: "Email", type: "email", required: true },
         { key: "password", label: "Password", type: "password", required: true },

@@ -45,6 +45,7 @@ def test_settings_modal_camera_alerts_stay_within_ingress_prefix(
     urls.clear()
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
+    page.locator('[data-settings-tab="camera-management"]').click()
     expect(page.locator(".camera-notification-card").first).to_be_visible(timeout=15000)
 
     assert any("/api/cameras" in url for url in urls), "settings never fetched the camera list"

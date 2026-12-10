@@ -25,10 +25,10 @@ if TYPE_CHECKING:
 
 
 class RingProviderDriver(BaseProviderDriver):
-    """Driver encapsulating Ring Video Doorbell authentication, discovery, and sync."""
+    """Driver encapsulating Ring camera authentication, discovery, and sync."""
 
     provider_id: str = "ring"
-    display_name: str = "Ring Video Doorbell"
+    display_name: str = "Ring"
     default_ports: dict[str, int] = {"http": 55123, "rtsp": 8555}
 
     def __init__(
@@ -164,7 +164,7 @@ class RingProviderDriver(BaseProviderDriver):
             StreamDescriptor(
                 stream_url="rtsp://localhost:8555/live",
                 camera_id="ring_doorbell_1",
-                camera_name="Ring Doorbell",
+                camera_name="Ring Camera",
             )
         ]
 

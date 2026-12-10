@@ -10,11 +10,54 @@ import { resolveUrl } from "../utils/url.js";
 
 export const PROVIDER_AUTH_ACTIONS = [
   "Adopt Stream",
-  "Authenticate",
+  "Connect",
   "Rotate credentials",
   "Log out",
   "Test",
 ];
+
+/** Auth statuses that mean the provider account is usable right now. */
+const CONNECTED_STATUSES = new Set(["pre_authenticated", "authenticated", "connected"]);
+
+/** True when the auth status means the account is connected and actionable. */
+export function isProviderConnected(status) {
+  return CONNECTED_STATUSES.has(status);
+}
+
+/**
+ * Pure description of the actions a provider card renders for one auth status.
+ *
+ * Connected cards offer Test as the primary action, Adopt Stream as the
+ * secondary action, and keep Rotate/Log out in the More disclosure. Every other
+ * status (including missing) offers exactly one Connect action.
+ */
+export function providerActionPlan(status) {
+  if (isProviderConnected(status)) {
+    return {
+      connected: true,
+      primary: { action: "test", label: "Test" },
+      secondary: { action: "adopt", label: "Adopt Stream" },
+      menu: [
+        { action: "rotate", label: "Rotate credentials" },
+        { action: "logout", label: "Log out" },
+      ],
+    };
+  }
+  return {
+    connected: false,
+    primary: { action: "connect", label: "Connect" },
+    secondary: null,
+    menu: [],
+  };
+}
+
+const ACTION_BUTTON_IDS = {
+  connect: "btn-auth",
+  test: "btn-test",
+  adopt: "btn-adopt",
+  rotate: "btn-rotate",
+  logout: "btn-logout",
+};
 
 const STATUS_LABELS = {
   pre_authenticated: "Connected (Pre-authenticated)",
@@ -247,19 +290,14 @@ export class ProviderAuthPanel {
       const row = this.documentRef.createElement("div");
       row.className = "provider-auth-card-actions";
 
-      const handlers = [
-        () => this._handleAdopt(manifest),
-        () => this.startAuth(id, false),
-        () => this.startAuth(id, true),
-        () => this.logoutProvider(id),
-        () => this.testProvider(id),
-      ];
-      const ids = [`btn-adopt-${id}`, `btn-auth-${id}`, `btn-rotate-${id}`, `btn-logout-${id}`, `btn-test-${id}`];
-      PROVIDER_AUTH_ACTIONS.forEach((label, index) => {
-        const button = this._makeButton(ids[index], label, label === "Authenticate");
-        button.addEventListener("click", handlers[index]);
-        row.appendChild(button);
-      });
+      const plan = providerActionPlan(status.status);
+      row.appendChild(this._makeActionButton(manifest, plan.primary, true));
+      if (plan.secondary) {
+        row.appendChild(this._makeActionButton(manifest, plan.secondary, false));
+      }
+      if (plan.menu.length) {
+        row.appendChild(this._buildCardMenu(manifest, plan.menu));
+      }
 
       const testResult = this.documentRef.createElement("div");
       testResult.id = `test-result-${id}`;
@@ -269,6 +307,51 @@ export class ProviderAuthPanel {
       card.appendChild(testResult);
       this.container.appendChild(card);
     });
+  }
+
+  _actionHandler(manifest, action) {
+    switch (action) {
+      case "connect":
+        return () => this.startAuth(manifest.id, false);
+      case "rotate":
+        return () => this.startAuth(manifest.id, true);
+      case "adopt":
+        return () => this._handleAdopt(manifest);
+      case "logout":
+        return () => this.logoutProvider(manifest.id);
+      case "test":
+      default:
+        return () => this.testProvider(manifest.id);
+    }
+  }
+
+  _makeActionButton(manifest, entry, primary) {
+    const button = this._makeButton(
+      `${ACTION_BUTTON_IDS[entry.action] || "btn-action"}-${manifest.id}`,
+      entry.label,
+      primary
+    );
+    button.dataset.providerAction = entry.action;
+    button.addEventListener("click", this._actionHandler(manifest, entry.action));
+    return button;
+  }
+
+  _buildCardMenu(manifest, entries) {
+    const menu = this.documentRef.createElement("details");
+    menu.className = "provider-auth-card-menu";
+
+    const toggle = this.documentRef.createElement("summary");
+    toggle.className = "provider-auth-card-menu-toggle";
+    toggle.textContent = "More";
+    menu.appendChild(toggle);
+
+    const items = this.documentRef.createElement("div");
+    items.className = "provider-auth-card-menu-items";
+    entries.forEach((entry) => {
+      items.appendChild(this._makeActionButton(manifest, entry, false));
+    });
+    menu.appendChild(items);
+    return menu;
   }
 
   _makeButton(buttonId, label, primary = false) {

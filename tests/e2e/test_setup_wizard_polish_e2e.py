@@ -238,8 +238,8 @@ def test_admin_providers_panel_shows_loading_state_before_cards(
             return new Promise((resolve) => {
               setTimeout(() => resolve(new Response(JSON.stringify({
                 providers: [
-                  { id: "wyze", display_name: "Wyze Cam Bridge" },
-                  { id: "ring", display_name: "Ring Video Doorbell" }
+                  { id: "wyze", display_name: "Wyze" },
+                  { id: "ring", display_name: "Ring" }
                 ]
               }), { status: 200, headers: { "Content-Type": "application/json" } })), 800);
             });

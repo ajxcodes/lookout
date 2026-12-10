@@ -16,11 +16,13 @@ def test_storage_config_save_persists_across_reload(
     page.goto(base_url)
     expect(page.locator(".brand-logo")).to_be_visible()
 
+    page.locator("#open-settings-btn").click()
+    expect(page.locator("#settings-modal")).to_be_visible()
+
     with page.expect_response(
         lambda r: "/api/storage/config" in r.url and r.request.method == "GET"
     ):
-        page.locator("#open-settings-btn").click()
-    expect(page.locator("#settings-modal")).to_be_visible()
+        page.locator('[data-settings-tab="storage"]').click()
 
     max_storage = page.locator("#setting-max-storage-gb")
     expect(max_storage).to_be_visible()
@@ -40,6 +42,7 @@ def test_storage_config_save_persists_across_reload(
     expect(page.locator(".brand-logo")).to_be_visible()
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
+    page.locator('[data-settings-tab="storage"]').click()
     expect(page.locator("#setting-max-storage-gb")).to_have_value("77")
 
 
@@ -51,6 +54,7 @@ def test_ai_mode_switch_updates_runtime_mode(page: Page, configured_server: dict
 
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
+    page.locator('[data-settings-tab="ai-runtime"]').click()
 
     ai_select = page.locator("#setting-ai-mode")
     expect(ai_select).to_be_visible()
@@ -86,6 +90,7 @@ def test_reset_confirmation_guard_cancel_does_not_execute(
 
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
+    page.locator('[data-settings-tab="reset"]').click()
 
     reset_btn = page.locator(".reset-btn[data-scope='event_history']")
     expect(reset_btn).to_be_visible()

@@ -1,7 +1,7 @@
 {
   "id": "wyze",
   "name": "wyze",
-  "display_name": "Wyze Cam Bridge",
+  "display_name": "Wyze",
   "description": "Native Wyze cloud integration with embedded go2rtc streaming (docker-wyze-bridge sidecar optional)",
   "icon": "camera",
   "brand_color": "#00bfa5",
@@ -11,7 +11,7 @@
     "rtsp": 8554
   },
   "default_stream_url": "rtsp://localhost:8554/wyze_cam",
-  "default_camera_name": "Wyze Cam Bridge",
+  "default_camera_name": "Wyze Camera",
   "supported_2fa": [
     "totp",
     "sms",
