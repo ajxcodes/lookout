@@ -9,6 +9,7 @@ import { ProviderAuthPanel } from "./provider-auth-card.js";
 import { NativeDiscoveryPanel } from "./native-discovery.js";
 import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
+import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
 
 export class SettingsModal {
   constructor({
@@ -281,13 +282,7 @@ export class SettingsModal {
 
   _getFocusableElements() {
     if (!this.modal) return [];
-    const selector = 'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
-    return Array.from(this.modal.querySelectorAll(selector)).filter((el) => {
-      if (el.disabled) return false;
-      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-      if (style && (style.display === "none" || style.visibility === "hidden")) return false;
-      return el.getClientRects().length > 0;
-    });
+    return dialogFocusableElements(this.modal);
   }
 
   _focusFirst() {
@@ -305,16 +300,12 @@ export class SettingsModal {
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    } else if (!this.modal.contains(document.activeElement)) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapTabKey(event, this.modal, {
+      first,
+      last,
+      focusables,
+      shiftKey: event.shiftKey,
+    });
   }
 
   _handleKeydown(event) {
@@ -331,6 +322,9 @@ export class SettingsModal {
     if (!this.modal) return;
     this._lastFocused = document.activeElement;
     this.modal.classList.add("open");
+    this.modal.hidden = false;
+    this.modal.inert = false;
+    this.modal.removeAttribute("inert");
     this._focusFirst();
     await this.loadSettings();
     await this.loadFaces();
@@ -347,6 +341,9 @@ export class SettingsModal {
       this.providerAuthPanel.closeModals();
     }
     this.modal.classList.remove("open");
+    this.modal.hidden = true;
+    this.modal.inert = true;
+    this.modal.setAttribute("inert", "");
     if (this.onClose) {
       this.onClose();
     }

@@ -208,6 +208,7 @@ export class CameraSwitcher {
 
       const iconSpan = document.createElement("span");
       iconSpan.className = "cam-icon";
+      iconSpan.setAttribute("aria-hidden", "true");
       iconSpan.textContent = icon;
       tab.appendChild(iconSpan);
 

@@ -1332,6 +1332,11 @@
   pointer-events: auto;
 }
 
+/* Closed dialogs leave the tab order and the accessibility tree entirely. */
+.modal-backdrop[hidden] {
+  display: none;
+}
+
 .modal-box {
   background-color: var(--bg-surface);
   border-radius: var(--radius-lg);
@@ -1444,6 +1449,11 @@
   cursor: pointer;
   overflow: hidden;
   display: flex;
+}
+
+.scrubber-track-container:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
 }
 
 .heat-segment {
@@ -2693,5 +2703,18 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Respect the operating system's reduced-motion preference: animation,
+   transitions and smooth scrolling are non-essential in this viewer. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 

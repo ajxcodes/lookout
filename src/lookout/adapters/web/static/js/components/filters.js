@@ -63,6 +63,7 @@ export class CategoryFilter {
       const chip = document.createElement("button");
       chip.className = `filter-chip ${f.id === this.activeFilter ? "active" : ""}`;
       chip.dataset.cat = f.id;
+      chip.setAttribute("aria-pressed", f.id === this.activeFilter ? "true" : "false");
 
       const label = document.createElement("span");
       label.className = "filter-label";
