@@ -1847,7 +1847,7 @@ class LookoutApp {
     });
     try {
       const response = await fetch(
-        `/api/cameras/${encodeURIComponent(cam.id)}/sd_coverage?${params.toString()}`,
+        resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/sd_coverage?${params.toString()}`),
       );
       if (!response.ok) {
         this.hideSdCoverage();

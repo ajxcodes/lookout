@@ -144,17 +144,46 @@
 
 /* Status pills and the face dropzone are shared primitives (primitives.css). */
 
-/* YAML Preview Box */
-.yaml-preview {
+/* Finalize Review Summary */
+.setup-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
   background-color: var(--bg-app);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: var(--space-md);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  white-space: pre;
-  overflow-x: auto;
   max-height: 280px;
+  overflow-y: auto;
+}
+
+.setup-review-row {
+  display: grid;
+  grid-template-columns: minmax(9rem, max-content) 1fr;
+  gap: var(--space-sm);
+  align-items: baseline;
+  font-size: 0.8125rem;
+}
+
+.setup-review-term {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.setup-review-value {
+  color: var(--text-main);
+  word-break: break-word;
+}
+
+/* Finalize error region: the `hidden` attribute supplies its own display. */
+.setup-error {
+  margin: 0 var(--space-xl) var(--space-lg);
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--color-threat);
+  border-radius: var(--radius-md);
+  background-color: var(--color-threat-bg);
+  color: var(--color-threat);
+  font-size: 0.8125rem;
 }
 
 /* Setup Footer Nav Buttons */

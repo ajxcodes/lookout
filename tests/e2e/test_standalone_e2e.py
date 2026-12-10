@@ -67,7 +67,8 @@ def test_standalone_onboarding_wizard_redirect_and_finalization(
 
     # Step 5: Review & Finalize
     expect(page.locator("#step-5")).to_be_visible()
-    expect(page.locator("#yaml-preview")).to_be_visible()
+    expect(page.locator("#setup-review")).to_be_visible()
+    assert page.locator("#setup-review").inner_text().strip()
     page.locator("#btn-finalize").click()
 
     # Verify transition back to main viewer

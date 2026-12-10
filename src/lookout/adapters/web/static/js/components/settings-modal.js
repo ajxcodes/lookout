@@ -923,7 +923,7 @@ export class SettingsModal {
     if (!this.cameraNotificationsContainer) return;
     this.cameraNotificationsContainer.innerHTML = '<div style="font-size:0.8rem;color:var(--text-muted);">Loading cameras...</div>';
     try {
-      const res = await fetch("/api/cameras");
+      const res = await fetch(resolveUrl("/api/cameras"));
       if (!res.ok) throw new Error("Failed to load cameras");
       const data = await res.json();
       const cameras = data.cameras || [];
