@@ -7,7 +7,7 @@ import secrets
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -493,6 +493,11 @@ class CameraSettingsRequest(BaseModel):
     ha_event_types: list[str] | None = None
     continuous_recording: bool | None = None
     icon: str | None = Field(default=None, max_length=16)
+    detection_mode: Literal["cloud", "local", "both"] | None = None
+    detection_interval_seconds: float | None = Field(default=None, ge=0.0, le=300.0)
+    detection_cooldown_seconds: float | None = Field(default=None, ge=0.0)
+    detection_clip_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
+    detection_ai_enabled: bool | None = None
 
 
 class MotionTagRequest(BaseModel):
@@ -699,26 +704,46 @@ async def camera_settings(
     # leaves it unchanged, blank/null clears it, non-blank sets it after trimming.
     if "icon" in payload.model_fields_set:
         settings["icon"] = (payload.icon or "").strip() or None
+    # Re-add the detection inherit/auto tri-states: an omitted key leaves the
+    # value unchanged, an explicit null clears it back to inherit/auto.
+    for field in ("detection_mode", "detection_cooldown_seconds", "detection_clip_seconds"):
+        if field in payload.model_fields_set:
+            settings[field] = getattr(payload, field)
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:
         raise http_exception_from(exc) from None
 
     recorder = getattr(request.app.state, "continuous_recorder", None)
-    if recorder is not None and ("continuous_recording" in settings or "enabled" in settings):
-        supported, _reason = continuous_recording_support(cam)
-        wants_recording = (
-            bool(getattr(cam, "enabled", True))
-            and supported
-            and getattr(cam, "continuous_recording", None) is not False
-        )
-        try:
-            if wants_recording:
-                await recorder.start_camera(camera_id)
-            else:
-                await recorder.stop_camera(camera_id)
-        except Exception as rec_err:  # noqa: BLE001 - settings still persist
-            logger.warning("Continuous recorder update failed for %s: %s", camera_id, rec_err)
+    recorder_fields = {
+        "continuous_recording",
+        "enabled",
+        "detection_mode",
+        "detection_interval_seconds",
+        "detection_cooldown_seconds",
+        "detection_clip_seconds",
+        "detection_ai_enabled",
+    }
+    if recorder is not None and recorder_fields & set(settings):
+        if hasattr(recorder, "reconcile_camera"):
+            try:
+                await recorder.reconcile_camera(camera_id)
+            except Exception as rec_err:  # noqa: BLE001 - settings still persist
+                logger.warning("Continuous recorder update failed for %s: %s", camera_id, rec_err)
+        else:
+            supported, _reason = continuous_recording_support(cam)
+            wants_recording = (
+                bool(getattr(cam, "enabled", True))
+                and supported
+                and getattr(cam, "continuous_recording", None) is not False
+            )
+            try:
+                if wants_recording:
+                    await recorder.start_camera(camera_id)
+                else:
+                    await recorder.stop_camera(camera_id)
+            except Exception as rec_err:  # noqa: BLE001 - settings still persist
+                logger.warning("Continuous recorder update failed for %s: %s", camera_id, rec_err)
 
     # Apply HA-specific fields (not handled by ptz_service)
     ha_fields = (

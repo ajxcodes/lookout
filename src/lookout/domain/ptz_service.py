@@ -397,6 +397,23 @@ class PtzControlService:
             camera.stream_mode = settings["stream_mode"]
         if "continuous_recording" in settings:
             camera.continuous_recording = settings["continuous_recording"]  # persist config
+        if "detection_mode" in settings:
+            camera.detection_mode = settings["detection_mode"]
+        if (
+            "detection_interval_seconds" in settings
+            and settings["detection_interval_seconds"] is not None
+        ):
+            camera.detection_interval_seconds = float(settings["detection_interval_seconds"])
+        if "detection_cooldown_seconds" in settings:
+            raw_cooldown = settings["detection_cooldown_seconds"]
+            camera.detection_cooldown_seconds = (
+                float(raw_cooldown) if raw_cooldown is not None else None
+            )
+        if "detection_clip_seconds" in settings:
+            raw_clip = settings["detection_clip_seconds"]
+            camera.detection_clip_seconds = float(raw_clip) if raw_clip is not None else None
+        if "detection_ai_enabled" in settings and settings["detection_ai_enabled"] is not None:
+            camera.detection_ai_enabled = bool(settings["detection_ai_enabled"])
         if "icon" in settings:
             raw_icon = settings["icon"]
             value = raw_icon.strip() if isinstance(raw_icon, str) else ""

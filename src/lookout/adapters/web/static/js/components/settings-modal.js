@@ -816,6 +816,11 @@ export class SettingsModal {
         const continuousRecording = cam.continuous_recording === true;
         const continuousSupported = cam.continuous_recording_supported !== false;
         const continuousReason = cam.continuous_recording_reason || "";
+        const detectionMode = cam.detection_mode || "";
+        const detectionIntervalSeconds = cam.detection_interval_seconds ?? 0;
+        const detectionCooldownSeconds = cam.detection_cooldown_seconds;
+        const detectionClipSeconds = cam.detection_clip_seconds;
+        const detectionAiEnabled = cam.detection_ai_enabled !== false;
 
         card.innerHTML = `
           <div class="cam-notif-header">
@@ -860,6 +865,33 @@ export class SettingsModal {
             </label>
           </div>
           ${continuousSupported ? "" : `<span class="cam-continuous-recording-reason">${continuousReason}</span>`}
+          <div class="cam-notif-flags">
+            <label>
+              <span>Local detection:</span>
+              <select class="input-control" data-detection-field="mode">
+                <option value="" ${detectionMode === "" ? "selected" : ""}>Inherit</option>
+                <option value="cloud" ${detectionMode === "cloud" ? "selected" : ""}>Cloud only</option>
+                <option value="local" ${detectionMode === "local" ? "selected" : ""}>Local only</option>
+                <option value="both" ${detectionMode === "both" ? "selected" : ""}>Both</option>
+              </select>
+            </label>
+            <label>
+              <span>Interval (s)</span>
+              <input class="input-control" type="number" min="0" max="300" step="0.1" data-detection-field="interval" value="${detectionIntervalSeconds}">
+            </label>
+            <label>
+              <span>Cooldown (s)</span>
+              <input class="input-control" type="number" min="0" step="1" data-detection-field="cooldown" placeholder="Inherit" value="${detectionCooldownSeconds ?? ""}">
+            </label>
+            <label>
+              <span>Clip (s)</span>
+              <input class="input-control" type="number" min="0.1" max="30" step="0.1" data-detection-field="clip" placeholder="Auto" value="${detectionClipSeconds ?? ""}">
+            </label>
+            <label>
+              <input type="checkbox" data-detection-field="ai" ${detectionAiEnabled ? "checked" : ""}>
+              <span>AI classification</span>
+            </label>
+          </div>
           <div class="camera-ha-section">
             <div class="cam-ha-title">Home Assistant</div>
             <label>
@@ -880,6 +912,9 @@ export class SettingsModal {
         `;
 
         const saveChanges = async () => {
+          const detectionIntervalValue = card.querySelector(
+            '[data-detection-field="interval"]'
+          ).value;
           const payload = buildCameraSettingsPayload({
             notificationsEnabled: card.querySelector(".cam-notif-enabled").checked,
             minThreat: card.querySelector(".cam-notif-threat").value || null,
@@ -892,6 +927,14 @@ export class SettingsModal {
               ? card.querySelector(".cam-continuous-recording").checked
               : undefined,
             icon: card.querySelector(".cam-notif-icon")?.value,
+            detectionMode: card.querySelector('[data-detection-field="mode"]').value || null,
+            detectionIntervalSeconds:
+              detectionIntervalValue === "" ? 0 : Number(detectionIntervalValue),
+            detectionCooldownSeconds: card.querySelector(
+              '[data-detection-field="cooldown"]'
+            ).value,
+            detectionClipSeconds: card.querySelector('[data-detection-field="clip"]').value,
+            detectionAiEnabled: card.querySelector('[data-detection-field="ai"]').checked,
           });
           try {
             const patchRes = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}/settings`, {

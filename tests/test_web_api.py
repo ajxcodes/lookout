@@ -508,3 +508,44 @@ def test_events_api_preserves_contract_and_exposes_abstain_reason(
         assert key in entry
     assert entry["category"] == "abstained"
     assert entry["metadata"]["abstain_reason"] == "unmapped_label"
+
+
+def test_camera_settings_patch_persists_detection_fields() -> None:
+    """TR-12: detection settings PATCH persists values and clears on explicit null."""
+    cfg = LookoutConfig(
+        cameras=[CameraConfig(id="front-door", name="Door", stream_url="rtsp://x/front")]
+    )
+    app = create_app(config=cfg, repository=InMemoryEventRepository())
+    client = TestClient(app)
+
+    response = client.patch(
+        "/api/cameras/front-door/settings",
+        json={
+            "detection_mode": "both",
+            "detection_interval_seconds": 6.0,
+            "detection_cooldown_seconds": 45.0,
+            "detection_clip_seconds": 12.0,
+            "detection_ai_enabled": False,
+        },
+    )
+    assert response.status_code == 200, response.text
+    camera = app.state.config.cameras[0]
+    assert camera.detection_mode == "both"
+    assert camera.detection_interval_seconds == 6.0
+    assert camera.detection_cooldown_seconds == 45.0
+    assert camera.detection_clip_seconds == 12.0
+    assert camera.detection_ai_enabled is False
+
+    cleared = client.patch(
+        "/api/cameras/front-door/settings",
+        json={
+            "detection_mode": None,
+            "detection_cooldown_seconds": None,
+            "detection_clip_seconds": None,
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+    camera = app.state.config.cameras[0]
+    assert camera.detection_mode is None
+    assert camera.detection_cooldown_seconds is None
+    assert camera.detection_clip_seconds is None

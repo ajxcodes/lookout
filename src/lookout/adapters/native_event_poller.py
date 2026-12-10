@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from lookout.adapters.native_stream_manager import redact_error
+from lookout.domain.local_detection import uses_cloud_events
 
 logger = logging.getLogger(__name__)
 
@@ -396,11 +397,22 @@ class NativeEventPoller:
     # ------------------------------------------------------------------
     def _native_cameras(self) -> list[Any]:
         cameras = getattr(self.config, "cameras", None) or []
+        global_local = bool(
+            getattr(
+                getattr(self.config, "continuous_recording", None),
+                "local_detection_enabled",
+                False,
+            )
+        )
         return [
             camera
             for camera in cameras
             if getattr(camera, "enabled", True)
             and str(getattr(camera, "native_provider", "") or "").lower() in ("wyze", "ring")
+            and uses_cloud_events(
+                getattr(camera, "detection_mode", None),
+                global_local_enabled=global_local,
+            )
         ]
 
     def _adapter_for(self, provider: str) -> Any | None:

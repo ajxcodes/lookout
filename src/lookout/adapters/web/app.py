@@ -76,8 +76,8 @@ from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
-from lookout.domain.local_detection import choose_dedupe_target
-from lookout.domain.models import ThreatLevel
+from lookout.domain.local_detection import choose_dedupe_target, resolve_detection_mode
+from lookout.domain.models import EventCategory, ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService, parse_event_timestamp
 from lookout.ports.egress import EventRepositoryPort
@@ -433,6 +433,16 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
 
         frame_provider = _provider
 
+    ring_native = getattr(app.state, "ring_native", None)
+    snapshot_provider: Callable[[str], Any] | None = None
+    capture_bytes = getattr(ring_native, "capture_snapshot_bytes", None)
+    if callable(capture_bytes):
+
+        def _snapshot(camera_id: str) -> Any:
+            return capture_bytes(camera_id)
+
+        snapshot_provider = _snapshot
+
     return ContinuousRecorderService(
         config=config,
         cameras=(config.cameras if config is not None else []),
@@ -440,6 +450,7 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         native_rtsp_port=getattr(getattr(config, "go2rtc", None), "native_rtsp_port", None),
         on_preload_change=_on_continuous_preload_change,
         frame_provider=frame_provider,
+        snapshot_provider=snapshot_provider,
         on_local_candidate=getattr(app.state, "on_local_candidate", None),
     )
 
@@ -908,6 +919,17 @@ def create_app(
                 await active_repo.save(evt)
             await app.state.broadcast_hub.broadcast_event(evt)
 
+            # AI-disabled local candidates still persist and broadcast the
+            # pass-1 event, but skip media enrichment and the pass-2
+            # notification. Provider cloud events keep their normal
+            # enrichment even when a `both`-mode camera disables local AI.
+            metadata = evt.metadata if isinstance(getattr(evt, "metadata", None), dict) else {}
+            is_local_candidate = bool(metadata.get("local_candidate"))
+            if is_local_candidate and not _detection_ai_enabled(
+                _camera_config(str(getattr(evt, "camera_id", "") or ""))
+            ):
+                return
+
             updated = evt
             enrichment_succeeded = False
             if active_event_service is not None:
@@ -956,15 +978,143 @@ def create_app(
         except Exception as clip_err:  # pragma: no cover - defensive
             logger.warning("Clip-ready handling failed: %s", clip_err)
 
-    def _persist_local_snapshot(camera_id: str, at: datetime, frame: bytes) -> str | None:
+    def _camera_config(camera_id: str) -> Any | None:
+        cameras = getattr(active_config, "cameras", None) if active_config is not None else None
+        for cam in cameras or []:
+            if str(getattr(cam, "id", "")) == camera_id:
+                return cam
+        return None
+
+    def _global_local_enabled() -> bool:
+        continuous = getattr(active_config, "continuous_recording", None)
+        return bool(getattr(continuous, "local_detection_enabled", False))
+
+    def _detection_mode_for(cam: Any | None) -> str:
+        return resolve_detection_mode(
+            getattr(cam, "detection_mode", None) if cam is not None else None,
+            global_local_enabled=_global_local_enabled(),
+        )
+
+    def _detection_ai_enabled(cam: Any | None) -> bool:
+        return bool(getattr(cam, "detection_ai_enabled", True))
+
+    def _is_ring_camera(cam: Any | None) -> bool:
+        if cam is None:
+            return False
+        provider = getattr(cam, "native_provider", None) or getattr(cam, "provider", None)
+        return str(provider or "").strip().lower() == "ring"
+
+    def _candidate_token(candidate_id: Any, at: datetime) -> str:
+        raw = str(candidate_id or "").strip()
+        if raw:
+            return re.sub(r"[^A-Za-z0-9_.-]", "_", raw)
+        return at.strftime("%Y%m%d_%H%M%S_%f")
+
+    def _local_clip_seconds(cam: Any | None, candidate: Any) -> float:
+        raw = getattr(candidate, "clip_seconds", 0.0)
+        try:
+            if raw and float(raw) > 0:
+                return float(raw)
+        except (TypeError, ValueError):
+            pass
+        if cam is not None:
+            configured = getattr(cam, "detection_clip_seconds", None)
+            try:
+                if configured and float(configured) > 0:
+                    return float(configured)
+            except (TypeError, ValueError):
+                pass
+            try:
+                return float(getattr(cam, "record_duration", 10.0) or 10.0)
+            except (TypeError, ValueError):
+                pass
+        return 10.0
+
+    def _persist_local_snapshot(
+        camera_id: str, at: datetime, frame: bytes, candidate_id: Any
+    ) -> str | None:
         try:
             dest_dir = Path(media_dir) / "snapshots" / "events"
             dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / f"{camera_id}_local_{at.strftime('%Y%m%d_%H%M%S_%f')}.jpg"
-            dest.write_bytes(frame)
-            return str(dest)
+            token = _candidate_token(candidate_id, at)
+            name = f"{camera_id}_local_{token}.jpg"
+            (dest_dir / name).write_bytes(frame)
+            return f"/media/snapshots/events/{name}"
         except OSError as exc:
             logger.debug("Local candidate snapshot write failed: %s", exc)
+            return None
+
+    async def _acquire_local_clip(
+        camera_id: str, at: datetime, duration: float, cam: Any | None
+    ) -> Any:
+        seam = getattr(app.state, "local_clip_recorder", None)
+        if seam is not None:
+            result = seam(camera_id, duration)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        if _is_ring_camera(cam):
+            ring_native = getattr(app.state, "ring_native", None)
+            record = getattr(ring_native, "record_clip", None)
+            if callable(record):
+                return await record(camera_id, duration)
+            return None
+        recorder = getattr(app.state, "continuous_recorder", None)
+        if recorder is not None:
+            try:
+                clip = recorder.clip_window(camera_id, at, duration=duration)
+                if inspect.isawaitable(clip):
+                    clip = await clip
+                if clip is not None:
+                    return clip
+            except Exception as clip_err:  # noqa: BLE001 - try the live fallback
+                logger.debug("Buffered local clip unavailable for %s: %s", camera_id, clip_err)
+        manager = getattr(app.state, "native_stream_manager", None)
+        clip_fn = getattr(manager, "clip", None) if manager is not None else None
+        if callable(clip_fn):
+            return await clip_fn(camera_id, duration)
+        return None
+
+    async def _record_local_clip(
+        camera_id: str, at: datetime, duration: float, cam: Any | None, candidate_id: Any
+    ) -> str | None:
+        """Capture and move a local clip under the persistent media root."""
+        try:
+            source = await _acquire_local_clip(camera_id, at, duration, cam)
+        except Exception as clip_err:  # noqa: BLE001 - clip is best effort
+            logger.warning("Local candidate clip capture failed for %s: %s", camera_id, clip_err)
+            return None
+        if source is None:
+            return None
+        source_path: Path | None = None
+        try:
+            if isinstance(source, (bytes, bytearray)):
+                data = bytes(source)
+                suffix = ".mp4"
+            else:
+                source_path = Path(source)
+                suffix = source_path.suffix or ".mp4"
+            dest_dir = Path(media_dir) / "events"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / f"{camera_id}_local_{_candidate_token(candidate_id, at)}{suffix}"
+            if source_path is not None:
+                try:
+                    # Move rather than copy: the buffered/Ring source file must
+                    # not survive as an unreferenced clip once adopted.
+                    await asyncio.to_thread(os.replace, source_path, dest)
+                except OSError:
+                    # Cross-device move: copy then unlink the source.
+                    data = await asyncio.to_thread(source_path.read_bytes)
+                    await asyncio.to_thread(dest.write_bytes, data)
+                    with suppress(OSError):
+                        await asyncio.to_thread(source_path.unlink)
+            else:
+                await asyncio.to_thread(dest.write_bytes, data)
+            return f"/media/events/{dest.name}"
+        except OSError as clip_err:
+            logger.warning(
+                "Local candidate clip persistence failed for %s: %s", camera_id, clip_err
+            )
             return None
 
     def _dedupe_window() -> float:
@@ -977,14 +1127,18 @@ def create_app(
         )
 
     async def _on_local_candidate(candidate: Any) -> None:
-        """Persist a buffered local candidate, deduped against provider events."""
+        """Persist a local candidate: dedupe, snapshot, AI event, and clip."""
         try:
             camera_id = str(getattr(candidate, "camera_id", "") or "")
             at = getattr(candidate, "at", None)
             if not camera_id or not isinstance(at, datetime) or active_event_service is None:
                 return
-            window = _dedupe_window()
+            cam = _camera_config(camera_id)
+            mode = _detection_mode_for(cam)
+            ai_enabled = _detection_ai_enabled(cam)
+            candidate_id = getattr(candidate, "candidate_id", None)
             recorder = getattr(app.state, "continuous_recorder", None)
+            window = _dedupe_window()
             recent: list[Any] = []
             if active_repo is not None:
                 try:
@@ -1004,32 +1158,66 @@ def create_app(
 
             frame = getattr(candidate, "frame", b"")
             frame = frame if isinstance(frame, bytes) else b""
-            snapshot_path = _persist_local_snapshot(camera_id, at, frame) if frame else None
+            snapshot_uri = (
+                _persist_local_snapshot(camera_id, at, frame, candidate_id) if frame else None
+            )
             payload: dict[str, Any] = {
                 "image": frame,
-                "event_id": getattr(candidate, "candidate_id", None),
+                "event_id": candidate_id,
                 "metadata": {
                     "kind": "local_motion",
                     "local_candidate": True,
                     "motion_score": getattr(candidate, "motion_score", 0.0),
                     "timestamp": at.isoformat(),
+                    "local_provider": getattr(candidate, "provider", "") or "",
+                    "detection_mode": mode,
+                    "ai_enabled": ai_enabled,
                 },
             }
-            if snapshot_path is not None:
-                payload["snapshot_uri"] = snapshot_path
+            if snapshot_uri is not None:
+                payload["snapshot_uri"] = snapshot_uri
+            if not ai_enabled:
+                payload["skip_ai"] = True
+
+            duration = _local_clip_seconds(cam, candidate)
+            # Ring on-demand sessions are slow to establish: start the clip
+            # before the vision cascade and await it afterwards so a slow tier
+            # does not delay the post-trigger session.
+            ring_clip_task: asyncio.Task[Any] | None = None
+            if _is_ring_camera(cam):
+                ring_clip_task = asyncio.create_task(
+                    _record_local_clip(camera_id, at, duration, cam, candidate_id)
+                )
+
             event = await active_event_service.ingest_raw_event(camera_id, payload)
             await app.state.broadcast_hub.broadcast_event(event)
+
             if recorder is not None:
                 try:
-                    clip = recorder.clip_window(camera_id, at)
-                    if inspect.isawaitable(clip):
-                        clip = await clip
-                    if clip is not None:
-                        event.media_uri = str(clip)
-                        if active_repo is not None:
-                            await active_repo.save(event)
-                except Exception as clip_err:  # noqa: BLE001 - clip is best effort
-                    logger.debug("Local candidate clip failed: %s", clip_err)
+                    if ai_enabled:
+                        recorder.note_candidate_ai(
+                            camera_id,
+                            classified=event.category != EventCategory.ABSTAINED,
+                        )
+                    else:
+                        recorder.note_candidate_ai_skipped(camera_id)
+                except Exception as note_err:  # noqa: BLE001 - counters are best effort
+                    logger.debug("Local detection AI counter failed: %s", note_err)
+
+            if ring_clip_task is not None:
+                media_uri = await ring_clip_task
+            else:
+                media_uri = await _record_local_clip(camera_id, at, duration, cam, candidate_id)
+            if media_uri is not None:
+                event.media_uri = media_uri
+                if active_repo is not None:
+                    await active_repo.save(event)
+                if recorder is not None:
+                    try:
+                        recorder.note_candidate_recorded(camera_id)
+                    except Exception as note_err:  # noqa: BLE001 - counters are best effort
+                        logger.debug("Local detection record counter failed: %s", note_err)
+
             await app.state.on_clip_ready(event)
         except Exception as candidate_err:  # noqa: BLE001 - candidate handling is best effort
             logger.warning("Local candidate handling failed: %s", candidate_err)

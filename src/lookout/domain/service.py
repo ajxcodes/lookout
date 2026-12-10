@@ -255,10 +255,20 @@ class EventProcessingService(EventIngressPort):
         zone_name: str | None = None
         vehicle_id: str | None = None
         matched_entities: list[str] = []
+        summary = ""
+
+        # Local candidates may explicitly bypass AI (camera detection_ai_enabled
+        # false). Only a local payload can carry the flag; provider payloads are
+        # never affected.
+        skip_ai = bool(
+            isinstance(payload, dict)
+            and metadata.get("local_candidate") is True
+            and payload.get("skip_ai") is True
+        )
 
         # Stage 1: Illumination pre-filter
         is_glare = False
-        if self.illumination_filter is not None and image_bytes:
+        if not skip_ai and self.illumination_filter is not None and image_bytes:
             glare_res = self.illumination_filter.evaluate_frame(image_bytes)
             if getattr(glare_res, "is_glare", False):
                 is_glare = True
@@ -266,7 +276,13 @@ class EventProcessingService(EventIngressPort):
                 reason = getattr(glare_res, "rejection_reason", "excessive glare")
                 summary = f"False trigger rejected: {reason}"
 
-        if not is_glare:
+        if skip_ai:
+            # No illumination filter, detector, vision cascade, face, or audio:
+            # persist the motion event unresolved so the timeline still works.
+            abstain_reason = "ai_disabled_for_camera"
+            summary = f"Unclassified activity on camera {camera_id}"
+            threat_level = self._evaluate_threat_level(category)
+        elif not is_glare:
             # Stage 1: Light ML Object Detector
             if self.light_ml_detector is not None and image_bytes:
                 boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)

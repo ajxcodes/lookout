@@ -39,6 +39,14 @@ cameras:
     sensitivity: 0.75
     record_duration: 15.0
     sd_coverage_enabled: false
+    # Local detection (no provider subscription required). null inherits
+    # continuous_recording.local_detection_enabled; "both" keeps cloud events
+    # alongside the local path.
+    detection_mode: null
+    detection_interval_seconds: 0
+    detection_cooldown_seconds: null
+    detection_clip_seconds: null
+    detection_ai_enabled: true
 
 notification_targets:
   - name: "primary-webhook"
@@ -108,6 +116,22 @@ continuous_recording:
 # cameras:
 #   - id: "front-porch"
 #     continuous_recording: true   # explicit opt-in for a supported RTSP camera
+#
+# Subscription-free local detection examples. Ring uses snapshot sampling and
+# an on-demand clip; Wyze/generic stream cameras use the rolling buffer and the
+# pre/post clip window. Neither reads provider cloud history.
+# cameras:
+#   - id: "front-door"
+#     native_provider: "ring"
+#     detection_mode: "local"           # no Ring Protect needed
+#     detection_interval_seconds: 6.0   # 0 uses the 6.0 s Ring default
+#     detection_clip_seconds: 12.0
+#     detection_ai_enabled: true
+#   - id: "driveway"
+#     native_provider: "wyze"
+#     continuous_recording: false       # detection-only; no segment recorder
+#     detection_mode: "both"            # keep cloud events and add local detection
+#     detection_cooldown_seconds: 45.0
 
 go2rtc:
   api_url: "http://localhost:1984"

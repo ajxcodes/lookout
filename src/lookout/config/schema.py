@@ -9,6 +9,7 @@ from lookout.domain.acoustic import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_SOUND_LABEL_CATEGORIES,
 )
+from lookout.domain.local_detection import DetectionMode
 from lookout.domain.models import EventCategory, ThreatLevel
 
 RING_CONTINUOUS_UNSUPPORTED_REASON = (
@@ -353,6 +354,41 @@ class CameraConfig(BaseModel):
             "continuous_recording.enabled setting; Ring cameras are not continuously "
             "recorded by default and are unsupported when requested)"
         ),
+    )
+    detection_mode: DetectionMode | None = Field(
+        default=None,
+        description=(
+            "Local detector ownership: cloud, local, or both. None inherits "
+            "continuous_recording.local_detection_enabled (true resolves to both, "
+            "false to cloud)."
+        ),
+    )
+    detection_interval_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=300.0,
+        description=(
+            "Seconds between local detection samples. 0 uses the provider default: "
+            "6.0 s for Ring snapshots, the buffer cadence for stream cameras."
+        ),
+    )
+    detection_cooldown_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        description=(
+            "Minimum seconds between local candidates (None inherits "
+            "continuous_recording.candidate_cooldown_seconds)"
+        ),
+    )
+    detection_clip_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=30.0,
+        description=("Local clip duration after a detection trigger (None uses record_duration)"),
+    )
+    detection_ai_enabled: bool = Field(
+        default=True,
+        description="Whether local candidates run AI classification or are stored unclassified",
     )
     motion_tag_enabled: bool | None = Field(
         default=None,

@@ -523,3 +523,11 @@ def test_config_example_documents_native_polling_defaults() -> None:
     example_path = Path(__file__).parent.parent / "config.example.yaml"
     config = load_config(example_path)
     assert config.native.lookback_seconds == 600.0
+
+
+def test_detection_interval_rejects_negative_values() -> None:
+    """TR-13: the local detection interval must be non-negative."""
+    accepted = CameraConfig(id="c", name="c", stream_url="rtsp://x/y", detection_interval_seconds=0)
+    assert accepted.detection_interval_seconds == 0
+    with pytest.raises(ValidationError):
+        CameraConfig(id="c", name="c", stream_url="rtsp://x/y", detection_interval_seconds=-1)
