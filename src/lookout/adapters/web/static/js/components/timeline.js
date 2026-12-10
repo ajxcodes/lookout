@@ -25,6 +25,33 @@ export class TimelineList {
     this.pageSize = 25;
     this.visibleCount = this.pageSize;
     this._observer = null;
+    this.filterLabel = null;
+    this.cameraSelectionEmpty = false;
+  }
+
+  /**
+   * Tell the timeline which chip is active and whether the grid has no
+   * selected cameras, so the empty state is specific instead of generic.
+   */
+  setFilterContext({ label = null, cameraSelectionEmpty = false } = {}) {
+    this.filterLabel = label;
+    this.cameraSelectionEmpty = Boolean(cameraSelectionEmpty);
+    this.render();
+  }
+
+  emptyMessage() {
+    if (this.cameraSelectionEmpty) {
+      return "No cameras selected — choose a camera to see events";
+    }
+    if (!this.filterLabel) return "No events match current filter";
+    const label = String(this.filterLabel).toLowerCase();
+    if (label === "ignored") {
+      return "No ignored events — nothing has been marked as a false positive";
+    }
+    if (label === "all" || label === "all events") {
+      return "No events yet in the selected cameras";
+    }
+    return `No ${label} events in the selected cameras`;
   }
 
   setCameras(cameras) {
@@ -175,7 +202,7 @@ export class TimelineList {
     if (this.events.length === 0) {
       const emptyCard = document.createElement("div");
       emptyCard.className = "text-muted timeline-empty-message";
-      emptyCard.textContent = "No events match current filter";
+      emptyCard.textContent = this.emptyMessage();
       this.container.appendChild(emptyCard);
       return;
     }

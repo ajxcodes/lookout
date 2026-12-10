@@ -335,6 +335,7 @@ class LookoutApp {
       container: this.filterBarEl,
       onFilterChange: (catId) => {
         this.activeCategory = catId;
+        this.connectSse();
         this.fetchEvents();
       },
     });
@@ -2156,32 +2157,57 @@ class LookoutApp {
     }
   }
 
+  _cameraScopeParams() {
+    const params = new URLSearchParams();
+    if (this.viewMode === "focus" && this.activeCamera) {
+      params.append("camera_id", this.activeCamera.id);
+    } else if (this.viewMode === "grid") {
+      this.cameraSwitcher.getSelectedCameraIds().forEach((id) => {
+        params.append("camera_ids", id);
+      });
+    }
+    return params;
+  }
+
+  _gridSelectionEmpty() {
+    return (
+      this.viewMode === "grid" &&
+      this.cameraSwitcher.getSelectedCameraIds().length === 0
+    );
+  }
+
   async fetchEvents() {
     try {
-      const params = new URLSearchParams();
-      if (this.viewMode === "focus" && this.activeCamera) {
-        params.append("camera_id", this.activeCamera.id);
+      if (this._gridSelectionEmpty()) {
+        // No camera scope: never issue a global request and label the empty
+        // camera selection distinctly from a filter miss.
+        this.events = [];
+        this.eventsTotal = 0;
+        this.timeline.setFilterContext({
+          label: this.categoryFilter.getActiveLabel(),
+          cameraSelectionEmpty: true,
+        });
+        this.timeline.setEvents([]);
+        if (this.scrubber) this.scrubber.setEvents([], { total: 0 });
+        this.cameraSwitcher.setEventCounts({});
+        this.categoryFilter.setCounts({});
+        return;
       }
-      if (this.activeCategory && this.activeCategory !== "all") {
-        params.append("category", this.activeCategory);
-      }
+
+      const params = this._cameraScopeParams();
+      params.append("filter", this.activeCategory || "all");
+      params.append("limit", "500");
 
       const res = await fetch(resolveUrl(`/api/events?${params.toString()}`));
       if (!res.ok) return;
       const data = await res.json();
-      let events = data.events || [];
-      // Capture the server total before local camera filtering shrinks the page.
+      const events = data.events || [];
       this.eventsTotal = Number(data.total) || events.length;
 
-      if (this.viewMode === "grid") {
-        const selectedIds = this.cameraSwitcher.getSelectedCameraIds();
-        if (selectedIds.length === 0) {
-          events = [];
-        } else {
-          events = events.filter((e) => selectedIds.includes(e.camera_id));
-        }
-      }
-
+      this.timeline.setFilterContext({
+        label: this.categoryFilter.getActiveLabel(),
+        cameraSelectionEmpty: false,
+      });
       this.timeline.setEvents(events);
       this.events = this.timeline.events;
       if (this.currentEventItem) {
@@ -2195,8 +2221,26 @@ class LookoutApp {
         counts[e.camera_id] = (counts[e.camera_id] || 0) + 1;
       });
       this.cameraSwitcher.setEventCounts(counts);
+
+      await this.fetchFilterCounts();
     } catch (err) {
       console.warn("Failed to fetch events:", err);
+    }
+  }
+
+  async fetchFilterCounts() {
+    if (this._gridSelectionEmpty()) {
+      this.categoryFilter.setCounts({});
+      return;
+    }
+    try {
+      const params = this._cameraScopeParams();
+      const res = await fetch(resolveUrl(`/api/events/counts?${params.toString()}`));
+      if (!res.ok) return;
+      const data = await res.json();
+      this.categoryFilter.setCounts(data.counts || {});
+    } catch (err) {
+      console.warn("Failed to fetch filter counts:", err);
     }
   }
 
@@ -2205,7 +2249,11 @@ class LookoutApp {
       this.sseEventSource.close();
     }
 
-    this.sseEventSource = new EventSource(resolveUrl("/api/events/stream"));
+    const params = new URLSearchParams();
+    params.append("filter", this.activeCategory || "all");
+    this.sseEventSource = new EventSource(
+      `${resolveUrl("/api/events/stream")}?${params.toString()}`
+    );
 
     this.sseEventSource.addEventListener("camera_event", (e) => {
       try {
@@ -2234,6 +2282,9 @@ class LookoutApp {
           const currentCounts = { ...this.cameraSwitcher.eventCounts };
           currentCounts[eventData.camera_id] = (currentCounts[eventData.camera_id] || 0) + 1;
           this.cameraSwitcher.setEventCounts(currentCounts);
+          // Counts are scope-wide membership counts; refresh them so they
+          // include the event the server let through the active predicate.
+          this.fetchFilterCounts();
         }
         if (this.currentEventItem && this.currentEventItem.id === eventData.id) {
           this.currentEventItem = eventData;
