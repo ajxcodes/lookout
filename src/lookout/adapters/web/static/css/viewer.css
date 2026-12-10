@@ -842,6 +842,29 @@
   color: var(--text-muted);
   cursor: pointer;
   transition: all var(--transition-fast);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.filter-label {
+  white-space: nowrap;
+}
+
+.filter-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1;
+  padding: 0.1rem 0.3rem;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.filter-chip.active .filter-count {
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
 }
 
 .filter-chip.active {

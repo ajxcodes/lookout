@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from lookout.domain.event_filters import EventCountSummary
     from lookout.domain.models import (
         CameraEvent,
         DetectionMetrics,
@@ -96,12 +98,59 @@ class EventRepositoryPort(Protocol):
         offset: int = 0,
         zone_id: str | None = None,
         entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
     ) -> list[CameraEvent]:
-        """Find events matching search criteria."""
+        """Find events matching search criteria.
+
+        The additive keywords compose as AND constraints: ``camera_id`` and
+        ``camera_ids``, ``category`` and ``categories``, ``categories`` and
+        ``exclude_categories``, and ``metadata_kinds`` (which matches either
+        ``metadata.kind`` or ``metadata.trigger`` case-insensitively).
+        """
         ...
 
-    async def count(self) -> int:
-        """Return total number of saved events."""
+    async def count(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> int:
+        """Return the number of events matching the supplied filters.
+
+        A zero-argument call still returns the global event total, including
+        false positives; callers that want the viewer's default view pass the
+        resolved predicate keywords.
+        """
+        ...
+
+    async def count_summary(
+        self,
+        camera_id: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+    ) -> EventCountSummary:
+        """Return one scope aggregate for the per-chip counts contract.
+
+        Scope only: the active chip is deliberately not a parameter, so counts
+        describe the current camera/time/search scope and each chip is a
+        membership count.
+        """
         ...
 
     async def delete(self, event_id: str) -> bool:

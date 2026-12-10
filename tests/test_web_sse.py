@@ -1,7 +1,9 @@
 """Integration tests for Server-Sent Events (SSE) live streaming."""
 
 import asyncio
+import json
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -40,3 +42,74 @@ def test_events_sse_stream_receives_broadcast() -> None:
                 break
 
         assert found is True
+
+
+def _event(event_id: str, category: EventCategory, threat: ThreatLevel) -> CameraEvent:
+    return CameraEvent(
+        id=event_id,
+        camera_id="front-porch",
+        timestamp=datetime.now(UTC),
+        category=category,
+        threat_level=threat,
+        summary=f"{category.value} {event_id}",
+    )
+
+
+def _stream_payloads(app: Any, params: dict[str, str], events: list[CameraEvent]) -> list[Any]:
+    """Collect camera_event payloads until an unfiltered sentinel flushes through."""
+    with (
+        TestClient(app) as client,
+        client.stream("GET", "/api/events/stream", params=params) as response,
+    ):
+        assert response.status_code == 200
+        for event in events:
+            asyncio.run(app.state.broadcast_hub.broadcast_event(event))
+        asyncio.run(app.state.broadcast_hub.broadcast(": sentinel\n\n"))
+
+        payloads = []
+        for line in response.iter_lines():
+            if line.startswith("data: "):
+                payloads.append(json.loads(line[len("data: ") :]))
+            if "sentinel" in line:
+                break
+        return payloads
+
+
+# TR-11
+def test_hub_predicate_skips_non_matching_events() -> None:
+    """TR-11: a person subscriber only receives person broadcasts."""
+    from lookout.adapters.web.broadcast import SSEBroadcastHub
+
+    async def scenario() -> None:
+        hub = SSEBroadcastHub()
+        queue = await hub.subscribe(lambda payload: payload["category"] == "unknown_visitor")
+
+        await hub.broadcast_event(_event("vehicle-1", EventCategory.VEHICLE, ThreatLevel.LOW))
+        assert queue.empty() is True
+
+        person = _event("person-1", EventCategory.UNKNOWN_VISITOR, ThreatLevel.LOW)
+        await hub.broadcast_event(person)
+        assert queue.empty() is False
+        message = queue.get_nowait()
+        assert "person-1" in message
+
+    asyncio.run(scenario())
+
+
+# TR-12
+def test_stream_filter_drops_non_matching_and_false_positive_events() -> None:
+    """TR-12: the stream honours the active filter and hides false positives by default."""
+    repo = InMemoryEventRepository()
+    app = create_app(repository=repo)
+
+    person = _event("person-stream", EventCategory.UNKNOWN_VISITOR, ThreatLevel.LOW)
+    vehicle = _event("vehicle-stream", EventCategory.VEHICLE, ThreatLevel.LOW)
+    false_positive = _event("fp-stream", EventCategory.FALSE_POSITIVE, ThreatLevel.INFO)
+
+    person_payloads = _stream_payloads(app, {"filter": "person"}, [vehicle, person])
+    assert [payload["id"] for payload in person_payloads] == [person.id]
+
+    default_payloads = _stream_payloads(app, {}, [vehicle, false_positive])
+    ids = [payload["id"] for payload in default_payloads]
+    assert vehicle.id in ids
+    assert false_positive.id not in ids

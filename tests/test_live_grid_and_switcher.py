@@ -118,7 +118,10 @@ def test_camera_selection_grid_focus_and_empty_events() -> None:
     assert "getSelectedCameraIds" in switcher_js
     assert "cameraIds.length === 1" in app_js
     assert "switchToFocus" in app_js
-    assert "selectedIds.length === 0" in app_js
+    # Issue #195: the grid page is server-filtered, so an empty camera
+    # selection short-circuits instead of filtering the fetched page locally.
+    assert "getSelectedCameraIds().length === 0" in app_js
+    assert "this.events = [];" in app_js
     assert "events = []" in app_js
     assert "checkDeepLink" in app_js
     assert "targetEventId" in app_js

@@ -6,14 +6,19 @@ import contextlib
 import logging
 from collections.abc import AsyncGenerator
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from lookout.adapters.web.broadcast import SSEBroadcastHub
 from lookout.adapters.web.serialization import serialize_event
-from lookout.domain.models import EventCategory, ThreatLevel
+from lookout.domain.event_filters import (
+    EventFilterError,
+    EventFilterSpec,
+    counts_by_chip,
+    resolve_event_filter,
+)
 from lookout.ports.egress import EventRepositoryPort
 
 logger = logging.getLogger(__name__)
@@ -21,11 +26,43 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["events"])
 
 
+def _resolve_filter_or_400(
+    filter_key: str | None,
+    category: str | None,
+    min_threat: int | None,
+) -> EventFilterSpec:
+    """Resolve the request filter vocabulary, mapping domain errors to HTTP 400."""
+    try:
+        return resolve_event_filter(filter_key, category, min_threat)
+    except EventFilterError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _parse_start_time(start_time: str | None) -> datetime | None:
+    dt_start: datetime | None = None
+    if start_time:
+        with contextlib.suppress(ValueError):
+            dt_start = datetime.fromisoformat(start_time)
+    return dt_start
+
+
+def _parse_end_time(end_time: str | None) -> datetime | None:
+    dt_end: datetime | None = None
+    if end_time:
+        with contextlib.suppress(ValueError):
+            dt_end = datetime.fromisoformat(end_time)
+    return dt_end
+
+
 @router.get("/events")
 async def list_events(
     request: Request,
     camera_id: str | None = Query(None, description="Filter by camera ID"),
-    category: str | None = Query(None, description="Filter by event category"),
+    camera_ids: Annotated[
+        list[str] | None, Query(description="Filter by repeated camera IDs")
+    ] = None,
+    category: str | None = Query(None, description="Filter by event category or chip alias"),
+    filter_key: str | None = Query(None, alias="filter", description="Viewer filter chip token"),
     min_threat: int | None = Query(None, description="Minimum threat level (0-4)"),
     start_time: str | None = Query(None, description="ISO format start datetime"),
     end_time: str | None = Query(None, description="ISO format end datetime"),
@@ -37,35 +74,22 @@ async def list_events(
 ) -> dict[str, Any]:
     """Retrieve filtered, paginated camera events."""
     repo: EventRepositoryPort = request.app.state.repository
+    spec = _resolve_filter_or_400(filter_key, category, min_threat)
 
-    cat_enum: EventCategory | None = None
-    if category:
-        try:
-            cat_enum = EventCategory(category.lower())
-        except ValueError:
-            logger.warning("Unrecognized category filter: %s", category)
+    dt_start = _parse_start_time(start_time)
+    dt_end = _parse_end_time(end_time)
 
-    threat_enum: ThreatLevel | None = None
-    if min_threat is not None:
-        try:
-            threat_enum = ThreatLevel(min_threat)
-        except ValueError:
-            logger.warning("Unrecognized min_threat filter: %s", min_threat)
-
-    dt_start: datetime | None = None
-    if start_time:
-        with contextlib.suppress(ValueError):
-            dt_start = datetime.fromisoformat(start_time)
-
-    dt_end: datetime | None = None
-    if end_time:
-        with contextlib.suppress(ValueError):
-            dt_end = datetime.fromisoformat(end_time)
+    categories = list(spec.categories) if spec.categories is not None else None
+    exclude_categories = list(spec.exclude_categories) or None
+    metadata_kinds = list(spec.metadata_kinds) or None
 
     events = await repo.find(
         camera_id=camera_id,
-        category=cat_enum,
-        min_threat=threat_enum,
+        camera_ids=camera_ids or None,
+        categories=categories,
+        exclude_categories=exclude_categories,
+        metadata_kinds=metadata_kinds,
+        min_threat=spec.min_threat,
         start_time=dt_start,
         end_time=dt_end,
         query=query,
@@ -74,7 +98,19 @@ async def list_events(
         zone_id=zone_id,
         entity=entity,
     )
-    total = await repo.count()
+    total = await repo.count(
+        camera_id=camera_id,
+        camera_ids=camera_ids or None,
+        categories=categories,
+        exclude_categories=exclude_categories,
+        metadata_kinds=metadata_kinds,
+        min_threat=spec.min_threat,
+        start_time=dt_start,
+        end_time=dt_end,
+        query=query,
+        zone_id=zone_id,
+        entity=entity,
+    )
     return {
         "events": [serialize_event(e) for e in events],
         "total": total,
@@ -83,11 +119,49 @@ async def list_events(
     }
 
 
+@router.get("/events/counts")
+async def count_events(
+    request: Request,
+    camera_id: str | None = Query(None, description="Filter by camera ID"),
+    camera_ids: Annotated[
+        list[str] | None, Query(description="Filter by repeated camera IDs")
+    ] = None,
+    start_time: str | None = Query(None, description="ISO format start datetime"),
+    end_time: str | None = Query(None, description="ISO format end datetime"),
+    query: str | None = Query(None, description="Full text search query"),
+    zone_id: str | None = Query(None, description="Spatial zone identifier"),
+    entity: str | None = Query(None, description="Entity name or identifier"),
+) -> dict[str, Any]:
+    """Return per-chip membership counts for the current scope.
+
+    Counts ignore the active chip by contract: the caller is not asked to send
+    one. Rows overlap (``doorbell``/``threat``), so ``all`` is not the sum of
+    the remaining chips; ``scope_total`` is the unfiltered scope total.
+    """
+    repo: EventRepositoryPort = request.app.state.repository
+    summary = await repo.count_summary(
+        camera_id=camera_id,
+        camera_ids=camera_ids or None,
+        start_time=_parse_start_time(start_time),
+        end_time=_parse_end_time(end_time),
+        query=query,
+        zone_id=zone_id,
+        entity=entity,
+    )
+    return {"counts": counts_by_chip(summary), "scope_total": summary.total}
+
+
 @router.get("/events/stream")
-async def stream_events(request: Request) -> StreamingResponse:
+async def stream_events(
+    request: Request,
+    category: str | None = Query(None, description="Filter by event category or chip alias"),
+    filter_key: str | None = Query(None, alias="filter", description="Viewer filter chip token"),
+    min_threat: int | None = Query(None, description="Minimum threat level (0-4)"),
+) -> StreamingResponse:
     """Server-Sent Events endpoint streaming real-time live events to web clients."""
     hub: SSEBroadcastHub = request.app.state.broadcast_hub
-    queue = await hub.subscribe()
+    spec = _resolve_filter_or_400(filter_key, category, min_threat)
+    queue = await hub.subscribe(lambda payload: spec.matches_payload(payload))
 
     async def sse_generator() -> AsyncGenerator[str, None]:
         try:
