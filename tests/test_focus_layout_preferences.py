@@ -248,13 +248,16 @@ def test_focus_stage_has_min_height_for_empty_selection() -> None:
     assert int(floor.group(1)) >= 180
 
 
-def test_control_bar_reveals_on_activity_and_hides_only_when_playing() -> None:
+def test_control_bar_reveals_on_activity_and_hides_only_when_playing_and_on_a_still_snapshot() -> (
+    None
+):
     app = APP.read_text(encoding="utf-8")
 
     assert "this.controlsIdleTimer = setTimeout(" in app
     assert "}, 3000);" in app
     assert "_autoHideAllowed()" in app
     assert "this.isPlayerPlaying()" in app
+    assert "_snapshotFallbackVisible()" in app
     assert "!this.controlsFocusWithin" in app
     assert "!this.controlsHover" in app
     assert "controls-hidden" in app

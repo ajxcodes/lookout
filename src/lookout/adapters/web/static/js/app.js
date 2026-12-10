@@ -25,6 +25,7 @@ import {
   setDisplayTimezone,
 } from "./utils/timezone.js";
 import { liveUnavailableControlTitle } from "./utils/live-health.js";
+import { resolveAcousticPresentation } from "./utils/focus-layout.js";
 
 // AC10: labels live here so the viewer keeps a single, explicit vocabulary for
 // the universal camera-management controls rendered by LiveGrid.
@@ -61,8 +62,12 @@ class LookoutApp {
       eventsCollapsed: false,
       aiDetailsVisible: true,
       clockPinned: false,
+      cleanView: false,
     };
     this._acousticUserOverridden = false;
+    // Last published acoustic state: silence is the honest default until an
+    // analyser produces frames above the audibility floor.
+    this.acousticSignal = { audible: false, db: -60 };
     this.displayMenuOpen = false;
 
     // Session-only playback/control state (never persisted). Pause ownership
@@ -116,6 +121,10 @@ class LookoutApp {
     this.displayMenu = document.getElementById("display-menu");
     this.displayAiDetailsToggle = document.getElementById("display-ai-details-toggle");
     this.displayClockPinToggle = document.getElementById("display-clock-pin-toggle");
+    this.cleanViewToggle = document.getElementById("display-clean-view-toggle");
+    this.cleanViewExitBtn = document.getElementById("clean-view-exit-btn");
+    this.aiDetailsCloseBtn = document.getElementById("ai-details-close-btn");
+    this.aiDrawerScrim = document.getElementById("ai-drawer-scrim");
     this.eventsToggle = document.getElementById("events-panel-toggle");
     this.focusTimeReadout = document.getElementById("focus-time-readout");
     this.focusClockLocal = document.getElementById("focus-clock-local");
@@ -265,6 +274,7 @@ class LookoutApp {
       canvasElement: this.canvasEl,
       vuBarElement: this.vuBarEl,
       vuTextElement: this.vuTextEl,
+      onSignalChange: (signal) => this._handleAcousticSignal(signal),
     });
 
     this.livePlayer = new LivePlayer({
@@ -455,8 +465,8 @@ class LookoutApp {
 
   /**
    * Cap the focus stage to the space actually available below the header,
-   * switcher and scrubber. The video then flex-shrinks while the controls,
-   * acoustic panel and AI card remain visible without page scrolling.
+   * switcher and scrubber. The video then flex-shrinks while any in-flow
+   * panel keeps its height, and the whole stage still fits the viewport.
    */
   fitFocusStage() {
     const stage = this.focusStage;
@@ -467,9 +477,15 @@ class LookoutApp {
       return;
     }
     const top = stage.getBoundingClientRect().top;
-    const available = Math.max(180, Math.round(window.innerHeight - top - 8));
+    const viewportHeight = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    const compact = typeof window.matchMedia === "function"
+      && window.matchMedia("(max-width: 960px)").matches;
+    const scrubber = this.scrubberEl ? this.scrubberEl.getBoundingClientRect().height : 0;
+    const reserved = compact ? Math.round(scrubber + 16) : 0;
+    const available = Math.max(180, Math.round(viewportHeight - top - 8 - reserved));
     stage.style.setProperty("--focus-available-height", `${available}px`);
     stage.classList.add("is-fitted");
+    this._syncAiDrawer();
   }
 
   /** Narrow screens keep the video tall by defaulting the acoustic panel to a
@@ -482,6 +498,30 @@ class LookoutApp {
     );
   }
 
+  /** Receive one debounced audible/silent transition from the visualizer. */
+  _handleAcousticSignal(signal) {
+    this.acousticSignal = signal && typeof signal === "object"
+      ? { audible: Boolean(signal.audible), db: Number(signal.db) }
+      : { audible: false, db: -60 };
+    this._applyAcousticPresentation();
+  }
+
+  /** Apply the silence/mode/user-override contract to the acoustic panel. */
+  _applyAcousticPresentation({ refit = true } = {}) {
+    const container = this.videoContainer || document.querySelector(".video-container");
+    if (!container) return;
+    const presentation = resolveAcousticPresentation({
+      mode: (this.focusPrefs || {}).acousticMode,
+      userOverridden: Boolean(this._acousticUserOverridden),
+      audible: Boolean((this.acousticSignal || {}).audible),
+    });
+    const wasCollapsed = container.classList.contains("acoustic-silent");
+    container.classList.toggle("acoustic-silent", presentation.collapsed);
+    const panel = container.querySelector(".acoustic-panel");
+    if (panel) panel.setAttribute("aria-hidden", String(presentation.collapsed));
+    if (refit && wasCollapsed !== presentation.collapsed) this.fitFocusStage();
+  }
+
   /** Read the persisted focus-view layout preferences, falling back safely. */
   readFocusPreferences() {
     const prefs = {
@@ -491,6 +531,7 @@ class LookoutApp {
       eventsCollapsed: false,
       aiDetailsVisible: true,
       clockPinned: false,
+      cleanView: false,
     };
     try {
       this._acousticUserOverridden =
@@ -510,6 +551,8 @@ class LookoutApp {
       if (aiDetails !== null) prefs.aiDetailsVisible = aiDetails !== "0";
       const clockPinned = localStorage.getItem("lookout_display_clock_pinned");
       if (clockPinned !== null) prefs.clockPinned = clockPinned === "1";
+      const cleanView = localStorage.getItem("lookout_clean_view");
+      if (cleanView !== null) prefs.cleanView = cleanView === "1";
     } catch (_) {}
     if (!this._acousticUserOverridden && this._isNarrowLayout()) {
       prefs.acousticMode = "overlay";
@@ -536,9 +579,11 @@ class LookoutApp {
         "acoustic-overlay",
         "acoustic-below",
         "acoustic-hidden",
-        "acoustic-collapsed"
+        "acoustic-collapsed",
+        "acoustic-silent"
       );
       container.classList.add(`acoustic-${prefs.acousticMode}`);
+      this._applyAcousticPresentation({ refit: false });
     }
     // One 3-state segmented control: exactly one of Overlay / Below / Hidden
     // is active. The mode class on .video-container drives the actual layout.
@@ -586,6 +631,7 @@ class LookoutApp {
       this.focusControlOverlay.classList.toggle("time-readout-pinned", Boolean(prefs.clockPinned));
     }
     this._applyAiDetailsVisibility();
+    this._applyCleanView({ refit: false });
     this.updateTimeReadout();
 
     if (this.settingsModal && this.settingsModal.setFocusViewPreferences) {
@@ -608,7 +654,56 @@ class LookoutApp {
     const show = Boolean(
       this.focusPrefs && this.focusPrefs.aiDetailsVisible && this._displayModeIsEvent()
     );
+    const wasHidden = this.aiDetailsCard.classList.contains("ai-details-hidden");
     this.aiDetailsCard.classList.toggle("ai-details-hidden", !show);
+    this._syncAiDrawer();
+    // Only an actual change can change layout; avoid a refit on every apply.
+    if (wasHidden === show) this.fitFocusStage();
+  }
+
+  /** Keep the drawer's scrim and close affordance in sync with its visibility.
+   *  The card is absolutely (desktop) or fixed (phone) positioned, so this can
+   *  never change the video's flex box. */
+  _syncAiDrawer() {
+    const card = this.aiDetailsCard;
+    if (!card) return;
+    const open = card.style.display !== "none" && !card.classList.contains("ai-details-hidden");
+    if (this.aiDrawerScrim) this.aiDrawerScrim.hidden = !(open && this._isNarrowLayout());
+    if (this.aiDetailsCloseBtn) this.aiDetailsCloseBtn.hidden = !open;
+  }
+
+  /** True while the explicit clean-view chrome hiding is active. */
+  _cleanViewActive() {
+    return Boolean(this.focusStage && this.focusStage.classList.contains("clean-view"));
+  }
+
+  /** Hide/reveal every overlay without moving the stage box or the scrubber. */
+  _applyCleanView({ refit = true, focus = false } = {}) {
+    const stage = this.focusStage;
+    if (!stage) return;
+    const on = Boolean(this.focusPrefs && this.focusPrefs.cleanView);
+    const wasActive = stage.classList.contains("clean-view");
+    stage.classList.toggle("clean-view", on);
+    if (this.cleanViewExitBtn) this.cleanViewExitBtn.hidden = !on;
+    if (this.cleanViewToggle) {
+      this.cleanViewToggle.setAttribute("aria-pressed", String(on));
+      this.cleanViewToggle.title = on
+        ? "Show every control again"
+        : "Hide all controls for an unobstructed view";
+      this.cleanViewToggle.textContent = on ? "🫥 On" : "🫥 Off";
+    }
+    if (on) {
+      // The hidden bar is inert, so Tab can never enter invisible controls.
+      this.setControlsVisible(false);
+      this.disarmControlsIdleTimer();
+    } else if (wasActive) {
+      this.setControlsVisible(true);
+    }
+    if (focus) {
+      if (on && this.cleanViewExitBtn) this.cleanViewExitBtn.focus();
+      else if (!on && this.displayMenuBtn) this.displayMenuBtn.focus();
+    }
+    if (refit && wasActive !== on) this.fitFocusStage();
   }
 
   /** Merge, persist and immediately apply one or more focus preferences. */
@@ -645,6 +740,7 @@ class LookoutApp {
         "lookout_display_clock_pinned",
         this.focusPrefs.clockPinned ? "1" : "0"
       );
+      localStorage.setItem("lookout_clean_view", this.focusPrefs.cleanView ? "1" : "0");
     } catch (_) {}
     this.applyFocusPreferences();
   }
@@ -719,11 +815,20 @@ class LookoutApp {
     );
   }
 
-  /** Idle auto-hide is allowed only while media is playing and neither focus
-   *  nor hover is inside the control bar. */
+  /** True while the focus stage is honestly showing the snapshot fallback. */
+  _snapshotFallbackVisible() {
+    return Boolean(
+      this.viewMode === "focus" &&
+        this.snapshotOverlay &&
+        this.snapshotOverlay.style.display !== "none"
+    );
+  }
+
+  /** Idle auto-hide is allowed while media is playing (or a still snapshot
+   *  fallback is shown) and neither focus nor hover is inside the control bar. */
   _autoHideAllowed() {
     return (
-      this.isPlayerPlaying() &&
+      (this.isPlayerPlaying() || this._snapshotFallbackVisible()) &&
       !this.controlsFocusWithin &&
       !this.controlsHover &&
       !this.displayMenuOpen &&
@@ -763,6 +868,8 @@ class LookoutApp {
   }
 
   revealControls() {
+    // Clean view is explicit: pointer movement must not resurrect the bar.
+    if (this._cleanViewActive()) return;
     if (!this.controlsVisible) this.setControlsVisible(true);
     this.armControlsIdleTimer();
   }
@@ -771,6 +878,10 @@ class LookoutApp {
    *  never hide it - they only reset the idle timer. */
   toggleControls() {
     if (!this.focusControlOverlay) return;
+    if (this._cleanViewActive()) {
+      this.updateFocusPreferences({ cleanView: false });
+      return;
+    }
     if (this.focusControlOverlay.classList.contains("controls-hidden")) {
       this.revealControls();
     } else {
@@ -967,6 +1078,7 @@ class LookoutApp {
       });
     }
     document.addEventListener("keydown", (event) => this._handleSpaceKey(event));
+    document.addEventListener("keydown", (event) => this._handleCleanViewKey(event));
   }
 
   _bindNarrowAcousticDefault() {
@@ -1118,6 +1230,46 @@ class LookoutApp {
     }
   }
 
+  /** Esc leaves clean view / closes the phone drawer; `c` toggles clean view.
+   *  Never steals keys from inputs or modifier shortcuts. */
+  _handleCleanViewKey(event) {
+    if (this.viewMode !== "focus") return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const active = document.activeElement;
+    if (
+      active &&
+      active.closest &&
+      active.closest("input, textarea, select, [contenteditable='true']")
+    ) {
+      return;
+    }
+    if (event.key === "Escape") {
+      if (this._cleanViewActive()) {
+        event.preventDefault();
+        this.updateFocusPreferences({ cleanView: false });
+        this._applyCleanView({ focus: true });
+        return;
+      }
+      const drawerOpen = Boolean(
+        this.aiDetailsCard &&
+          this.aiDetailsCard.style.display !== "none" &&
+          !this.aiDetailsCard.classList.contains("ai-details-hidden")
+      );
+      if (drawerOpen && this._isNarrowLayout()) {
+        event.preventDefault();
+        this.updateFocusPreferences({ aiDetailsVisible: false });
+        if (this.displayMenuBtn) this.displayMenuBtn.focus();
+      }
+      return;
+    }
+    if (event.key === "c" || event.key === "C") {
+      event.preventDefault();
+      const on = !this._cleanViewActive();
+      this.updateFocusPreferences({ cleanView: on });
+      this._applyCleanView({ focus: true });
+    }
+  }
+
   bindGlobalEvents() {
     this.restoreFocusPreferences();
     this.bindControlAutoHide();
@@ -1186,6 +1338,11 @@ class LookoutApp {
     // when entering or leaving native fullscreen.
     window.addEventListener("resize", () => this.fitFocusStage());
     document.addEventListener("fullscreenchange", () => this.fitFocusStage());
+    // Dynamic browser toolbars shrink innerHeight late; visualViewport is the
+    // honest height when it exists.
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", () => this.fitFocusStage());
+    }
 
     // Camera settings modal handlers
     if (this.csCloseBtn) {
@@ -1260,6 +1417,38 @@ class LookoutApp {
       });
     }
 
+    // Explicit clean view: the menu closes itself, the bar goes inert, and the
+    // exit affordance takes focus so keyboard users are never stranded.
+    if (this.cleanViewToggle) {
+      this.cleanViewToggle.addEventListener("click", () => {
+        const on = !(this.focusPrefs && this.focusPrefs.cleanView);
+        this.closeDisplayMenu({ returnFocus: false, rearm: false });
+        this.updateFocusPreferences({ cleanView: on });
+        this._applyCleanView({ focus: true });
+      });
+    }
+    if (this.cleanViewExitBtn) {
+      this.cleanViewExitBtn.addEventListener("click", () => {
+        this.updateFocusPreferences({ cleanView: false });
+        this._applyCleanView({ focus: true });
+      });
+    }
+
+    // The AI drawer closes through the same single source of truth as the
+    // Display toggle: the persisted "AI details visible" preference.
+    if (this.aiDetailsCloseBtn) {
+      this.aiDetailsCloseBtn.addEventListener("click", () => {
+        this.updateFocusPreferences({ aiDetailsVisible: false });
+        if (this.displayMenuBtn) this.displayMenuBtn.focus();
+      });
+    }
+    if (this.aiDrawerScrim) {
+      this.aiDrawerScrim.addEventListener("click", () => {
+        this.updateFocusPreferences({ aiDetailsVisible: false });
+        if (this.displayMenuBtn) this.displayMenuBtn.focus();
+      });
+    }
+
     // Narrow layouts: jump straight to events instead of scrolling past every tile.
     if (this.jumpToEventsBtn) {
       this.jumpToEventsBtn.addEventListener("click", () => {
@@ -1302,6 +1491,7 @@ class LookoutApp {
         if (this.eventsResizeHandle.hasPointerCapture && this.eventsResizeHandle.hasPointerCapture(e.pointerId)) {
           this.eventsResizeHandle.releasePointerCapture(e.pointerId);
         }
+        this.fitFocusStage();
       };
       this.eventsResizeHandle.addEventListener("pointerup", endResize);
       this.eventsResizeHandle.addEventListener("pointercancel", endResize);
@@ -1416,6 +1606,7 @@ class LookoutApp {
     this.suspendEventAudio();
     const aiDetails = document.getElementById("focus-ai-details-card");
     if (aiDetails) aiDetails.style.display = "none";
+    this._syncAiDrawer();
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
     if (this.timeline) this.timeline.setSelectedEvent(null);
     if (this.zoomController) this.zoomController.resetZoom(false);
@@ -1428,6 +1619,7 @@ class LookoutApp {
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
     const aiDetails = document.getElementById("focus-ai-details-card");
     if (aiDetails) aiDetails.style.display = "none";
+    this._syncAiDrawer();
     if (this.liveGridSection) this.liveGridSection.style.display = "block";
     if (this.focusStage) this.focusStage.style.display = "none";
     if (this.viewerMain) this.viewerMain.style.display = "grid";
@@ -1504,7 +1696,12 @@ class LookoutApp {
     this.loadSdCoverage(targetCam || null);
     // Mirror the effective per-camera pause state onto the focus player.
     this.applyLivePauseState();
-    this.setControlsVisible(true);
+    // A still snapshot fallback has nothing to pause or scrub: starting with
+    // the bar over the frame is exactly the "top 43px is covered" complaint.
+    // Live and event media keep the bar visible on entry; a tap reveals it.
+    const stillSnapshot =
+      autoStartLive && this._snapshotFallbackVisible() && !this.isPlayerPlaying();
+    this.setControlsVisible(!stillSnapshot);
     // Re-apply saved layout preferences each time focus view is entered.
     this.applyFocusPreferences();
     this.fitFocusStage();
@@ -1581,6 +1778,8 @@ class LookoutApp {
     this.resumeEventAudio();
     this.eventPlayer.loadEvent(eventItem);
     this.eventPlayer.setMuted(this.eventMuted);
+    this._applyAiDetailsVisibility();
+    this._syncAiDrawer();
 
     if (cameraChanged || modeChanged) {
       await this.fetchEvents();
