@@ -128,6 +128,7 @@ class EventProcessingService(EventIngressPort):
                 | EventCategory.FALSE_POSITIVE
                 | EventCategory.PET_ELIMINATION
                 | EventCategory.ABSTAINED
+                | EventCategory.MANUAL_CAPTURE
             ):
                 return ThreatLevel.INFO
             case (
@@ -487,6 +488,11 @@ class EventProcessingService(EventIngressPort):
 
     def should_notify(self, event: CameraEvent, pass_num: int = 1) -> bool:
         """Evaluate per-camera notification granularity rules for Pass 1 or Pass 2."""
+        # Manual captures are viewer/SSE-only by default; never push them.
+        if event.category == EventCategory.MANUAL_CAPTURE or (
+            isinstance(event.metadata, dict) and event.metadata.get("kind") == "manual_capture"
+        ):
+            return False
         cam = self.get_camera(event.camera_id)
         if cam is None:
             return event.threat_level >= self.notification_threshold

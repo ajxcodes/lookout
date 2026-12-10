@@ -1060,8 +1060,12 @@ def create_app(
     app.state.on_local_candidate = _on_local_candidate
     app.state.ingest_native_event = ingest_native_event
 
-    # Attach application state
+    # Attach application state. Resolve the optional local-control key once so
+    # production, viewer, HA, and tests share one source of truth.
     app.state.config = active_config
+    app.state.api_key = (
+        getattr(active_config, "api_key", None) or os.getenv("LOOKOUT_API_KEY") or None
+    )
     app.state.config_path = resolved_config_path
     app.state.is_configured = is_configured
     app.state.repository = active_repo
@@ -1529,7 +1533,10 @@ def create_app(
         """
         cfg = getattr(app.state, "config", None)
         timezone = getattr(cfg, "display_timezone", "") if cfg is not None else ""
-        return {"display_timezone": timezone or ""}
+        return {
+            "display_timezone": timezone or "",
+            "api_key_required": bool(getattr(app.state, "api_key", None)),
+        }
 
     @app.post("/api/v1/events/trigger")
     @app.post("/api/events/trigger")

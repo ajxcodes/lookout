@@ -22,6 +22,7 @@ class EventCategory(StrEnum):
     FALSE_POSITIVE = "false_positive"
     PET_ELIMINATION = "pet_elimination"
     ABSTAINED = "abstained"
+    MANUAL_CAPTURE = "manual_capture"
 
 
 class ThreatLevel(IntEnum):

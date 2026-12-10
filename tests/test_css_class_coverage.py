@@ -43,7 +43,17 @@ JS_ONLY_HOOKS = frozenset({"notification_event_types", "entity-emoji-input"})
 # prefix (``density-${density}``) the value is appended to that prefix.
 DYNAMIC_CLASS_CONTRACTS: dict[str, frozenset[str]] = {
     "pillClass": frozenset(
-        {"unknown", "resident", "courier", "food", "pet_elimination", "pet", "threat", "audio"}
+        {
+            "unknown",
+            "resident",
+            "courier",
+            "food",
+            "pet_elimination",
+            "pet",
+            "threat",
+            "audio",
+            "manual_capture",
+        }
     ),
     "type": frozenset({"success", "error", "loading"}),
     "provider": frozenset({"ring", "wyze", "generic"}),

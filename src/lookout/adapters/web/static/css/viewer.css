@@ -994,6 +994,7 @@
 .cat-pill.threat { background-color: var(--color-threat-bg); color: var(--color-threat); }
 .cat-pill.audio { background-color: var(--color-audio-bg); color: var(--color-audio); }
 .cat-pill.unknown { background-color: var(--color-neutral-bg); color: var(--color-neutral); }
+.cat-pill.manual_capture { background-color: var(--color-pet-bg); color: var(--color-pet); }
 .cat-pill.pet_elimination { background-color: #fee2e2; color: #b91c1c; }
 
 .event-time {
@@ -1493,6 +1494,12 @@
   background: rgba(15, 23, 42, 0.85);
   color: #4ade80;
   border: 1px solid rgba(74, 222, 128, 0.4);
+}
+
+.media-badge-manual {
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--color-audio);
+  border: 1px solid var(--color-audio);
 }
 
 /* Dedicated Event Snapshot Card Stage Presentation */

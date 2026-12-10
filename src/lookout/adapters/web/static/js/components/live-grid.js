@@ -3,6 +3,7 @@
  */
 import { infer_camera_icon } from "./switcher.js";
 import { resolveUrl } from "../utils/url.js";
+import { apiFetch } from "../utils/api.js";
 import { buildCameraManagementControls } from "./camera-management.js";
 import {
   LIVE_MAX_ATTEMPTS,
@@ -42,10 +43,14 @@ export class LiveGrid {
     onReauthenticateCamera,
     cameraManagementLabels,
     onLiveStateChange,
+    captureController = null,
   }) {
     this.container = container;
     this.densitySelector = densitySelector;
     this.onFocusCamera = onFocusCamera;
+    // One shared controller drives Grid and Focus capture; the tile menu only
+    // renders its in-flight state and never fires a capture directly.
+    this.captureController = captureController;
     // AC10: management bar callbacks are injected by the app so the controls
     // are built directly into each rendered tile (no fragile post-hoc selector).
     this.onRemoveCamera = onRemoveCamera;
@@ -59,8 +64,22 @@ export class LiveGrid {
     if (!LiveGrid._ptzOutsideBound) {
       LiveGrid._ptzOutsideBound = true;
       document.addEventListener("click", (e) => {
-        document.querySelectorAll("details.ptz-controls[open]").forEach((d) => {
-          if (!d.contains(e.target)) d.open = false;
+        document.querySelectorAll(".tile-controls").forEach((wrapper) => {
+          const menu = wrapper.querySelector(".tile-menu");
+          if (menu && !menu.contains(e.target)) {
+            menu.hidden = true;
+            const button = wrapper.querySelector(".tile-menu-btn");
+            if (button) button.setAttribute("aria-expanded", "false");
+          }
+        });
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        document.querySelectorAll(".tile-controls").forEach((wrapper) => {
+          const menu = wrapper.querySelector(".tile-menu");
+          if (menu) menu.hidden = true;
+          const button = wrapper.querySelector(".tile-menu-btn");
+          if (button) button.setAttribute("aria-expanded", "false");
         });
       });
     }
@@ -157,6 +176,11 @@ export class LiveGrid {
     this.cleanup();
     this.container.innerHTML = "";
     this.container.className = `live-grid-container density-${this.density}`;
+    if (this.captureController) {
+      this._captureUnsubscribe = this.captureController.subscribe((cameraId) =>
+        this._syncCaptureControls(cameraId)
+      );
+    }
 
     const visibleCameras =
       this.selectedCameraIds !== null
@@ -304,47 +328,102 @@ export class LiveGrid {
       });
       stage.appendChild(streamControls);
 
-      // Manual + PTZ controls (gated on ptz_enabled for PTZ)
+      // Shared manual-capture + PTZ menu. The wrapper class and its CSS
+      // contract stay; the old always-visible emoji strip is replaced.
       const controls = document.createElement("div");
       controls.className = "tile-controls";
 
-      const mkBtn = (label, onClick, title) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "tile-control-btn";
-        b.textContent = label;
-        b.title = title || label;
-        b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
-        return b;
-      };
+      const menuBtn = document.createElement("button");
+      menuBtn.type = "button";
+      menuBtn.className = "tile-menu-btn";
+      menuBtn.textContent = "⋯";
+      menuBtn.setAttribute("aria-haspopup", "menu");
+      menuBtn.setAttribute("aria-expanded", "false");
+      menuBtn.setAttribute(
+        "aria-label",
+        `Capture and control actions for ${cam.name || cam.id}`
+      );
+      menuBtn.title = "Camera actions";
 
-      const ptzPost = (body) => fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/ptz`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+      const menu = document.createElement("div");
+      menu.className = "tile-menu";
+      menu.setAttribute("role", "menu");
+      menu.hidden = true;
+
+      const closeMenu = () => {
+        menu.hidden = true;
+        menuBtn.setAttribute("aria-expanded", "false");
+      };
+      const openMenu = () => {
+        menu.hidden = false;
+        menuBtn.setAttribute("aria-expanded", "true");
+        this._syncCaptureControls(cam.id);
+      };
+      menuBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (menu.hidden) openMenu();
+        else closeMenu();
       });
 
-      // Manual snapshot/record for all cameras
-      controls.appendChild(mkBtn("📸", () => fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/snapshot`), { method: "POST" }), "Manual snapshot"));
-      controls.appendChild(mkBtn("⏺", () => fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/record`), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ duration: cam.record_duration || 10 }) }), "Record clip"));
+      const menuItem = (label, onClick, { close = true, title = label } = {}) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "tile-menu-item";
+        item.setAttribute("role", "menuitem");
+        item.textContent = label;
+        item.title = title || label;
+        item.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (close) closeMenu();
+          onClick();
+        });
+        return item;
+      };
+
+      const ptzPost = (body) =>
+        apiFetch(`api/cameras/${encodeURIComponent(cam.id)}/ptz`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      const triggerCapture = (kind) => {
+        if (this.captureController) {
+          this.captureController.capture(cam.id, kind, {
+            duration: cam.record_duration || 10,
+          });
+        }
+      };
+
+      const snapshotItem = menuItem("📸 Snapshot", () => triggerCapture("snapshot"), {
+        title: "Manual snapshot",
+      });
+      const recordItem = menuItem("⏺ Record clip", () => triggerCapture("clip"), {
+        title: "Record clip",
+      });
+      menu.appendChild(snapshotItem);
+      menu.appendChild(recordItem);
 
       if (cam.ptz_enabled) {
-        const ptzDetails = document.createElement("details");
-        ptzDetails.className = "ptz-controls";
-        ptzDetails.open = true;
-        const ptzSummary = document.createElement("summary");
-        ptzSummary.textContent = "PTZ";
-        ptzDetails.appendChild(ptzSummary);
-        ptzDetails.appendChild(mkBtn("◀", () => ptzPost({ action: "step", direction: "left" }), "PTZ left"));
-        ptzDetails.appendChild(mkBtn("▲", () => ptzPost({ action: "step", direction: "up" }), "PTZ up"));
-        ptzDetails.appendChild(mkBtn("▼", () => ptzPost({ action: "step", direction: "down" }), "PTZ down"));
-        ptzDetails.appendChild(mkBtn("▶", () => ptzPost({ action: "step", direction: "right" }), "PTZ right"));
-        ptzDetails.appendChild(mkBtn("➕", () => ptzPost({ action: "step", direction: "zoom_in" }), "Zoom in"));
-        ptzDetails.appendChild(mkBtn("➖", () => ptzPost({ action: "step", direction: "zoom_out" }), "Zoom out"));
-        ptzDetails.appendChild(mkBtn("⏹", () => ptzPost({ action: "stop" }), "PTZ stop"));
-        controls.appendChild(ptzDetails);
+        const ptzPanel = document.createElement("div");
+        ptzPanel.className = "tile-ptz-panel";
+        const ptzActions = [
+          ["◀ Left", { action: "step", direction: "left" }, "PTZ left"],
+          ["▲ Up", { action: "step", direction: "up" }, "PTZ up"],
+          ["▼ Down", { action: "step", direction: "down" }, "PTZ down"],
+          ["▶ Right", { action: "step", direction: "right" }, "PTZ right"],
+          ["➕ Zoom in", { action: "step", direction: "zoom_in" }, "Zoom in"],
+          ["➖ Zoom out", { action: "step", direction: "zoom_out" }, "Zoom out"],
+          ["⏹ Stop", { action: "stop" }, "PTZ stop"],
+        ];
+        ptzActions.forEach(([label, body, title]) => {
+          ptzPanel.appendChild(menuItem(label, () => ptzPost(body), { close: false, title }));
+        });
+        menu.appendChild(ptzPanel);
       }
 
+      controls.appendChild(menuBtn);
+      controls.appendChild(menu);
       tile.appendChild(controls);
 
       // Drilldown click action
@@ -398,9 +477,13 @@ export class LiveGrid {
         lastLiveFailureReason: "",
         liveUnavailable: false,
         liveStatus: null,
+        captureMenu: menu,
+        captureSnapshotItem: snapshotItem,
+        captureRecordItem: recordItem,
       });
       // Keep re-rendered tiles consistent with the session pause/mute state.
       this._syncTileControls(cam.id);
+      this._syncCaptureControls(cam.id);
       stage.dataset.paused = String(this.isPaused(cam.id));
 
       // Auto-start continuous mains streams
@@ -891,6 +974,29 @@ export class LiveGrid {
     }
   }
 
+  /** Render the shared capture controller's per-camera in-flight state. */
+  _syncCaptureControls(cameraId) {
+    const record = this.streamPlayers.get(cameraId);
+    if (!record || !record.captureMenu) return;
+    const state = this.captureController
+      ? this.captureController.stateFor(cameraId)
+      : { status: "idle", remaining: 0 };
+    const busy = state.status !== "idle";
+    if (record.captureSnapshotItem) {
+      record.captureSnapshotItem.disabled = busy;
+    }
+    if (record.captureRecordItem) {
+      record.captureRecordItem.disabled = busy;
+      if (state.status === "clip") {
+        record.captureRecordItem.textContent = `⏺ Recording… ${state.remaining}s`;
+      } else if (state.status === "processing") {
+        record.captureRecordItem.textContent = "⏺ Finishing…";
+      } else {
+        record.captureRecordItem.textContent = "⏺ Record clip";
+      }
+    }
+  }
+
   _revealTileControls(cameraId, autoHide) {
     const record = this.streamPlayers.get(cameraId);
     if (!record || !record.streamControls) return;
@@ -957,6 +1063,10 @@ export class LiveGrid {
   }
 
   cleanup() {
+    if (this._captureUnsubscribe) {
+      this._captureUnsubscribe();
+      this._captureUnsubscribe = null;
+    }
     this.streamPlayers.forEach((record) => {
       if (record.controlsHideTimer) {
         clearTimeout(record.controlsHideTimer);

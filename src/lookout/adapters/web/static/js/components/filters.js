@@ -18,6 +18,7 @@ export class CategoryFilter {
       { id: "pet_elimination", label: "Pet Elimination" },
       { id: "threat", label: "Threats" },
       { id: "audio", label: "Audio" },
+      { id: "manual_capture", label: "Manual" },
     ];
 
     this.render();

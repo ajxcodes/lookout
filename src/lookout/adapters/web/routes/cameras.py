@@ -24,6 +24,8 @@ from lookout.adapters.web.helpers import (
     continuous_recording_support,
     infer_camera_icon,
 )
+from lookout.adapters.web.manual_capture import CaptureResult, ManualCaptureService
+from lookout.adapters.web.serialization import serialize_event
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
@@ -83,12 +85,20 @@ async def list_cameras(request: Request) -> dict[str, Any]:
         section = getattr(config, section_name, None)
         if section is not None and getattr(section, "logged_out", False):
             auth_required_cameras.append(section_name)
+    recorder = getattr(request.app.state, "continuous_recorder", None)
     cameras = []
     for cam in config.cameras:
+        buffer_frames: int | None = None
+        if recorder is not None:
+            try:
+                buffer_frames = int((recorder.buffer_stats(cam.id) or {}).get("frames", 0))
+            except Exception:  # noqa: BLE001 - buffer status is best effort
+                buffer_frames = None
         card = build_camera_card_data(
             cam,
             auth_required=str(getattr(cam, "native_provider", "") or "").lower()
             in auth_required_cameras,
+            buffer_frames=buffer_frames,
         )
         if card.get("stream_url"):
             card["stream_url"] = _redact_source(card["stream_url"])
@@ -537,10 +547,47 @@ def _get_camera(config: Any, camera_id: str) -> Any:
     return None
 
 
+def _manual_capture_service(request: Request) -> ManualCaptureService:
+    """Build the per-request manual capture orchestrator from app state."""
+    state = request.app.state
+    return ManualCaptureService(
+        config=getattr(state, "config", None),
+        repository=state.repository,
+        broadcast_hub=state.broadcast_hub,
+        media_dir=Path(state.media_dir),
+        recorder=getattr(state, "continuous_recorder", None),
+        ptz_service=getattr(state, "ptz_service", None),
+    )
+
+
+def _capture_envelope(result: CaptureResult) -> dict[str, Any]:
+    """Return the stable manual-capture response envelope."""
+    event = result.event
+    try:
+        byte_count = result.media_path.stat().st_size
+    except OSError:
+        byte_count = 0
+    media_url = event.media_uri or event.snapshot_uri
+    return {
+        "status": "ok",
+        "capture_type": result.capture_type,
+        "source": result.source,
+        "window": result.window,
+        "media_url": media_url,
+        "event": serialize_event(event),
+        "result": {
+            "path": str(result.media_path),
+            "source": result.source,
+            "bytes": byte_count,
+            "window": result.window,
+        },
+    }
+
+
 @router.post("/cameras/{camera_id}/ptz")
 @router.post("/v1/cameras/{camera_id}/ptz")
 async def camera_ptz(camera_id: str, payload: PtzActionRequest, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
@@ -594,74 +641,21 @@ async def camera_ptz(camera_id: str, payload: PtzActionRequest, request: Request
 @router.post("/cameras/{camera_id}/snapshot")
 @router.post("/v1/cameras/{camera_id}/snapshot")
 async def camera_snapshot(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
-    recorder = getattr(request.app.state, "continuous_recorder", None)
-    if recorder is not None:
-        try:
-            buffered = recorder.latest_frame(camera_id)
-        except Exception:  # noqa: BLE001 - buffer is best effort
-            buffered = None
-        if isinstance(buffered, (bytes, bytearray)) and bytes(buffered).startswith(b"\xff\xd8"):
-            data = bytes(buffered)
-            if config is not None and getattr(config, "storage", None) is not None:
-                try:
-                    base_path = Path(config.storage.base_path)
-                    event_dir = base_path / "snapshots" / "events"
-                    event_dir.mkdir(parents=True, exist_ok=True)
-                    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
-                    dest = event_dir / f"{camera_id}_manual_{stamp}.jpg"
-                    dest.write_bytes(data)
-                    canonical = base_path / "snapshots" / f"{camera_id}.jpg"
-                    canonical.parent.mkdir(parents=True, exist_ok=True)
-                    canonical.write_bytes(data)
-                    return {
-                        "status": "ok",
-                        "result": {"path": str(dest), "source": "buffer"},
-                    }
-                except OSError:
-                    pass
-            return {
-                "status": "ok",
-                "result": {"source": "buffer", "bytes": len(data)},
-            }
-    service: Any = getattr(request.app.state, "ptz_service", None)
     try:
-        res = await service.capture_snapshot(camera_id)
+        result = await _manual_capture_service(request).capture_snapshot(camera_id)
     except Exception as exc:
         raise http_exception_from(exc) from None
-    if config is not None and getattr(config, "storage", None) is not None:
-        try:
-            snap_src: Path | None = None
-            if isinstance(res, (str, Path)):
-                cand = Path(res)
-                if cand.is_file():
-                    snap_src = cand
-            elif isinstance(res, dict):
-                raw_path = res.get("path") or res.get("snapshot_uri")
-                if isinstance(raw_path, str):
-                    cand = Path(raw_path)
-                    if cand.is_file():
-                        snap_src = cand
-            if snap_src is not None:
-                data = snap_src.read_bytes()
-                if data:
-                    dest_dir = Path(config.storage.base_path) / "snapshots"
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    dest_file = dest_dir / f"{camera_id}.jpg"
-                    if snap_src.resolve() != dest_file.resolve():
-                        dest_file.write_bytes(data)
-        except Exception:  # noqa: BLE001 - best-effort cache update
-            pass
-    return {"status": "ok", "result": res}
+    return _capture_envelope(result)
 
 
 @router.post("/cameras/{camera_id}/record")
 @router.post("/v1/cameras/{camera_id}/record")
 async def camera_record(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
@@ -671,48 +665,15 @@ async def camera_record(camera_id: str, request: Request) -> dict[str, Any]:
     except Exception:
         body = {}
     duration = body.get("duration") if isinstance(body, dict) else None
-    recorder = getattr(request.app.state, "continuous_recorder", None)
-    if recorder is not None:
-        cam = _get_camera(config, camera_id)
-        try:
-            requested = float(duration or getattr(cam, "record_duration", 10.0) or 10.0)
-        except (TypeError, ValueError):
-            requested = float(getattr(cam, "record_duration", 10.0) or 10.0)
-        try:
-            clip = recorder.clip_window(
-                camera_id,
-                datetime.now(UTC),
-                duration=requested,
-                wait_for_post=True,
-            )
-            if inspect.isawaitable(clip):
-                clip = await clip
-        except Exception:  # noqa: BLE001 - buffer is best effort
-            clip = None
-        if clip is not None and Path(clip).is_file():
-            try:
-                policy = recorder.window_policy()
-                window = {
-                    "pre": getattr(policy, "pre_seconds", requested / 2.0),
-                    "post": getattr(policy, "post_seconds", requested / 2.0),
-                }
-            except Exception:  # noqa: BLE001 - metadata is best effort
-                window = {"pre": requested / 2.0, "post": requested / 2.0}
-            return {
-                "status": "ok",
-                "result": {
-                    "path": str(clip),
-                    "bytes": Path(clip).stat().st_size,
-                    "source": "buffer",
-                    "window": window,
-                },
-            }
-    service: Any = getattr(request.app.state, "ptz_service", None)
     try:
-        res = await service.record_clip(camera_id, duration=duration)
+        requested = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        requested = None
+    try:
+        result = await _manual_capture_service(request).capture_clip(camera_id, requested)
     except Exception as exc:
         raise http_exception_from(exc) from None
-    return {"status": "ok", "result": res}
+    return _capture_envelope(result)
 
 
 @router.patch("/cameras/{camera_id}/settings")
@@ -1221,7 +1182,7 @@ async def camera_ring_settings_patch(
 @router.post("/cameras/{camera_id}/stream/restart")
 @router.post("/v1/cameras/{camera_id}/stream/restart")
 async def camera_stream_restart(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
@@ -1231,7 +1192,7 @@ async def camera_stream_restart(camera_id: str, request: Request) -> dict[str, A
 @router.post("/cameras/{camera_id}/stream/toggle")
 @router.post("/v1/cameras/{camera_id}/stream/toggle")
 async def camera_stream_toggle(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None

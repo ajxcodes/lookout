@@ -110,7 +110,7 @@ def test_snapshot_serves_newest_mtime_across_events_and_camera_snapshots(
 def test_manual_snapshot_updates_top_level_and_serves_immediately(
     tmp_path: Path,
 ) -> None:
-    """TR-9: Verify manual POST /api/cameras/{id}/snapshot updates camera snapshot and serves it."""
+    """TR-9: Manual POST writes a unique event snapshot (never the rolling cache)."""
     import os
 
     base_path = tmp_path / "data"
@@ -153,10 +153,16 @@ def test_manual_snapshot_updates_top_level_and_serves_immediately(
     )
     assert post_res.status_code == 200
 
-    top_level = base_path / "snapshots" / "front_door.jpg"
-    assert top_level.is_file()
-    assert top_level.read_bytes() == fresh_snap
+    event = post_res.json()["event"]
+    unique = base_path / event["snapshot_uri"].removeprefix("/media/")
+    assert unique.is_file()
+    assert unique.read_bytes() == fresh_snap
+    assert event["snapshot_uri"].startswith("/media/snapshots/events/front_door_manual_")
 
+    # The rolling canonical cache is never written by a manual capture.
+    assert not (base_path / "snapshots" / "front_door.jpg").exists()
+
+    # GET still serves the newest event snapshot by mtime.
     get_res = client.get("/api/cameras/front_door/snapshot")
     assert get_res.status_code == 200
     assert get_res.content == fresh_snap

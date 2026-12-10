@@ -58,6 +58,30 @@ The access token and MQTT password live in a collapsed **Advanced (access token)
 
 When Lookout is embedded in HA (ingress) behind a reverse proxy such as Traefik, HA authenticates the browser session and forwards the identity as `Remote-User` / `Remote-*` headers. In that topology the browser-facing side is already authenticated by HA, so no per-user Lookout credential is needed for deep links. If the deployment also supplies a trusted proxy credential to the sync manager (e.g. `remote_user` / `use_proxy_auth`), the manager runs in `rest` mode and can call the HA REST API without embedding a long-lived token in `config.yaml`. Otherwise the safe `mqtt-only` fallback applies.
 
+## Manual captures
+
+Manual snapshots and clips create a `manual_capture` timeline event and are
+broadcast to connected viewers over SSE as a `camera_event` frame. By default
+they are **viewer/SSE-only**:
+
+- No notification target is called (no ntfy/HA push), and the clip-ready
+  notification hook is never invoked.
+- No HA event API/logbook entry is posted.
+- The MQTT event entity state topic is **not** published or changed; HA sync
+  only initializes that topic at discovery time.
+- Manual media is cleaned up under the normal INFO/routine retention policy.
+
+Making manual captures visible to HA (push or event-state publishing) would be
+an explicit future opt-in; it is not enabled by default.
+
+## Local-control API key
+
+The local-control routes (snapshot, clip, PTZ, stream restart/toggle) allow
+requests without a key by default. Set the optional top-level `api_key` in
+`config.yaml` or export `LOOKOUT_API_KEY` to require one; the viewer stores the
+entered key in `sessionStorage` and sends it as `X-API-Key`. `GET
+/api/config/public` reports only `api_key_required` and never leaks the key.
+
 ## MQTT broker
 
 Lookout publishes retained discovery topics under `homeassistant/<component>/<unique_id>/config` for `camera`, `binary_sensor` (motion), `sensor` (threat level, latency) and `event` entities, grouped under one HA device per camera. Removing or disabling a camera clears those retained topics (and, in `rest` mode, cleans up via the REST API). Put the broker settings in the existing `mqtt:` block and Lookout will reuse them automatically.

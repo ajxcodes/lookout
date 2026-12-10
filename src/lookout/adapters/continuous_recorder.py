@@ -741,6 +741,26 @@ class ContinuousRecorderService:
         """Return the configured relative pre/post window policy."""
         return self._window_policy()
 
+    def effective_window_policy(self, duration: float | None = None) -> WindowPolicy:
+        """Return the policy a requested clip duration actually encodes.
+
+        A non-default duration keeps the same total span: the base pre/post
+        values are clamped to ``span / 2`` on the pre side and the remainder is
+        assigned to the post side.
+        """
+        base_policy = self._window_policy()
+        if duration is None or float(duration) <= 0:
+            return base_policy
+        span = float(duration)
+        pre = min(base_policy.pre_seconds, span / 2.0)
+        return WindowPolicy(
+            pre_seconds=pre,
+            post_seconds=span - pre,
+            max_side_seconds=base_policy.max_side_seconds,
+            step_seconds=base_policy.step_seconds,
+            quiet_seconds=base_policy.quiet_seconds,
+        )
+
     def window_bounds(
         self,
         camera_id: str,
@@ -859,19 +879,7 @@ class ContinuousRecorderService:
         ring = self._rings.get(cid)
         if ring is None or not isinstance(anchor, datetime):
             return None
-        base_policy = self._window_policy()
-        if duration is not None and float(duration) > 0:
-            span = float(duration)
-            pre = min(base_policy.pre_seconds, span / 2.0)
-            policy = WindowPolicy(
-                pre_seconds=pre,
-                post_seconds=span - pre,
-                max_side_seconds=base_policy.max_side_seconds,
-                step_seconds=base_policy.step_seconds,
-                quiet_seconds=base_policy.quiet_seconds,
-            )
-        else:
-            policy = base_policy
+        policy = self.effective_window_policy(duration)
         anchor_utc = _utc(anchor)
         window = resolve_window(anchor_utc, activity, policy)
         timeout = max(10.0, 3.0 * max(1.0, float(duration or window.duration_seconds)))

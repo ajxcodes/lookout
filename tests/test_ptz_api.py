@@ -40,11 +40,19 @@ def ptz_enabled_config(tmp_path) -> LookoutConfig:
 
 
 def test_ptz_endpoint_requires_api_key(base_config) -> None:
-    """TR-13: PTZ endpoint requires API key."""
+    """TR-13: PTZ requires a key only when one is configured."""
     app = create_app(config=base_config)
+    # With no configured key the local-control route is allowed through
+    # (it then rejects the PTZ-disabled camera with 403, not 401).
+    no_key_client = TestClient(app)
+    no_key = no_key_client.post("/api/cameras/cam1/ptz", json={"action": "move"})
+    assert no_key.status_code != 401
+
+    app.state.api_key = "test-key"
     client = TestClient(app)
     response = client.post("/api/cameras/cam1/ptz", json={"action": "move"})
     assert response.status_code == 401
+    assert response.json()["detail"] == "API key required"
 
 
 def test_ptz_endpoint_validates_enabled(base_config) -> None:

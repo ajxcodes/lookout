@@ -11,6 +11,8 @@ import { TimelineList } from "./components/timeline.js";
 import { TimelineScrubber } from "./components/scrubber.js";
 import { SettingsModal } from "./components/settings-modal.js";
 import { ZoomController } from "./components/zoom-controller.js";
+import { CaptureController } from "./components/capture-controller.js";
+import { ToastCenter } from "./components/toast.js";
 import { resolveUrl } from "./utils/url.js";
 import { buildCameraSettingsPayload } from "./utils/camera-settings.js";
 import {
@@ -171,9 +173,60 @@ class LookoutApp {
     this.speed2x = document.getElementById("speed-2x");
     this.loopToggle = document.getElementById("loop-toggle");
     this.downloadBtn = document.getElementById("download-btn");
+
+    // Shared manual-capture controls (Focus) and toast stack.
+    this.captureSnapshotBtn = document.getElementById("capture-snapshot-btn");
+    this.captureRecordBtn = document.getElementById("capture-record-btn");
+    this.toastStack = document.getElementById("capture-toast-stack");
+  }
+
+  _bindCaptureButtons() {
+    if (this.captureSnapshotBtn) {
+      this.captureSnapshotBtn.addEventListener("click", () =>
+        this.triggerCapture("snapshot")
+      );
+    }
+    if (this.captureRecordBtn) {
+      this.captureRecordBtn.addEventListener("click", () => this.triggerCapture("clip"));
+    }
+  }
+
+  triggerCapture(kind) {
+    const cam = this.activeCamera;
+    if (!cam || !this.captureController) return;
+    this.captureController.capture(cam.id, kind, {
+      duration: cam.record_duration || 10,
+    });
+  }
+
+  updateCaptureControls(cameraId, state) {
+    if (!this.activeCamera || this.activeCamera.id !== cameraId) return;
+    const busy = state.status !== "idle";
+    if (this.captureSnapshotBtn) {
+      this.captureSnapshotBtn.disabled = busy;
+      this.captureSnapshotBtn.textContent =
+        state.status === "snapshot" ? "📸 Capturing…" : "📸 Snapshot";
+    }
+    if (this.captureRecordBtn) {
+      this.captureRecordBtn.disabled = busy;
+      if (state.status === "clip") {
+        this.captureRecordBtn.textContent = `⏺ Recording… ${state.remaining}s`;
+      } else if (state.status === "processing") {
+        this.captureRecordBtn.textContent = "⏺ Finishing…";
+      } else {
+        this.captureRecordBtn.textContent = "⏺ Record clip";
+      }
+    }
   }
 
   initComponents() {
+    this.toastCenter = new ToastCenter({ container: this.toastStack });
+    this.captureController = new CaptureController({ toastCenter: this.toastCenter });
+    this.captureController.subscribe((cameraId, state) =>
+      this.updateCaptureControls(cameraId, state)
+    );
+    this._bindCaptureButtons();
+
     this.liveGrid = new LiveGrid({
       container: this.liveGridContainer,
       densitySelector: this.densitySelect,
@@ -181,6 +234,7 @@ class LookoutApp {
       onRemoveCamera: (cam) => this.removeCamera(cam),
       onReauthenticateCamera: (cam) => this.reauthenticateCamera(cam),
       cameraManagementLabels: CAMERA_MANAGEMENT_LABELS,
+      captureController: this.captureController,
       onLiveStateChange: () => {
         // A tile gaining/losing playable media changes whether pause is honest.
         this.updateGlobalPauseButton();
@@ -231,6 +285,9 @@ class LookoutApp {
       onSelectCamera: (cam) => {
         this.activeCamera = cam;
         this.livePlayer.setCamera(cam);
+        if (this.captureController) {
+          this.updateCaptureControls(cam.id, this.captureController.stateFor(cam.id));
+        }
         this.applyLivePauseState();
         const isLiveRtc =
           cam.stream_mode === "live_rtc" ||
@@ -1394,6 +1451,12 @@ class LookoutApp {
       this.activeCamera = targetCam;
       this.cameraSwitcher.setActiveCamera(targetCam.id);
       this.livePlayer.setCamera(targetCam);
+      if (this.captureController) {
+        this.updateCaptureControls(
+          targetCam.id,
+          this.captureController.stateFor(targetCam.id)
+        );
+      }
       const isLiveRtc =
         targetCam.stream_mode === "live_rtc" ||
         targetCam.provider_badge === "wyze" ||
@@ -2153,12 +2216,17 @@ class LookoutApp {
         if (isNew) this.eventsTotal += 1;
         if (this.scrubber) this.scrubber.setEvents(this.events, { total: this.eventsTotal });
 
+        const isManualCapture =
+          eventData.metadata && eventData.metadata.kind === "manual_capture";
         const snapUri = eventData.snapshot_url || eventData.snapshot_uri || null;
-        if (this.liveGrid && typeof this.liveGrid.updateCameraSnapshot === "function") {
-          this.liveGrid.updateCameraSnapshot(eventData.camera_id, snapUri);
-        }
-        if (this.livePlayer && typeof this.livePlayer.updateCameraSnapshot === "function") {
-          this.livePlayer.updateCameraSnapshot(eventData.camera_id, snapUri);
+        // Manual captures are timeline events, not a new rolling live poster.
+        if (!isManualCapture) {
+          if (this.liveGrid && typeof this.liveGrid.updateCameraSnapshot === "function") {
+            this.liveGrid.updateCameraSnapshot(eventData.camera_id, snapUri);
+          }
+          if (this.livePlayer && typeof this.livePlayer.updateCameraSnapshot === "function") {
+            this.livePlayer.updateCameraSnapshot(eventData.camera_id, snapUri);
+          }
         }
 
         if (isNew) {
