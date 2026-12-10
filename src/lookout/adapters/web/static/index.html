@@ -138,6 +138,8 @@
               <div class="focus-stage-actions" id="focus-stage-actions">
                 <button class="btn btn-sm" id="back-to-grid-btn" type="button" data-icon="←" aria-label="Back to all cameras grid" title="All Cameras Grid">← All Cameras Grid</button>
                 <button class="btn btn-sm" id="focus-settings-btn" type="button" data-icon="⚙" aria-label="Camera settings" title="Camera settings">⚙ Settings</button>
+                <button class="btn btn-sm" id="capture-snapshot-btn" type="button" data-icon="📸" aria-label="Capture snapshot" title="Capture snapshot">📸 Snapshot</button>
+                <button class="btn btn-sm" id="capture-record-btn" type="button" data-icon="⏺" aria-label="Record clip" title="Record clip">⏺ Record clip</button>
                 <button class="btn btn-sm" id="fullscreen-btn" type="button" data-icon="⛶" aria-label="Enter fullscreen" title="Fullscreen">⛶ Fullscreen</button>
                 <button class="btn btn-sm" id="maximize-btn" type="button" data-icon="⤢" aria-label="Maximize in app" title="Maximize in app">( ) Maximize</button>
                 <button class="btn btn-sm" id="return-to-live-btn" type="button" data-icon="🔴" aria-label="Return to live" title="Return to live" style="display:none;">
@@ -729,5 +731,8 @@
       </div>
     </div>
   </div>
+
+  <!-- Shared manual-capture toast stack (Grid and Focus). -->
+  <div id="capture-toast-stack" class="capture-toast-stack" aria-live="polite"></div>
 </body>
 </html>

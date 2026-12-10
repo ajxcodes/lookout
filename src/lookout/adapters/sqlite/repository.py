@@ -1,6 +1,7 @@
 """SQLite event repository implementing EventRepositoryPort and ViewerApiPort."""
 
 import json
+import logging
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,8 @@ from lookout.domain.models import (
 from lookout.domain.replay_merge import merge_replay_state
 from lookout.ports.egress import EventRepositoryPort
 from lookout.ports.ingress import ViewerApiPort
+
+logger = logging.getLogger(__name__)
 
 
 def _sanitize_fts_query(raw_query: str) -> str:
@@ -166,11 +169,20 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
     native_provider = row["native_provider"] if "native_provider" in keys else None
     native_event_id = row["native_event_id"] if "native_event_id" in keys else None
 
+    raw_category = row["category"]
+    try:
+        category = EventCategory(raw_category)
+    except ValueError:
+        # A newer writer may persist a category this build does not know yet;
+        # degrade to ABSTAINED instead of failing the whole query.
+        logger.warning("Unknown stored event category %r; using ABSTAINED", raw_category)
+        category = EventCategory.ABSTAINED
+
     return CameraEvent(
         id=row["id"],
         camera_id=row["camera_id"],
         timestamp=ts,
-        category=EventCategory(row["category"]),
+        category=category,
         threat_level=ThreatLevel(row["threat_level"]),
         summary=row["summary"],
         metrics=_deserialize_metrics(row["metrics_json"]),

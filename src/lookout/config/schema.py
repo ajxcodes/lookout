@@ -1014,6 +1014,12 @@ class LookoutConfig(BaseModel):
         default=None,
         description="Declarative edge hardware sizing profile name (e.g. intel-n100-mini-pc)",
     )
+    api_key: str | None = Field(
+        default=None,
+        description=(
+            "Optional shared API key for local-control REST routes; also read from LOOKOUT_API_KEY"
+        ),
+    )
     residents: list[ResidentConfig] = Field(default_factory=list)
     pets: list[PetConfig] = Field(default_factory=list)
     cameras: list[CameraConfig] = Field(default_factory=list)

@@ -6,6 +6,12 @@ system_name: "Lookout Home"
 # and the browser-local value is shown as a secondary label / tooltip.
 display_timezone: ""
 
+# Optional shared API key for local-control REST routes (snapshot, clip, PTZ,
+# stream restart/toggle). Leave unset to allow local controls without a key;
+# when set, viewers prompt once and retry with X-API-Key or Authorization: Bearer.
+# The LOOKOUT_API_KEY environment variable overrides this value.
+# api_key: "change-me"
+
 residents:
   - id: "resident-alice"
     name: "Alice"

@@ -104,6 +104,11 @@
   --space-6: 1.5rem;       /* 24px */
   --space-px: 1px;
 
+  /* Issue #192: runtime clamp for the per-tile capture menu. JS measures the
+     space left inside the tile and overrides this; 100vh is the fallback for
+     an unmeasured menu (e.g. the headless DOM harness). */
+  --tile-menu-max-height: 100vh;
+
   --radius-xs: 0.25rem;    /* 4px */
 
   /* Issue #174: constant (non-theme-flipped) surface/status tokens. */

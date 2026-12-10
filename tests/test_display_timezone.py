@@ -46,7 +46,7 @@ def test_public_config_endpoint_is_read_only_and_secret_free() -> None:
     response = client.get("/api/config/public")
     assert response.status_code == 200
     body = response.json()
-    assert body == {"display_timezone": "America/New_York"}
+    assert body == {"display_timezone": "America/New_York", "api_key_required": False}
     assert "super-secret" not in response.text
     assert "Private Name" not in response.text
     assert client.post("/api/config/public", json={}).status_code in (405, 404)

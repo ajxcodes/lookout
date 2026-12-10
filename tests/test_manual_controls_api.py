@@ -28,15 +28,19 @@ def test_manual_snapshot_endpoint(config) -> None:
     """TR-18: Manual snapshot endpoint returns 200."""
     app = create_app(config=config)
     app.state.api_key = "test-key"
+    app.state.continuous_recorder = _BufferedRecorder(b"\xff\xd8buffered-jpeg\xff\xd9")
     client = TestClient(app)
     response = client.post("/api/cameras/cam1/snapshot", headers={"X-API-Key": "test-key"})
     assert response.status_code == 200
 
 
-def test_manual_record_endpoint(config) -> None:
+def test_manual_record_endpoint(config, tmp_path) -> None:
     """TR-19: Manual record endpoint returns 200."""
+    clip = tmp_path / "manual-record.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
     app = create_app(config=config)
     app.state.api_key = "test-key"
+    app.state.continuous_recorder = _BufferedRecorder(b"", clip)
     client = TestClient(app)
     response = client.post("/api/cameras/cam1/record", headers={"X-API-Key": "test-key"})
     assert response.status_code == 200
@@ -56,12 +60,24 @@ def test_patch_camera_settings_persisted(config) -> None:
     assert response.json()["enabled"] is False
 
 
+class _FakeVideoRecorder:
+    async def capture_snapshot(self, camera_id: str) -> str:
+        return f"/tmp/{camera_id}.jpg"
+
+    async def record_clip(self, camera_id: str, duration: float) -> str:
+        return f"/tmp/{camera_id}.mp4"
+
+
 @pytest.mark.asyncio
 async def test_manual_controls_audit_entry(config) -> None:
     """TR-21: Manual control creates audit entry with manual_ action."""
     audit_logger = AuditLogger(db_path=":memory:")
     cam = config.cameras[0]
-    service = PtzControlService(cameras=[cam], audit_logger=audit_logger)
+    service = PtzControlService(
+        cameras=[cam],
+        audit_logger=audit_logger,
+        video_recorder=_FakeVideoRecorder(),
+    )
     await service.capture_snapshot("cam1")
     audit_entries = await audit_logger.query()
     audit_entry = audit_entries[0]

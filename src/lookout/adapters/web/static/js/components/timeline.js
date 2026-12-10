@@ -91,7 +91,8 @@ export class TimelineList {
     const cat = (category || "").toLowerCase();
     let pillClass = "unknown";
 
-    if (cat.includes("resident")) pillClass = "resident";
+    if (cat === "manual_capture") pillClass = "manual_capture";
+    else if (cat.includes("resident")) pillClass = "resident";
     else if (cat.includes("courier")) pillClass = "courier";
     else if (cat.includes("food")) pillClass = "food";
     else if (cat.includes("pet_elimination")) pillClass = "pet_elimination";
@@ -221,6 +222,14 @@ export class TimelineList {
       const mediaTypeBadge = isSnapshotOnly
         ? '<span class="media-badge media-badge-snapshot">📸 Snapshot</span>'
         : `<span class="media-badge media-badge-video">▶ ${evt.duration || 10}s</span>`;
+      const isManualCapture =
+        evt.category === "manual_capture" ||
+        (evt.metadata && evt.metadata.kind === "manual_capture");
+      const manualKind =
+        evt.metadata && evt.metadata.capture_type === "clip" ? "clip" : "snapshot";
+      const manualBadge = isManualCapture
+        ? `<span class="media-badge media-badge-manual">✍ Manual ${manualKind}</span>`
+        : "";
 
       let tierBadge = '<span class="tier-badge local">Local</span>';
       if (evt.metadata && evt.metadata.media_purged) {
@@ -249,6 +258,7 @@ export class TimelineList {
         <div class="thumb-wrap">
           <img class="event-thumb" src="${thumbUrl}" alt="Event poster" onerror="this.src='${placeholderUrl}'" />
           ${mediaTypeBadge}
+          ${manualBadge}
         </div>
         <div class="event-info">
           <div class="event-header-row">

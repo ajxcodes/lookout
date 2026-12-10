@@ -46,7 +46,11 @@ def infer_camera_icon(name_or_location: str | None) -> str:
 
 
 def build_camera_card_data(
-    cam: CameraConfig, event_count: int = 0, *, auth_required: bool = False
+    cam: CameraConfig,
+    event_count: int = 0,
+    *,
+    auth_required: bool = False,
+    buffer_frames: int | None = None,
 ) -> dict[str, Any]:
     """Generate structured camera card metadata with provider and stream badges."""
     provider_candidate = cam.provider or cam.camera_type
@@ -102,6 +106,8 @@ def build_camera_card_data(
         threat_name = min_threat
 
     continuous_supported, continuous_reason = continuous_recording_support(cam)
+    record_duration = float(getattr(cam, "record_duration", 10.0) or 10.0)
+    buffer_available = bool(buffer_frames)
 
     card: dict[str, Any] = {
         "id": cam.id,
@@ -118,6 +124,9 @@ def build_camera_card_data(
         "continuous_recording": getattr(cam, "continuous_recording", None),
         "continuous_recording_supported": continuous_supported,
         "continuous_recording_reason": continuous_reason,
+        "record_duration": record_duration,
+        "buffer_available": buffer_available,
+        "capture_mode": "instant" if buffer_available else "on_demand",
         "event_count": event_count,
         "timestamp_overlay": timestamp_overlay,
         "ptz_enabled": getattr(cam, "ptz_enabled", False),

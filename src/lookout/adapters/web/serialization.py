@@ -6,6 +6,7 @@ from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
     DetectionMetrics,
+    EventCategory,
     InferenceProvenance,
 )
 
@@ -72,6 +73,11 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "snapshot_uri": snapshot_uri,
         "snapshot_url": snapshot_uri,
         "metadata": event.metadata,
+        "duration": float(event.metrics.duration_seconds or 0.0),
+        "is_manual_capture": bool(
+            event.category == EventCategory.MANUAL_CAPTURE
+            or (isinstance(event.metadata, dict) and event.metadata.get("kind") == "manual_capture")
+        ),
         "zone_id": event.zone_id,
         "vehicle_id": event.vehicle_id,
         "matched_entities": event.matched_entities,

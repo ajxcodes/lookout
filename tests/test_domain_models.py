@@ -59,6 +59,7 @@ def test_event_category_members() -> None:
     assert EventCategory.SECURITY_INTRUSION.value == "security_intrusion"
     assert EventCategory.ACOUSTIC_ANOMALY.value == "acoustic_anomaly"
     assert EventCategory.FALSE_POSITIVE.value == "false_positive"
+    assert EventCategory.MANUAL_CAPTURE.value == "manual_capture"
 
 
 def test_camera_event_threat_predicate() -> None:
