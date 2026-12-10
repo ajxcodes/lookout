@@ -853,7 +853,11 @@ def create_app(
             light_ml_detector=LightMLObjectDetector(
                 config=active_config.light_ml if active_config else None
             ),
-            pet_classifier=PetPostureClassifier(),
+            pet_classifier=(
+                PetPostureClassifier()
+                if active_config is not None and active_config.light_ml.posture_detection
+                else None
+            ),
             zone_evaluator=SpatialZoneEvaluator(zones=active_config.zones if active_config else []),
             entity_matcher=EntityCatalogMatcher(
                 residents=active_config.residents if active_config else [],

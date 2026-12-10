@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from lookout.domain.copy import describe_event
 from lookout.domain.models import CameraEvent
 from lookout.ports.egress import NotificationPort
 
@@ -47,6 +48,7 @@ class HomeAssistantEgressAdapter(NotificationPort):
         event_type: str | None = None,
         event_types: list[str] | None = None,
         logbook: bool = True,
+        allow_pet_elimination: bool = False,
         **kwargs: Any,
     ) -> None:
         if base_url is None:
@@ -118,6 +120,7 @@ class HomeAssistantEgressAdapter(NotificationPort):
         self.event_type = event_type
         self.event_types = event_types
         self.logbook_enabled = bool(logbook)
+        self.allow_pet_elimination = bool(allow_pet_elimination)
         self.url = self.base_url
         self.ha_url = self.base_url
 
@@ -221,28 +224,20 @@ class HomeAssistantEgressAdapter(NotificationPort):
         return headers
 
     def _payload(self, event: CameraEvent, message: str | None) -> dict[str, Any]:
-        msg = message
-        if msg is None:
-            is_elim = event.is_pet_elimination() or str(event.category) in (
-                "pet_elimination",
-                "EventCategory.PET_ELIMINATION",
-            )
-            if is_elim:
-                pet_name = (
-                    (event.matched_entities and event.matched_entities[0])
-                    or event.pet_id
-                    or "Mochi"
-                )
-                zone_label = (
-                    "Backyard (Lawn)"
-                    if event.zone_id in ("lawn", "Backyard (Lawn)")
-                    else (event.zone_id or "yard")
-                )
-                msg = f"🐶 {pet_name} pooped in {zone_label}"
-            elif event.matched_entities:
-                msg = f"Detected {', '.join(event.matched_entities)} on camera {event.camera_id}"
-            else:
-                msg = f"[{event.threat_level.name}] {event.summary}"
+        is_elim = event.is_pet_elimination() or str(event.category) in (
+            "pet_elimination",
+            "EventCategory.PET_ELIMINATION",
+        )
+        if is_elim:
+            # Neutral copy regardless of any derived message; legacy summaries
+            # are normalized here too.
+            msg = describe_event(event)
+        elif message is not None:
+            msg = message
+        elif event.matched_entities:
+            msg = f"Detected {', '.join(event.matched_entities)} on camera {event.camera_id}"
+        else:
+            msg = f"[{event.threat_level.name}] {event.summary}"
 
         return {
             "id": event.id,
@@ -270,6 +265,8 @@ class HomeAssistantEgressAdapter(NotificationPort):
     async def send_notification(
         self, event: CameraEvent, target: str | None = None, message: str | None = None
     ) -> bool:
+        if event.is_pet_elimination() and not self.allow_pet_elimination:
+            return False
         body = self._payload(event, message)
         text = body["message"]
 

@@ -74,6 +74,28 @@ they are **viewer/SSE-only**:
 Making manual captures visible to HA (push or event-state publishing) would be
 an explicit future opt-in; it is not enabled by default.
 
+## Pet elimination alerts
+
+Pet-elimination detection is evidence-based: a pet bounding box alone is never
+enough. Without structured pose keypoints, a detected or catalog-matched pet is
+classified as `known_pet`, and the classifier records provenance
+(`model_name: pet-posture`) with the source and reason for the decision. A real
+elimination requires sustained, consecutive confirmed evidence across sampled
+clip frames.
+
+- Copy is neutral and shared by ntfy, the Home Assistant payload, the API
+  serializer, and the timeline badge: `Pet elimination detected`, optionally
+  suffixed with the matched pet name and configured zone display name.
+- Notifications are explicit opt-in. Set `pet_elimination_notifications: true`
+  **and** add `pet_elimination` to the camera's `notification_event_types`;
+  either missing piece keeps the event silent on both passes.
+- The HA adapter refuses pet-elimination sends unless constructed with
+  `allow_pet_elimination=True`. There is no independent HA/MQTT alert path for
+  elimination; MQTT publishes only benign discovery state, so the shared
+  notification gate is authoritative.
+- Historical rows keep their stored text in SQLite, but the serializer and
+  adapters normalize them to the neutral copy when they are displayed.
+
 ## Local-control API key
 
 The local-control routes (snapshot, clip, PTZ, stream restart/toggle) allow

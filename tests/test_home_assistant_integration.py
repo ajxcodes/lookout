@@ -95,8 +95,8 @@ def test_documentation_and_architecture_guide_exist() -> None:
     assert readme_path.is_file() and arch_path.is_file()
 
 
-def test_targeted_notifications_with_entity_names() -> None:
-    """TR-24: Verify targeted notification message incorporates entity names and zone."""
+def test_targeted_notifications_use_neutral_pet_copy() -> None:
+    """TR-24: Verify elimination notifications use neutral copy and a configured zone."""
     from lookout.adapters.home_assistant import HomeAssistantEgressAdapter
     from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
 
@@ -110,6 +110,8 @@ def test_targeted_notifications_with_entity_names() -> None:
         summary="Dog elimination",
         zone_id="lawn",
         matched_entities=["Mochi"],
+        metadata={"zone_name": "Side Yard"},
     )
     payload = adapter._payload(event, message=None)
-    assert "Mochi pooped in Backyard (Lawn)" in payload["message"]
+    assert payload["message"] == "Pet elimination detected — Mochi in Side Yard"
+    assert "pooped" not in payload["message"]

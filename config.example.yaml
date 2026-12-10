@@ -6,6 +6,10 @@ system_name: "Lookout Home"
 # and the browser-local value is shown as a secondary label / tooltip.
 display_timezone: ""
 
+# Pet-elimination alerts are opt-in. Notifications also require the
+# `pet_elimination` entry in each camera's notification_event_types list.
+# pet_elimination_notifications: false
+
 # Optional shared API key for local-control REST routes (snapshot, clip, PTZ,
 # stream restart/toggle). Leave unset to allow local controls without a key;
 # when set, viewers prompt once and retry with X-API-Key or Authorization: Bearer.
@@ -190,6 +194,9 @@ light_ml:
   input_size: 640
   execution_provider: "auto"
   max_entities: 20
+  # Consecutive confirmed elimination frames required before a pet event is
+  # promoted to pet_elimination (2-10; default 3).
+  elimination_min_frames: 3
 
 face_recognition:
   similarity_threshold: 0.6

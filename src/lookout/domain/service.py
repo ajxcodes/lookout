@@ -8,6 +8,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
+from lookout.domain.copy import describe_pet_elimination, resolve_zone_name
 from lookout.domain.models import (
     CameraEvent,
     DetectionMetrics,
@@ -117,6 +118,28 @@ class EventProcessingService(EventIngressPort):
     def _is_unresolved(category: EventCategory) -> bool:
         """True only while a category has not been resolved by a trusted signal."""
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
+
+    @staticmethod
+    def _event_pet_name(event: CameraEvent) -> str | None:
+        """Return the best available pet display name, never a synthesized one."""
+        if event.metrics is not None:
+            for box in event.metrics.bounding_boxes:
+                if box.entity_name:
+                    return box.entity_name
+        if event.matched_entities and event.matched_entities[0]:
+            return event.matched_entities[0]
+        return event.pet_id
+
+    def _posture_min_frames(self) -> int:
+        """Resolve the configured consecutive-evidence requirement."""
+        detector_value = getattr(self.light_ml_detector, "posture_min_frames", None)
+        if isinstance(detector_value, int) and detector_value > 0:
+            return detector_value
+        light_ml = getattr(self.config, "light_ml", None)
+        configured = getattr(light_ml, "elimination_min_frames", None)
+        if isinstance(configured, int) and configured > 0:
+            return configured
+        return 3
 
     @staticmethod
     def _evaluate_threat_level(category: EventCategory) -> ThreatLevel:
@@ -229,6 +252,7 @@ class EventProcessingService(EventIngressPort):
         resident_id: str | None = None
         pet_id: str | None = None
         zone_id: str | None = None
+        zone_name: str | None = None
         vehicle_id: str | None = None
         matched_entities: list[str] = []
 
@@ -249,19 +273,52 @@ class EventProcessingService(EventIngressPort):
                 metrics.bounding_boxes = boxes
                 metrics.total_latency_ms = latency_ms
 
-                # Pet elimination posture classifier
-                has_pet_box = any(b.label in ("dog", "cat", "pet") for b in boxes)
-                if self.pet_classifier is not None:
-                    for b in boxes:
-                        if b.label in ("dog", "cat", "pet"):
-                            posture_res = self.pet_classifier.classify_posture(b, image_bytes)
-                            if getattr(posture_res, "is_elimination", False):
-                                category = EventCategory.PET_ELIMINATION
-                                metrics.posture_telemetry = getattr(posture_res, "telemetry", None)
-                                break
-                            elif self._is_unresolved(category):
-                                category = EventCategory.KNOWN_PET
-                elif has_pet_box and self._is_unresolved(category):
+                # Pet elimination posture classifier. Only validated structured
+                # keypoint evidence may promote a pet to PET_ELIMINATION; a box
+                # alone defaults the event to KNOWN_PET.
+                pet_boxes = [b for b in boxes if b.label in ("dog", "cat", "pet")]
+                if self.pet_classifier is not None and pet_boxes:
+                    posture_res = self.pet_classifier.classify_posture(pet_boxes[0])
+                    posture_telemetry = getattr(posture_res, "telemetry", None) or {}
+                    metrics.posture_telemetry = posture_telemetry
+                    is_confirmed = bool(
+                        getattr(posture_res, "is_elimination", False)
+                        and getattr(posture_res, "confirmed", False)
+                    )
+                    if is_confirmed:
+                        candidate_category = EventCategory.PET_ELIMINATION
+                    else:
+                        if getattr(posture_res, "is_elimination", False):
+                            metadata["posture_candidate"] = posture_telemetry
+                        candidate_category = EventCategory.KNOWN_PET
+                    if self._is_unresolved(category):
+                        category = candidate_category
+                    source = getattr(posture_res, "source", "none")
+                    reason = getattr(posture_res, "reason", "")
+                    aspect_ratio = (
+                        posture_telemetry.get("aspect_ratio")
+                        if isinstance(posture_telemetry, dict)
+                        else None
+                    )
+                    aspect_text = (
+                        f"{float(aspect_ratio):.4f}"
+                        if isinstance(aspect_ratio, (int, float))
+                        else "na"
+                    )
+                    provenance.append(
+                        InferenceProvenance(
+                            provider="local_edge",
+                            model_name="pet-posture",
+                            latency_ms=0.0,
+                            confidence=float(getattr(posture_res, "confidence", 0.0)),
+                            raw_output=(
+                                f"posture={candidate_category.value}:source={source}:"
+                                f"confirmed={is_confirmed}:reason={reason}:"
+                                f"aspect_ratio={aspect_text}"
+                            ),
+                        )
+                    )
+                elif pet_boxes and self._is_unresolved(category):
                     category = EventCategory.KNOWN_PET
 
                 # Spatial zone evaluator
@@ -271,6 +328,9 @@ class EventProcessingService(EventIngressPort):
                     if resolved_zone is not None:
                         zone_id = getattr(resolved_zone, "id", None)
                         metrics.zone_id = zone_id
+                zone_name = resolve_zone_name(self.config, zone_id)
+                if zone_name is not None:
+                    metadata["zone_name"] = zone_name
 
                 # Entity catalog matcher
                 if self.entity_matcher is not None and boxes:
@@ -374,11 +434,14 @@ class EventProcessingService(EventIngressPort):
             elif category == EventCategory.ACOUSTIC_ANOMALY:
                 summary = f"Sound alarm detected on camera {camera_id}"
             elif category == EventCategory.PET_ELIMINATION:
-                pet_name = next(
-                    (b.entity_name for b in metrics.bounding_boxes if b.entity_name), None
-                ) or (pet_id or "Pet")
-                zone_label = "Backyard (Lawn)" if zone_id == "lawn" else (zone_id or "yard")
-                summary = f"{pet_name} pooped in {zone_label}"
+                pet_display_name = (
+                    next((b.entity_name for b in metrics.bounding_boxes if b.entity_name), None)
+                    or (matched_entities[0] if matched_entities else None)
+                    or pet_id
+                )
+                if pet_display_name:
+                    metadata["pet_name"] = pet_display_name
+                summary = describe_pet_elimination(pet_display_name, zone_name)
             elif category == EventCategory.ABSTAINED:
                 summary = f"Unclassified activity on camera {camera_id}"
             elif matched_entities:
@@ -444,6 +507,8 @@ class EventProcessingService(EventIngressPort):
 
     def classify_event_types(self, event: CameraEvent) -> set[str]:
         """Classify an event into granular notification filter types."""
+        if event.category == EventCategory.PET_ELIMINATION:
+            return {"pet_elimination"}
         types: set[str] = set()
         meta = event.metadata or {}
         kind = str(meta.get("kind", "")).lower()
@@ -491,6 +556,12 @@ class EventProcessingService(EventIngressPort):
         # Manual captures are viewer/SSE-only by default; never push them.
         if event.category == EventCategory.MANUAL_CAPTURE or (
             isinstance(event.metadata, dict) and event.metadata.get("kind") == "manual_capture"
+        ):
+            return False
+        # Pet-elimination notifications are explicit opt-in. Even when enabled,
+        # the per-camera checks below still require the event type and threat.
+        if event.category == EventCategory.PET_ELIMINATION and not getattr(
+            self.config, "pet_elimination_notifications", False
         ):
             return False
         cam = self.get_camera(event.camera_id)
@@ -601,44 +672,81 @@ class EventProcessingService(EventIngressPort):
                 ):
                     event.metrics.confidence = analysis.best_confidence
 
-            # If sustained_elimination is confirmed and category is PET_ELIMINATION or KNOWN_PET,
-            # confirms EventCategory.PET_ELIMINATION.
-            # If pet posture was only brief/transient (<2 frames) and not sustained,
-            # downgrades category to EventCategory.KNOWN_PET.
-            if event.category in (EventCategory.PET_ELIMINATION, EventCategory.KNOWN_PET):
-                if analysis.sustained_elimination:
+            # Promote a pet to PET_ELIMINATION only on sustained, consecutive,
+            # confirmed multi-frame evidence. Otherwise a prior elimination is
+            # downgraded; a known pet stays a known pet. Abstained events are
+            # promoted only when a pet identity is already present.
+            has_pet_identity = bool(
+                event.pet_id
+                or event.matched_entities
+                or (
+                    event.metrics
+                    and any(b.label in ("dog", "cat", "pet") for b in event.metrics.bounding_boxes)
+                )
+            )
+            participates = event.category in (
+                EventCategory.PET_ELIMINATION,
+                EventCategory.KNOWN_PET,
+            ) or (event.category == EventCategory.ABSTAINED and has_pet_identity)
+
+            if participates:
+                promoted = analysis.sustained_elimination and (
+                    has_pet_identity
+                    or event.category in (EventCategory.PET_ELIMINATION, EventCategory.KNOWN_PET)
+                )
+                if promoted:
                     event.category = EventCategory.PET_ELIMINATION
-                    event.threat_level = self._evaluate_threat_level(event.category)
-                    pet_name = (
-                        next(
-                            (b.entity_name for b in event.metrics.bounding_boxes if b.entity_name),
-                            None,
-                        )
-                        if event.metrics
-                        else None
-                    ) or (
-                        event.pet_id
-                        or (event.matched_entities[0] if event.matched_entities else "Pet")
-                    )
-                    zone_label = (
-                        "Backyard (Lawn)" if event.zone_id == "lawn" else (event.zone_id or "yard")
-                    )
-                    event.summary = f"{pet_name} pooped in {zone_label}"
-                else:
+                elif event.category == EventCategory.PET_ELIMINATION:
                     event.category = EventCategory.KNOWN_PET
+
+                if event.category == EventCategory.PET_ELIMINATION:
                     event.threat_level = self._evaluate_threat_level(event.category)
-                    pet_name = (
-                        next(
-                            (b.entity_name for b in event.metrics.bounding_boxes if b.entity_name),
-                            None,
-                        )
-                        if event.metrics
-                        else None
-                    ) or (
-                        event.pet_id
-                        or (event.matched_entities[0] if event.matched_entities else "Pet")
+                    pet_name = self._event_pet_name(event)
+                    event_zone_name = resolve_zone_name(self.config, event.zone_id)
+                    if event_zone_name is not None:
+                        event.metadata["zone_name"] = event_zone_name
+                    if pet_name:
+                        event.metadata["pet_name"] = pet_name
+                    event.summary = describe_pet_elimination(pet_name, event_zone_name)
+                elif event.category == EventCategory.KNOWN_PET:
+                    event.threat_level = self._evaluate_threat_level(event.category)
+                    pet_name = self._event_pet_name(event)
+                    if pet_name:
+                        event.summary = f"Detected {pet_name} on camera {event.camera_id}"
+                    else:
+                        event.summary = f"Detected known pet on camera {event.camera_id}"
+
+                max_consecutive = int(
+                    analysis.telemetry.get("max_consecutive_elimination_frames", 0)
+                )
+                min_frames = int(
+                    analysis.telemetry.get("min_consecutive_frames", self._posture_min_frames())
+                )
+                confirmed = event.category == EventCategory.PET_ELIMINATION
+                decision_reason = "confirmed" if confirmed else "insufficient_consecutive_frames"
+                event.metadata["sustained_elimination"] = bool(analysis.sustained_elimination)
+                if event.metrics is not None:
+                    event.metrics.posture_telemetry = {
+                        "source": analysis.telemetry.get("evidence_source", "none"),
+                        "reason": decision_reason,
+                        "confirmed": confirmed,
+                        "frames_analyzed": analysis.frames_analyzed,
+                        "max_consecutive_elimination_frames": max_consecutive,
+                        "min_consecutive_frames": min_frames,
+                    }
+                event.provenance.append(
+                    InferenceProvenance(
+                        provider="local_edge",
+                        model_name="pet-posture",
+                        latency_ms=0.0,
+                        confidence=1.0 if confirmed else 0.0,
+                        raw_output=(
+                            f"posture={event.category.value}:source=multiframe:"
+                            f"frames={analysis.frames_analyzed}:consecutive={max_consecutive}:"
+                            f"min_consecutive={min_frames}:reason={decision_reason}"
+                        ),
                     )
-                    event.summary = f"Detected {pet_name} on camera {event.camera_id}"
+                )
 
         # The enrolled catalog is authoritative in Pass 2 as well: annotate the event
         # from sampled frames and resolve its category before any VLM re-classification.

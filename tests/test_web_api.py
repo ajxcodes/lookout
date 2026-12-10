@@ -307,7 +307,7 @@ def test_list_entities_emits_emoji_for_all_sources(client: TestClient) -> None:
 
 
 def test_enrich_event_endpoint(client: TestClient) -> None:
-    """Verify POST /api/events/{event_id}/enrich runs Pass 2 clip enrichment."""
+    """Verify POST /api/events/{event_id}/enrich runs Pass 2 without false positives."""
     sample_frames = [
         "dog pet squatting elimination lawn",
         "dog pet squatting elimination lawn",
@@ -319,8 +319,9 @@ def test_enrich_event_endpoint(client: TestClient) -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == "event-2"
-    assert data["category"] == "pet_elimination"
-    assert data["metadata"]["sustained_elimination"] is True
+    # A bare box carries no pose evidence, so the event stays a known pet.
+    assert data["category"] == "known_pet"
+    assert data["metadata"]["sustained_elimination"] is False
 
     res_404 = client.post("/api/events/non-existent-event/enrich", json={"frames": []})
     assert res_404.status_code == 404
@@ -339,9 +340,51 @@ def test_enrich_event_endpoint_second_pass(client: TestClient) -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == "event-2"
-    # Enriched fields present in body
+    # Enriched fields present in body; cue-free frames never confirm elimination.
     assert "metadata" in data
-    assert data["metadata"].get("sustained_elimination") is True
+    assert data["metadata"].get("sustained_elimination") is False
+    assert data["category"] == "known_pet"
+
+
+def test_enrich_event_endpoint_confirmed_stub_classifier(
+    test_config: LookoutConfig, seeded_repo: InMemoryEventRepository
+) -> None:
+    """A confirmed structured stub classifier can promote the event in Pass 2."""
+    from lookout.adapters.light_ml import LightMLObjectDetector, PostureResult
+    from lookout.domain.service import EventProcessingService
+
+    class ConfirmedClassifier:
+        def classify_posture(self, _box, _evidence=None):
+            return PostureResult(
+                is_elimination=True,
+                posture="squatting",
+                confidence=0.9,
+                telemetry={
+                    "source": "keypoints",
+                    "reason": "confirmed_keypoints",
+                    "confirmed": True,
+                },
+                source="keypoints",
+                reason="confirmed_keypoints",
+                confirmed=True,
+            )
+
+    service = EventProcessingService(
+        repository=seeded_repo,
+        light_ml_detector=LightMLObjectDetector(pet_classifier=ConfirmedClassifier()),
+        pet_classifier=ConfirmedClassifier(),
+        config=test_config,
+    )
+    app = create_app(config=test_config, repository=seeded_repo, event_service=service)
+    with TestClient(app) as stub_client:
+        response = stub_client.post(
+            "/api/events/event-2/enrich",
+            json={"frames": ["dog pet f1", "dog pet f2", "dog pet f3"]},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["category"] == "pet_elimination"
+    assert data["metadata"]["sustained_elimination"] is True
 
 
 def test_entity_photo_upload_and_delete(client: TestClient) -> None:

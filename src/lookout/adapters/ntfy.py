@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from lookout.domain.copy import describe_event
 from lookout.domain.models import CameraEvent, ThreatLevel
 from lookout.ports.egress import NotificationPort
 
@@ -52,7 +53,7 @@ _OBJECT_ICONS: dict[str, str] = {
     "cat": "🐈",
     "pet": "🐾",
     "known_pet": "🐾",
-    "pet_elimination": "💩",
+    "pet_elimination": "🐾",
     "package": "📦",
     "box": "📦",
     "package_event": "📦",
@@ -306,6 +307,27 @@ class NtfyDispatcher(NotificationPort):
         with contextlib.suppress(Exception):
             self.close()
 
+    def _build_body(self, event: CameraEvent, message: str | None = None) -> str:
+        """Build the notification body, normalizing pet-elimination copy."""
+        if event.is_pet_elimination() or str(event.category) in (
+            "pet_elimination",
+            "EventCategory.PET_ELIMINATION",
+        ):
+            # Pet elimination always renders neutral copy, even when the caller
+            # derived a message from a legacy stored summary.
+            return describe_event(event)
+        if message is not None:
+            return message
+
+        body_parts = [event.summary]
+        if event.matched_entities:
+            body_parts.append(f"• **Identified**: {', '.join(event.matched_entities)}")
+        if event.zone_id:
+            body_parts.append(f"• **Zone**: {event.zone_id}")
+        if event.metrics and event.metrics.confidence > 0:
+            body_parts.append(f"• **Confidence**: {int(event.metrics.confidence * 100)}%")
+        return "\n".join(body_parts)
+
     async def send_notification(
         self, event: CameraEvent, target: str | None = None, message: str | None = None
     ) -> bool:
@@ -360,30 +382,7 @@ class NtfyDispatcher(NotificationPort):
             tags_list.append(event.zone_id)
         tags = ",".join(tags_list)
 
-        if message is not None:
-            body = message
-        elif event.is_pet_elimination() or str(event.category) in (
-            "pet_elimination",
-            "EventCategory.PET_ELIMINATION",
-        ):
-            pet_name = (
-                (event.matched_entities and event.matched_entities[0]) or event.pet_id or "Mochi"
-            )
-            zone_label = (
-                "Backyard (Lawn)"
-                if event.zone_id in ("lawn", "Backyard (Lawn)")
-                else (event.zone_id or "yard")
-            )
-            body = f"💩 {pet_name} pooped in {zone_label}"
-        else:
-            body_parts = [event.summary]
-            if event.matched_entities:
-                body_parts.append(f"• **Identified**: {', '.join(event.matched_entities)}")
-            if event.zone_id:
-                body_parts.append(f"• **Zone**: {event.zone_id}")
-            if event.metrics and event.metrics.confidence > 0:
-                body_parts.append(f"• **Confidence**: {int(event.metrics.confidence * 100)}%")
-            body = "\n".join(body_parts)
+        body = self._build_body(event, message)
 
         headers: dict[str, str] = {
             "Title": _rfc2047_encode(title),

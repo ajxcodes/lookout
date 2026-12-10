@@ -102,6 +102,12 @@ class LightMLConfig(BaseModel):
     posture_detection: bool = Field(
         default=True, description="Enable pet elimination posture detection"
     )
+    elimination_min_frames: int = Field(
+        default=3,
+        ge=2,
+        le=10,
+        description="Consecutive confirmed elimination frames required to promote a pet event",
+    )
     max_entities: int = Field(
         default=20, ge=1, description="Maximum concurrent bounding box detections"
     )
@@ -1060,6 +1066,12 @@ class LookoutConfig(BaseModel):
     )
     home_assistant: HomeAssistantConfig = Field(
         default_factory=HomeAssistantConfig, description="Home Assistant integration settings"
+    )
+    pet_elimination_notifications: bool = Field(
+        default=False,
+        description=(
+            "Opt in to pet-elimination push/HA notifications; also requires the camera event type"
+        ),
     )
 
     @model_validator(mode="after")
