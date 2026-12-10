@@ -32,6 +32,15 @@ def _dark_block(tokens: str) -> str:
     return match.group(1)
 
 
+def _explicit_block(tokens: str, theme: str) -> str:
+    match = re.search(
+        rf'(?m)^:root\[data-theme="{theme}"\]\s*\{{([^{{}}]*)\}}',
+        tokens,
+    )
+    assert match, f'missing :root[data-theme="{theme}"] token block'
+    return match.group(1)
+
+
 def _token(block: str, name: str, slot: str) -> str:
     match = re.search(rf"--badge-{name}-{slot}:\s*(#[0-9a-fA-F]{{6}})\s*;", block)
     assert match, f"missing --badge-{name}-{slot} hex token"
@@ -75,6 +84,17 @@ def test_dark_theme_badge_pairs_meet_wcag_aa() -> None:
         fg, bg = _token(block, name, "fg"), _token(block, name, "bg")
         ratio = _contrast(fg, bg)
         assert ratio >= 4.5, f"dark {name}: {fg} on {bg} = {ratio:.2f}:1"
+
+
+def test_explicit_theme_pairs_meet_wcag_aa() -> None:
+    """TR-11: the System/Light/Dark toggle blocks keep every badge pair AA-safe."""
+    tokens = TOKENS.read_text(encoding="utf-8")
+    for theme in ("light", "dark"):
+        block = _explicit_block(tokens, theme)
+        for name in BADGES:
+            fg, bg = _token(block, name, "fg"), _token(block, name, "bg")
+            ratio = _contrast(fg, bg)
+            assert ratio >= 4.5, f"explicit {theme} {name}: {fg} on {bg} = {ratio:.2f}:1"
 
 
 def test_badge_rules_use_theme_tokens() -> None:

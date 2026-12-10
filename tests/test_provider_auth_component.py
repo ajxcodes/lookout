@@ -17,11 +17,10 @@ from lookout.config.schema import LookoutConfig
 _STATIC = Path(__file__).parents[1] / "src/lookout/adapters/web/static"
 _JS_DIR = _STATIC / "js"
 _CANONICAL_ACTIONS = [
+    "Test",
     "Adopt Stream",
-    "Authenticate",
     "Rotate credentials",
     "Log out",
-    "Test",
 ]
 
 

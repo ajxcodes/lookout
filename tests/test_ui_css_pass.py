@@ -64,6 +64,14 @@ MISSING_UTILITIES = (
     "timeline-load-more-sentinel",
     "video-zoom-badge",
     "zoom-text",
+    # Issue #208: settings tablist/panel + provider card menu classes.
+    "settings-tab",
+    "settings-panel",
+    "settings-panel-status",
+    "setting-feedback",
+    "provider-auth-card-menu",
+    "provider-auth-card-menu-toggle",
+    "provider-auth-card-menu-items",
 )
 
 

@@ -1,7 +1,7 @@
 {
   "id": "ring",
   "name": "ring",
-  "display_name": "Ring Video Doorbell",
+  "display_name": "Ring",
   "description": "Native Ring cloud integration with embedded go2rtc streaming (ring-mqtt sidecar optional)",
   "icon": "bell",
   "brand_color": "#0078ca",
@@ -11,7 +11,7 @@
     "rtsp": 8555
   },
   "default_stream_url": "ring://doorbell_1",
-  "default_camera_name": "Ring Doorbell",
+  "default_camera_name": "Ring Camera",
   "supported_2fa": [
     "sms",
     "email",

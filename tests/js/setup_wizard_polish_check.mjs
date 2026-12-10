@@ -384,8 +384,8 @@ if (scenario === "providers") {
   releaseProviders(
     jsonResponse({
       providers: [
-        { id: "wyze", display_name: "Wyze Cam Bridge" },
-        { id: "ring", display_name: "Ring Video Doorbell" },
+        { id: "wyze", display_name: "Wyze" },
+        { id: "ring", display_name: "Ring" },
       ],
     })
   );

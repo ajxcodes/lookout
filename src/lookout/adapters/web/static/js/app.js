@@ -17,6 +17,7 @@ import { ToastCenter } from "./components/toast.js";
 import { EventActions } from "./components/event-actions.js";
 import { confirmDestructive } from "./components/confirm-dialog.js";
 import { resolveUrl } from "./utils/url.js";
+import { initTheme } from "./utils/theme.js";
 import { apiFetch, readErrorDetail } from "./utils/api.js";
 import { runMutation } from "./utils/mutation.js";
 import { ConnectionState } from "./utils/connection-state.js";
@@ -2627,14 +2628,12 @@ class LookoutApp {
       return;
     }
     if (params.get("open") !== "settings") return;
-    if (this.settingsModal) {
-      await this.settingsModal.open();
-    }
     const section = params.get("section") || "";
-    if (!/^[a-z0-9-]+$/.test(section)) return;
-    const target = document.getElementById(`section-${section}`);
-    if (target && target.scrollIntoView) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (!this.settingsModal) return;
+    if (/^[a-z0-9-]+$/.test(section)) {
+      await this.settingsModal.openSection(section);
+    } else {
+      await this.settingsModal.open();
     }
   }
 
@@ -3247,6 +3246,7 @@ class LookoutApp {
 }
 
 function initApp() {
+  initTheme();
   const app = new LookoutApp();
   app.start();
   window.lookoutApp = app;

@@ -401,9 +401,9 @@ def _run_provider_cards_dom_check(tmp_path: Path) -> dict[str, Any]:
 
 
 def test_every_provider_card_exposes_canonical_actions(tmp_path: Path) -> None:
-    """TR-8 (AC1/AC5): every manifest provider card exposes the canonical five actions."""
+    """TR-8 (AC1/AC5): every connected manifest provider card exposes the canonical actions."""
     rendered = _run_provider_cards_dom_check(tmp_path)
-    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
+    expected = ["Test", "Adopt Stream", "Rotate credentials", "Log out"]
 
     cards = rendered["before"]["cards"]
     assert {card["id"] for card in cards} == {
@@ -414,7 +414,7 @@ def test_every_provider_card_exposes_canonical_actions(tmp_path: Path) -> None:
         assert card["buttons"] == expected
         for label in expected:
             assert card["buttons"].count(label) == 1
-        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 5
+        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 4
 
 
 def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -> None:
@@ -432,7 +432,7 @@ def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -
 def test_provider_cards_do_not_duplicate_on_rerender(tmp_path: Path) -> None:
     """TR-3 (AC3): re-entering Step 2 rebuilds the cards without duplicates."""
     rendered = _run_provider_cards_dom_check(tmp_path)
-    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
+    expected = ["Test", "Adopt Stream", "Rotate credentials", "Log out"]
 
     after = rendered["after"]
     assert after["cardCount"] == 2
@@ -467,7 +467,7 @@ def test_setup_html_has_no_hardcoded_provider_cards() -> None:
 
     assert "ProviderAuthPanel" in script
     assert "renderProviderCards" not in script
-    for label in ("Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"):
+    for label in ("Test", "Adopt Stream", "Rotate credentials", "Log out", "Connect"):
         assert label in component
 
 
