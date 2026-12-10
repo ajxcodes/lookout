@@ -22,6 +22,7 @@ import {
   tileStateBadge,
 } from "../utils/live-tile-state.js";
 import { formatClock, formatLocalClockTitle } from "../utils/timezone.js";
+import { resolveEmptyState } from "./empty-state.js";
 import {
   computeGridFit,
   GRID_DENSITY_COLUMNS,
@@ -87,6 +88,7 @@ export class LiveGrid {
     // global pause button can disable itself when no tile can be paused.
     this.onLiveStateChange = onLiveStateChange || null;
     this.cameras = [];
+    this.camerasLoaded = false;
     // Close PTZ <details> when clicking outside (critique suggestion).
     if (!LiveGrid._ptzOutsideBound) {
       LiveGrid._ptzOutsideBound = true;
@@ -361,7 +363,10 @@ export class LiveGrid {
   }
 
   setCameras(cameras) {
-    this.cameras = cameras.filter((c) => c.enabled !== false);
+    // Keep the full list so the empty state can explain a disabled or empty
+    // catalog; disabled cameras are skipped when the tiles are rendered.
+    this.cameras = Array.isArray(cameras) ? cameras : [];
+    this.camerasLoaded = true;
     this.render();
   }
 
@@ -376,15 +381,28 @@ export class LiveGrid {
       );
     }
 
+    const enabledCameras = this.cameras.filter((c) => c.enabled !== false);
     const visibleCameras =
       this.selectedCameraIds !== null
-        ? this.cameras.filter((c) => this.selectedCameraIds.includes(c.id))
-        : this.cameras;
+        ? enabledCameras.filter((c) => this.selectedCameraIds.includes(c.id))
+        : enabledCameras;
 
     if (visibleCameras.length === 0) {
+      const selectedCameraCount =
+        this.selectedCameraIds !== null ? visibleCameras.length : enabledCameras.length;
+      const resolved = resolveEmptyState({
+        surface: "grid",
+        camerasLoaded: this.camerasLoaded,
+        cameraCount: this.cameras.length,
+        enabledCameraCount: enabledCameras.length,
+        selectedCameraCount,
+      });
       const emptyDiv = document.createElement("div");
       emptyDiv.className = "text-muted grid-empty-message";
-      emptyDiv.textContent = "No camera feeds selected in Live Grid";
+      emptyDiv.textContent =
+        resolved && resolved.message
+          ? resolved.message
+          : "No cameras selected — choose a camera in the Cameras menu to see events";
       this.container.appendChild(emptyDiv);
       this.container.dataset.gridFit = "empty";
       if (this._fitEnabled) {

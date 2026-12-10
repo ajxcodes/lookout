@@ -13,6 +13,8 @@ import {
   zonedHour,
 } from "../utils/timezone.js";
 import { storyFromEvent, storyTimelineRows } from "./story.js";
+import { humanizeCategory } from "./categories.js";
+import { resolveEmptyState } from "./empty-state.js";
 
 function escapeStoryText(value) {
   return String(value ?? "")
@@ -38,36 +40,48 @@ export class TimelineList {
     this.onRequestMore = null;
     this._observer = null;
     this.filterLabel = null;
-    this.cameraSelectionEmpty = false;
+    this.camerasLoaded = false;
+    this.cameraCount = 0;
+    this.enabledCameraCount = 0;
+    this.selectedCameraCount = null;
   }
 
   /**
-   * Tell the timeline which chip is active and whether the grid has no
-   * selected cameras, so the empty state is specific instead of generic.
+   * Tell the timeline which chip is active and how the camera scope is shaped,
+   * so the empty state explains the real blocker instead of a generic filter miss.
    */
-  setFilterContext({ label = null, cameraSelectionEmpty = false } = {}) {
+  setFilterContext({
+    label = null,
+    cameraCount = 0,
+    enabledCameraCount = 0,
+    selectedCameraCount = null,
+  } = {}) {
     this.filterLabel = label;
-    this.cameraSelectionEmpty = Boolean(cameraSelectionEmpty);
+    this.cameraCount = Number(cameraCount) || 0;
+    this.enabledCameraCount = Number(enabledCameraCount) || 0;
+    this.selectedCameraCount =
+      selectedCameraCount === null || selectedCameraCount === undefined
+        ? null
+        : Number(selectedCameraCount) || 0;
     this.render();
   }
 
   emptyMessage() {
-    if (this.cameraSelectionEmpty) {
-      return "No cameras selected — choose a camera to see events";
-    }
-    if (!this.filterLabel) return "No events match current filter";
-    const label = String(this.filterLabel).toLowerCase();
-    if (label === "ignored") {
-      return "No ignored events — nothing has been marked as a false positive";
-    }
-    if (label === "all" || label === "all events") {
-      return "No events yet in the selected cameras";
-    }
-    return `No ${label} events in the selected cameras`;
+    const resolved = resolveEmptyState({
+      surface: "timeline",
+      camerasLoaded: this.camerasLoaded,
+      cameraCount: this.cameraCount,
+      enabledCameraCount: this.enabledCameraCount,
+      selectedCameraCount: this.selectedCameraCount,
+      eventCount: this.events.length,
+      filterLabel: this.filterLabel,
+    });
+    return resolved ? resolved.message : "";
   }
 
   setCameras(cameras) {
     this.cameras = cameras;
+    this.camerasLoaded = true;
     this.camerasMap = {};
     if (cameras && Array.isArray(cameras)) {
       cameras.forEach((c) => {
@@ -168,43 +182,73 @@ export class TimelineList {
     else if (cat.includes("intrusion") || cat.includes("threat")) pillClass = "threat";
     else if (cat.includes("acoustic") || cat.includes("audio")) pillClass = "audio";
 
-    const display = cat.replace(/_/g, " ");
-    return `<span class="cat-pill ${pillClass}">${display}</span>`;
+    const display = humanizeCategory(category);
+    return `<span class="cat-pill ${pillClass}">${escapeStoryText(display)}</span>`;
+  }
+
+  /**
+   * Pick the elimination pet from catalog-typed evidence. A vehicle listed
+   * first in `matched_entities` is never presented as the pet.
+   *
+   * Mirrors the backend `pet_name_for_event()` guard: a pet-typed entity wins,
+   * then stored `metadata.pet_name` unless its evidence is typed non-pet, then
+   * a sole legacy matched entity only when it carries no type evidence at all.
+   */
+  getEliminationPet(evt) {
+    const types = evt.matched_entity_types || {};
+    const pet = Object.keys(types).find((name) => types[name] === "pet");
+    if (pet) return pet;
+    const metaName =
+      evt.metadata && typeof evt.metadata.pet_name === "string"
+        ? evt.metadata.pet_name
+        : null;
+    if (metaName) {
+      const metaType = types[metaName];
+      if (metaType === undefined || metaType === "pet") {
+        return metaName;
+      }
+    }
+    const entities = Array.isArray(evt.matched_entities) ? evt.matched_entities : [];
+    if (entities.length === 1) {
+      const sole = entities[0];
+      if (types[sole] === "pet") return sole;
+      if (!Object.prototype.hasOwnProperty.call(types, sole)) return sole;
+    }
+    return null;
+  }
+
+  getEntityBadge(entityName, entityType) {
+    const name = escapeStoryText(entityName);
+    if (entityType === "pet") {
+      return `<span class="entity-badge pet">🐶 ${name}</span>`;
+    }
+    if (entityType === "vehicle") {
+      return `<span class="entity-badge vehicle">🚗 ${name}</span>`;
+    }
+    if (entityType === "resident") {
+      return `<span class="entity-badge resident">👤 ${name}</span>`;
+    }
+    if (entityType === "courier") {
+      return `<span class="entity-badge courier">📦 ${name}</span>`;
+    }
+    return `<span class="entity-badge">🏷️ ${name}</span>`;
   }
 
   getEntityBadges(evt) {
     const badges = [];
+    const types = evt.matched_entity_types || {};
     const isElimination = Boolean(evt.is_pet_elimination || evt.category === "pet_elimination");
-    const eliminationPet = isElimination
-      ? (evt.matched_entities &&
-          evt.matched_entities.find((e) => !e.toLowerCase().includes("civic")))
-      : null;
+    const eliminationPet = isElimination ? this.getEliminationPet(evt) : null;
     if (isElimination) {
       let label = "🐾 Pet elimination detected";
-      if (eliminationPet) label += ` — ${eliminationPet}`;
+      if (eliminationPet) label += ` — ${escapeStoryText(eliminationPet)}`;
       badges.push(`<span class="entity-badge elimination">${label}</span>`);
     }
 
-    if (evt.matched_entities && Array.isArray(evt.matched_entities)) {
-      evt.matched_entities.forEach((m) => {
-        const lower = m.toLowerCase();
-        if (isElimination && eliminationPet && m === eliminationPet) {
-          return;
-        }
-        if (
-          lower.includes("civic") ||
-          lower.includes("honda") ||
-          lower.includes("car") ||
-          lower.includes("vehicle")
-        ) {
-          badges.push(`<span class="entity-badge vehicle">🚗 ${m}</span>`);
-        } else if (lower.includes("dog") || lower.includes("cat") || lower.includes("pet")) {
-          if (!isElimination) {
-            badges.push(`<span class="entity-badge pet">🐶 ${m}</span>`);
-          }
-        } else {
-          badges.push(`<span class="entity-badge resident">👤 ${m}</span>`);
-        }
+    if (Array.isArray(evt.matched_entities)) {
+      evt.matched_entities.forEach((entity) => {
+        if (!entity) return;
+        badges.push(this.getEntityBadge(entity, types[entity]));
       });
     }
 
@@ -313,13 +357,14 @@ export class TimelineList {
         evt.storage_tier === "archive" ||
         (evt.media_uri && evt.media_uri.includes("archive"))
       ) {
-        tierBadge = '<span class="tier-badge archive">Archive (ms)</span>';
+        tierBadge = '<span class="tier-badge archive">Archive</span>';
       }
 
       const cam = this.camerasMap ? this.camerasMap[evt.camera_id] : null;
       const camName = cam ? (cam.name || cam.id) : (evt.camera_name || evt.camera_id || "Camera");
       const camIcon = (cam && cam.icon) ? cam.icon : infer_camera_icon(camName);
-      const camBadge = `<span class="event-camera-tag">${camIcon} ${camName}</span>`;
+      const escapedCamName = escapeStoryText(camName);
+      const camBadge = `<span class="event-camera-tag" title="${escapedCamName}">${camIcon} <span class="event-camera-name">${escapedCamName}</span></span>`;
 
       // Primary timestamp uses the configured display zone; when one is set the
       // browser-local value is also available as a tooltip ("show both").
@@ -327,6 +372,8 @@ export class TimelineList {
       const timeTitleAttr = eventTime.localTitle
         ? ` title="${eventTime.localTitle.replaceAll('"', "&quot;")}"`
         : "";
+      const relativeTime = this.formatRelativeTime(evt.timestamp);
+      const altText = `${humanizeCategory(evt.category)} on ${camName} at ${relativeTime}`;
 
       const story = storyFromEvent(evt);
       const storyRows = storyTimelineRows(story);
@@ -350,7 +397,7 @@ export class TimelineList {
 
       card.innerHTML = `
         <div class="thumb-wrap">
-          <img class="event-thumb" src="${thumbUrl}" alt="Event poster" onerror="this.src='${placeholderUrl}'" />
+          <img class="event-thumb" src="${thumbUrl}" alt="${escapeStoryText(altText)}" onerror="this.src='${placeholderUrl}'" />
           ${mediaTypeBadge}
           ${manualBadge}
         </div>
@@ -361,7 +408,7 @@ export class TimelineList {
             ${tierBadge}
             <span class="event-time"${timeTitleAttr}>${this.formatRelativeTime(evt.timestamp)}</span>
           </div>
-          <div class="event-summary" title="${evt.summary || ""}">${evt.summary || "Motion detected"}</div>
+          <div class="event-summary">${escapeStoryText(evt.summary || "Motion detected")}</div>
           ${storySection}
           ${entityBadges}
           <div class="telemetry-row">

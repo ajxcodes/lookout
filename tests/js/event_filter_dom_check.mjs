@@ -50,7 +50,7 @@ const EXPECTED_CHIPS = [
   ["food", "Food"],
   ["package", "Packages"],
   ["pet", "Pets"],
-  ["known_pet", "Known Pet"],
+  ["known_pet", "Known pet"],
   ["pet_elimination", "Pet Elimination"],
   ["wildlife", "Wildlife"],
   ["threat", "Threats"],
@@ -118,20 +118,36 @@ const timeline = new TimelineList({
   onDeleteEvent: () => {},
 });
 
+timeline.setCameras([{ id: "front-door", name: "Front Door", enabled: true }]);
 timeline.setEvents([]);
-timeline.setFilterContext({ label: "Wildlife", cameraSelectionEmpty: false });
+timeline.setFilterContext({
+  label: "Wildlife",
+  cameraCount: 1,
+  enabledCameraCount: 1,
+  selectedCameraCount: 1,
+});
 const wildlifeEmpty = timelineEl.querySelector(".timeline-empty-message");
 assert.ok(wildlifeEmpty, "empty timeline must render the empty message");
 assert.equal(wildlifeEmpty.textContent, "No wildlife events in the selected cameras");
 
-timeline.setFilterContext({ label: "All", cameraSelectionEmpty: true });
+timeline.setFilterContext({
+  label: "All",
+  cameraCount: 1,
+  enabledCameraCount: 1,
+  selectedCameraCount: 0,
+});
 const cameraEmpty = timelineEl.querySelector(".timeline-empty-message");
 assert.equal(
   cameraEmpty.textContent,
-  "No cameras selected — choose a camera to see events"
+  "No cameras selected — choose a camera in the Cameras menu to see events"
 );
 
-timeline.setFilterContext({ label: "Ignored", cameraSelectionEmpty: false });
+timeline.setFilterContext({
+  label: "Ignored",
+  cameraCount: 1,
+  enabledCameraCount: 1,
+  selectedCameraCount: 1,
+});
 assert.equal(
   timelineEl.querySelector(".timeline-empty-message").textContent,
   "No ignored events — nothing has been marked as a false positive"

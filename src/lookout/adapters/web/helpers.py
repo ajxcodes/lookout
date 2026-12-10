@@ -66,7 +66,7 @@ def infer_camera_icon(name_or_location: str | None) -> str:
         return "🚪"
     if "backyard" in s or "yard" in s or "garden" in s or "tree" in s:
         return "🌲"
-    if "crate" in s or "kennel" in s or "mochi crate" in s:
+    if "crate" in s or "kennel" in s:
         return "🐾"
     if "pan" in s or "dog" in s or "cat" in s or "pup" in s:
         return "🐶"
@@ -89,7 +89,7 @@ def build_camera_card_data(
     buffer_frames: int | None = None,
 ) -> dict[str, Any]:
     """Generate structured camera card metadata with provider and stream badges."""
-    provider_candidate = cam.provider or cam.camera_type
+    provider_candidate = cam.provider or cam.native_provider or cam.camera_type
     s_raw = f"{cam.id or ''} {cam.name or ''} {cam.stream_url or ''}".lower()
     s = s_raw.replace("-", "_")
 
@@ -109,14 +109,7 @@ def build_camera_card_data(
         if "front_door" in s or "backyard" in s or "ring" in s:
             provider_badge = "ring"
             inferred_stream_mode = "on_demand"
-        elif (
-            "mochi_crate_cam" in s
-            or "mochi_pan_cam" in s
-            or "office_cam" in s
-            or "wyze" in s
-            or "pan" in s
-            or "crate" in s
-        ):
+        elif "office_cam" in s or "wyze" in s or "pan" in s or "crate" in s:
             provider_badge = "wyze"
             inferred_stream_mode = "live_rtc"
         else:

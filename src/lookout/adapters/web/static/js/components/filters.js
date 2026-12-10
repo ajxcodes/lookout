@@ -23,7 +23,7 @@ export class CategoryFilter {
       { id: "food", label: "Food" },
       { id: "package", label: "Packages" },
       { id: "pet", label: "Pets" },
-      { id: "known_pet", label: "Known Pet" },
+      { id: "known_pet", label: "Known pet" },
       { id: "pet_elimination", label: "Pet Elimination" },
       { id: "wildlife", label: "Wildlife" },
       { id: "threat", label: "Threats" },

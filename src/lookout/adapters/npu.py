@@ -26,7 +26,7 @@ def _heuristic_parse_boxes(payload_lower: bytes, base_conf: float = 0.90) -> lis
                 y_max=0.8,
             )
         )
-    if any(k in payload_lower for k in (b"dog", b"cat", b"pet", b"mochi", b"animal")):
+    if any(k in payload_lower for k in (b"dog", b"cat", b"pet", b"animal")):
         boxes.append(
             BoundingBox(
                 label="pet",
@@ -37,7 +37,7 @@ def _heuristic_parse_boxes(payload_lower: bytes, base_conf: float = 0.90) -> lis
                 y_max=0.9,
             )
         )
-    if any(k in payload_lower for k in (b"car", b"vehicle", b"truck", b"honda", b"civic")):
+    if any(k in payload_lower for k in (b"car", b"vehicle", b"truck")):
         boxes.append(
             BoundingBox(
                 label="vehicle",

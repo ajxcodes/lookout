@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from lookout.domain.copy import describe_event
+from lookout.domain.copy import describe_event, matched_entity_types
 from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
@@ -82,6 +82,7 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "zone_id": event.zone_id,
         "vehicle_id": event.vehicle_id,
         "matched_entities": event.matched_entities,
+        "matched_entity_types": matched_entity_types(event),
         "is_threat": event.is_threat(),
         "has_resident": event.has_resident(),
         "has_pet": event.has_pet(),

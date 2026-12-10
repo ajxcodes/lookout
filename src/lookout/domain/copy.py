@@ -14,6 +14,140 @@ from lookout.domain.models import EventCategory
 
 PET_ELIMINATION_TEXT = "Pet elimination detected"
 
+# Detection labels classify catalog evidence without consulting entity names.
+_LABEL_TYPES: dict[str, str] = {
+    "dog": "pet",
+    "cat": "pet",
+    "pet": "pet",
+    "animal": "pet",
+    "vehicle": "vehicle",
+    "car": "vehicle",
+    "truck": "vehicle",
+    "person": "resident",
+    "resident": "resident",
+    "face": "resident",
+    "package": "courier",
+    "box": "courier",
+    "courier": "courier",
+    "delivery": "courier",
+}
+
+
+def entity_type_for_label(label: str | None) -> str | None:
+    """Map a detection label to its catalog entity type, or ``None``."""
+    if not isinstance(label, str):
+        return None
+    return _LABEL_TYPES.get(label.strip().lower())
+
+
+def _event_boxes(event: Any) -> list[Any]:
+    metrics = getattr(event, "metrics", None)
+    boxes = getattr(metrics, "bounding_boxes", None) if metrics is not None else None
+    return list(boxes) if isinstance(boxes, list) else []
+
+
+def _event_entities(event: Any) -> list[str]:
+    entities = getattr(event, "matched_entities", None)
+    if not isinstance(entities, list):
+        return []
+    return [entity for entity in entities if isinstance(entity, str) and entity.strip()]
+
+
+def _event_metadata(event: Any) -> dict[str, Any]:
+    metadata = getattr(event, "metadata", None)
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def matched_entity_types(event: Any) -> dict[str, str]:
+    """Return display name -> catalog type for the event's matched evidence.
+
+    Types are derived from annotated boxes (label and catalog id), then from the
+    event-level ids. A name with no typed evidence is omitted: a missing key
+    means "unknown" and the UI renders a neutral badge instead of guessing.
+    """
+    types: dict[str, str] = {}
+    pet_id = getattr(event, "pet_id", None)
+    vehicle_id = getattr(event, "vehicle_id", None)
+    resident_id = getattr(event, "resident_id", None)
+
+    for box in _event_boxes(event):
+        name = getattr(box, "entity_name", None)
+        if not isinstance(name, str) or not name.strip():
+            continue
+        entity_type = entity_type_for_label(getattr(box, "label", None))
+        box_id = getattr(box, "entity_id", None)
+        if entity_type is None and box_id:
+            if pet_id is not None and box_id == pet_id:
+                entity_type = "pet"
+            elif vehicle_id is not None and box_id == vehicle_id:
+                entity_type = "vehicle"
+            elif resident_id is not None and box_id == resident_id:
+                entity_type = "resident"
+        if entity_type is not None:
+            types.setdefault(name, entity_type)
+
+    entities = _event_entities(event)
+    if len(entities) == 1:
+        sole = entities[0]
+        if sole not in types:
+            if pet_id:
+                types[sole] = "pet"
+            elif vehicle_id:
+                types[sole] = "vehicle"
+            elif resident_id:
+                types[sole] = "resident"
+
+    return types
+
+
+def pet_name_from_evidence(event: Any) -> str | None:
+    """Return the first catalog-typed pet name, or ``None``.
+
+    Only a box typed as a pet (or carrying the event's ``pet_id``) supplies a
+    name; a vehicle or resident listed first is never selected.
+    """
+    pet_id = getattr(event, "pet_id", None)
+    for box in _event_boxes(event):
+        name = getattr(box, "entity_name", None)
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if entity_type_for_label(getattr(box, "label", None)) == "pet":
+            return name
+        box_id = getattr(box, "entity_id", None)
+        if pet_id is not None and box_id == pet_id:
+            return name
+    return None
+
+
+def pet_name_for_event(event: Any) -> str | None:
+    """Return the pet display name implied by typed evidence, never by brand.
+
+    Precedence: a pet-typed box, then stored ``metadata["pet_name"]`` unless the
+    typed evidence classifies that name as a non-pet, then a sole legacy matched
+    entity with no type evidence at all (the pre-existing single-entity contract).
+    """
+    evidence = pet_name_from_evidence(event)
+    if evidence is not None:
+        return evidence
+
+    types = matched_entity_types(event)
+    metadata_name = _event_metadata(event).get("pet_name")
+    if (
+        isinstance(metadata_name, str)
+        and metadata_name.strip()
+        and types.get(metadata_name) in (None, "pet")
+    ):
+        return metadata_name
+
+    entities = _event_entities(event)
+    if len(entities) == 1:
+        sole = entities[0]
+        if types.get(sole) == "pet":
+            return sole
+        if sole not in types:
+            return sole
+    return None
+
 
 def describe_pet_elimination(pet_name: str | None = None, zone_name: str | None = None) -> str:
     """Build neutral pet-elimination copy from an optional pet and zone name."""
@@ -56,17 +190,8 @@ def describe_event(event: Any, zone_name: str | None = None) -> str:
     if category != EventCategory.PET_ELIMINATION and category_value != "pet_elimination":
         return str(getattr(event, "summary", "") or "")
 
-    metadata = getattr(event, "metadata", None)
-    if not isinstance(metadata, dict):
-        metadata = {}
-
-    pet_name = metadata.get("pet_name")
-    if not isinstance(pet_name, str) or not pet_name.strip():
-        pet_name = None
-        for entity in getattr(event, "matched_entities", None) or []:
-            if isinstance(entity, str) and entity.strip():
-                pet_name = entity
-                break
+    metadata = _event_metadata(event)
+    pet_name = pet_name_for_event(event)
 
     resolved_zone = zone_name
     if not isinstance(resolved_zone, str) or not resolved_zone.strip():

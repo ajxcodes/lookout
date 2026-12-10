@@ -1143,7 +1143,7 @@
 
 .event-card {
   display: grid;
-  grid-template-columns: 80px 1fr auto;
+  grid-template-columns: 80px minmax(0, 1fr) auto;
   gap: var(--space-sm);
   padding: var(--space-sm);
   background-color: var(--bg-subtle);
@@ -1189,6 +1189,7 @@
   gap: var(--space-xs);
   row-gap: 4px;
   margin-bottom: 2px;
+  min-width: 0;
 }
 
 .entity-badges-wrap {
@@ -1224,6 +1225,12 @@
   background-color: #ecfdf5;
   color: #047857;
   border: 1px solid #a7f3d0;
+}
+
+.entity-badge.courier {
+  background-color: var(--color-courier-bg);
+  color: var(--color-courier);
+  border: 1px solid transparent;
 }
 
 .entity-badge.elimination {
@@ -2669,6 +2676,9 @@
   align-items: center;
   gap: 3px;
   white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   font-size: 0.6875rem;
   font-weight: 600;
   padding: 1px 6px;
@@ -2676,5 +2686,12 @@
   background-color: var(--bg-surface);
   color: var(--text-main);
   border: 1px solid var(--border-subtle);
+}
+
+.event-camera-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
