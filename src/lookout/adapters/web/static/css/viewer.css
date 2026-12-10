@@ -195,9 +195,15 @@
 .viewer-main {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 6px var(--events-panel-width, clamp(320px, 22vw, 720px));
+  grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
-  max-height: calc(100vh - 60px);
+  /* Reserve the chrome above the viewer row so the grid section's measured
+     height matches what is actually on screen: the sticky app header (~60px)
+     plus the camera switcher bar (~60px) = 120px. Without the switcher term the
+     fitted row is calculated ~60px too tall and its last row sits below the
+     fold. */
+  max-height: calc(100vh - 120px);
   overflow: auto;
 }
 
@@ -260,6 +266,9 @@
   padding: var(--space-md);
   gap: var(--space-md);
   background-color: var(--bg-app);
+  /* Let the grid section own its scrolling: without this the scroll-mode
+     content grows the stage past the viewer row and the page scrolls. */
+  min-height: 0;
 }
 
 .video-container {
@@ -2079,32 +2088,52 @@
   display: grid;
   gap: var(--space-md);
   width: 100%;
+  grid-template-rows: repeat(var(--grid-rows, 2), minmax(0, 1fr));
+  height: 100%;
+  min-height: 0;
+  --grid-cols: 2;
+  --grid-rows: 2;
+  --grid-min-stage-width: 280px; /* mirrored by GRID_MIN_STAGE_WIDTH in utils/grid-fit.js */
+  --grid-min-stage-height: 158px; /* mirrored by GRID_MIN_STAGE_HEIGHT */
+  --grid-tile-chrome: 78px;
 }
 
-/* Auto-Fit is capped at 3 columns so wide stages are filled instead of
-   leaving most of the viewport empty below a single short row. */
+/* Auto-Fit columns are chosen by the container-fit controller from the
+   measured section box; the stylesheet only consumes its variables. */
 .live-grid-container.density-auto {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-auto-rows: minmax(200px, 1fr);
+  grid-template-columns: repeat(var(--grid-cols), minmax(0, 1fr));
 }
 
-@media (max-width: 640px) {
+.live-grid-container[data-grid-fit="scroll"] {
+  grid-template-rows: none;
+  grid-auto-rows: calc(var(--grid-min-stage-height) + var(--grid-tile-chrome));
+  height: auto;
+}
+
+.live-grid-container[data-grid-fit="empty"] {
+  grid-template-columns: 1fr;
+  grid-template-rows: none;
+  grid-auto-rows: auto;
+  height: auto;
+}
+
+.live-grid-container .tile-stage {
+  flex: 1 1 0;
+  min-height: 0;
+  aspect-ratio: auto;
+}
+
+@media (max-width: 959px) {
   .live-grid-container.density-auto {
     grid-template-columns: 1fr;
+    grid-template-rows: none;
+    grid-auto-rows: auto;
+    height: auto;
   }
-}
 
-@media (min-width: 1440px) {
-  .live-grid-container.density-auto {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-/* Let tiles grow vertically on roomy layouts so the stage is not left blank. */
-@media (min-width: 961px) {
-  .density-auto .tile-stage {
-    flex: 1;
-    aspect-ratio: auto;
+  .live-grid-container.density-auto .tile-stage {
+    flex: none;
+    aspect-ratio: 16 / 9;
   }
 }
 
@@ -2113,15 +2142,15 @@
 }
 
 .live-grid-container.density-2-col {
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .live-grid-container.density-3-col {
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .live-grid-container.density-4-col {
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .camera-grid-tile {
@@ -2177,9 +2206,12 @@
 }
 
 .tile-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background-color: #000;
   display: block;
 }
 
@@ -2243,7 +2275,8 @@
 .tile-overlay {
   position: absolute;
   inset: 0;
-  background-size: cover;
+  background-size: contain;
+  background-repeat: no-repeat;
   background-position: center;
   display: flex;
   flex-direction: column;

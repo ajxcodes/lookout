@@ -22,6 +22,15 @@ import {
   tileStateBadge,
 } from "../utils/live-tile-state.js";
 import { formatClock, formatLocalClockTitle } from "../utils/timezone.js";
+import {
+  computeGridFit,
+  GRID_DENSITY_COLUMNS,
+  GRID_GAP,
+  GRID_MIN_STAGE_HEIGHT,
+  GRID_MIN_STAGE_WIDTH,
+  GRID_MOBILE_BREAKPOINT,
+  GRID_TILE_CHROME_HEIGHT,
+} from "../utils/grid-fit.js";
 
 function resolveWsUrl(path) {
   if (!path) return path;
@@ -112,6 +121,18 @@ export class LiveGrid {
     } catch (_) {
       this.selectedCameraIds = null;
     }
+    // Container-fit state. The observer measures the grid SECTION, not the
+    // viewport, and geometry is applied through CSS variables so streams and
+    // tile state survive a resize. The guards are load-bearing: the headless
+    // state-machine shim constructs LiveGrid with a parentless container, no
+    // ResizeObserver and a plain-object style. Fitting is resolved lazily so a
+    // LiveGrid constructed before its container is attached can still enable
+    // fitting once it lands in the document.
+    this._gridFitKey = null;
+    this._gridFitFrame = null;
+    this._gridResizeObserver = null;
+    this._fitEnabled = false;
+    this._ensureGridFit();
     this.streamPlayers = new Map(); // cameraId -> record (state machine owns the surfaces)
     this.intersectionObserver = null;
     this.isTabVisible = !document.hidden;
@@ -174,6 +195,161 @@ export class LiveGrid {
     if (this.container) {
       this.container.className = `live-grid-container density-${density}`;
     }
+    this._scheduleGridFit();
+  }
+
+  /** Does this DOM support the section observer and variable writes? */
+  _canFit() {
+    return Boolean(
+      this.container &&
+      this.container.parentElement &&
+      typeof ResizeObserver !== "undefined" &&
+      this.container.style &&
+      typeof this.container.style.setProperty === "function"
+    );
+  }
+
+  /** Resolve fitting lazily so construction before attach cannot disable it. */
+  _ensureGridFit() {
+    if (this._fitEnabled) return true;
+    if (!this._canFit()) return false;
+    this._fitEnabled = true;
+    this._gridResizeObserver = new ResizeObserver(() => this._scheduleGridFit());
+    this._gridResizeObserver.observe(this.container.parentElement);
+    return true;
+  }
+
+  /**
+   * Coalesce fit work to one geometry write per frame. The observer and the
+   * render/density paths all funnel through here.
+   */
+  _scheduleGridFit() {
+    if (!this._ensureGridFit()) return;
+    if (this._gridFitFrame !== null) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this._applyGridGeometry();
+      return;
+    }
+    this._gridFitFrame = requestAnimationFrame(() => {
+      this._gridFitFrame = null;
+      this._applyGridGeometry();
+    });
+  }
+
+  /** Measure the section box, the tile count, the gap and the tile chrome. */
+  _measureGrid() {
+    const section = this.container.parentElement;
+    if (!section) return null;
+    const width = Math.floor(section.clientWidth || 0);
+    const height = Math.floor(section.clientHeight || 0);
+    const count = this.container.querySelectorAll(".camera-grid-tile").length;
+    const containerStyle =
+      typeof getComputedStyle === "function" ? getComputedStyle(this.container) : null;
+    const gap = (containerStyle && parseFloat(containerStyle.columnGap)) || GRID_GAP;
+    let chromeHeight = GRID_TILE_CHROME_HEIGHT;
+    const tile = this.container.querySelector(".camera-grid-tile");
+    if (tile) {
+      const measure = (selector) => {
+        const el = tile.querySelector(selector);
+        return el && typeof el.getBoundingClientRect === "function"
+          ? el.getBoundingClientRect().height
+          : 0;
+      };
+      const sum =
+        measure(".tile-header") +
+        measure(".tile-controls") +
+        measure(".camera-management-controls") +
+        2;
+      if (sum > 0) chromeHeight = Math.round(sum);
+    }
+    return { width, height, count, gap, chromeHeight };
+  }
+
+  /**
+   * Turn the section box into grid variables. Never rebuilds tiles and never
+   * writes inline height/grid-template so the mobile media query can win.
+   */
+  _applyGridGeometry() {
+    if (!this._ensureGridFit()) return;
+    const measured = this._measureGrid();
+    if (!measured) return;
+    const { width, height, count, gap, chromeHeight } = measured;
+    if (width <= 0) return;
+    if (count <= 0) {
+      this.container.dataset.gridFit = "empty";
+      this.container.style.removeProperty("--grid-cols");
+      this.container.style.removeProperty("--grid-rows");
+      this.container.style.removeProperty("--grid-tile-chrome");
+      this._gridFitKey = null;
+      return;
+    }
+
+    const locked = GRID_DENSITY_COLUMNS[this.density] ?? null;
+    const belowMobile = window.innerWidth < GRID_MOBILE_BREAKPOINT;
+
+    // Below the mobile breakpoint Auto-Fit is exactly one 16:9 column; the
+    // stylesheet owns that layout, so drop the custom properties.
+    if (belowMobile && locked === null) {
+      this.container.dataset.gridFit = "single";
+      this.container.style.removeProperty("--grid-cols");
+      this.container.style.removeProperty("--grid-rows");
+      this.container.style.removeProperty("--grid-tile-chrome");
+      this._gridFitKey = null;
+      return;
+    }
+
+    // An explicit density is the user's choice at every viewport width. Below
+    // the mobile breakpoint the section is content-sized (the page stacks), so
+    // there is no definite height to fill; honour the chosen columns and fall
+    // back to the documented 158px scrolling rows instead of a zero-height
+    // stage. At 960px and above the normal fit policy applies.
+    if (!belowMobile && height <= 0) return;
+    const fit = computeGridFit({
+      width,
+      height,
+      count,
+      gap,
+      chromeHeight,
+      lockedColumns: locked,
+      forceScroll: belowMobile && locked !== null,
+    });
+    const key = `${fit.columns}x${fit.rows}:${fit.fitted}:${width}x${height}:${chromeHeight}:${
+      locked ?? "auto"
+    }`;
+    if (key === this._gridFitKey) return;
+    this._gridFitKey = key;
+    this.container.style.setProperty("--grid-cols", String(fit.columns));
+    this.container.style.setProperty("--grid-rows", String(fit.rows));
+    this.container.style.setProperty("--grid-tile-chrome", `${chromeHeight}px`);
+    this.container.dataset.gridFit = fit.fitted ? "fit" : "scroll";
+    this._scheduleGridVerify(key);
+  }
+
+  /**
+   * Correct the one error the pre-switch estimate cannot see: a narrower
+   * column count can wrap the tile header and grow the chrome. Measure the
+   * real stages one frame later and fall back to scrolling if they miss the
+   * floor.
+   */
+  _scheduleGridVerify(key) {
+    const verify = () => {
+      if (key !== this._gridFitKey) return;
+      const stages = this.container.querySelectorAll(".tile-stage");
+      if (!stages || stages.length === 0) return;
+      let minWidth = Infinity;
+      let minHeight = Infinity;
+      stages.forEach((stage) => {
+        const rect = stage.getBoundingClientRect();
+        minWidth = Math.min(minWidth, rect.width);
+        minHeight = Math.min(minHeight, rect.height);
+      });
+      if (minWidth < GRID_MIN_STAGE_WIDTH - 1 || minHeight < GRID_MIN_STAGE_HEIGHT - 1) {
+        this.container.dataset.gridFit = "scroll";
+        this._gridFitKey = key;
+      }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(verify);
+    else verify();
   }
 
   setSelectedCameras(cameraIds) {
@@ -210,6 +386,13 @@ export class LiveGrid {
       emptyDiv.className = "text-muted grid-empty-message";
       emptyDiv.textContent = "No camera feeds selected in Live Grid";
       this.container.appendChild(emptyDiv);
+      this.container.dataset.gridFit = "empty";
+      if (this._fitEnabled) {
+        this.container.style.removeProperty("--grid-cols");
+        this.container.style.removeProperty("--grid-rows");
+        this.container.style.removeProperty("--grid-tile-chrome");
+      }
+      this._gridFitKey = null;
       return;
     }
 
@@ -571,6 +754,8 @@ export class LiveGrid {
         this.startTileLiveWebRTC(cam, video, overlay, null, { automatic: true });
       }
     });
+
+    this._applyGridGeometry();
   }
 
   /**
