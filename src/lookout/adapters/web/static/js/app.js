@@ -107,6 +107,7 @@ class LookoutApp {
     this.focusSettingsBtn = document.getElementById("focus-settings-btn");
     this.returnToLiveBtn = document.getElementById("return-to-live-btn");
     this.densitySelect = document.getElementById("grid-density-select");
+    this.gridDensityControls = document.getElementById("grid-density-controls");
 
     this.liveVideo = document.getElementById("live-video");
     this.eventVideo = document.getElementById("event-video");
@@ -510,6 +511,7 @@ class LookoutApp {
     if (stage.classList.contains("maximized") || document.fullscreenElement === stage) {
       stage.classList.remove("is-fitted");
       stage.style.removeProperty("--focus-available-height");
+      this._syncControlBarScrollable();
       return;
     }
     const top = stage.getBoundingClientRect().top;
@@ -522,6 +524,7 @@ class LookoutApp {
     stage.style.setProperty("--focus-available-height", `${available}px`);
     stage.classList.add("is-fitted");
     this._syncAiDrawer();
+    this._syncControlBarScrollable();
   }
 
   /** Narrow screens keep the video tall by defaulting the acoustic panel to a
@@ -635,6 +638,7 @@ class LookoutApp {
     const aside = this.timelineAside || document.querySelector(".timeline-section");
     if (aside) aside.classList.toggle("collapsed", prefs.eventsCollapsed);
     if (this.viewerMain) this.viewerMain.classList.toggle("events-collapsed", prefs.eventsCollapsed);
+    this._syncDisplayContext();
 
     // Unified Display popover mirrors every preference into its controls.
     if (this.eventsToggle) {
@@ -645,16 +649,7 @@ class LookoutApp {
       this.eventsToggle.textContent = prefs.eventsCollapsed ? "▴ Expand" : "▾ Collapse / Expand";
     }
     if (this.displayAiDetailsToggle) {
-      const available = this._displayModeIsEvent();
-      this.displayAiDetailsToggle.disabled = !available;
-      this.displayAiDetailsToggle.setAttribute("aria-disabled", String(!available));
-      this.displayAiDetailsToggle.setAttribute("aria-pressed", String(Boolean(prefs.aiDetailsVisible)));
-      this.displayAiDetailsToggle.title = available
-        ? prefs.aiDetailsVisible
-          ? "Hide AI details for events"
-          : "Show AI details for events"
-        : "Available for events only";
-      this.displayAiDetailsToggle.textContent = prefs.aiDetailsVisible ? "✨ Show" : "✨ Hide";
+      this._syncAiDetailsToggle();
     }
     if (this.displayClockPinToggle) {
       this.displayClockPinToggle.setAttribute("aria-pressed", String(Boolean(prefs.clockPinned)));
@@ -676,11 +671,45 @@ class LookoutApp {
     this.fitFocusStage();
   }
 
+  /** Show only the Display rows that apply to the current view and media mode. */
+  _syncDisplayContext() {
+    const menu = this.displayMenu;
+    if (!menu) return;
+    const focus = this.viewMode === "focus";
+    const event = focus && this._displayModeIsEvent();
+    menu.querySelectorAll(".display-menu-row[data-context]").forEach((row) => {
+      const context = row.dataset.context;
+      const applies =
+        context === "any" || (context === "focus" && focus) || (context === "event" && event);
+      row.hidden = !applies;
+    });
+    const active = document.activeElement;
+    if (active && active !== document.body && active.closest(".display-menu-row[hidden]")) {
+      if (this.displayMenuBtn) this.displayMenuBtn.focus();
+    }
+  }
+
   /** True when the focus bar is currently in event mode (AI details apply). */
   _displayModeIsEvent() {
     return Boolean(
       this.focusControlOverlay && this.focusControlOverlay.dataset.mode === "event"
     );
+  }
+
+  /** One source of truth for the AI details text, title and pressed state. */
+  _syncAiDetailsToggle() {
+    if (!this.displayAiDetailsToggle) return;
+    const available = this._displayModeIsEvent();
+    const visible = Boolean(this.focusPrefs && this.focusPrefs.aiDetailsVisible);
+    this.displayAiDetailsToggle.disabled = !available;
+    this.displayAiDetailsToggle.setAttribute("aria-disabled", String(!available));
+    this.displayAiDetailsToggle.setAttribute("aria-pressed", String(visible));
+    this.displayAiDetailsToggle.title = available
+      ? visible
+        ? "Hide AI details for events"
+        : "Show AI details for events"
+      : "Available for events only";
+    this.displayAiDetailsToggle.textContent = visible ? "✨ Hide" : "✨ Show";
   }
 
   /** The AI card is owned by event-player.js; a class forces the user's
@@ -788,19 +817,12 @@ class LookoutApp {
   setPlayerMode(mode) {
     if (!this.focusControlOverlay) return;
     this.focusControlOverlay.setAttribute("data-mode", mode === "event" ? "event" : "live");
+    this._syncDisplayContext();
     this._applyAiDetailsVisibility();
-    if (this.displayAiDetailsToggle) {
-      const available = this._displayModeIsEvent();
-      this.displayAiDetailsToggle.disabled = !available;
-      this.displayAiDetailsToggle.setAttribute("aria-disabled", String(!available));
-      this.displayAiDetailsToggle.title = available
-        ? this.focusPrefs && this.focusPrefs.aiDetailsVisible
-          ? "Hide AI details for events"
-          : "Show AI details for events"
-        : "Available for events only";
-    }
+    this._syncAiDetailsToggle();
     this.updateTimeReadout();
     this.updatePlayerButtons();
+    this._syncControlBarScrollable();
   }
 
   _activeVideo() {
@@ -886,6 +908,15 @@ class LookoutApp {
     button.hidden = !show;
   }
 
+  /** Mark the bar when its controls overflow so the fade affordance appears. */
+  _syncControlBarScrollable() {
+    const el = this.controlBarScroll;
+    if (!el) return;
+    const scrollable = el.scrollWidth > el.clientWidth + 2;
+    el.dataset.scrollable = scrollable ? "true" : "false";
+    if (!scrollable && el.scrollLeft !== 0) el.scrollLeft = 0;
+  }
+
   setControlsVisible(visible) {
     this.controlsVisible = Boolean(visible);
     if (!this.focusControlOverlay) return;
@@ -950,13 +981,16 @@ class LookoutApp {
 
   openDisplayMenu() {
     if (!this.displayMenu || !this.displayMenuBtn) return;
+    this._syncDisplayContext();
     this.displayMenu.hidden = false;
     this.displayMenuBtn.setAttribute("aria-expanded", "true");
     this.displayMenuOpen = true;
     // Focus inside the menu (and displayMenuOpen itself) blocks auto-hide.
     this.revealControls();
     this.disarmControlsIdleTimer();
-    const first = this.displayMenu.querySelector("button:not(:disabled)");
+    const first = this.displayMenu.querySelector(
+      ".display-menu-row:not([hidden]) button:not(:disabled)"
+    );
     if (first) first.focus();
   }
 
@@ -1392,6 +1426,7 @@ class LookoutApp {
     this.bindDisplayMenu();
     this.bindTimeReadout();
     this._bindNarrowAcousticDefault();
+    this._syncViewModeAffordances();
 
     if (this.viewGridBtn) {
       this.viewGridBtn.addEventListener("click", () => this.switchToGrid());
@@ -1459,6 +1494,24 @@ class LookoutApp {
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", () => this.fitFocusStage());
     }
+
+    // A vertical wheel over the overflowing control bar reaches the clipped
+    // controls instead of scrolling the page underneath it.
+    if (this.controlBarScroll) {
+      this.controlBarScroll.addEventListener(
+        "wheel",
+        (event) => {
+          const el = this.controlBarScroll;
+          if (!el || el.scrollWidth <= el.clientWidth + 2) return;
+          const delta = event.deltaY !== 0 ? event.deltaY : event.deltaX;
+          if (!delta) return;
+          event.preventDefault();
+          el.scrollLeft += delta;
+        },
+        { passive: false }
+      );
+    }
+    this._syncControlBarScrollable();
 
     // Camera settings modal handlers
     if (this.csCloseBtn) {
@@ -1767,8 +1820,23 @@ class LookoutApp {
     this.switchToFocus(this.activeCamera, { autoStartLive: true, fetchTimeline: false });
   }
 
+  /** Reflect the view mode in the Grid/Focus toggle: accent style + ARIA. */
+  _syncViewModeAffordances() {
+    const isGrid = this.viewMode === "grid";
+    if (this.viewGridBtn) {
+      this.viewGridBtn.classList.toggle("active", isGrid);
+      this.viewGridBtn.setAttribute("aria-pressed", String(isGrid));
+    }
+    if (this.viewFocusBtn) {
+      this.viewFocusBtn.classList.toggle("active", !isGrid);
+      this.viewFocusBtn.setAttribute("aria-pressed", String(!isGrid));
+    }
+    if (this.gridDensityControls) this.gridDensityControls.hidden = !isGrid;
+  }
+
   switchToGrid() {
     this.viewMode = "grid";
+    this._syncViewModeAffordances();
     if (this.zoomController) this.zoomController.resetZoom(false);
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
     const aiDetails = document.getElementById("focus-ai-details-card");
@@ -1778,8 +1846,6 @@ class LookoutApp {
     if (this.focusStage) this.focusStage.style.display = "none";
     this._syncRevealControls();
     if (this.viewerMain) this.viewerMain.style.display = "grid";
-    if (this.viewGridBtn) this.viewGridBtn.classList.add("active");
-    if (this.viewFocusBtn) this.viewFocusBtn.classList.remove("active");
     this.cameraSwitcher.setMode("grid");
     this.livePlayer.stopLive();
     if (this.eventPlayer) {
@@ -1797,13 +1863,12 @@ class LookoutApp {
 
   switchToFocus(cam = null, { autoStartLive = true, fetchTimeline = true } = {}) {
     this.viewMode = "focus";
+    this._syncViewModeAffordances();
     this.setPlayerMode(autoStartLive ? "live" : this.currentEventItem ? "event" : "live");
     if (this.zoomController) this.zoomController.resetZoom(false);
     if (this.liveGridSection) this.liveGridSection.style.display = "none";
     if (this.focusStage) this.focusStage.style.display = "flex";
     if (this.viewerMain) this.viewerMain.style.display = "grid";
-    if (this.viewGridBtn) this.viewGridBtn.classList.remove("active");
-    if (this.viewFocusBtn) this.viewFocusBtn.classList.add("active");
     this.cameraSwitcher.setMode("focus");
 
     const targetCam =
@@ -2022,10 +2087,13 @@ class LookoutApp {
     const stage = this.focusStage;
     if (!stage) return;
     stage.classList.toggle("maximized");
-    if (stage.classList.contains("maximized")) {
-      if (this.maximizeBtn) this.maximizeBtn.textContent = "( ) Restore";
-    } else {
-      if (this.maximizeBtn) this.maximizeBtn.textContent = "( ) Maximize";
+    const maximized = stage.classList.contains("maximized");
+    if (this.maximizeBtn) {
+      this.maximizeBtn.textContent = maximized ? "⤢ Restore" : "⤢ Maximize";
+      this.maximizeBtn.dataset.icon = maximized ? "⤡" : "⤢";
+      const label = maximized ? "Restore from maximize" : "Maximize in app";
+      this.maximizeBtn.setAttribute("aria-label", label);
+      this.maximizeBtn.title = label;
     }
     this.fitFocusStage();
   }

@@ -121,6 +121,22 @@
   display: none;
 }
 
+/* Grid/Focus is one mutually exclusive toggle: the pressed button carries
+   the accent fill (visible) and aria-pressed (announced). */
+.view-mode-toggles .btn[aria-pressed="true"],
+.view-mode-toggles .btn.active {
+  background-color: var(--accent-primary);
+  color: var(--text-inverse);
+  border-color: var(--accent-primary);
+}
+
+.view-mode-toggles .btn[aria-pressed="true"]:hover,
+.view-mode-toggles .btn.active:hover {
+  background-color: var(--accent-primary-hover);
+  border-color: var(--accent-primary-hover);
+  color: var(--text-inverse);
+}
+
 /* Base buttons, form controls and shared primitives live in primitives.css. */
 
 /* Camera Switcher Toolbar */
@@ -355,6 +371,20 @@
   gap: var(--space-sm);
   flex: 1 1 auto;
   min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.control-bar-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.control-bar-scroll[data-scrollable="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
 }
 
 .focus-stage-actions,
@@ -456,6 +486,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.display-menu-row[hidden] {
+  display: none;
 }
 
 .display-menu-label {

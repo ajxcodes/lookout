@@ -21,8 +21,8 @@
     <div class="header-actions">
       <button class="btn btn-sm" id="jump-to-events-btn" type="button" data-icon="🕘" aria-label="Jump to events" title="Jump to events"><span aria-hidden="true">🕘</span> Events</button>
       <div class="view-mode-toggles">
-        <button class="btn btn-sm active" id="view-grid-btn" type="button" data-icon="▦" aria-label="All cameras grid" title="All cameras grid"><span aria-hidden="true">▦</span> Grid</button>
-        <button class="btn btn-sm" id="view-focus-btn" type="button" data-icon="🔍" aria-label="Focus view" title="Focus view"><span aria-hidden="true">🔍</span> Focus</button>
+        <button class="btn btn-sm active" id="view-grid-btn" type="button" data-icon="▦" aria-label="All cameras grid" aria-pressed="true" title="All cameras grid"><span aria-hidden="true">▦</span> Grid</button>
+        <button class="btn btn-sm" id="view-focus-btn" type="button" data-icon="🔍" aria-label="Focus view" aria-pressed="false" title="Focus view"><span aria-hidden="true">🔍</span> Focus</button>
       </div>
       <button class="btn btn-sm" id="global-pause-btn" type="button" data-icon="⏸" aria-label="Pause Live" aria-pressed="false" title="Pause Live"><span aria-hidden="true">⏸</span> Pause Live</button>
       <div class="grid-density-controls" id="grid-density-controls">
@@ -44,7 +44,7 @@
         <!-- One explicit 3-state control replaces the ambiguous
              Pin / Hide pair. Each state is a real button with an
              aria-pressed state and a stable data-mode for tests. -->
-        <div class="display-menu-row">
+        <div class="display-menu-row" data-context="focus">
           <span class="display-menu-label" id="display-acoustic-label">Acoustic mode</span>
           <div class="acoustic-mode-controls" id="acoustic-mode-controls">
             <div class="acoustic-mode-segment" id="acoustic-mode-control" role="group" aria-label="Acoustic panel display mode" data-mode="below">
@@ -55,22 +55,22 @@
           </div>
         </div>
 
-        <div class="display-menu-row">
+        <div class="display-menu-row" data-context="any">
           <span class="display-menu-label">Events panel</span>
           <button id="events-panel-toggle" class="events-panel-toggle timeline-collapse display-toggle" type="button" data-icon="▾" aria-pressed="false" title="Collapse events panel">▾ Collapse / Expand</button>
         </div>
 
-        <div class="display-menu-row">
+        <div class="display-menu-row" data-context="event">
           <span class="display-menu-label">AI details</span>
-          <button id="display-ai-details-toggle" class="display-toggle" type="button" data-icon="✨" aria-pressed="true" title="Show AI details for events">✨ Show</button>
+          <button id="display-ai-details-toggle" class="display-toggle" type="button" data-icon="✨" aria-label="AI details" aria-pressed="true" title="Hide AI details for events">✨ Hide</button>
         </div>
 
-        <div class="display-menu-row">
+        <div class="display-menu-row" data-context="focus">
           <span class="display-menu-label">Pin clock</span>
           <button id="display-clock-pin-toggle" class="display-toggle" type="button" data-icon="📌" aria-pressed="false" title="Keep the time readout visible when controls hide">📌 Unpinned</button>
         </div>
 
-        <div class="display-menu-row">
+        <div class="display-menu-row" data-context="focus">
           <span class="display-menu-label">Clean view</span>
           <button id="display-clean-view-toggle" class="display-toggle" type="button" data-icon="🫥" aria-pressed="false" aria-keyshortcuts="c" title="Hide all controls for an unobstructed view">🫥 Off</button>
         </div>
@@ -172,7 +172,7 @@
                 <button class="btn btn-sm" id="capture-snapshot-btn" type="button" data-icon="📸" aria-label="Capture snapshot" title="Capture snapshot">📸 Snapshot</button>
                 <button class="btn btn-sm" id="capture-record-btn" type="button" data-icon="⏺" aria-label="Record clip" title="Record clip">⏺ Record clip</button>
                 <button class="btn btn-sm" id="fullscreen-btn" type="button" data-icon="⛶" aria-label="Enter fullscreen" title="Fullscreen">⛶ Fullscreen</button>
-                <button class="btn btn-sm" id="maximize-btn" type="button" data-icon="⤢" aria-label="Maximize in app" title="Maximize in app">( ) Maximize</button>
+                <button class="btn btn-sm" id="maximize-btn" type="button" data-icon="⤢" aria-label="Maximize in app" title="Maximize in app">⤢ Maximize</button>
                 <button class="btn btn-sm" id="return-to-live-btn" type="button" data-icon="🔴" aria-label="Return to live" title="Return to live" style="display:none;">
                   <span class="return-live-dot" aria-hidden="true"></span>
                   Return to Live

@@ -225,7 +225,13 @@ DISPLAY_PROBE_JS = r"""() => {
     const style = el => el ? getComputedStyle(el) : null;
     const visible = el => {
         const s = style(el);
-        return !!el && !!s && s.display !== 'none' && s.visibility !== 'hidden';
+        return !!el && !!s && s.display !== 'none' && s.visibility !== 'hidden'
+            && el.getClientRects().length > 0;
+    };
+    const rowVisible = el => {
+        if (!el) return null;
+        const row = el.closest('.display-menu-row');
+        return !!row && row.getClientRects().length > 0;
     };
     const control = sel => {
         const el = menu ? menu.querySelector(sel) : null;
@@ -256,6 +262,10 @@ DISPLAY_PROBE_JS = r"""() => {
         ai_aria_disabled: ai ? ai.getAttribute('aria-disabled') : null,
         ai_pressed: ai ? ai.getAttribute('aria-pressed') : null,
         ai_title: ai ? ai.getAttribute('title') : null,
+        ai_visible: rowVisible(ai),
+        acoustic_visible: rowVisible(menu ? menu.querySelector('#acoustic-mode-control') : null),
+        clock_pin_visible: rowVisible(pin),
+        events_visible: rowVisible(menu ? menu.querySelector('#events-panel-toggle') : null),
         pin_pressed: pin ? pin.getAttribute('aria-pressed') : null,
         active_inside_menu: menu ? menu.contains(document.activeElement) : false,
         active_is_trigger: trigger ? document.activeElement === trigger : false,
@@ -567,6 +577,33 @@ def phase_control_bar(checks: Checks, page: Page) -> dict[str, Any]:
             f"tap_toggles_control_bar_{width}",
             bool(hidden and shown and hidden["controls_hidden"] and not shown["controls_hidden"]),
             {"hidden": hidden, "shown": shown},
+        )
+
+    # The 961-1200 px band used to be neither wrapped nor scrollable, so a
+    # 1000 px viewport clipped ~198 px of controls. The base overflow contract
+    # must hold above the compact breakpoint too.
+    for width, height in ((961, 800), (1000, 800), (1024, 800), (1100, 800), (1200, 800)):
+        page.set_viewport_size({"width": width, "height": height})
+        enter_snapshot_focus(page)
+        page.evaluate(
+            """() => {
+                const app = window.lookoutApp;
+                app.setPlayerMode('event');
+                app.setControlsVisible(true);
+            }"""
+        )
+        page.wait_for_timeout(150)
+        scroll_probe = page.evaluate(BAR_SCROLL_PROBE_JS)
+        detail[f"bar_scroll_{width}"] = scroll_probe
+        checks.add(
+            f"controls_not_clipped_{width}",
+            bool(
+                scroll_probe
+                and scroll_probe["last_control_right"] is not None
+                and scroll_probe["last_control_right"] <= width + 1
+                and (not scroll_probe["scrollable"] or scroll_probe["scroll_moved"])
+            ),
+            scroll_probe,
         )
     return detail
 
@@ -881,7 +918,7 @@ def phase_display(checks: Checks, page: Page) -> dict[str, Any]:
         "display_menu_controls_present",
         all(
             opened["controls"][key]["present"] and opened["controls"][key]["visible"]
-            for key in ("acoustic", "events", "ai", "clock_pin")
+            for key in ("acoustic", "events", "clock_pin")
         ),
         opened["controls"],
     )
@@ -919,7 +956,8 @@ def phase_display(checks: Checks, page: Page) -> dict[str, Any]:
         "display_ai_disabled_in_live",
         live["ai_disabled"] is True
         and live["ai_aria_disabled"] == "true"
-        and "events only" in (live["ai_title"] or "").lower(),
+        and "events only" in (live["ai_title"] or "").lower()
+        and live["ai_visible"] is False,
         live,
     )
     checks.add(
@@ -949,7 +987,8 @@ def phase_display(checks: Checks, page: Page) -> dict[str, Any]:
         "display_ai_enabled_in_event",
         event_probe["ai_disabled"] is False
         and event_probe["ai_aria_disabled"] == "false"
-        and event_probe["mode"] == "event",
+        and event_probe["mode"] == "event"
+        and event_probe["ai_visible"] is True,
         event_probe,
     )
     checks.add(
@@ -1060,6 +1099,77 @@ def phase_display(checks: Checks, page: Page) -> dict[str, Any]:
         and hidden_unpinned["readout_visible"] is False
         and hidden_unpinned["bar_opacity"] == "0",
         hidden_unpinned,
+    )
+
+    # Grid is a projection: only the rows that apply there stay offered, and the
+    # Grid/Focus toggle announces exactly one pressed view.
+    grid_context = page.evaluate(
+        """() => {
+            const app = window.lookoutApp;
+            app.setControlsVisible(true);
+            app.closeDisplayMenu();
+            app.switchToGrid();
+            app.openDisplayMenu();
+            const shown = el => !!el && el.getClientRects().length > 0;
+            const row = sel => {
+                const el = document.querySelector(sel);
+                return el ? el.closest('.display-menu-row') : null;
+            };
+            const active = document.activeElement;
+            return {
+                acoustic_visible: shown(row('#acoustic-mode-control')),
+                clock_visible: shown(row('#display-clock-pin-toggle')),
+                clean_visible: shown(row('#display-clean-view-toggle')),
+                ai_visible: shown(row('#display-ai-details-toggle')),
+                events_visible: shown(row('#events-panel-toggle')),
+                density_visible: shown(document.querySelector('#grid-density-controls')),
+                focus_in_hidden_row: Boolean(
+                    active && active.closest('.display-menu-row[hidden]')
+                ),
+                grid_pressed: document.querySelector('#view-grid-btn')
+                    .getAttribute('aria-pressed'),
+                focus_pressed: document.querySelector('#view-focus-btn')
+                    .getAttribute('aria-pressed'),
+            };
+        }"""
+    )
+    detail["grid_context"] = grid_context
+    checks.add(
+        "display_context_in_grid",
+        grid_context["acoustic_visible"] is False
+        and grid_context["clock_visible"] is False
+        and grid_context["clean_visible"] is False
+        and grid_context["ai_visible"] is False
+        and grid_context["events_visible"] is True
+        and grid_context["density_visible"] is True
+        and grid_context["focus_in_hidden_row"] is False,
+        grid_context,
+    )
+
+    focus_toggle = page.evaluate(
+        """() => {
+            const app = window.lookoutApp;
+            app.closeDisplayMenu();
+            app.switchToFocus(app.cameras[0], { autoStartLive: false, fetchTimeline: false });
+            app.setPlayerMode('live');
+            const density = document.querySelector('#grid-density-controls');
+            return {
+                grid_pressed: document.querySelector('#view-grid-btn')
+                    .getAttribute('aria-pressed'),
+                focus_pressed: document.querySelector('#view-focus-btn')
+                    .getAttribute('aria-pressed'),
+                density_hidden: density ? density.hidden : null,
+            };
+        }"""
+    )
+    detail["focus_toggle"] = focus_toggle
+    checks.add(
+        "view_toggle_pressed_state",
+        grid_context["grid_pressed"] == "true"
+        and grid_context["focus_pressed"] == "false"
+        and focus_toggle["grid_pressed"] == "false"
+        and focus_toggle["focus_pressed"] == "true",
+        {"grid": grid_context, "focus": focus_toggle},
     )
     return detail
 
