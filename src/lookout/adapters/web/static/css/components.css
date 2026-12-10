@@ -445,6 +445,44 @@
   color: var(--text-muted);
 }
 
+/* Deterministic first paint for the credentials panel (issue #207): the
+   skeleton is rendered synchronously before /api/providers resolves. */
+.provider-auth-loading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  grid-column: 1 / -1;
+}
+
+.provider-auth-loading-status {
+  font-size: 0.75rem;
+  color: var(--text-muted-aa);
+}
+
+.provider-auth-card-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--space-sm);
+  background-color: var(--bg-surface);
+}
+
+.skeleton-line {
+  height: 0.75rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-subtle);
+}
+
+.skeleton-wide {
+  width: 70%;
+}
+
+.skeleton-narrow {
+  width: 40%;
+}
+
 .provider-auth-card {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);

@@ -2399,11 +2399,15 @@ def create_app(
     async def setup_view(request: Request) -> Response:
         ingress_path = _get_ingress_path(request)
         setup_file = static_dir / "setup.html"
+        # Setup assets are versioned, but the document itself must revalidate so
+        # a fresh deploy is picked up without a hard refresh.
+        headers = {"Cache-Control": "no-cache, must-revalidate"}
         if setup_file.exists():
             content = setup_file.read_text(encoding="utf-8")
-            return HTMLResponse(_inject_base_href(content, ingress_path))
+            return HTMLResponse(_inject_base_href(content, ingress_path), headers=headers)
         return HTMLResponse(
-            "<!DOCTYPE html><html><body><h1>Lookout Setup Wizard</h1></body></html>"
+            "<!DOCTYPE html><html><body><h1>Lookout Setup Wizard</h1></body></html>",
+            headers=headers,
         )
 
     return app
