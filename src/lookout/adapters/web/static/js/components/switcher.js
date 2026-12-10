@@ -2,6 +2,12 @@
  * Rich Camera Switcher component featuring provider and stream badges.
  */
 
+import {
+  cameraHealthState,
+  cameraHealthTitle,
+  formatCameraAge,
+} from "./camera-health.js";
+
 export function infer_camera_icon(nameOrLocation) {
   if (!nameOrLocation) return "📹";
   const s = nameOrLocation.toLowerCase();
@@ -138,6 +144,15 @@ export class CameraSwitcher {
         pausedBadge.className = "badge-paused";
         pausedBadge.textContent = "paused";
         tab.appendChild(pausedBadge);
+      }
+
+      if (cam.health && typeof cam.health === "object") {
+        const healthSpan = document.createElement("span");
+        healthSpan.className = "cam-health";
+        healthSpan.dataset.health = cameraHealthState(cam);
+        healthSpan.textContent = `● ${formatCameraAge(cam.health.last_event_age_seconds)}`;
+        healthSpan.title = cameraHealthTitle(cam.health);
+        tab.appendChild(healthSpan);
       }
 
       tab.addEventListener("click", () => {

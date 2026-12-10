@@ -868,3 +868,73 @@ async def test_health_reports_local_detection_counters() -> None:
 
     # A local-only native camera must not require a poller.
     assert payload["checks"]["poller"]["required"] is False
+
+
+class _DegradedVisionAdapter:
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "degraded": True,
+            "degraded_tiers": ["ollama"],
+            "serving_tier": "offline",
+            "last_success_tier": None,
+            "tiers": {"ollama": {"enabled": True, "ok": False}},
+        }
+
+
+async def test_health_reports_degraded_ai_cascade() -> None:
+    """TR-9: an AI-only failure maps to a degraded, not unhealthy, payload."""
+    now = datetime.now(UTC)
+    config = _config(cameras=[SimpleNamespace(id="door", enabled=True, native_provider="")])
+    state = _state(now=now, config=config)
+    state.vision_adapter = _DegradedVisionAdapter()
+
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert payload["status"] == "degraded"
+    assert payload["checks"]["ai"]["degraded"] is True
+    assert "ai_cascade_degraded" in payload["reasons"]
+
+
+async def test_health_omits_ai_block_without_vision_adapter() -> None:
+    """TR-10: deployments without an AI adapter keep the legacy checks."""
+    now = datetime.now(UTC)
+    config = _config(cameras=[SimpleNamespace(id="door", enabled=True, native_provider="")])
+    state = _state(now=now, config=config)
+
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert "ai" not in payload["checks"]
+    assert payload["status"] == "ok"
+
+
+def test_health_route_stays_200_when_only_ai_is_degraded() -> None:
+    """TR-11: AI-only degradation must never turn the container healthcheck red."""
+    config = LookoutConfig(
+        cameras=[CameraConfig(id="door", name="Door", stream_url="rtsp://example/door")]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+
+    class _ExplodingProbe:
+        async def collect(self) -> dict[str, Any]:
+            raise AssertionError("the live probe must not run when a snapshot is cached")
+
+    app.state.runtime_health_probe = _ExplodingProbe()
+    app.state.runtime_health_snapshot = {
+        "status": "degraded",
+        "configured": True,
+        "reasons": ["ai_cascade_degraded"],
+        "checks": {"ai": {"degraded": True}},
+    }
+    response = TestClient(app).get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "degraded"

@@ -1011,6 +1011,11 @@ class RuntimeHealthConfig(BaseModel):
     alert_interval_seconds: float = Field(
         default=3600.0, gt=0.0, description="Minimum interval between watchdog alert log lines"
     )
+    ai_failure_threshold: int = Field(
+        default=1,
+        ge=1,
+        description="Consecutive AI tier failures before the cascade reports degraded",
+    )
 
 
 class NativeConfig(BaseModel):
