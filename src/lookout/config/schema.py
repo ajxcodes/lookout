@@ -1039,6 +1039,32 @@ class NativeConfig(BaseModel):
     )
 
 
+class StoryConfig(BaseModel):
+    """Pass 2 temporal story controls (ONNX + rule-based only)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether the Pass 2 story pass runs")
+    frames_per_clip: int = Field(
+        default=12, ge=8, le=16, description="Evenly spaced frames sampled for a story"
+    )
+    candidate_min_detections: int = Field(
+        default=1, ge=0, description="Minimum detections across the window to keep a story"
+    )
+    min_track_confidence: float = Field(
+        default=0.35, ge=0.0, le=1.0, description="Minimum confidence for window extension"
+    )
+    scene_merge_seconds: float = Field(
+        default=120.0, gt=0.0, description="Adjacent-event scene merge bucket in seconds"
+    )
+    require_onnx: bool = Field(
+        default=True, description="Refuse to fabricate stories without a real backend"
+    )
+    notification_requires_change: bool = Field(
+        default=True, description="Send a Pass 2 notification only when something changed"
+    )
+
+
 class LookoutConfig(BaseModel):
     """Top-level configuration schema for Lookout."""
 
@@ -1085,6 +1111,10 @@ class LookoutConfig(BaseModel):
     continuous_recording: ContinuousRecordingConfig = Field(
         default_factory=ContinuousRecordingConfig,
         description="Always-on continuous recording policy",
+    )
+    story: StoryConfig = Field(
+        default_factory=StoryConfig,
+        description="Pass 2 ONNX temporal story pass configuration",
     )
     runtime_health: RuntimeHealthConfig = Field(
         default_factory=RuntimeHealthConfig,

@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
+from lookout.adapters.clip_frames import ClipFrameExtractor
 from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.face_recognition import FaceRecognitionAdapter
@@ -50,6 +51,7 @@ from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.broadcast import SSEBroadcastHub
+from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.routes import (
     auth_router,
     cameras_router,
@@ -76,10 +78,13 @@ from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
+from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.local_detection import choose_dedupe_target, resolve_detection_mode
 from lookout.domain.models import EventCategory, ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
 from lookout.domain.service import EventProcessingService, parse_event_timestamp
+from lookout.domain.story import TimedFrame, activity_times, evenly_spaced_times
+from lookout.media_paths import media_path_candidates
 from lookout.ports.egress import EventRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
 from lookout.storage_paths import resolve_lookout_storage
@@ -466,6 +471,13 @@ def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
     if event_service is None:
         raise RuntimeError("Native event poller requires an event service")
     ingest = getattr(app.state, "ingest_native_event", None) or event_service.ingest_raw_event
+    story_cfg = getattr(config, "story", None)
+    frames_per_clip = int(getattr(story_cfg, "frames_per_clip", 12) or 12)
+    transcode = getattr(config, "transcode", None)
+    extractor = ClipFrameExtractor(
+        ffmpeg_path=str(getattr(transcode, "ffmpeg_path", "ffmpeg") or "ffmpeg"),
+        timeout_seconds=20.0,
+    )
     return NativeEventPoller(
         config=config,
         wyze=getattr(app.state, "wyze_native", None),
@@ -479,6 +491,8 @@ def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
         storage_base_path=getattr(app.state, "media_dir", None),
         failure_backoff_seconds=60.0,
         max_concurrent_clips=runtime_health_config.max_concurrent_clips,
+        clip_frame_extractor=lambda path, count: extractor.extract(path, count=count),
+        story_frames_per_clip=frames_per_clip,
         interval=getattr(
             native_settings,
             "poll_interval_seconds",
@@ -884,37 +898,331 @@ def create_app(
     async def _broadcast_event(evt: Any) -> None:
         await app.state.broadcast_hub.broadcast_event(evt)
 
+    def _story_settings() -> Any:
+        return getattr(active_config, "story", None)
+
+    def _story_window_policy() -> WindowPolicy:
+        recorder = getattr(app.state, "continuous_recorder", None)
+        if recorder is not None:
+            policy = window_policy_from(recorder)
+            if hasattr(recorder, "effective_window_policy") or policy != WindowPolicy():
+                return policy
+        continuous = getattr(active_config, "continuous_recording", None)
+        return WindowPolicy(
+            pre_seconds=float(getattr(continuous, "window_pre_seconds", 5.0) or 5.0),
+            post_seconds=float(getattr(continuous, "window_post_seconds", 5.0) or 5.0),
+            max_side_seconds=float(getattr(continuous, "window_max_side_seconds", 30.0) or 30.0),
+            step_seconds=float(getattr(continuous, "window_step_seconds", 5.0) or 5.0),
+            quiet_seconds=float(getattr(continuous, "window_quiet_seconds", 5.0) or 5.0),
+        )
+
+    def _story_clip_extractor() -> ClipFrameExtractor:
+        extractor = getattr(app.state, "story_clip_extractor", None)
+        if extractor is None:
+            transcode = getattr(active_config, "transcode", None)
+            extractor = ClipFrameExtractor(
+                ffmpeg_path=str(getattr(transcode, "ffmpeg_path", "ffmpeg") or "ffmpeg"),
+                timeout_seconds=20.0,
+            )
+            app.state.story_clip_extractor = extractor
+        return extractor
+
+    def _max_story_samples() -> int:
+        story_cfg = _story_settings()
+        configured = int(getattr(story_cfg, "frames_per_clip", 12) or 12)
+        try:
+            buffered = int(
+                getattr(
+                    getattr(active_config, "continuous_recording", None),
+                    "window_max_samples",
+                    configured,
+                )
+            )
+        except (TypeError, ValueError):
+            buffered = configured
+        return max(1, min(configured, buffered) if buffered else configured)
+
+    def _parse_frame_time(raw: Any) -> datetime | None:
+        if isinstance(raw, datetime):
+            return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+        if isinstance(raw, str):
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    return parsed.replace(tzinfo=UTC)
+                return parsed.astimezone(UTC)
+            except ValueError:
+                return None
+        return None
+
+    def _probe_activity(anchor: datetime, policy: WindowPolicy) -> list[datetime]:
+        """Synthesise activity that widens a probe window to ``max_side_seconds``.
+
+        The first story pass must be able to see entities near the *maximum*
+        edge; sampling only the base ±5 s window makes adaptive extension
+        unreachable for buffer-backed footage.
+        """
+        step = max(0.0, float(policy.step_seconds))
+        if step <= 0:
+            return []
+        probe: list[datetime] = []
+        before = max(0.0, float(policy.pre_seconds)) + step
+        after = max(0.0, float(policy.post_seconds)) + step
+        max_side = max(0.0, float(policy.max_side_seconds))
+        while after <= max_side:
+            probe.append(anchor + timedelta(seconds=after))
+            after += step
+        while before <= max_side:
+            probe.append(anchor - timedelta(seconds=before))
+            before += step
+        return probe
+
+    def _window_from_payload(payload: Any) -> TimeWindow | None:
+        if not isinstance(payload, dict):
+            return None
+        start = _parse_frame_time(payload.get("start"))
+        end = _parse_frame_time(payload.get("end"))
+        if start is None or end is None or end <= start:
+            return None
+        try:
+            extended_before = float(payload.get("extended_before", 0.0) or 0.0)
+            extended_after = float(payload.get("extended_after", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            extended_before = extended_after = 0.0
+        return TimeWindow(
+            start=start,
+            end=end,
+            extended_before=extended_before,
+            extended_after=extended_after,
+        )
+
+    def _clip_source_extent(evt: Any) -> tuple[datetime, datetime] | None:
+        metadata = getattr(evt, "metadata", None)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        started = _parse_frame_time(
+            metadata.get("clip_started_at") or getattr(evt, "clip_started_at", None)
+        )
+        raw_duration = metadata.get("clip_duration_seconds") or getattr(
+            evt, "clip_duration_seconds", None
+        )
+        duration = 0.0
+        if raw_duration is not None:
+            try:
+                duration = float(raw_duration)
+            except (TypeError, ValueError):
+                duration = 0.0
+        if started is None or duration <= 0:
+            return None
+        return started, started + timedelta(seconds=duration)
+
+    def _recorder_has_buffer(camera_id: str) -> bool:
+        recorder = getattr(app.state, "continuous_recorder", None)
+        if recorder is None:
+            return False
+        check = getattr(recorder, "has_buffer", None)
+        if callable(check):
+            try:
+                return bool(check(camera_id))
+            except Exception:  # noqa: BLE001 - capability probe is best effort
+                return False
+        rings = getattr(recorder, "_rings", None)
+        if isinstance(rings, dict):
+            return camera_id in rings
+        return False
+
+    def _window_exceeds(window: TimeWindow, extent: tuple[datetime, datetime] | None) -> bool:
+        if extent is None:
+            return False
+        tolerance = timedelta(seconds=0.5)
+        start, end = extent
+        return window.start < start - tolerance or window.end > end + tolerance
+
+    def _clamp_window(window: TimeWindow, extent: tuple[datetime, datetime]) -> TimeWindow:
+        start, end = extent
+        clamped_start = max(window.start, start)
+        clamped_end = min(window.end, end)
+        if clamped_end <= clamped_start:
+            return window
+        return TimeWindow(
+            start=clamped_start,
+            end=clamped_end,
+            extended_before=window.extended_before,
+            extended_after=window.extended_after,
+        )
+
+    async def _gather_timed_frames(
+        evt: Any,
+        window: TimeWindow,
+        *,
+        explicit_samples: Any = (),
+        explicit_times: Any = (),
+        activity: Any = (),
+    ) -> tuple[list[TimedFrame], str]:
+        samples = list(explicit_samples or [])
+        if samples:
+            parsed_times = [
+                moment
+                for moment in (_parse_frame_time(raw) for raw in (explicit_times or ()))
+                if moment is not None
+            ]
+            if len(parsed_times) != len(samples):
+                parsed_times = evenly_spaced_times(window.start, window.end, len(samples))
+            return [
+                TimedFrame(at=at, data=bytes(data))
+                for at, data in zip(parsed_times, samples, strict=False)
+            ], "event"
+
+        camera_id = str(getattr(evt, "camera_id", "") or "")
+        anchor = getattr(evt, "timestamp", None)
+        recorder = getattr(app.state, "continuous_recorder", None)
+        window_samples = getattr(recorder, "window_samples", None) if recorder is not None else None
+        if callable(window_samples) and isinstance(anchor, datetime):
+            try:
+                buffered = list(
+                    window_samples(
+                        camera_id,
+                        anchor,
+                        activity=activity,
+                        max_samples=_max_story_samples(),
+                    )
+                )
+            except Exception as buffer_err:  # noqa: BLE001 - buffer is best effort
+                logger.debug("Buffered story frames unavailable: %s", buffer_err)
+                buffered = []
+            timed = [
+                TimedFrame(at=sample.at, data=sample.data)
+                for sample in buffered
+                if isinstance(getattr(sample, "at", None), datetime)
+                and isinstance(getattr(sample, "data", None), (bytes, bytearray))
+            ]
+            if timed:
+                return timed, "buffer"
+
+        media_uri = getattr(evt, "media_uri", None)
+        extractor = _story_clip_extractor()
+        if media_uri and extractor.available:
+            for candidate in media_path_candidates(media_uri, media_dir):
+                if not candidate.is_file():
+                    continue
+                try:
+                    frames = await asyncio.to_thread(
+                        extractor.extract,
+                        candidate,
+                        count=_max_story_samples(),
+                        duration=window.duration_seconds,
+                    )
+                except Exception as extract_err:  # noqa: BLE001 - decode is best effort
+                    logger.debug("Clip decode failed for %s: %s", candidate, extract_err)
+                    frames = []
+                if frames:
+                    times = evenly_spaced_times(window.start, window.end, len(frames))
+                    return [
+                        TimedFrame(at=at, data=data)
+                        for at, data in zip(times, frames, strict=False)
+                    ], "clip"
+        return [], "none"
+
+    async def _resolve_story_window(
+        camera_id: str,
+        anchor: datetime,
+        timed: list[TimedFrame],
+        policy: WindowPolicy,
+    ) -> tuple[TimeWindow, list[datetime]]:
+        observations: list[Any] = []
+        detector = getattr(active_event_service, "light_ml_detector", None)
+        analyzer = getattr(detector, "analyze_timed_frames", None)
+        if callable(analyzer) and timed:
+            try:
+                result = analyzer(timed, camera_id=camera_id)
+                if inspect.isawaitable(result):
+                    result = await result
+                observations = list(getattr(result, "observations", []) or [])
+            except Exception as analyze_err:  # noqa: BLE001 - first pass is best effort
+                logger.debug("Story first pass failed for %s: %s", camera_id, analyze_err)
+        story_cfg = _story_settings()
+        activity = activity_times(
+            observations,
+            min_confidence=float(getattr(story_cfg, "min_track_confidence", 0.35) or 0.35),
+        )
+        return resolve_window(anchor, activity, policy), activity
+
+    def _window_payload(window: TimeWindow) -> dict[str, Any]:
+        return {
+            "start": window.start.isoformat(),
+            "end": window.end.isoformat(),
+            "extended_before": round(float(window.extended_before), 3),
+            "extended_after": round(float(window.extended_after), 3),
+            "duration_seconds": round(float(window.duration_seconds), 3),
+        }
+
+    async def _extend_stored_buffer_clip(
+        evt: Any,
+        window: TimeWindow,
+        activity: list[datetime],
+        *,
+        has_buffer: bool,
+        source_extent: tuple[datetime, datetime] | None,
+    ) -> bool:
+        """Re-encode a buffer-backed clip when the resolved window needs it.
+
+        The extension is not limited to ``frames_source == "buffer"``: a
+        provider clip backed by a rolling buffer can still be widened. It is
+        skipped only when the stored clip already covers the resolved window
+        and the camera owns no buffer.
+        """
+        exceeds = _window_exceeds(window, source_extent)
+        if not has_buffer and not exceeds:
+            return False
+        if source_extent is not None and not exceeds:
+            return False
+        recorder = getattr(app.state, "continuous_recorder", None)
+        clip_window = getattr(recorder, "clip_window", None) if recorder is not None else None
+        if not callable(clip_window):
+            return False
+        camera_id = str(getattr(evt, "camera_id", "") or "")
+        anchor = getattr(evt, "timestamp", None)
+        if not camera_id or not isinstance(anchor, datetime):
+            return False
+        try:
+            clip = clip_window(
+                camera_id,
+                anchor,
+                duration=window.duration_seconds,
+                activity=activity,
+            )
+            if inspect.isawaitable(clip):
+                clip = await clip
+        except Exception as clip_err:  # noqa: BLE001 - clip extension is best effort
+            logger.debug("Story clip extension failed for %s: %s", camera_id, clip_err)
+            return False
+        if clip is None:
+            return False
+        media_uri = getattr(evt, "media_uri", None)
+        if not media_uri:
+            return False
+        target = next(
+            (path for path in media_path_candidates(media_uri, media_dir) if path.parent.exists()),
+            None,
+        )
+        if target is None:
+            return False
+        try:
+            if isinstance(clip, (bytes, bytearray)):
+                target.write_bytes(bytes(clip))
+            else:
+                await asyncio.to_thread(os.replace, Path(clip), target)
+        except OSError as clip_err:
+            logger.debug("Story clip adoption failed for %s: %s", camera_id, clip_err)
+            return False
+        return True
+
     async def _on_clip_ready(evt: Any) -> None:
         try:
-            frame_samples: list[Any] = []
-            if isinstance(getattr(evt, "metadata", None), dict):
-                frame_samples = evt.metadata.pop("clip_frame_samples", None) or []
-                if frame_samples:
-                    evt.metadata["clip_frame_samples_count"] = len(frame_samples)
-            if not frame_samples:
-                recorder = getattr(app.state, "continuous_recorder", None)
-                if recorder is not None:
-                    try:
-                        max_samples = int(
-                            getattr(
-                                getattr(active_config, "continuous_recording", None),
-                                "window_max_samples",
-                                12,
-                            )
-                        )
-                    except (TypeError, ValueError):
-                        max_samples = 12
-                    try:
-                        frame_samples = list(
-                            recorder.window_frames(
-                                evt.camera_id, evt.timestamp, max_samples=max_samples
-                            )
-                        )
-                    except Exception as buffer_err:  # noqa: BLE001 - buffer is best effort
-                        logger.debug("Buffered story frames unavailable: %s", buffer_err)
-                        frame_samples = []
-                if frame_samples and isinstance(getattr(evt, "metadata", None), dict):
-                    evt.metadata["clip_frame_samples_count"] = len(frame_samples)
+            metadata = evt.metadata if isinstance(getattr(evt, "metadata", None), dict) else {}
+            explicit_samples = metadata.pop("clip_frame_samples", None) or []
+            explicit_times = metadata.pop("clip_frame_times", None) or []
+            if explicit_samples:
+                metadata["clip_frame_samples_count"] = len(explicit_samples)
             if active_repo is not None:
                 await active_repo.save(evt)
             await app.state.broadcast_hub.broadcast_event(evt)
@@ -923,12 +1231,78 @@ def create_app(
             # pass-1 event, but skip media enrichment and the pass-2
             # notification. Provider cloud events keep their normal
             # enrichment even when a `both`-mode camera disables local AI.
-            metadata = evt.metadata if isinstance(getattr(evt, "metadata", None), dict) else {}
             is_local_candidate = bool(metadata.get("local_candidate"))
             if is_local_candidate and not _detection_ai_enabled(
                 _camera_config(str(getattr(evt, "camera_id", "") or ""))
             ):
                 return
+
+            anchor = getattr(evt, "timestamp", None)
+            if not isinstance(anchor, datetime):
+                anchor = datetime.now(UTC)
+            policy = _story_window_policy()
+            camera_id = str(getattr(evt, "camera_id", "") or "")
+            has_buffer = _recorder_has_buffer(camera_id)
+            source_extent = _clip_source_extent(evt)
+            capped_by_source = False
+
+            persisted_window = _window_from_payload(metadata.get("story_window"))
+            persisted_activity = [
+                moment
+                for moment in (
+                    _parse_frame_time(raw) for raw in (metadata.get("story_activity") or ())
+                )
+                if moment is not None
+            ]
+            activity: list[datetime] = []
+            if persisted_window is not None:
+                # A local candidate already resolved (and encoded) this window;
+                # reuse it so the clip and the analysis share one span.
+                window = persisted_window
+                activity = persisted_activity
+                if source_extent is not None and not has_buffer:
+                    capped_by_source = _window_exceeds(window, source_extent)
+                    window = _clamp_window(window, source_extent)
+                timed, frames_source = await _gather_timed_frames(
+                    evt,
+                    window,
+                    explicit_samples=explicit_samples,
+                    explicit_times=explicit_times,
+                    activity=activity,
+                )
+            else:
+                base_window = resolve_window(anchor, [], policy)
+                probe_activity = _probe_activity(anchor, policy)
+                probe_window = (
+                    resolve_window(anchor, probe_activity, policy)
+                    if probe_activity
+                    else base_window
+                )
+                if source_extent is not None and not has_buffer:
+                    probe_window = _clamp_window(probe_window, source_extent)
+                timed, frames_source = await _gather_timed_frames(
+                    evt,
+                    probe_window,
+                    explicit_samples=explicit_samples,
+                    explicit_times=explicit_times,
+                    activity=probe_activity,
+                )
+                window = base_window
+                if timed and active_event_service is not None:
+                    window, activity = await _resolve_story_window(camera_id, anchor, timed, policy)
+                    if source_extent is not None and not has_buffer:
+                        capped_by_source = _window_exceeds(window, source_extent)
+                        window = _clamp_window(window, source_extent)
+                    if window != probe_window:
+                        extended, extended_source = await _gather_timed_frames(
+                            evt,
+                            window,
+                            explicit_samples=explicit_samples,
+                            explicit_times=explicit_times,
+                            activity=activity,
+                        )
+                        if extended:
+                            timed, frames_source = extended, extended_source
 
             updated = evt
             enrichment_succeeded = False
@@ -936,15 +1310,40 @@ def create_app(
                 try:
                     evt_id = str(getattr(evt, "id", "") or "")
                     enriched = await active_event_service.enrich_event_from_media(
-                        evt_id, frame_samples
+                        evt_id,
+                        [frame.data for frame in timed],
+                        timed_frames=timed or None,
+                        window=_window_payload(window),
+                        frames_source=frames_source,
                     )
                     if enriched is not None:
                         if enriched.media_uri is None and getattr(evt, "media_uri", None):
                             enriched.media_uri = evt.media_uri
                         if isinstance(getattr(enriched, "metadata", None), dict):
                             enriched.metadata.pop("clip_frame_samples", None)
+                            enriched.metadata.pop("clip_frame_times", None)
+                        extended_clip = await _extend_stored_buffer_clip(
+                            enriched,
+                            window,
+                            activity,
+                            has_buffer=has_buffer,
+                            source_extent=source_extent,
+                        )
+                        if extended_clip and isinstance(enriched.metadata, dict):
+                            enriched.metadata["clip_started_at"] = window.start.isoformat()
+                            enriched.metadata["clip_duration_seconds"] = window.duration_seconds
+                            enriched.metadata["clip_source"] = "buffer"
                         updated = enriched
-                        enrichment_succeeded = True
+                        pass2 = enriched.metadata.get("pass2")
+                        pass2 = pass2 if isinstance(pass2, dict) else {}
+                        enrichment_succeeded = bool(pass2.get("analyzed"))
+                        story_window = enriched.metadata.get("window")
+                        if (
+                            capped_by_source
+                            and not extended_clip
+                            and isinstance(story_window, dict)
+                        ):
+                            story_window["capped_by_source"] = True
                         if active_repo is not None:
                             await active_repo.save(updated)
                         await app.state.broadcast_hub.broadcast_event(updated)
@@ -956,8 +1355,18 @@ def create_app(
                     )
                     enrichment_succeeded = False
 
+            pass2 = updated.metadata.get("pass2") if isinstance(updated.metadata, dict) else None
+            pass2 = pass2 if isinstance(pass2, dict) else {}
+            story_cfg = _story_settings()
+            requires_change = bool(getattr(story_cfg, "notification_requires_change", True))
+            changed = bool(pass2.get("changed")) if requires_change else True
+            digest = pass2.get("digest")
+            already_notified = bool(digest) and digest == pass2.get("notified_digest")
             if (
                 enrichment_succeeded
+                and changed
+                and digest
+                and not already_notified
                 and active_event_service is not None
                 and active_event_service.notification is not None
                 and active_event_service.should_notify(updated, pass_num=2)
@@ -969,6 +1378,9 @@ def create_app(
                     await active_event_service.notification.send_notification(
                         event=updated, target=target, message=message
                     )
+                    pass2["notified_digest"] = digest
+                    if active_repo is not None:
+                        await active_repo.save(updated)
                 except Exception as notify_err:
                     logger.warning(
                         "Second-pass notification update failed for %s: %s",
@@ -1045,7 +1457,13 @@ def create_app(
             return None
 
     async def _acquire_local_clip(
-        camera_id: str, at: datetime, duration: float, cam: Any | None
+        camera_id: str,
+        at: datetime,
+        duration: float,
+        cam: Any | None,
+        *,
+        window: TimeWindow | None = None,
+        activity: list[datetime] | None = None,
     ) -> Any:
         seam = getattr(app.state, "local_clip_recorder", None)
         if seam is not None:
@@ -1062,7 +1480,13 @@ def create_app(
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is not None:
             try:
-                clip = recorder.clip_window(camera_id, at, duration=duration)
+                clip_duration = window.duration_seconds if window is not None else duration
+                clip = recorder.clip_window(
+                    camera_id,
+                    at,
+                    duration=clip_duration,
+                    activity=activity or (),
+                )
                 if inspect.isawaitable(clip):
                     clip = await clip
                 if clip is not None:
@@ -1076,11 +1500,25 @@ def create_app(
         return None
 
     async def _record_local_clip(
-        camera_id: str, at: datetime, duration: float, cam: Any | None, candidate_id: Any
+        camera_id: str,
+        at: datetime,
+        duration: float,
+        cam: Any | None,
+        candidate_id: Any,
+        *,
+        window: TimeWindow | None = None,
+        activity: list[datetime] | None = None,
     ) -> str | None:
         """Capture and move a local clip under the persistent media root."""
         try:
-            source = await _acquire_local_clip(camera_id, at, duration, cam)
+            source = await _acquire_local_clip(
+                camera_id,
+                at,
+                duration,
+                cam,
+                window=window,
+                activity=activity,
+            )
         except Exception as clip_err:  # noqa: BLE001 - clip is best effort
             logger.warning("Local candidate clip capture failed for %s: %s", camera_id, clip_err)
             return None
@@ -1138,6 +1576,7 @@ def create_app(
             ai_enabled = _detection_ai_enabled(cam)
             candidate_id = getattr(candidate, "candidate_id", None)
             recorder = getattr(app.state, "continuous_recorder", None)
+            camera_has_buffer = _recorder_has_buffer(camera_id)
             window = _dedupe_window()
             recent: list[Any] = []
             if active_repo is not None:
@@ -1155,6 +1594,36 @@ def create_app(
                 if recorder is not None:
                     recorder.note_candidate_suppressed(camera_id, "provider_event_in_window")
                 return
+
+            story_policy = _story_window_policy()
+            story_window = resolve_window(at, [], story_policy)
+            story_activity: list[datetime] = []
+            probe_activity = _probe_activity(at, story_policy)
+            window_samples = (
+                getattr(recorder, "window_samples", None) if recorder is not None else None
+            )
+            if callable(window_samples) and active_event_service is not None:
+                try:
+                    buffered = list(
+                        window_samples(
+                            camera_id,
+                            at,
+                            activity=probe_activity,
+                            max_samples=_max_story_samples(),
+                        )
+                    )
+                    timed = [
+                        TimedFrame(at=sample.at, data=sample.data)
+                        for sample in buffered
+                        if isinstance(getattr(sample, "at", None), datetime)
+                        and isinstance(getattr(sample, "data", None), (bytes, bytearray))
+                    ]
+                    if timed:
+                        story_window, story_activity = await _resolve_story_window(
+                            camera_id, at, timed, story_policy
+                        )
+                except Exception as story_err:  # noqa: BLE001 - first pass is best effort
+                    logger.debug("Local candidate story window failed: %s", story_err)
 
             frame = getattr(candidate, "frame", b"")
             frame = frame if isinstance(frame, bytes) else b""
@@ -1186,10 +1655,23 @@ def create_app(
             ring_clip_task: asyncio.Task[Any] | None = None
             if _is_ring_camera(cam):
                 ring_clip_task = asyncio.create_task(
-                    _record_local_clip(camera_id, at, duration, cam, candidate_id)
+                    _record_local_clip(
+                        camera_id,
+                        at,
+                        duration,
+                        cam,
+                        candidate_id,
+                        window=story_window,
+                        activity=story_activity,
+                    )
                 )
 
             event = await active_event_service.ingest_raw_event(camera_id, payload)
+            if isinstance(event.metadata, dict):
+                # Persist the resolved window so `_on_clip_ready` analyses the
+                # exact same span that the clip encoder used.
+                event.metadata["story_window"] = _window_payload(story_window)
+                event.metadata["story_activity"] = [moment.isoformat() for moment in story_activity]
             await app.state.broadcast_hub.broadcast_event(event)
 
             if recorder is not None:
@@ -1207,9 +1689,22 @@ def create_app(
             if ring_clip_task is not None:
                 media_uri = await ring_clip_task
             else:
-                media_uri = await _record_local_clip(camera_id, at, duration, cam, candidate_id)
+                media_uri = await _record_local_clip(
+                    camera_id,
+                    at,
+                    duration,
+                    cam,
+                    candidate_id,
+                    window=story_window,
+                    activity=story_activity,
+                )
             if media_uri is not None:
                 event.media_uri = media_uri
+                if isinstance(event.metadata, dict) and camera_has_buffer:
+                    # The buffered encoder was given this exact resolved window.
+                    event.metadata["clip_started_at"] = story_window.start.isoformat()
+                    event.metadata["clip_duration_seconds"] = story_window.duration_seconds
+                    event.metadata["clip_source"] = "buffer"
                 if active_repo is not None:
                     await active_repo.save(event)
                 if recorder is not None:

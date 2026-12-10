@@ -16,6 +16,7 @@ from typing import Any, cast
 
 from lookout.adapters.native_stream_manager import redact_error
 from lookout.domain.local_detection import uses_cloud_events
+from lookout.domain.story import evenly_spaced_times
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,8 @@ class NativeEventPoller:
         ring_history_limit: int | None = None,
         wyze_page_limit: int | None = None,
         wyze_max_pages: int | None = None,
+        clip_frame_extractor: Callable[[str, int], list[bytes]] | None = None,
+        story_frames_per_clip: int = 12,
     ) -> None:
         self.config = config
         self.wyze = wyze
@@ -158,6 +161,8 @@ class NativeEventPoller:
         self.ingest = ingest
         self.on_event = on_event
         self.on_clip_ready = on_clip_ready
+        self.clip_frame_extractor = clip_frame_extractor
+        self.story_frames_per_clip = max(1, int(story_frames_per_clip))
         native = getattr(config, "native", None)
         self.interval = float(
             self._resolve_setting(
@@ -798,6 +803,70 @@ class NativeEventPoller:
             return text[len(prefix) :]
         return text
 
+    def _event_anchor(self, event: Any, duration: float) -> datetime:
+        raw = (
+            event.get("timestamp") if isinstance(event, dict) else getattr(event, "timestamp", None)
+        )
+        if isinstance(raw, datetime):
+            return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+        if isinstance(raw, str):
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    return parsed.replace(tzinfo=UTC)
+                return parsed.astimezone(UTC)
+            except ValueError:
+                pass
+        return datetime.now(UTC) - timedelta(seconds=float(duration))
+
+    def _attach_clip_context(
+        self,
+        event: Any,
+        *,
+        started_at: datetime,
+        duration: float,
+        media_uri: str,
+        clip_path: Path,
+        suffix: str,
+    ) -> None:
+        """Attach the recorded clip window (and sampled frames) to the event."""
+        payload: dict[str, Any] = {
+            "clip_started_at": started_at.isoformat(),
+            "clip_duration_seconds": float(duration),
+            "clip_media_uri": media_uri,
+            "clip_source": "provider",
+        }
+        if (
+            suffix == ".mp4"
+            and self.clip_frame_extractor is not None
+            and self.story_frames_per_clip > 0
+        ):
+            try:
+                frames = list(self.clip_frame_extractor(str(clip_path), self.story_frames_per_clip))
+            except Exception as exc:  # noqa: BLE001 - frame extraction is best effort
+                logger.debug("Native clip frame extraction failed for %s: %s", clip_path, exc)
+                frames = []
+            if frames:
+                times = evenly_spaced_times(
+                    started_at,
+                    started_at + timedelta(seconds=float(duration)),
+                    len(frames),
+                )
+                payload["clip_frame_samples"] = frames
+                payload["clip_frame_times"] = [moment.isoformat() for moment in times]
+
+        if isinstance(event, dict):
+            event.update(payload)
+            metadata = event.get("metadata")
+            if isinstance(metadata, dict):
+                metadata.update(payload)
+        else:
+            metadata = getattr(event, "metadata", None)
+            if not isinstance(metadata, dict):
+                metadata = {}
+                event.metadata = metadata
+            metadata.update(payload)
+
     async def _record_clip_background(
         self, camera_id: str, provider: str, event: Any, duration: float = 10.0
     ) -> None:
@@ -859,6 +928,15 @@ class NativeEventPoller:
                     event["snapshot_uri"] = media_uri
                 else:
                     event.snapshot_uri = media_uri
+
+            self._attach_clip_context(
+                event,
+                started_at=self._event_anchor(event, duration),
+                duration=duration,
+                media_uri=media_uri,
+                clip_path=clip_path,
+                suffix=suffix,
+            )
 
             if self.on_clip_ready is not None:
                 await self.on_clip_ready(event)

@@ -20,7 +20,11 @@ class _Detector:
         return False
 
     async def enrich_event_from_media(
-        self, event_id: str, frame_samples: list[bytes], audio_bytes: bytes | None = None
+        self,
+        event_id: str,
+        frame_samples: list[bytes],
+        audio_bytes: bytes | None = None,
+        **kwargs: Any,
     ) -> None:
         self.calls.append(list(frame_samples))
         return None
@@ -29,6 +33,17 @@ class _Detector:
 class _BufferRecorder:
     def __init__(self, frames: list[bytes]) -> None:
         self._frames = frames
+
+    def window_samples(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        activity: Any = (),
+        max_samples: int | None = None,
+    ) -> list[Any]:
+        base = datetime.now(UTC)
+        return [type("Sample", (), {"at": base, "data": frame})() for frame in self._frames]
 
     def window_frames(
         self,
