@@ -101,6 +101,7 @@ export class ProviderAuthPanel {
 
   async refresh() {
     if (!this.container) return;
+    this._renderLoading();
     let manifests = [];
     try {
       const res = await fetch(resolveUrl("/api/providers"));
@@ -148,6 +149,7 @@ export class ProviderAuthPanel {
   }
 
   _renderError(message) {
+    this.container.setAttribute("aria-busy", "false");
     this.container.innerHTML = "";
     const el = this.documentRef.createElement("p");
     el.className = "provider-placeholder";
@@ -155,8 +157,47 @@ export class ProviderAuthPanel {
     this.container.appendChild(el);
   }
 
+  /**
+   * Paint a deterministic busy placeholder before the first await.
+   *
+   * `applyEntryContext()` calls this synchronously so the admin surface never
+   * flashes an empty panel while /api/providers is in flight.
+   */
+  _renderLoading() {
+    if (!this.container) return;
+    this.container.setAttribute("aria-busy", "true");
+    this.container.innerHTML = "";
+
+    const wrapper = this.documentRef.createElement("div");
+    wrapper.className = "provider-auth-loading";
+
+    const status = this.documentRef.createElement("p");
+    status.className = "provider-auth-loading-status";
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    status.textContent = "Loading providers…";
+    wrapper.appendChild(status);
+
+    for (const width of ["wide", "narrow"]) {
+      const card = this.documentRef.createElement("div");
+      card.className = "provider-auth-card-skeleton";
+      card.setAttribute("aria-hidden", "true");
+      const line = this.documentRef.createElement("div");
+      line.className = width === "wide" ? "skeleton-line skeleton-wide" : "skeleton-line skeleton-narrow";
+      card.appendChild(line);
+      wrapper.appendChild(card);
+    }
+
+    this.container.appendChild(wrapper);
+  }
+
+  renderSkeleton() {
+    this._renderLoading();
+  }
+
   renderCards(manifests, statusReport) {
     if (!this.container) return;
+    this.container.setAttribute("aria-busy", "false");
     this.container.innerHTML = "";
     if (!manifests.length) {
       this._renderError("No stream providers are registered.");

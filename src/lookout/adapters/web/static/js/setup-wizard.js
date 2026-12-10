@@ -38,6 +38,70 @@ const AI_PROVIDER_LABELS = {
   local_edge: "Tier 3 (Edge CPU Heuristic)",
 };
 
+// Sole source of step-1 field visibility, labels, placeholders and provider
+// notes. Prefill values are still written for hidden groups so a later
+// finalize keeps the configured host/model.
+const AI_PROVIDER_FIELDS = {
+  ollama: {
+    showHost: true,
+    showKey: false,
+    showModel: true,
+    hostRequired: true,
+    hostLabel: "Server Endpoint / Host URL",
+    hostPlaceholder: "http://localhost:11434",
+    keyLabel: "API Key",
+    keyPlaceholder: "Not needed for Ollama",
+    modelLabel: "Model Name / Tag",
+    modelPlaceholder: "moondream",
+    note: "Ollama runs on your private LAN. Lookout only contacts the host URL you enter; frames never leave your network.",
+  },
+  gemini: {
+    showHost: false,
+    showKey: true,
+    showModel: true,
+    hostRequired: false,
+    hostLabel: "Base URL",
+    hostPlaceholder: "https://generativelanguage.googleapis.com/v1beta",
+    keyLabel: "Gemini API Key",
+    keyPlaceholder: "Paste your Gemini API key",
+    modelLabel: "Model Name / Tag",
+    modelPlaceholder: "gemini-3.5-flash-lite",
+    note: "Gemini is a cloud provider: it requires an API key and sends sampled frames off your network.",
+  },
+  opencode: {
+    showHost: false,
+    showKey: true,
+    showModel: true,
+    hostRequired: false,
+    hostLabel: "Base URL",
+    hostPlaceholder: "https://api.opencode.ai/v1",
+    keyLabel: "OpenCode API Key",
+    keyPlaceholder: "Paste your OpenCode API key",
+    modelLabel: "Model Name / Tag",
+    modelPlaceholder: "deepseek-v4.1-flash",
+    note: "OpenCode is a cloud provider: it requires an API key and sends sampled frames off your network.",
+  },
+  local_edge: {
+    showHost: false,
+    showKey: false,
+    showModel: false,
+    hostRequired: false,
+    hostLabel: "Base URL",
+    hostPlaceholder: "",
+    keyLabel: "API Key",
+    keyPlaceholder: "",
+    modelLabel: "Model Name / Tag",
+    modelPlaceholder: "",
+    note: "The bundled ONNX detector runs on this device. No host, API key, or model name is needed.",
+  },
+};
+
+const STEP_LABELS = ["AI Inference", "Cameras", "Household", "Alerts", "Finalize"];
+
+const STREAM_SCHEMES = ["rtsp", "rtsps", "http", "https", "ring", "wyze"];
+const FACE_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const FACE_MAX_BYTES = 5 * 1024 * 1024;
+
 export class SetupWizard {
   constructor({ locationSearch, storage, navigate } = {}) {
     this.locationSearch =
@@ -198,6 +262,8 @@ export class SetupWizard {
     this.panels = document.querySelectorAll(".step-panel");
     this.stepperNav = document.querySelector(".stepper-nav");
     this.setupFooter = document.querySelector(".setup-footer");
+    this.setupMain = document.getElementById("setup-main");
+    this.stepAnnouncement = document.getElementById("step-announcement");
     this.btnPrev = document.getElementById("btn-prev");
     this.btnNext = document.getElementById("btn-next");
     this.btnFinalize = document.getElementById("btn-finalize");
@@ -213,6 +279,13 @@ export class SetupWizard {
 
     // Step 1: AI
     this.aiProviderSelect = document.getElementById("ai-provider");
+    this.aiProviderNote = document.getElementById("ai-provider-note");
+    this.hostGroup = document.getElementById("host-group");
+    this.keyGroup = document.getElementById("key-group");
+    this.modelGroup = document.getElementById("model-group");
+    this.aiHostLabel = document.getElementById("ai-host-label");
+    this.aiKeyLabel = document.getElementById("ai-key-label");
+    this.aiModelLabel = document.getElementById("ai-model-label");
     this.aiHostInput = document.getElementById("ai-host");
     this.aiKeyInput = document.getElementById("ai-key");
     this.aiKeyStatus = document.getElementById("ai-key-status");
@@ -227,6 +300,8 @@ export class SetupWizard {
     this.camLocationInput = document.getElementById("cam-location");
     this.camEnabledInput = document.getElementById("cam-enabled");
     this.camTypeSelect = document.getElementById("cam-type");
+    this.camIdError = document.getElementById("cam-id-error");
+    this.camUrlError = document.getElementById("cam-url-error");
     this.btnTestCam = document.getElementById("btn-test-cam");
     this.camStatusPill = document.getElementById("cam-status-pill");
     this.btnAddCam = document.getElementById("btn-add-cam");
@@ -259,6 +334,7 @@ export class SetupWizard {
 
     // Step 3: Residents & Pets
     this.residentNameInput = document.getElementById("resident-name");
+    this.residentNameError = document.getElementById("resident-name-error");
     this.residentIdInput = document.getElementById("resident-id");
     this.faceDropzone = document.getElementById("setup-face-dropzone");
     this.faceFileInput = document.getElementById("setup-face-file");
@@ -270,6 +346,7 @@ export class SetupWizard {
     this.notifNameInput = document.getElementById("notif-name");
     this.notifTypeSelect = document.getElementById("notif-type");
     this.notifDestInput = document.getElementById("notif-dest");
+    this.notifDestError = document.getElementById("notif-dest-error");
     this.btnTestNotif = document.getElementById("btn-test-notif");
     this.notifStatusPill = document.getElementById("notif-status-pill");
 
@@ -309,14 +386,32 @@ export class SetupWizard {
 
     if (this.aiProviderSelect) {
       this.aiProviderSelect.addEventListener("change", () => {
-        const previous = this.lastAiProvider;
         this.dirty.aiProvider = true;
         this.dirty.aiHost = false;
         this.dirty.aiKey = false;
         this.dirty.aiModel = false;
         this.prefillAiFields(this.aiProviderSelect.value);
-        this.rememberPendingSecret(this.secretPathForProvider(previous), "");
         this.saveProgress();
+      });
+    }
+
+    // Secrets stay in memory per provider: a typed key is remembered on input
+    // and survives switching away and back, but is never persisted.
+    if (this.aiKeyInput) {
+      this.aiKeyInput.addEventListener("input", () => {
+        const provider = this.aiProviderSelect ? this.aiProviderSelect.value : null;
+        this.rememberPendingSecret(
+          this.secretPathForProvider(provider),
+          this.aiKeyInput.value
+        );
+      });
+    }
+
+    if (this.indicators && typeof this.indicators.forEach === "function") {
+      this.indicators.forEach((indicator) => {
+        indicator.addEventListener("click", () => {
+          this.goToStep(Number.parseInt(indicator.dataset.step, 10));
+        });
       });
     }
 
@@ -365,7 +460,16 @@ export class SetupWizard {
     // Step 2: Camera Test & Add
     this.btnTestCam.addEventListener("click", async () => {
       const streamUrl = this.camUrlInput.value.trim();
-      if (!streamUrl) return;
+      if (!streamUrl) {
+        this.setFieldError(
+          this.camUrlError,
+          this.camUrlInput,
+          "Enter a stream URL before probing."
+        );
+        this.setStatus(this.camStatusPill, "error", "Stream URL is required.");
+        return;
+      }
+      this.clearFieldError(this.camUrlError, this.camUrlInput);
 
       this.setStatus(this.camStatusPill, "loading", "Probing stream...");
       try {
@@ -374,52 +478,63 @@ export class SetupWizard {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ stream_url: streamUrl }),
         });
+        if (!res.ok) {
+          const detail = (await readErrorDetail(res)) || "Probe failed";
+          this.setStatus(this.camStatusPill, "error", detail);
+          return;
+        }
         const data = await res.json();
         if (data.reachable) {
           this.setStatus(this.camStatusPill, "success", "Stream Reachable");
         } else {
-          this.setStatus(this.camStatusPill, "error", data.message || "Unreachable");
+          this.setStatus(
+            this.camStatusPill,
+            "error",
+            data.error || data.message || "Unreachable"
+          );
         }
       } catch (err) {
         this.setStatus(this.camStatusPill, "error", err.message);
       }
     });
 
-    this.btnAddCam.addEventListener("click", () => {
-      const id = this.camIdInput.value.trim();
-      const name = this.camNameInput.value.trim() || id;
-      const stream_url = this.camUrlInput.value.trim();
-      const camera_type = this.camTypeSelect.value;
-      const location = this.camLocationInput ? this.camLocationInput.value.trim() || null : null;
-      const enabled = this.camEnabledInput ? this.camEnabledInput.checked : true;
+    this.btnAddCam.addEventListener("click", () => this.addCameraFromForm());
 
-      if (!id || !stream_url) return;
-      const isNative = camera_type === "ring" || camera_type === "wyze";
-      this.configData.cameras.push({
-        id,
-        name,
-        stream_url,
-        camera_type,
-        provider: camera_type === "ring" ? "ring" : camera_type === "wyze" ? "wyze" : (camera_type === "go2rtc" ? "go2rtc" : "generic"),
-        native_provider: isNative ? camera_type : null,
-        native_device_id: isNative ? id : null,
-        location,
-        enabled,
-        sensitivity: 0.5,
-        record_duration: 10.0,
-      });
+    // Clear an inline error as soon as the offending control is edited.
+    const clearOnInput = (input, errorEl) => {
+      if (input) {
+        input.addEventListener("input", () => this.clearFieldError(errorEl, input));
+      }
+    };
+    clearOnInput(this.camIdInput, this.camIdError);
+    clearOnInput(this.camUrlInput, this.camUrlError);
+    clearOnInput(this.residentNameInput, this.residentNameError);
+    clearOnInput(this.notifDestInput, this.notifDestError);
 
-      this.renderCameraList();
-      this.camIdInput.value = "";
-      this.camNameInput.value = "";
-      this.camUrlInput.value = "";
-      if (this.camLocationInput) this.camLocationInput.value = "";
-      this.saveProgress();
-    });
-
-    // Step 3: Face Upload
+    // Step 3: Face Upload (click, keyboard, and drag & drop)
     if (this.faceDropzone && this.faceFileInput) {
-      this.faceDropzone.addEventListener("click", () => this.faceFileInput.click());
+      const openPicker = () => this.faceFileInput.click();
+      this.faceDropzone.addEventListener("click", openPicker);
+      this.faceDropzone.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+          if (event.preventDefault) event.preventDefault();
+          openPicker();
+        }
+      });
+      this.faceDropzone.addEventListener("dragover", (event) => {
+        if (event.preventDefault) event.preventDefault();
+        this.faceDropzone.classList.add("dragover");
+      });
+      this.faceDropzone.addEventListener("dragleave", () => {
+        this.faceDropzone.classList.remove("dragover");
+      });
+      this.faceDropzone.addEventListener("drop", async (event) => {
+        if (event.preventDefault) event.preventDefault();
+        this.faceDropzone.classList.remove("dragover");
+        const files =
+          event.dataTransfer && event.dataTransfer.files ? event.dataTransfer.files : null;
+        if (files && files[0]) await this.uploadFace(files[0]);
+      });
       this.faceFileInput.addEventListener("change", async (e) => {
         if (e.target.files && e.target.files[0]) {
           await this.uploadFace(e.target.files[0]);
@@ -431,7 +546,16 @@ export class SetupWizard {
     this.btnTestNotif.addEventListener("click", async () => {
       const targetType = this.notifTypeSelect.value;
       const destination = this.notifDestInput.value.trim();
-      if (!destination) return;
+      if (!destination) {
+        this.setFieldError(
+          this.notifDestError,
+          this.notifDestInput,
+          "Enter a destination URL or topic before testing."
+        );
+        this.setStatus(this.notifStatusPill, "error", "Destination is required.");
+        return;
+      }
+      this.clearFieldError(this.notifDestError, this.notifDestInput);
 
       this.setStatus(this.notifStatusPill, "loading", "Dispatching ping...");
       try {
@@ -440,11 +564,20 @@ export class SetupWizard {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ target_type: targetType, destination }),
         });
+        if (!res.ok) {
+          const detail = (await readErrorDetail(res)) || "Notification test failed";
+          this.setStatus(this.notifStatusPill, "error", detail);
+          return;
+        }
         const data = await res.json();
         if (data.sent) {
           this.setStatus(this.notifStatusPill, "success", "Ping Delivered");
         } else {
-          this.setStatus(this.notifStatusPill, "error", data.message || "Failed");
+          this.setStatus(
+            this.notifStatusPill,
+            "error",
+            data.error || data.message || "Notification test failed"
+          );
         }
       } catch (err) {
         this.setStatus(this.notifStatusPill, "error", err.message);
@@ -489,6 +622,10 @@ export class SetupWizard {
     hide(this.stepperNav);
     hide(this.setupFooter);
     this.panels.forEach((panel) => panel.classList.remove("active"));
+
+    // Paint the busy placeholder synchronously so the credentials surface
+    // never flashes empty before /api/providers resolves.
+    if (this.providerAuthPanel) this.providerAuthPanel.renderSkeleton();
 
     if (this.authOnlyPanel) this.authOnlyPanel.hidden = false;
 
@@ -638,6 +775,9 @@ export class SetupWizard {
     setValue(this.notifNameInput, values.notifName);
     setValue(this.notifTypeSelect, values.notifType);
     setValue(this.notifDestInput, values.notifDest);
+    this.applyProviderFields(
+      this.aiProviderSelect ? this.aiProviderSelect.value : this.currentAiProvider()
+    );
   }
 
   readProgress() {
@@ -798,11 +938,52 @@ export class SetupWizard {
 
     if (this.aiHostInput) this.aiHostInput.value = host;
     if (this.aiModelInput) this.aiModelInput.value = model;
-    if (this.aiKeyInput) this.aiKeyInput.value = "";
+    if (this.aiKeyInput) {
+      const pending = secretKey ? this.pendingSecrets[secretKey] : "";
+      this.aiKeyInput.value = pending || "";
+    }
     this.setSecretStatus(
       this.aiKeyStatus,
       secretKey ? Boolean(this.secretStatus[secretKey]) : false
     );
+    this.applyProviderFields(provider);
+  }
+
+  /**
+   * Derive step-1 visibility, labels, placeholders and aria-required state from
+   * AI_PROVIDER_FIELDS. This is the only writer of provider-driven fields.
+   */
+  applyProviderFields(provider) {
+    const fields = AI_PROVIDER_FIELDS[provider] || AI_PROVIDER_FIELDS.ollama;
+
+    if (this.hostGroup) this.hostGroup.hidden = !fields.showHost;
+    if (this.keyGroup) this.keyGroup.hidden = !fields.showKey;
+    if (this.modelGroup) this.modelGroup.hidden = !fields.showModel;
+
+    if (this.aiHostLabel) this.aiHostLabel.textContent = fields.hostLabel;
+    if (this.aiKeyLabel) this.aiKeyLabel.textContent = fields.keyLabel;
+    if (this.aiModelLabel) this.aiModelLabel.textContent = fields.modelLabel;
+
+    if (this.aiHostInput) this.aiHostInput.setAttribute("placeholder", fields.hostPlaceholder);
+    if (this.aiKeyInput) this.aiKeyInput.setAttribute("placeholder", fields.keyPlaceholder);
+    if (this.aiModelInput) {
+      this.aiModelInput.setAttribute("placeholder", fields.modelPlaceholder);
+    }
+
+    const setRequired = (input, required) => {
+      if (!input) return;
+      if (required) input.setAttribute("aria-required", "true");
+      else input.removeAttribute("aria-required");
+    };
+    const secretPath = this.secretPathForProvider(provider);
+    const keyConfigured = secretPath
+      ? Boolean(this.secretStatus[secretPath] || this.pendingSecrets[secretPath])
+      : false;
+    setRequired(this.aiHostInput, Boolean(fields.showHost && fields.hostRequired));
+    setRequired(this.aiModelInput, Boolean(fields.showModel));
+    setRequired(this.aiKeyInput, Boolean(fields.showKey && !keyConfigured));
+
+    if (this.aiProviderNote) this.aiProviderNote.textContent = fields.note;
   }
 
   setSecretStatus(element, configured) {
@@ -813,26 +994,178 @@ export class SetupWizard {
     element.dataset.configured = configured ? "true" : "false";
   }
 
+  setFaceStatus(tone, text) {
+    if (!this.faceUploadStatus) return;
+    this.faceUploadStatus.className = "field-status";
+    this.faceUploadStatus.classList.remove("is-success", "is-error", "is-loading");
+    if (tone === "error") this.faceUploadStatus.classList.add("is-error");
+    else if (tone === "success") this.faceUploadStatus.classList.add("is-success");
+    else this.faceUploadStatus.classList.add("is-loading");
+    this.faceUploadStatus.textContent = text;
+  }
+
+  resetFaceFileInput() {
+    if (this.faceFileInput) this.faceFileInput.value = "";
+  }
+
+  setFieldError(errorEl, input, message) {
+    if (errorEl) {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+    }
+    if (input) input.setAttribute("aria-invalid", "true");
+  }
+
+  clearFieldError(errorEl, input) {
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+    }
+    if (input) input.removeAttribute("aria-invalid");
+  }
+
   async uploadFace(file) {
+    const residentName = this.residentNameInput
+      ? this.residentNameInput.value.trim()
+      : "";
+    if (!residentName) {
+      const message = "Enter the resident name before uploading a face photo.";
+      this.setFieldError(this.residentNameError, this.residentNameInput, message);
+      this.setFaceStatus("error", message);
+      this.resetFaceFileInput();
+      return;
+    }
+    this.clearFieldError(this.residentNameError, this.residentNameInput);
+
+    const type = String(file.type || "").toLowerCase();
+    if (!FACE_IMAGE_TYPES.includes(type)) {
+      this.setFaceStatus("error", "Unsupported file type. Use a JPEG, PNG, or WebP image.");
+      this.resetFaceFileInput();
+      return;
+    }
+    if (typeof file.size === "number" && file.size > FACE_MAX_BYTES) {
+      this.setFaceStatus("error", "Face photo must be 5 MB or smaller.");
+      this.resetFaceFileInput();
+      return;
+    }
+
     const residentId = this.residentIdInput.value.trim() || "resident-1";
     const formData = new FormData();
     formData.append("file", file);
     formData.append("resident_id", residentId);
 
+    this.setFaceStatus("loading", "Uploading face...");
     try {
-      this.faceUploadStatus.textContent = "Uploading face...";
       const res = await fetch(resolveUrl("/api/setup/upload-face"), {
         method: "POST",
         body: formData,
       });
-      if (res.ok) {
-        this.faceUploadStatus.textContent = `Uploaded ${file.name} for ${residentId}`;
-        this.faceUploadStatus.style.color = "var(--color-pet)";
+      if (!res.ok) {
+        const detail = (await readErrorDetail(res)) || "Upload failed";
+        this.setFaceStatus("error", `Upload failed: ${detail}`);
+        this.resetFaceFileInput();
+        return;
       }
+      this.setFaceStatus("success", `Uploaded ${file.name} for ${residentId}`);
     } catch (err) {
-      this.faceUploadStatus.textContent = `Upload failed: ${err.message}`;
-      this.faceUploadStatus.style.color = "var(--color-threat)";
+      this.setFaceStatus("error", `Upload failed: ${err.message}`);
+      this.resetFaceFileInput();
     }
+  }
+
+  readCameraDraft() {
+    const id = this.camIdInput ? this.camIdInput.value.trim() : "";
+    return {
+      id,
+      name: this.camNameInput ? this.camNameInput.value.trim() || id : id,
+      stream_url: this.camUrlInput ? this.camUrlInput.value.trim() : "",
+      camera_type: this.camTypeSelect ? this.camTypeSelect.value : "generic",
+      location: this.camLocationInput ? this.camLocationInput.value.trim() || null : null,
+      enabled: this.camEnabledInput ? this.camEnabledInput.checked : true,
+    };
+  }
+
+  validateCameraDraft(draft) {
+    const errors = [];
+    if (!draft.id) {
+      errors.push({
+        errorEl: this.camIdError,
+        input: this.camIdInput,
+        message: "Camera ID is required.",
+      });
+    } else if (
+      Array.isArray(this.configData.cameras) &&
+      this.configData.cameras.some((camera) => camera.id === draft.id)
+    ) {
+      errors.push({
+        errorEl: this.camIdError,
+        input: this.camIdInput,
+        message: `Camera ID "${draft.id}" is already in use.`,
+      });
+    }
+
+    const match = /^([a-z][a-z0-9+.-]*):/i.exec(draft.stream_url);
+    const scheme = match ? match[1].toLowerCase() : "";
+    if (!draft.stream_url) {
+      errors.push({
+        errorEl: this.camUrlError,
+        input: this.camUrlInput,
+        message: "Stream URL is required.",
+      });
+    } else if (!STREAM_SCHEMES.includes(scheme)) {
+      errors.push({
+        errorEl: this.camUrlError,
+        input: this.camUrlInput,
+        message: `Allowed schemes: ${STREAM_SCHEMES.join(", ")}.`,
+      });
+    }
+    return errors;
+  }
+
+  addCameraFromForm() {
+    const draft = this.readCameraDraft();
+    this.clearFieldError(this.camIdError, this.camIdInput);
+    this.clearFieldError(this.camUrlError, this.camUrlInput);
+
+    const errors = this.validateCameraDraft(draft);
+    if (errors.length > 0) {
+      errors.forEach((entry) => this.setFieldError(entry.errorEl, entry.input, entry.message));
+      if (errors[0].input && typeof errors[0].input.focus === "function") {
+        errors[0].input.focus();
+      }
+      return;
+    }
+
+    const isNative = draft.camera_type === "ring" || draft.camera_type === "wyze";
+    this.configData.cameras.push({
+      id: draft.id,
+      name: draft.name,
+      stream_url: draft.stream_url,
+      camera_type: draft.camera_type,
+      provider:
+        draft.camera_type === "ring"
+          ? "ring"
+          : draft.camera_type === "wyze"
+            ? "wyze"
+            : draft.camera_type === "go2rtc"
+              ? "go2rtc"
+              : "generic",
+      native_provider: isNative ? draft.camera_type : null,
+      native_device_id: isNative ? draft.id : null,
+      location: draft.location,
+      enabled: draft.enabled,
+      sensitivity: 0.5,
+      record_duration: 10.0,
+    });
+
+    this.renderCameraList();
+    this.camIdInput.value = "";
+    this.camNameInput.value = "";
+    this.camUrlInput.value = "";
+    if (this.camLocationInput) this.camLocationInput.value = "";
+    this.clearFieldError(this.camIdError, this.camIdInput);
+    this.clearFieldError(this.camUrlError, this.camUrlInput);
+    this.saveProgress();
   }
 
   renderCameraList() {
@@ -843,19 +1176,28 @@ export class SetupWizard {
       const item = document.createElement("div");
       item.className = "setup-camera-row";
 
-      const label = document.createElement("span");
-      label.innerHTML = `<strong>${c.name}</strong> (${c.id}) - <code>${c.stream_url}</code>`;
+      // Built from textContent so a camera name can never inject markup.
+      const nameEl = document.createElement("span");
+      nameEl.className = "setup-camera-name";
+      nameEl.textContent = `${c.name} (${c.id})`;
+
+      const urlEl = document.createElement("span");
+      urlEl.className = "setup-camera-url";
+      urlEl.textContent = c.stream_url;
 
       const removeBtn = document.createElement("button");
       removeBtn.className = "btn btn-danger setup-camera-remove";
+      removeBtn.type = "button";
       removeBtn.textContent = "Remove";
+      removeBtn.setAttribute("aria-label", `Remove ${c.name || c.id} camera`);
       removeBtn.addEventListener("click", () => {
         this.configData.cameras.splice(idx, 1);
         this.renderCameraList();
         this.saveProgress();
       });
 
-      item.appendChild(label);
+      item.appendChild(nameEl);
+      item.appendChild(urlEl);
       item.appendChild(removeBtn);
       this.cameraListEl.appendChild(item);
     });
@@ -865,6 +1207,20 @@ export class SetupWizard {
     if (!pillEl) return;
     pillEl.className = `status-pill ${type}`;
     pillEl.textContent = text;
+  }
+
+  goToStep(step) {
+    const target = Number.parseInt(step, 10);
+    if (!Number.isFinite(target)) return;
+    const clamped = Math.min(this.totalSteps, Math.max(1, target));
+    if (clamped === this.currentStep) {
+      this.updateStepView();
+      return;
+    }
+    this.gatherStepData();
+    this.currentStep = clamped;
+    this.updateStepView();
+    this.saveProgress();
   }
 
   nextStep() {
@@ -885,6 +1241,21 @@ export class SetupWizard {
     }
   }
 
+  resetStepScroll() {
+    if (this.setupMain) this.setupMain.scrollTop = 0;
+    const panel = this.panels ? this.panels[this.currentStep - 1] : null;
+    if (panel && typeof panel.focus === "function") panel.focus();
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  announceStep() {
+    if (!this.stepAnnouncement) return;
+    const label = STEP_LABELS[this.currentStep - 1] || "";
+    this.stepAnnouncement.textContent = `Step ${this.currentStep} of ${this.totalSteps}: ${label}`;
+  }
+
   gatherStepData() {
     if (this.currentStep === 1) {
       const p = this.aiProviderSelect.value;
@@ -902,7 +1273,12 @@ export class SetupWizard {
         if (this.dirty.aiHost && host) this.configData.opencode.api_url = host;
         if (this.dirty.aiModel && model) this.configData.opencode.model_go = model;
       }
-      this.rememberPendingSecret(this.secretPathForProvider(p), this.dirty.aiKey ? key : "");
+      // Only an edited key field may change the retained secret. A provider
+      // change resets the dirty flag before restoring a pending value into the
+      // input, so writing unconditionally would erase the key that is visible.
+      if (this.dirty.aiKey) {
+        this.rememberPendingSecret(this.secretPathForProvider(p), key);
+      }
     } else if (this.currentStep === 3) {
       const resName = this.residentNameInput.value.trim();
       const resId = this.residentIdInput.value.trim() || "resident-1";
@@ -1096,8 +1472,11 @@ export class SetupWizard {
     this.clearSetupError();
     this.indicators.forEach((ind, idx) => {
       const stepIdx = idx + 1;
-      ind.classList.toggle("active", stepIdx === this.currentStep);
+      const active = stepIdx === this.currentStep;
+      ind.classList.toggle("active", active);
       ind.classList.toggle("completed", stepIdx < this.currentStep);
+      if (active) ind.setAttribute("aria-current", "step");
+      else ind.removeAttribute("aria-current");
     });
 
     this.panels.forEach((panel, idx) => {
@@ -1130,6 +1509,11 @@ export class SetupWizard {
       }
       this.renderReviewSummary();
     }
+
+    // Every step opens at the top with the footer pinned, and the change is
+    // announced to assistive technology.
+    this.resetStepScroll();
+    this.announceStep();
   }
 
   buildFinalizePayload() {

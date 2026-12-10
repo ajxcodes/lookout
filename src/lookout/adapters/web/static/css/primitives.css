@@ -124,18 +124,18 @@ button {
 }
 
 .status-pill.success {
-  background-color: var(--color-pet-bg);
-  color: var(--color-pet);
+  background-color: var(--status-success-bg);
+  color: var(--status-success-fg);
 }
 
 .status-pill.error {
-  background-color: var(--color-threat-bg);
-  color: var(--color-threat);
+  background-color: var(--status-error-bg);
+  color: var(--status-error-fg);
 }
 
 .status-pill.loading {
-  background-color: var(--color-neutral-bg);
-  color: var(--text-muted);
+  background-color: var(--status-loading-bg);
+  color: var(--status-loading-fg);
 }
 
 /* Dropzone (setup face upload and the viewer face gallery) */
@@ -153,6 +153,12 @@ button {
 .dropzone.dragover {
   border-color: var(--accent-primary);
   background-color: var(--accent-subtle-bg);
+}
+
+.dropzone:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+  border-color: var(--accent-primary);
 }
 
 .dropzone-icon {

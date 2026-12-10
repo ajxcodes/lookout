@@ -33,6 +33,16 @@ def test_standalone_onboarding_wizard_redirect_and_finalization(
             body=json.dumps({"status": "ok", "provider": "local_edge", "message": "stubbed"}),
         ),
     )
+    # The notification probe is honest now (#207): a real localhost:8080 webhook
+    # is not listening in CI, so the delivery ping is stubbed to a success.
+    page.route(
+        "**/api/setup/test-notification",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"sent": True, "message": "Notification ping sent successfully"}),
+        ),
+    )
     page.locator("#ai-provider").select_option("local_edge")
     page.locator("#btn-test-ai").click()
     expect(page.locator("#ai-status-pill.success")).to_be_visible(timeout=5000)

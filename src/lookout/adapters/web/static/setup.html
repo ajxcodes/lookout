@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <base href="/">
   <title>Lookout - Onboarding Setup Wizard</title>
-  <link rel="stylesheet" href="static/css/setup.css">
-  <script type="module" src="static/js/setup-wizard.js"></script>
+  <link rel="stylesheet" href="static/css/setup.css?v=0.9.0">
+  <script type="module" src="static/js/setup-wizard.js?v=0.9.0"></script>
 </head>
 <body>
   <div class="setup-container">
@@ -15,234 +15,243 @@
       <p class="setup-subtitle" id="setup-subtitle">Configure your privacy-first smart home camera intelligence platform in under 3 minutes.</p>
     </header>
 
-    <section class="auth-only-panel" id="auth-only-panel" hidden>
-      <div>
-        <h2 class="panel-title" id="auth-only-title">Provider Credentials</h2>
-        <p class="panel-desc" id="auth-only-desc">
-          Authenticate, rotate, or log out of your camera provider accounts. Changes save immediately.
-        </p>
-      </div>
-      <div id="auth-only-providers-list" style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm);"></div>
-      <div class="auth-only-footer">
-        <button class="btn btn-primary" id="btn-auth-only-close" type="button">Done</button>
-      </div>
-    </section>
-
-    <nav class="stepper-nav">
-      <div class="step-indicator active" data-step="1">
+    <nav class="stepper-nav" aria-label="Setup progress">
+      <button class="step-indicator active" type="button" data-step="1" aria-current="step">
         <span class="step-num">1</span>
         <span>AI Inference</span>
-      </div>
-      <div class="step-indicator" data-step="2">
+      </button>
+      <button class="step-indicator" type="button" data-step="2">
         <span class="step-num">2</span>
         <span>Cameras</span>
-      </div>
-      <div class="step-indicator" data-step="3">
+      </button>
+      <button class="step-indicator" type="button" data-step="3">
         <span class="step-num">3</span>
         <span>Household</span>
-      </div>
-      <div class="step-indicator" data-step="4">
+      </button>
+      <button class="step-indicator" type="button" data-step="4">
         <span class="step-num">4</span>
         <span>Alerts</span>
-      </div>
-      <div class="step-indicator" data-step="5">
+      </button>
+      <button class="step-indicator" type="button" data-step="5">
         <span class="step-num">5</span>
         <span>Finalize</span>
-      </div>
+      </button>
     </nav>
 
-    <!-- Step 1: AI Provider -->
-    <section class="step-panel active" id="step-1">
-      <div>
-        <h2 class="panel-title">Step 1: AI Inference Provider</h2>
-        <p class="panel-desc">Select your preferred vision model tier. Lookout defaults to a local Ollama instance for complete privacy. Existing values are prefilled; leaving a credential blank keeps the stored secret.</p>
-      </div>
+    <p class="visually-hidden" id="step-announcement" role="status" aria-live="polite"></p>
 
-      <div class="form-group">
-        <label class="form-label" for="ai-provider">Inference Provider</label>
-        <select class="form-select" id="ai-provider">
-          <option value="ollama">Ollama (Local Private LAN)</option>
-          <option value="gemini">Google Gemini Cloud (gemini-3.5-flash-lite)</option>
-          <option value="opencode">OpenCode Cloud (deepseek-v4.1-flash)</option>
-          <option value="local_edge">Tier 3 (Edge CPU Heuristic)</option>
-        </select>
-      </div>
-
-      <div class="form-group" id="host-group">
-        <label class="form-label" for="ai-host">Server Endpoint / Host URL</label>
-        <input class="form-input" id="ai-host" type="text" placeholder="http://localhost:11434" value="http://localhost:11434">
-      </div>
-
-      <div class="form-group" id="key-group">
-        <label class="form-label" for="ai-key">API Key (if using Cloud tier)</label>
-        <input class="form-input" id="ai-key" type="password" placeholder="Optional for Ollama">
-        <small id="ai-key-status" style="display:block;font-size:0.75rem;color:var(--text-muted);margin-top:4px;"></small>
-      </div>
-
-      <div class="form-group" id="model-group">
-        <label class="form-label" for="ai-model">Model Name / Tag</label>
-        <input class="form-input" id="ai-model" type="text" value="moondream">
-      </div>
-
-      <div class="test-row">
-        <button class="btn" id="btn-test-ai" type="button">Test AI Connection</button>
-        <span id="ai-status-pill"></span>
-      </div>
-    </section>
-
-    <!-- Step 2: Cameras -->
-    <section class="step-panel" id="step-2">
-      <div>
-        <h2 class="panel-title">Step 2: Camera Feed Ingestion</h2>
-        <p class="panel-desc">Add camera RTSP/HTTP stream URLs, adopt detected bridge streams, or authenticate Wyze & Ring accounts.</p>
-      </div>
-
-      <!-- Camera Provider Accounts -->
-      <div style="background:var(--bg-subtle);padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);">
-        <h3 style="font-size:0.875rem;font-weight:600;margin-bottom:var(--space-xs);">Camera Provider Accounts</h3>
-        <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-sm);">Authenticate native Wyze and Ring accounts with 2FA, then adopt streams served by the embedded go2rtc server.</p>
-        
-        <div id="sidecar-providers-list" style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-sm);margin-bottom:var(--space-sm);">
-          <p class="provider-placeholder" style="font-size:0.75rem;color:var(--text-muted);grid-column:1 / -1;">Loading providers…</p>
+    <main class="setup-body" id="setup-main" tabindex="-1" aria-labelledby="setup-title">
+      <section class="auth-only-panel" id="auth-only-panel" hidden>
+        <div>
+          <h2 class="panel-title" id="auth-only-title">Provider Credentials</h2>
+          <p class="panel-desc" id="auth-only-desc">
+            Authenticate, rotate, or log out of your camera provider accounts. Changes save immediately.
+          </p>
         </div>
-      </div>
-
-      <div style="background:var(--bg-subtle);padding:var(--space-md);border-radius:var(--radius-md);margin-bottom:var(--space-md);">
-        <h3 style="font-size:0.875rem;font-weight:600;margin-bottom:var(--space-xs);">Discover Cameras</h3>
-        <p style="font-size:0.75rem;color:var(--text-muted);margin-bottom:var(--space-sm);">After authenticating Wyze or Ring, discover the account's cameras and adopt the devices you want Lookout to ingest.</p>
-        <div id="native-discovery-panel"></div>
-      </div>
-
-      <div id="cameras-list" style="display:flex;flex-direction:column;gap:var(--space-xs);margin-bottom:var(--space-md);"></div>
-
-      <div style="background:var(--bg-subtle);padding:var(--space-md);border-radius:var(--radius-md);display:flex;flex-direction:column;gap:var(--space-xs);">
-        <h3 style="font-size:0.875rem;font-weight:600;">Add Camera Feed</h3>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-xs);">
-          <div class="form-group">
-            <label class="form-label" for="cam-id">Camera ID</label>
-            <input class="form-input" id="cam-id" type="text" placeholder="front-porch">
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cam-name">Display Name</label>
-            <input class="form-input" id="cam-name" type="text" placeholder="Front Porch">
-          </div>
+        <div class="setup-provider-grid" id="auth-only-providers-list"></div>
+        <div class="auth-only-footer">
+          <button class="btn btn-primary" id="btn-auth-only-close" type="button">Done</button>
         </div>
+      </section>
+
+      <!-- Step 1: AI Provider -->
+      <section class="step-panel active" id="step-1" tabindex="-1">
+        <div>
+          <h2 class="panel-title">Step 1: AI Inference Provider</h2>
+          <p class="panel-desc">Select your preferred vision model tier. Lookout defaults to a local Ollama instance for complete privacy. Existing values are prefilled; leaving a credential blank keeps the stored secret.</p>
+        </div>
+
         <div class="form-group">
-          <label class="form-label" for="cam-url">Stream URL (RTSP / HTTP / Ring)</label>
-          <input class="form-input" id="cam-url" type="text" placeholder="rtsp://localhost:8554/front_porch">
-        </div>
-        <div class="form-group">
-          <label class="form-label" for="cam-location">Location</label>
-          <input class="form-input" id="cam-location" type="text" placeholder="Front Porch">
-        </div>
-        <div class="form-group">
-          <label class="form-label" for="cam-enabled">
-            <input type="checkbox" id="cam-enabled" checked> Enabled
-          </label>
-        </div>
-        <div class="form-group">
-          <label class="form-label" for="cam-type">Camera Type</label>
-          <select class="form-select" id="cam-type">
-            <option value="generic">Generic RTSP / ONVIF</option>
-            <option value="go2rtc">go2rtc WebRTC</option>
-            <option value="wyze">Wyze Bridge</option>
-            <option value="ring">Ring Cloud SIP</option>
+          <label class="form-label" for="ai-provider">Inference Provider</label>
+          <select class="form-select" id="ai-provider">
+            <option value="ollama">Ollama (Local Private LAN)</option>
+            <option value="gemini">Google Gemini Cloud (gemini-3.5-flash-lite)</option>
+            <option value="opencode">OpenCode Cloud (deepseek-v4.1-flash)</option>
+            <option value="local_edge">Tier 3 (Edge CPU Heuristic)</option>
           </select>
         </div>
-        <div class="test-row">
-          <button class="btn" id="btn-test-cam" type="button">Probe Stream</button>
-          <button class="btn btn-primary" id="btn-add-cam" type="button">Add to List</button>
-          <span id="cam-status-pill"></span>
+        <p class="setup-hint" id="ai-provider-note"></p>
+
+        <div class="form-group" id="host-group">
+          <label class="form-label" id="ai-host-label" for="ai-host">Server Endpoint / Host URL</label>
+          <input class="form-input" id="ai-host" type="text" placeholder="http://localhost:11434" value="http://localhost:11434">
         </div>
-      </div>
-    </section>
 
-    <!-- Step 3: Household -->
-    <section class="step-panel" id="step-3">
-      <div>
-        <h2 class="panel-title">Step 3: Household & Face Gallery</h2>
-        <p class="panel-desc">Enroll residents and pets so Lookout distinguishes family members from unknown visitors.</p>
-      </div>
+        <div class="form-group" id="key-group">
+          <label class="form-label" id="ai-key-label" for="ai-key">API Key (if using Cloud tier)</label>
+          <input class="form-input" id="ai-key" type="password" placeholder="Optional for Ollama" aria-describedby="ai-key-status">
+          <p class="setup-hint" id="ai-key-status"></p>
+        </div>
 
-      <div class="form-group">
-        <label class="form-label" for="resident-name">Primary Resident Name</label>
-        <input class="form-input" id="resident-name" type="text" placeholder="Alice Smith">
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="resident-id">Resident ID</label>
-        <input class="form-input" id="resident-id" type="text" placeholder="alice">
-      </div>
+        <div class="form-group" id="model-group">
+          <label class="form-label" id="ai-model-label" for="ai-model">Model Name / Tag</label>
+          <input class="form-input" id="ai-model" type="text" value="moondream">
+        </div>
 
-      <div class="dropzone" id="setup-face-dropzone">
-        <div class="dropzone-icon">📷</div>
-        <div class="dropzone-text">Click or drag & drop reference photo for face recognition</div>
-        <div class="dropzone-hint">Supports JPEG, PNG, WebP (under 5MB)</div>
-        <input type="file" id="setup-face-file" accept="image/*" style="display:none;">
-      </div>
-      <div id="face-upload-status" style="font-size:0.75rem;font-weight:600;"></div>
+        <div class="test-row">
+          <button class="btn" id="btn-test-ai" type="button">Test AI Connection</button>
+          <span id="ai-status-pill"></span>
+        </div>
+      </section>
 
-      <hr style="border:none;border-top:1px solid var(--border-subtle);margin:var(--space-sm) 0;">
+      <!-- Step 2: Cameras -->
+      <section class="step-panel" id="step-2" tabindex="-1">
+        <div>
+          <h2 class="panel-title">Step 2: Camera Feed Ingestion</h2>
+          <p class="panel-desc">Add camera RTSP/HTTP stream URLs, adopt detected bridge streams, or authenticate Wyze &amp; Ring accounts.</p>
+        </div>
 
-      <div class="form-group">
-        <label class="form-label" for="pet-name">Household Pet Name (Optional)</label>
-        <input class="form-input" id="pet-name" type="text" placeholder="e.g. Luna">
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="pet-species">Pet Species</label>
-        <select class="form-select" id="pet-species">
-          <option value="dog">Dog</option>
-          <option value="cat">Cat</option>
-        </select>
-      </div>
-    </section>
+        <!-- Camera Provider Accounts -->
+        <div class="setup-card">
+          <h3 class="setup-section-title">Camera Provider Accounts</h3>
+          <p class="setup-hint">Authenticate native Wyze and Ring accounts with 2FA, then adopt streams served by the embedded go2rtc server.</p>
 
-    <!-- Step 4: Alerts -->
-    <section class="step-panel" id="step-4">
-      <div>
-        <h2 class="panel-title">Step 4: Notifications & Webhooks</h2>
-        <p class="panel-desc">Configure where actionable security threat alerts and delivery pings are sent.</p>
-      </div>
+          <div class="setup-provider-grid" id="sidecar-providers-list">
+            <p class="provider-placeholder">Loading providers…</p>
+          </div>
+        </div>
 
-      <div class="form-group">
-        <label class="form-label" for="notif-name">Target Name</label>
-        <input class="form-input" id="notif-name" type="text" value="home-assistant-webhook">
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="notif-type">Destination Type</label>
-        <select class="form-select" id="notif-type">
-          <option value="webhook">HTTP Webhook (Home Assistant / Node-RED)</option>
-          <option value="ntfy">ntfy.sh Push Notifications</option>
-          <option value="mobile">Pushover / Mobile Push</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="notif-dest">Endpoint URL or Topic Name</label>
-        <input class="form-input" id="notif-dest" type="text" placeholder="http://homeassistant.local:8123/api/webhook/lookout_alert" value="http://localhost:8080/webhook">
-      </div>
+        <div class="setup-card">
+          <h3 class="setup-section-title">Discover Cameras</h3>
+          <p class="setup-hint">After authenticating Wyze or Ring, discover the account's cameras and adopt the devices you want Lookout to ingest.</p>
+          <div id="native-discovery-panel"></div>
+        </div>
 
-      <div class="test-row">
-        <button class="btn" id="btn-test-notif" type="button">Send Test Ping</button>
-        <span id="notif-status-pill"></span>
-      </div>
-    </section>
+        <div class="setup-camera-list" id="cameras-list"></div>
 
-    <!-- Step 5: Finalize -->
-    <section class="step-panel" id="step-5">
-      <div>
-        <h2 class="panel-title">Step 5: Review & Finalize</h2>
-        <p class="panel-desc">Your configuration is ready to be committed to <code>config.yaml</code>.</p>
-      </div>
+        <div class="setup-card">
+          <h3 class="setup-section-title">Add Camera Feed</h3>
+          <div class="setup-camera-form">
+            <div class="form-group">
+              <label class="form-label" for="cam-id">Camera ID</label>
+              <input class="form-input" id="cam-id" type="text" placeholder="front-porch" aria-describedby="cam-id-error">
+              <p class="field-error" id="cam-id-error" role="alert" hidden></p>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cam-name">Display Name</label>
+              <input class="form-input" id="cam-name" type="text" placeholder="Front Porch">
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cam-url">Stream URL (RTSP / HTTP / Ring)</label>
+            <input class="form-input" id="cam-url" type="text" placeholder="rtsp://localhost:8554/front_porch" aria-describedby="cam-url-error">
+            <p class="field-error" id="cam-url-error" role="alert" hidden></p>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cam-location">Location</label>
+            <input class="form-input" id="cam-location" type="text" placeholder="Front Porch">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cam-enabled">
+              <input type="checkbox" id="cam-enabled" checked> Enabled
+            </label>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cam-type">Camera Type</label>
+            <select class="form-select" id="cam-type">
+              <option value="generic">Generic RTSP / ONVIF</option>
+              <option value="go2rtc">go2rtc WebRTC</option>
+              <option value="wyze">Wyze Bridge</option>
+              <option value="ring">Ring Cloud SIP</option>
+            </select>
+          </div>
+          <div class="test-row">
+            <button class="btn" id="btn-test-cam" type="button">Probe Stream</button>
+            <button class="btn btn-primary" id="btn-add-cam" type="button">Add to List</button>
+            <span id="cam-status-pill"></span>
+          </div>
+        </div>
+      </section>
 
-      <div class="setup-review" id="setup-review"></div>
-    </section>
+      <!-- Step 3: Household -->
+      <section class="step-panel" id="step-3" tabindex="-1">
+        <div>
+          <h2 class="panel-title">Step 3: Household &amp; Face Gallery</h2>
+          <p class="panel-desc">Enroll residents and pets so Lookout distinguishes family members from unknown visitors.</p>
+        </div>
 
-    <div class="setup-error" id="setup-error" role="alert" hidden></div>
+        <div class="form-group">
+          <label class="form-label" for="resident-name">Primary Resident Name</label>
+          <input class="form-input" id="resident-name" type="text" placeholder="Alice Smith" aria-describedby="resident-name-error">
+          <p class="field-error" id="resident-name-error" role="alert" hidden></p>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="resident-id">Resident ID</label>
+          <input class="form-input" id="resident-id" type="text" placeholder="alice">
+        </div>
+
+        <div class="dropzone" id="setup-face-dropzone" role="button" tabindex="0" aria-controls="setup-face-file" aria-describedby="setup-face-hint">
+          <div class="dropzone-icon">📷</div>
+          <div class="dropzone-text">Click or drag &amp; drop reference photo for face recognition</div>
+          <div class="dropzone-hint" id="setup-face-hint">Supports JPEG, PNG, WebP (under 5MB)</div>
+          <input type="file" id="setup-face-file" accept="image/jpeg,image/png,image/webp" hidden>
+        </div>
+        <p class="field-status" id="face-upload-status" role="status" aria-live="polite"></p>
+
+        <hr class="setup-divider">
+
+        <div class="form-group">
+          <label class="form-label" for="pet-name">Household Pet Name (Optional)</label>
+          <input class="form-input" id="pet-name" type="text" placeholder="e.g. Luna">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="pet-species">Pet Species</label>
+          <select class="form-select" id="pet-species">
+            <option value="dog">Dog</option>
+            <option value="cat">Cat</option>
+          </select>
+        </div>
+      </section>
+
+      <!-- Step 4: Alerts -->
+      <section class="step-panel" id="step-4" tabindex="-1">
+        <div>
+          <h2 class="panel-title">Step 4: Notifications &amp; Webhooks</h2>
+          <p class="panel-desc">Configure where actionable security threat alerts and delivery pings are sent.</p>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="notif-name">Target Name</label>
+          <input class="form-input" id="notif-name" type="text" value="home-assistant-webhook">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="notif-type">Destination Type</label>
+          <select class="form-select" id="notif-type">
+            <option value="webhook">HTTP Webhook (Home Assistant / Node-RED)</option>
+            <option value="ntfy">ntfy.sh Push Notifications</option>
+            <option value="mobile">Pushover / Mobile Push</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="notif-dest">Endpoint URL or Topic Name</label>
+          <input class="form-input" id="notif-dest" type="text" placeholder="http://homeassistant.local:8123/api/webhook/lookout_alert" value="http://localhost:8080/webhook" aria-describedby="notif-dest-error">
+          <p class="field-error" id="notif-dest-error" role="alert" hidden></p>
+        </div>
+
+        <div class="test-row">
+          <button class="btn" id="btn-test-notif" type="button">Send Test Ping</button>
+          <span id="notif-status-pill"></span>
+        </div>
+      </section>
+
+      <!-- Step 5: Finalize -->
+      <section class="step-panel" id="step-5" tabindex="-1">
+        <div>
+          <h2 class="panel-title">Step 5: Review &amp; Finalize</h2>
+          <p class="panel-desc">Your configuration is ready to be committed to <code>config.yaml</code>.</p>
+        </div>
+
+        <div class="setup-review" id="setup-review"></div>
+      </section>
+
+      <div class="setup-error" id="setup-error" role="alert" hidden></div>
+    </main>
 
     <footer class="setup-footer">
       <button class="btn" id="btn-prev" type="button">Previous</button>
-      <div style="flex:1;"></div>
+      <div class="setup-footer-spacer"></div>
       <button class="btn btn-primary" id="btn-next" type="button">Next Step</button>
-      <button class="btn btn-primary" id="btn-finalize" type="button" style="display:none;">Finalize & Launch</button>
+      <button class="btn btn-primary" id="btn-finalize" type="button">Finalize &amp; Launch</button>
     </footer>
   </div>
 </body>

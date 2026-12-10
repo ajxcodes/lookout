@@ -3,7 +3,7 @@
 import copy
 import importlib.util
 import logging
-import shutil
+import re
 import socket
 from collections.abc import Mapping
 from pathlib import Path
@@ -49,6 +49,20 @@ _PROVIDER_CREDENTIAL_FIELDS = (
 )
 
 _NATIVE_STATE_FIELDS = ("native_ingestion", "native_device_ids")
+
+# Camera streams accept these schemes in the probe and the client form.
+_STREAM_SCHEMES = ("rtsp", "rtsps", "http", "https", "ring", "wyze")
+_NATIVE_STREAM_SCHEMES = ("ring", "wyze")
+
+# Face uploads keep the documented JPEG/PNG/WebP contract and a 5 MB ceiling.
+_FACE_CONTENT_TYPES = ("image/jpeg", "image/png", "image/webp")
+_FACE_MAX_BYTES = 5 * 1024 * 1024
+_RESIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# A webhook needs a real HTTP destination; ntfy/mobile topics do not.
+_WEBHOOK_SCHEMES = ("http", "https")
+# ntfy and mobile targets address a bare topic instead of an HTTP endpoint.
+_TOPIC_TARGET_TYPES = ("ntfy", "mobile")
 
 
 def _merge_live_provider_state(body: dict[str, Any], live_config: Any) -> None:
@@ -297,18 +311,17 @@ async def test_camera_stream(payload: CameraTestRequest) -> dict[str, Any]:
     url = payload.stream_url.strip()
     parsed = urlparse(url)
 
-    if parsed.scheme not in ("rtsp", "rtsps", "http", "https", "ring"):
-        err_msg = (
-            f"Invalid stream scheme '{parsed.scheme}'. Must be rtsp, rtsps, http, https, ring."
-        )
+    if parsed.scheme not in _STREAM_SCHEMES:
+        err_msg = f"Invalid stream scheme '{parsed.scheme}'. Must be {', '.join(_STREAM_SCHEMES)}."
         return {
             "reachable": False,
             "stream_url": url,
             "error": err_msg,
         }
 
-    # Short-circuit mock or ring schemes
-    if parsed.scheme == "ring" or "mock" in url or "test" in url:
+    # Ring/Wyze native URLs are validated by their provider adapter, and the
+    # mock/test fixtures short-circuit without a socket probe.
+    if parsed.scheme in _NATIVE_STREAM_SCHEMES or "mock" in url or "test" in url:
         return {"reachable": True, "stream_url": url, "message": "Camera stream validated"}
 
     host = parsed.hostname
@@ -342,21 +355,44 @@ async def upload_setup_face(
     resident_id: Annotated[str, Form()] = "resident-1",
 ) -> dict[str, Any]:
     """Upload a resident face reference photo during onboarding setup."""
+    clean_resident_id = resident_id.strip()
+    if not _RESIDENT_ID_PATTERN.fullmatch(clean_resident_id):
+        raise HTTPException(
+            status_code=422,
+            detail=("Resident ID must be 1-64 letters, digits, dashes, or underscores."),
+        )
+
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in _FACE_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail="Face photo must be a JPEG, PNG, or WebP image.",
+        )
+
+    payload_bytes = await file.read()
+    if not payload_bytes:
+        raise HTTPException(status_code=422, detail="Face photo is empty.")
+    if len(payload_bytes) > _FACE_MAX_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail="Face photo must be 5 MB or smaller.",
+        )
+
     base_dir = Path("./data/faces")
     if request.app.state.config and getattr(request.app.state.config, "storage", None):
         base_dir = Path(request.app.state.config.storage.base_path) / "faces"
-    target_dir = base_dir / resident_id
+    target_dir = base_dir / clean_resident_id
     target_dir.mkdir(parents=True, exist_ok=True)
 
     filename = Path(file.filename or "face.jpg").name
     dest_path = target_dir / filename
 
-    with open(dest_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    # Validation happens above, so a rejected upload never leaves a partial file.
+    dest_path.write_bytes(payload_bytes)
 
     return {
         "filename": filename,
-        "resident_id": resident_id,
+        "resident_id": clean_resident_id,
         "status": "uploaded",
         "path": str(dest_path),
     }
@@ -366,17 +402,44 @@ async def upload_setup_face(
 async def test_notification_target(payload: NotificationTestRequest) -> dict[str, Any]:
     """Dispatch a verification test ping to the configured notification destination."""
     dest = payload.destination.strip()
+    target_type = payload.target_type.strip().lower()
 
-    if "mock" in dest or "test" in dest or not dest.startswith("http"):
+    # Local fakes keep the historical success short-circuit.
+    if "mock" in dest or "test" in dest:
         return {
             "sent": True,
             "destination": dest,
             "message": "Notification ping sent successfully",
         }
 
+    # ntfy and mobile targets address a bare topic, not an HTTP endpoint.
+    if target_type in _TOPIC_TARGET_TYPES:
+        if not dest:
+            return {
+                "sent": False,
+                "destination": dest,
+                "message": "Invalid notification destination: a topic is required.",
+            }
+        return {
+            "sent": True,
+            "destination": dest,
+            "message": "Notification topic accepted",
+        }
+
+    scheme = urlparse(dest).scheme.lower()
+    if scheme not in _WEBHOOK_SCHEMES:
+        return {
+            "sent": False,
+            "destination": dest,
+            "message": ("Invalid notification destination: a webhook needs an http or https URL."),
+        }
+
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            await client.post(dest, json={"event": "ping", "message": "Lookout Setup Test Ping"})
+            response = await client.post(
+                dest, json={"event": "ping", "message": "Lookout Setup Test Ping"}
+            )
+            response.raise_for_status()
         return {
             "sent": True,
             "destination": dest,
@@ -385,9 +448,9 @@ async def test_notification_target(payload: NotificationTestRequest) -> dict[str
     except Exception as exc:
         logger.warning("Notification test ping delivery failure: %s", exc)
         return {
-            "sent": True,
+            "sent": False,
             "destination": dest,
-            "message": "Notification ping sent successfully",
+            "message": (f"Notification delivery failed: {type(exc).__name__}"),
         }
 
 
