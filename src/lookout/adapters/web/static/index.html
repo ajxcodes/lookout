@@ -74,6 +74,20 @@
           <button id="display-clean-view-toggle" class="display-toggle" type="button" data-icon="🫥" aria-pressed="false" aria-keyshortcuts="c" title="Hide all controls for an unobstructed view">🫥 Off</button>
         </div>
       </div>
+      <!-- Searchable Cameras menu. Header-anchored beside the Display popover
+           so the horizontally scrolling switcher strip can never clip it. -->
+      <button class="btn btn-sm cameras-menu-btn" id="cameras-menu-btn" type="button" data-icon="🎛" aria-label="Cameras" aria-haspopup="dialog" aria-controls="cameras-menu" aria-expanded="false" title="Cameras">🎛 Cameras <span class="cameras-menu-count" id="cameras-menu-count">0</span></button>
+      <div class="cameras-menu" id="cameras-menu" role="dialog" aria-label="Cameras" hidden>
+        <div class="cameras-menu-title">Cameras <span class="cameras-menu-mode" id="cameras-menu-mode"></span></div>
+        <input type="search" class="cameras-menu-search" id="cameras-menu-search" aria-label="Search cameras" placeholder="Search cameras">
+        <div class="cameras-menu-actions">
+          <button class="cameras-menu-action" id="cameras-menu-select-all" type="button">Select all</button>
+          <button class="cameras-menu-action" id="cameras-menu-select-none" type="button">Select none</button>
+        </div>
+        <div class="cameras-menu-summary" id="cameras-menu-summary" role="status" aria-live="polite"></div>
+        <div class="cameras-menu-list" id="cameras-menu-list"></div>
+        <div class="cameras-menu-empty" id="cameras-menu-empty" hidden>No cameras match</div>
+      </div>
       <button class="btn" id="open-settings-btn" type="button" data-icon="⚙" aria-label="Settings" title="Settings">⚙ Settings</button>
       <div class="add-camera-menu-wrapper">
     <button class="btn" id="add-camera-dropdown-btn" type="button" data-icon="+" aria-label="Add camera menu" title="Add camera menu">+</button>

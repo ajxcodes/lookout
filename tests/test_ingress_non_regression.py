@@ -18,6 +18,7 @@ CHANGED_ASSETS = (
     STATIC / "js/utils/camera-settings.js",
     STATIC / "js/components/settings-modal.js",
     STATIC / "js/components/scrubber.js",
+    STATIC / "js/components/cameras-menu.js",
     STATIC / "js/components/switcher.js",
 )
 

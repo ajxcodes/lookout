@@ -676,6 +676,16 @@
   white-space: nowrap;
 }
 
+/* Scoped compact-chip overrides. The shared .cam-icon / .cam-name rules above
+   still size grid tiles; only the switcher chips flex/truncate. */
+.cam-tab .cam-icon {
+  flex: 0 0 auto;
+}
+
+.cam-tab .cam-name {
+  flex: 0 1 auto;
+}
+
 .tile-controls {
   position: relative;
   display: flex;
