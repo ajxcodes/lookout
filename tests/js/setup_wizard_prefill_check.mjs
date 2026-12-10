@@ -15,9 +15,23 @@ if (!jsDir) {
 
 const { documentShim } = createDom();
 
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => {
+      map.set(key, String(value));
+    },
+    removeItem: (key) => {
+      map.delete(key);
+    },
+  };
+}
+
 globalThis.document = documentShim;
 globalThis.window = {
   location: { protocol: "http:", host: "localhost", search: "", href: "" },
+  sessionStorage: makeStorage(),
   localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   addEventListener() {},
   document: documentShim,
@@ -116,7 +130,10 @@ wizard.currentStep = 1;
 wizard.aiKeyInput.value = "NEW-GEMINI-KEY-144";
 wizard.aiKeyInput.dispatch("input");
 wizard.gatherStepData();
-const editedKey = wizard.configData.gemini.api_key;
+const editedKey = wizard.pendingSecrets["gemini.api_key"];
+const geminiKeyAfterEdit = wizard.configData.gemini ? wizard.configData.gemini.api_key : undefined;
+const draftRaw = globalThis.window.sessionStorage.getItem(wizard.progressKey);
+const draftLeaksEditedKey = draftRaw === null || draftRaw.includes("NEW-GEMINI-KEY-144");
 
 assert(cameraRows === 2, `expected 2 prefilled camera rows, got ${cameraRows}`);
 assert(aiProvider === "gemini", `expected gemini provider, got ${aiProvider}`);
@@ -137,6 +154,11 @@ assert(residentCount === 1, `resident count changed to ${residentCount}`);
 assert(petCount === 1, `pet count changed to ${petCount}`);
 assert(notificationCount === 1, `notification count changed to ${notificationCount}`);
 assert(editedKey === "NEW-GEMINI-KEY-144", `edited key not gathered: ${editedKey}`);
+assert(
+  geminiKeyAfterEdit === null,
+  `configData.gemini.api_key must stay null after the edit, got ${geminiKeyAfterEdit}`
+);
+assert(draftLeaksEditedKey === false, "the serialised draft leaked the typed API key");
 
 const result = {
   cameraRows,
@@ -155,6 +177,8 @@ const result = {
   petCount,
   notificationCount,
   editedKey,
+  geminiKeyAfterEdit: geminiKeyAfterEdit === undefined ? null : geminiKeyAfterEdit,
+  draftLeaksEditedKey,
 };
 
 console.log("DOM_RESULT=" + JSON.stringify(result));

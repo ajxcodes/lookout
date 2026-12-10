@@ -2,12 +2,41 @@
  * 5-Step First-Run Onboarding Setup Wizard Controller.
  */
 import { resolveUrl } from "./utils/url.js";
-import { resolveSetupContext } from "./utils/entry-context.js";
+import { readErrorDetail } from "./utils/api.js";
+import { resolveSetupContext, SETUP_SOURCES } from "./utils/entry-context.js";
 import { ProviderAuthPanel } from "./components/provider-auth-card.js";
 import {
   NativeDiscoveryPanel,
   mergeAdoptedCameras,
 } from "./components/native-discovery.js";
+
+// Mirrors lookout.config.schema.SENSITIVE_KEYS + {session_id, totp_key} (#204).
+const WIZARD_SECRET_FIELD_NAMES = new Set([
+  "password",
+  "auth_token",
+  "refresh_token",
+  "api_key",
+  "api_id",
+  "key_id",
+  "client_secret",
+  "home_assistant_access_token",
+  "home_assistant_token",
+  "ha_access_token",
+  "access_token",
+  "mqtt_password",
+  "user_id",
+  "session_id",
+  "totp_key",
+]);
+const URL_CREDENTIAL_FIELDS = new Set(["stream_url", "camUrl"]);
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi;
+
+const AI_PROVIDER_LABELS = {
+  ollama: "Ollama (Local Private LAN)",
+  gemini: "Google Gemini Cloud",
+  opencode: "OpenCode Cloud",
+  local_edge: "Tier 3 (Edge CPU Heuristic)",
+};
 
 export class SetupWizard {
   constructor({ locationSearch, storage, navigate } = {}) {
@@ -18,16 +47,19 @@ export class SetupWizard {
           ? window.location.search || ""
           : "";
     this.context = resolveSetupContext(this.locationSearch, resolveUrl("/"));
-    this.progressKey = `lookout.setupWizard.draft.v1.${this.context.source}`;
+    this.progressKey = `lookout.setupWizard.draft.v2.${this.context.source}`;
     this.storage = storage !== undefined ? storage : this.defaultStorage();
     this.navigate = navigate || null;
     this.progressCleared = false;
+    this.purgeLegacyDrafts();
 
     this.currentStep = 1;
     this.totalSteps = 5;
 
     this.configData = this.defaultConfig();
     this.secretStatus = {};
+    this.pendingSecrets = {};
+    this.lastAiProvider = null;
     this.loadedFromExisting = false;
     this.dirty = {
       aiProvider: false,
@@ -242,7 +274,9 @@ export class SetupWizard {
     this.notifStatusPill = document.getElementById("notif-status-pill");
 
     // Step 5: Finalize
-    this.yamlPreview = document.getElementById("yaml-preview");
+    this.reviewEl = document.getElementById("setup-review");
+    this.setupError = document.getElementById("setup-error");
+    if (this.setupError) this.setupError.hidden = true;
   }
 
   bindEvents() {
@@ -275,11 +309,13 @@ export class SetupWizard {
 
     if (this.aiProviderSelect) {
       this.aiProviderSelect.addEventListener("change", () => {
+        const previous = this.lastAiProvider;
         this.dirty.aiProvider = true;
         this.dirty.aiHost = false;
         this.dirty.aiKey = false;
         this.dirty.aiModel = false;
         this.prefillAiFields(this.aiProviderSelect.value);
+        this.rememberPendingSecret(this.secretPathForProvider(previous), "");
         this.saveProgress();
       });
     }
@@ -522,11 +558,46 @@ export class SetupWizard {
   // Draft progress
   // ---------------------------------------------------------------------------
 
+  purgeLegacyDrafts() {
+    if (!this.storage) return;
+    // A v1 draft may already hold a cleartext secret, so it is deleted, not
+    // migrated. In-progress wizard state is intentionally lost once.
+    for (const source of SETUP_SOURCES) {
+      try {
+        this.storage.removeItem(`lookout.setupWizard.draft.v1.${source}`);
+      } catch (_) {
+        // Storage may be unavailable (private mode).
+      }
+    }
+  }
+
+  redactUrlForDisplay(url) {
+    if (typeof url !== "string") return url;
+    return url.replace(URL_USERINFO, "$1***@");
+  }
+
+  redactForStorage(value, key) {
+    if (Array.isArray(value)) {
+      return value.map((entry) => this.redactForStorage(entry, key));
+    }
+    if (value && typeof value === "object") {
+      const clone = {};
+      for (const [childKey, childValue] of Object.entries(value)) {
+        clone[childKey] = this.redactForStorage(childValue, childKey);
+      }
+      return clone;
+    }
+    if (key && WIZARD_SECRET_FIELD_NAMES.has(key)) return null;
+    if (key && URL_CREDENTIAL_FIELDS.has(key) && typeof value === "string") {
+      return this.redactUrlForDisplay(value);
+    }
+    return value;
+  }
+
   snapshotFormValues() {
     return {
       aiProvider: this.aiProviderSelect ? this.aiProviderSelect.value : "",
       aiHost: this.aiHostInput ? this.aiHostInput.value : "",
-      aiKey: this.aiKeyInput ? this.aiKeyInput.value : "",
       aiModel: this.aiModelInput ? this.aiModelInput.value : "",
       camId: this.camIdInput ? this.camIdInput.value : "",
       camName: this.camNameInput ? this.camNameInput.value : "",
@@ -551,7 +622,6 @@ export class SetupWizard {
     };
     setValue(this.aiProviderSelect, values.aiProvider);
     setValue(this.aiHostInput, values.aiHost);
-    setValue(this.aiKeyInput, values.aiKey);
     setValue(this.aiModelInput, values.aiModel);
     setValue(this.camIdInput, values.camId);
     setValue(this.camNameInput, values.camName);
@@ -589,12 +659,12 @@ export class SetupWizard {
       this.storage.setItem(
         this.progressKey,
         JSON.stringify({
-          version: 1,
+          version: 2,
           source: this.context.source,
           currentStep: this.currentStep,
-          configData: this.configData,
+          configData: this.redactForStorage(this.configData),
           dirty: this.dirty,
-          formValues: this.snapshotFormValues(),
+          formValues: this.redactForStorage(this.snapshotFormValues()),
           savedAt: Date.now(),
         })
       );
@@ -605,7 +675,7 @@ export class SetupWizard {
 
   restoreProgress() {
     const draft = this.readProgress();
-    if (!draft || draft.version !== 1 || draft.source !== this.context.source) return;
+    if (!draft || draft.version !== 2 || draft.source !== this.context.source) return;
 
     if (draft.configData && typeof draft.configData === "object") {
       this.configData = this.deepMerge(this.defaultConfig(), draft.configData);
@@ -666,6 +736,21 @@ export class SetupWizard {
     return "ollama";
   }
 
+  secretPathForProvider(provider) {
+    if (provider === "gemini") return "gemini.api_key";
+    if (provider === "opencode") return "opencode.api_key";
+    return null;
+  }
+
+  rememberPendingSecret(path, value) {
+    if (!path) return;
+    if (value === null || value === undefined || String(value).trim() === "") {
+      delete this.pendingSecrets[path];
+      return;
+    }
+    this.pendingSecrets[path] = value;
+  }
+
   prefillFields() {
     const provider = this.currentAiProvider();
     if (this.aiProviderSelect) this.aiProviderSelect.value = provider;
@@ -695,6 +780,8 @@ export class SetupWizard {
     let host = "";
     let model = "";
     let secretKey = null;
+
+    this.lastAiProvider = provider;
 
     if (provider === "ollama") {
       host = this.configData.ollama?.host || "";
@@ -811,12 +898,11 @@ export class SetupWizard {
       } else if (p === "gemini") {
         if (this.dirty.aiHost && host) this.configData.gemini.api_url = host;
         if (this.dirty.aiModel && model) this.configData.gemini.model = model;
-        if (this.dirty.aiKey && key) this.configData.gemini.api_key = key;
       } else if (p === "opencode") {
         if (this.dirty.aiHost && host) this.configData.opencode.api_url = host;
         if (this.dirty.aiModel && model) this.configData.opencode.model_go = model;
-        if (this.dirty.aiKey && key) this.configData.opencode.api_key = key;
       }
+      this.rememberPendingSecret(this.secretPathForProvider(p), this.dirty.aiKey ? key : "");
     } else if (this.currentStep === 3) {
       const resName = this.residentNameInput.value.trim();
       const resId = this.residentIdInput.value.trim() || "resident-1";
@@ -884,7 +970,130 @@ export class SetupWizard {
     }
   }
 
+  renderReviewSummary() {
+    if (!this.reviewEl) return;
+    for (const child of [...this.reviewEl.children]) this.reviewEl.removeChild(child);
+
+    const provider = this.aiProviderSelect ? this.aiProviderSelect.value : this.currentAiProvider();
+    const ai = this.reviewAiValues(provider);
+
+    this.appendReviewRow("System name", this.configData.system_name || "Lookout");
+    this.appendReviewRow("AI provider", AI_PROVIDER_LABELS[provider] || provider);
+    this.appendReviewRow("AI model", ai.model);
+    this.appendReviewRow("AI host", ai.host);
+    this.appendReviewRow("AI API key", this.reviewSecretStatus(provider));
+
+    const cameras = Array.isArray(this.configData.cameras) ? this.configData.cameras : [];
+    if (cameras.length === 0) {
+      this.appendReviewRow("Cameras", "None");
+    } else {
+      for (const camera of cameras) {
+        const url = this.redactUrlForDisplay(camera.stream_url || "");
+        this.appendReviewRow(
+          "Camera",
+          `${camera.name || camera.id} (${camera.id}, ${camera.camera_type || "generic"}) — ${url}`
+        );
+      }
+    }
+
+    this.appendReviewRow("Residents", this.joinNames(this.configData.residents));
+    this.appendReviewRow("Pets", this.joinNames(this.configData.pets));
+
+    const targets = Array.isArray(this.configData.notification_targets)
+      ? this.configData.notification_targets
+      : [];
+    this.appendReviewRow(
+      "Notifications",
+      targets.length === 0
+        ? "None"
+        : targets
+            .map(
+              (target) =>
+                `${target.target_type || "webhook"} → ${this.notificationDestinationDisplay(
+                  target.destination
+                )}`
+            )
+            .join(", ")
+    );
+
+    this.appendReviewRow("Storage", this.configData.storage?.base_path || "None");
+    this.appendReviewRow(
+      "Retention",
+      `${this.configData.storage?.routine_retention_days ?? 7} routine / ${
+        this.configData.storage?.critical_retention_days ?? 30
+      } critical days`
+    );
+  }
+
+  reviewAiValues(provider) {
+    if (provider === "gemini") {
+      return {
+        model: this.configData.gemini?.model || "",
+        host: this.configData.gemini?.api_url || "",
+      };
+    }
+    if (provider === "opencode") {
+      return {
+        model: this.configData.opencode?.model_go || "",
+        host: this.configData.opencode?.api_url || "",
+      };
+    }
+    if (provider === "ollama") {
+      return {
+        model: this.configData.ollama?.model || "",
+        host: this.configData.ollama?.host || "",
+      };
+    }
+    return { model: "", host: "" };
+  }
+
+  reviewSecretStatus(provider) {
+    const path = this.secretPathForProvider(provider);
+    if (!path) return "None";
+    if (this.pendingSecrets[path]) return "new key will be saved (hidden)";
+    if (this.secretStatus[path]) return "configured (hidden)";
+    return "not set";
+  }
+
+  joinNames(entries) {
+    const names = (Array.isArray(entries) ? entries : [])
+      .map((entry) => (entry && entry.name ? String(entry.name) : ""))
+      .filter(Boolean);
+    return names.length === 0 ? "None" : names.join(", ");
+  }
+
+  notificationDestinationDisplay(destination) {
+    const value = typeof destination === "string" ? destination : "";
+    if (!value) return "None";
+    try {
+      const parsed = new URL(value);
+      return parsed.host || value;
+    } catch (_) {
+      return value;
+    }
+  }
+
+  appendReviewRow(label, value) {
+    if (!this.reviewEl) return;
+    const row = document.createElement("div");
+    row.className = "setup-review-row";
+
+    const term = document.createElement("span");
+    term.className = "setup-review-term";
+    term.textContent = label;
+
+    const valueEl = document.createElement("span");
+    valueEl.className = "setup-review-value";
+    valueEl.textContent =
+      value === null || value === undefined || value === "" ? "None" : String(value);
+
+    row.appendChild(term);
+    row.appendChild(valueEl);
+    this.reviewEl.appendChild(row);
+  }
+
   updateStepView() {
+    this.clearSetupError();
     this.indicators.forEach((ind, idx) => {
       const stepIdx = idx + 1;
       ind.classList.toggle("active", stepIdx === this.currentStep);
@@ -919,8 +1128,45 @@ export class SetupWizard {
           enabled: true,
         });
       }
-      this.yamlPreview.textContent = JSON.stringify(this.configData, null, 2);
+      this.renderReviewSummary();
     }
+  }
+
+  buildFinalizePayload() {
+    const payload = JSON.parse(JSON.stringify(this.configData));
+    for (const [path, value] of Object.entries(this.pendingSecrets)) {
+      const parts = path.split(".");
+      let node = payload;
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        const part = parts[i];
+        if (!node[part] || typeof node[part] !== "object") node[part] = {};
+        node = node[part];
+      }
+      node[parts[parts.length - 1]] = value;
+    }
+    return payload;
+  }
+
+  findRedactedStreamUrl(payload) {
+    const cameras = Array.isArray(payload?.cameras) ? payload.cameras : [];
+    for (const camera of cameras) {
+      if (typeof camera.stream_url === "string" && camera.stream_url.includes("***@")) {
+        return `Camera "${camera.name || camera.id}" (${camera.id}) needs its stream URL re-entered: the saved draft stripped its credentials. Remove and re-add the camera, then finalize.`;
+      }
+    }
+    return null;
+  }
+
+  showSetupError(message) {
+    if (!this.setupError) return;
+    this.setupError.textContent = String(message || "");
+    this.setupError.hidden = false;
+  }
+
+  clearSetupError() {
+    if (!this.setupError) return;
+    this.setupError.textContent = "";
+    this.setupError.hidden = true;
   }
 
   async finalize() {
@@ -929,7 +1175,15 @@ export class SetupWizard {
       return;
     }
 
+    this.clearSetupError();
     this.gatherStepData();
+    const payload = this.buildFinalizePayload();
+    const blocked = this.findRedactedStreamUrl(payload);
+    if (blocked) {
+      this.showSetupError(blocked);
+      return;
+    }
+
     this.btnFinalize.disabled = true;
     this.btnFinalize.textContent = "Writing Configuration...";
 
@@ -937,19 +1191,19 @@ export class SetupWizard {
       const res = await fetch(resolveUrl("/api/setup/finalize"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(this.configData),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.detail || "Setup finalization failed");
+        throw new Error((await readErrorDetail(res)) || "Setup finalization failed.");
       }
 
       // Success - Return to the launch surface (the viewer by default).
+      this.pendingSecrets = {};
       this.clearProgress();
       this.navigateTo(this.context.returnPath);
     } catch (err) {
-      alert(`Error finalizing setup: ${err.message}`);
+      this.showSetupError(`Could not finalize setup: ${err.message}`);
       this.btnFinalize.disabled = false;
       this.btnFinalize.textContent = "Finalize & Launch";
     }
