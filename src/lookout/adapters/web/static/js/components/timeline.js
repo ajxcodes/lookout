@@ -106,17 +106,23 @@ export class TimelineList {
 
   getEntityBadges(evt) {
     const badges = [];
-    if (evt.is_pet_elimination || evt.category === "pet_elimination") {
-      const petName =
-        (evt.matched_entities &&
-          evt.matched_entities.find((e) => !e.toLowerCase().includes("civic"))) ||
-        "Mochi";
-      badges.push(`<span class="entity-badge elimination">🐶 ${petName}: Pooping</span>`);
+    const isElimination = Boolean(evt.is_pet_elimination || evt.category === "pet_elimination");
+    const eliminationPet = isElimination
+      ? (evt.matched_entities &&
+          evt.matched_entities.find((e) => !e.toLowerCase().includes("civic")))
+      : null;
+    if (isElimination) {
+      let label = "🐾 Pet elimination detected";
+      if (eliminationPet) label += ` — ${eliminationPet}`;
+      badges.push(`<span class="entity-badge elimination">${label}</span>`);
     }
 
     if (evt.matched_entities && Array.isArray(evt.matched_entities)) {
       evt.matched_entities.forEach((m) => {
         const lower = m.toLowerCase();
+        if (isElimination && eliminationPet && m === eliminationPet) {
+          return;
+        }
         if (
           lower.includes("civic") ||
           lower.includes("honda") ||
@@ -124,8 +130,8 @@ export class TimelineList {
           lower.includes("vehicle")
         ) {
           badges.push(`<span class="entity-badge vehicle">🚗 ${m}</span>`);
-        } else if (lower.includes("mochi") || lower.includes("dog") || lower.includes("cat")) {
-          if (!evt.is_pet_elimination && evt.category !== "pet_elimination") {
+        } else if (lower.includes("dog") || lower.includes("cat") || lower.includes("pet")) {
+          if (!isElimination) {
             badges.push(`<span class="entity-badge pet">🐶 ${m}</span>`);
           }
         } else {

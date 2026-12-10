@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from lookout.domain.copy import describe_event
 from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
@@ -63,7 +64,7 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "timestamp": event.timestamp.isoformat(),
         "category": event.category.value,
         "threat_level": int(event.threat_level),
-        "summary": event.summary,
+        "summary": describe_event(event),
         "metrics": serialize_metrics(event.metrics),
         "provenance": [serialize_provenance(p) for p in event.provenance],
         "resident_id": event.resident_id,

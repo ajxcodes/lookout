@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -400,6 +401,9 @@ class PostureResult:
     posture: str
     confidence: float = 0.0
     telemetry: dict[str, Any] = field(default_factory=dict)
+    source: str = "none"
+    reason: str = ""
+    confirmed: bool = False
 
 
 @dataclass
@@ -438,7 +442,13 @@ class LightMLObjectDetector:
         self.model_path = model_path
         self.confidence_threshold = confidence_threshold
         self.max_entities = max_entities
-        self.pet_classifier = pet_classifier or PetPostureClassifier()
+        self.posture_min_frames = config.elimination_min_frames if config else 3
+        if pet_classifier is not None:
+            self.pet_classifier: PetPostureClassifier | None = pet_classifier
+        elif config is None or config.posture_detection:
+            self.pet_classifier = PetPostureClassifier()
+        else:
+            self.pet_classifier = None
         self.zone_evaluator = zone_evaluator
         self.entity_matcher = entity_matcher
         self.npu_runtime = npu_runtime
@@ -586,10 +596,17 @@ class LightMLObjectDetector:
                 sustained_elimination=False,
                 best_frame_bytes=None,
                 best_confidence=0.0,
-                telemetry={"frames_analyzed": 0, "elimination_frames": 0, "pet_detections": 0},
+                telemetry={
+                    "frames_analyzed": 0,
+                    "elimination_frames": 0,
+                    "pet_detections": 0,
+                    "max_consecutive_elimination_frames": 0,
+                    "min_consecutive_frames": self.posture_min_frames,
+                    "evidence_source": "none",
+                },
             )
 
-        classifier = pet_classifier or self.pet_classifier or PetPostureClassifier()
+        classifier = pet_classifier or self.pet_classifier
         z_evaluator = zone_evaluator or self.zone_evaluator
         matcher = entity_matcher or self.entity_matcher
 
@@ -600,6 +617,9 @@ class LightMLObjectDetector:
 
         pet_frame_count: int = 0
         elimination_frame_count: int = 0
+        consecutive_elimination_frames: int = 0
+        max_consecutive_elimination_frames: int = 0
+        evidence_source: str = "none"
         posture_samples: list[dict[str, Any]] = []
 
         for frame in frames:
@@ -637,26 +657,36 @@ class LightMLObjectDetector:
                 for b in boxes:
                     if b.label in ("dog", "cat", "pet"):
                         has_pet = True
-                        res = classifier.classify_posture(b, frame)
-                        if getattr(res, "is_elimination", False):
+                        res = classifier.classify_posture(b)
+                        tel = getattr(res, "telemetry", {})
+                        if isinstance(tel, dict) and tel:
+                            posture_samples.append(tel)
+                        if getattr(res, "confirmed", False):
                             has_elimination = True
-                            tel = getattr(res, "telemetry", {})
-                            if tel:
-                                posture_samples.append(tel)
+                            evidence_source = "keypoints"
                             break
             if has_pet:
                 pet_frame_count += 1
             if has_elimination:
                 elimination_frame_count += 1
+                consecutive_elimination_frames += 1
+                max_consecutive_elimination_frames = max(
+                    max_consecutive_elimination_frames, consecutive_elimination_frames
+                )
+            else:
+                consecutive_elimination_frames = 0
 
         pet_ratio = (elimination_frame_count / pet_frame_count) if pet_frame_count > 0 else 0.0
-        sustained_elimination = elimination_frame_count >= 2
+        sustained_elimination = max_consecutive_elimination_frames >= self.posture_min_frames
 
         telemetry = {
             "frames_analyzed": len(frames),
             "pet_frames": pet_frame_count,
             "elimination_frames": elimination_frame_count,
             "elimination_ratio": pet_ratio,
+            "max_consecutive_elimination_frames": max_consecutive_elimination_frames,
+            "min_consecutive_frames": self.posture_min_frames,
+            "evidence_source": evidence_source,
             "posture_samples": posture_samples,
         }
 
@@ -703,62 +733,108 @@ class IlluminationFilter:
 
 
 class PetPostureClassifier:
-    """Classifies pet posture (standing, walking, squatting/elimination) via geometric pose."""
+    """Classifies pet posture from validated structured keypoint evidence only."""
 
-    def __init__(self, elimination_threshold: float = 0.70) -> None:
+    _REQUIRED_KEYPOINTS = ("spine_curvature", "hip_drop_ratio")
+    _MIN_KEYPOINT_CONFIDENCE = 0.6
+
+    def __init__(self, elimination_threshold: float = 0.5, *, enabled: bool = True) -> None:
         self.elimination_threshold = elimination_threshold
+        self.enabled = enabled
+
+    def _rejected(self, source: str, reason: str, posture: str = "unknown") -> PostureResult:
+        telemetry = {"source": source, "reason": reason, "confirmed": False}
+        return PostureResult(
+            is_elimination=False,
+            posture=posture,
+            confidence=0.0,
+            telemetry=telemetry,
+            source=source,
+            reason=reason,
+            confirmed=False,
+        )
+
+    def _validate_keypoints(self, payload: Mapping[str, Any]) -> dict[str, float] | None:
+        """Return the validated numeric keypoints, or ``None`` when unusable."""
+        values: dict[str, float] = {}
+        for key in self._REQUIRED_KEYPOINTS:
+            raw = payload.get(key)
+            if raw is None:
+                return None
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                return None
+            values[key] = value
+
+        raw_confidence = payload.get("keypoint_confidence", 1.0)
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+            return None
+        if confidence < self._MIN_KEYPOINT_CONFIDENCE:
+            return None
+        values["keypoint_confidence"] = confidence
+        return values
 
     def classify_posture(
         self,
         box: BoundingBox,
-        keypoints_or_bytes: bytes | dict[str, Any] | None = None,
+        evidence: Mapping[str, Any] | None = None,
     ) -> PostureResult:
-        """Evaluate pet posture to detect squatting / elimination posture in <20ms."""
-        # Check payload hints
-        if isinstance(keypoints_or_bytes, bytes):
-            text = keypoints_or_bytes.lower()
-            if b"squat" in text or b"elimination" in text or b"poop" in text or b"urinat" in text:
-                return PostureResult(
-                    is_elimination=True,
-                    posture="squatting",
-                    confidence=0.94,
-                    telemetry={
-                        "spine_curvature": 0.82,
-                        "hip_drop_ratio": 0.68,
-                        "tail_angle_deg": -42.0,
-                    },
+        """Evaluate pet posture from structured keypoints; box geometry never confirms."""
+        if not self.enabled:
+            return self._rejected("disabled", "posture_detection_disabled")
+
+        if evidence is not None:
+            if not isinstance(evidence, Mapping):
+                # Raw frame bytes are never decoded or scanned for pose cues.
+                return self._rejected("none", "invalid_evidence")
+            keypoints = self._validate_keypoints(evidence)
+            if keypoints is None:
+                return self._rejected("keypoints", "invalid_keypoints")
+            if (
+                keypoints["spine_curvature"] > 0.6
+                and keypoints["hip_drop_ratio"] >= self.elimination_threshold
+            ):
+                telemetry: dict[str, Any] = dict(keypoints)
+                telemetry.update(
+                    {"source": "keypoints", "reason": "confirmed_keypoints", "confirmed": True}
                 )
-        elif isinstance(keypoints_or_bytes, dict):
-            spine = float(keypoints_or_bytes.get("spine_curvature", 0.0))
-            hip_drop = float(keypoints_or_bytes.get("hip_drop_ratio", 0.0))
-            if spine > 0.6 and hip_drop > 0.5:
                 return PostureResult(
                     is_elimination=True,
                     posture="squatting",
                     confidence=0.91,
-                    telemetry=keypoints_or_bytes,
+                    telemetry=telemetry,
+                    source="keypoints",
+                    reason="confirmed_keypoints",
+                    confirmed=True,
                 )
+            return self._rejected("keypoints", "invalid_keypoints")
 
-        # Geometric aspect ratio heuristic from bounding box:
-        # A squatting dog compresses vertically (width relative to height increases)
-        w = max(0.01, box.x_max - box.x_min)
-        h = max(0.01, box.y_max - box.y_min)
-        aspect_ratio = w / h
-
-        # If bounding box is strongly squat-shaped (aspect ratio > 1.1)
-        if aspect_ratio >= 1.1:
-            return PostureResult(
-                is_elimination=True,
-                posture="squatting",
-                confidence=0.88,
-                telemetry={"aspect_ratio": aspect_ratio, "posture": "squatting"},
-            )
-
+        # A bounding box alone carries no pose evidence: aspect ratio is recorded
+        # for explainability but can never promote an elimination.
+        width = max(0.01, box.x_max - box.x_min)
+        height = max(0.01, box.y_max - box.y_min)
+        aspect_ratio = width / height
+        telemetry = {
+            "aspect_ratio": aspect_ratio,
+            "source": "aspect_only",
+            "reason": "insufficient_evidence",
+            "confirmed": False,
+        }
         return PostureResult(
             is_elimination=False,
-            posture="standing",
-            confidence=0.85,
-            telemetry={"aspect_ratio": aspect_ratio, "posture": "standing"},
+            posture="unknown",
+            confidence=0.0,
+            telemetry=telemetry,
+            source="aspect_only",
+            reason="insufficient_evidence",
+            confirmed=False,
         )
 
 

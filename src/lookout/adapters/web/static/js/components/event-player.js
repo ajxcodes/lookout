@@ -540,10 +540,7 @@ export function updateAiDetailsCard(eventItem) {
         const lower = entity.toLowerCase();
         let icon = "🏷️";
         let label = entity;
-        if (lower.includes("mochi")) {
-          icon = "🐾";
-          label = "Mochi (Family Dog)";
-        } else if (lower.includes("dog") || lower.includes("pet")) {
+        if (lower.includes("dog") || lower.includes("pet") || lower.includes("cat")) {
           icon = "🐾";
         } else if (lower.includes("courier") || lower.includes("package") || lower.includes("delivery")) {
           icon = "📦";
@@ -565,7 +562,7 @@ export function updateAiDetailsCard(eventItem) {
       } else if (cat.includes("resident")) {
         chipItems.push({ icon: "👤", label: "Person" });
       } else if (cat.includes("pet") || cat.includes("dog")) {
-        chipItems.push({ icon: "🐾", label: "Mochi (Family Dog)" });
+        chipItems.push({ icon: "🐾", label: "Pet" });
       } else if (cat.includes("vehicle") || cat.includes("car")) {
         chipItems.push({ icon: "🚗", label: "Vehicle" });
       } else {
