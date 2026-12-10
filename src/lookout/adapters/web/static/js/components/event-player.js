@@ -8,6 +8,7 @@ import {
   getDisplayTimezone,
 } from "../utils/timezone.js";
 import { ZoomController } from "./zoom-controller.js";
+import { renderStoryInto, storyFromEvent } from "./story.js";
 
 export class EventPlayer {
   constructor({
@@ -596,4 +597,8 @@ export function updateAiDetailsCard(eventItem) {
   if (summaryEl) {
     summaryEl.textContent = eventItem.summary || "Event detected and cataloged.";
   }
+
+  // 6. Structured Pass 2 story ("What happened")
+  const storyBlock = document.getElementById("ai-story-block");
+  renderStoryInto(storyBlock, storyFromEvent(eventItem));
 }

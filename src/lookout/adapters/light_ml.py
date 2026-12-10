@@ -14,6 +14,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from lookout.config.schema import LightMLConfig, PolygonZoneConfig
 from lookout.domain.models import BoundingBox
+from lookout.domain.story import FrameObservation, TimedFrame
 
 logger = logging.getLogger(__name__)
 
@@ -417,6 +418,9 @@ class ClipAnalysisResult:
     best_frame_bytes: bytes | None = None
     best_confidence: float = 0.0
     telemetry: dict[str, Any] = field(default_factory=dict)
+    observations: list[FrameObservation] = field(default_factory=list)
+    backend: str = "unknown"
+    unavailable_reason: str | None = None
 
 
 class LightMLObjectDetector:
@@ -579,6 +583,150 @@ class LightMLObjectDetector:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return boxes, elapsed_ms
 
+    def analyze_timed_frames(
+        self,
+        frames: list[TimedFrame],
+        camera_id: str | None = None,
+        pet_classifier: PetPostureClassifier | None = None,
+        zone_evaluator: SpatialZoneEvaluator | None = None,
+        entity_matcher: Any = None,
+        **_kwargs: Any,
+    ) -> ClipAnalysisResult:
+        """Analyze timestamped frames with the *real* backend and record observations.
+
+        The byte-cue fallback in :meth:`detect_objects` is deliberately bypassed:
+        a story may only be fabricated from actual inference.
+        """
+        if not frames:
+            return ClipAnalysisResult(
+                frames_analyzed=0,
+                tracked_entities=[],
+                traversed_zones=[],
+                sustained_elimination=False,
+                backend="unavailable",
+                unavailable_reason="no_frames",
+                telemetry={"frames_analyzed": 0, "backend": "unavailable", "frames": 0},
+            )
+
+        classifier = pet_classifier or self.pet_classifier
+        z_evaluator = zone_evaluator or self.zone_evaluator
+        observations: list[FrameObservation] = []
+        tracked_entities: list[str] = []
+        traversed_zones: list[str] = []
+        best_confidence = 0.0
+        backend = "unavailable"
+        provider: str | None = None
+        unavailable_reason: str | None = None
+        analyzed = 0
+        consecutive_elimination = 0
+        max_consecutive_elimination = 0
+
+        for frame in frames:
+            outcome = self.detect_outcome(frame.data)
+            if outcome.backend == "unavailable":
+                unavailable_reason = outcome.unavailable_reason
+                break
+            backend = outcome.backend
+            provider = self._active_provider_label()
+            analyzed += 1
+            frame_elimination = False
+            for box in outcome.boxes:
+                label = str(box.label)
+                entity = str(box.entity_name or label)
+                confidence = float(box.confidence)
+                best_confidence = max(best_confidence, confidence)
+                zone_id: str | None = None
+                if z_evaluator is not None:
+                    resolved = z_evaluator.resolve_zone(box, camera_id=camera_id)
+                    if resolved is not None:
+                        zone_id = (
+                            getattr(resolved, "id", None)
+                            or getattr(resolved, "name", None)
+                            or str(resolved)
+                        )
+                        if zone_id and (not traversed_zones or traversed_zones[-1] != zone_id):
+                            traversed_zones.append(zone_id)
+                posture: str | None = None
+                if classifier is not None and label in ("dog", "cat", "pet"):
+                    try:
+                        posture_result = classifier.classify_posture(box)
+                    except Exception:  # noqa: BLE001 - posture is best effort
+                        posture_result = None
+                    if posture_result is not None:
+                        confirmed = getattr(posture_result, "confirmed", False)
+                        posture = "elimination" if confirmed else "standing"
+                        if posture == "elimination":
+                            frame_elimination = True
+                observations.append(
+                    FrameObservation(
+                        at=frame.at,
+                        entity=entity,
+                        label=label,
+                        confidence=confidence,
+                        bbox=(
+                            float(box.x_min),
+                            float(box.y_min),
+                            float(box.x_max),
+                            float(box.y_max),
+                        ),
+                        zone_id=zone_id,
+                        posture=posture,
+                    )
+                )
+                if entity not in tracked_entities:
+                    tracked_entities.append(entity)
+            if frame_elimination:
+                consecutive_elimination += 1
+                max_consecutive_elimination = max(
+                    max_consecutive_elimination, consecutive_elimination
+                )
+            else:
+                consecutive_elimination = 0
+
+        if analyzed == 0:
+            return ClipAnalysisResult(
+                frames_analyzed=0,
+                tracked_entities=[],
+                traversed_zones=[],
+                sustained_elimination=False,
+                backend=backend,
+                unavailable_reason=unavailable_reason,
+                telemetry={
+                    "frames_analyzed": 0,
+                    "backend": backend,
+                    "provider": provider,
+                    "model_path": self.model_path,
+                    "frames": len(frames),
+                    "observations": 0,
+                },
+            )
+
+        telemetry = {
+            "frames_analyzed": analyzed,
+            "backend": backend,
+            "provider": provider,
+            "model_path": self.model_path,
+            "frames": len(frames),
+            "observations": len(observations),
+            "min_consecutive_frames": self.posture_min_frames,
+            "max_consecutive_elimination_frames": max_consecutive_elimination,
+        }
+        return ClipAnalysisResult(
+            frames_analyzed=analyzed,
+            tracked_entities=tracked_entities,
+            traversed_zones=traversed_zones,
+            sustained_elimination=(max_consecutive_elimination >= self.posture_min_frames),
+            best_confidence=best_confidence,
+            telemetry=telemetry,
+            observations=observations,
+            backend=backend,
+            unavailable_reason=unavailable_reason,
+        )
+
+    def _active_provider_label(self) -> str | None:
+        provider = getattr(self.onnx, "active_provider", None)
+        return str(provider) if provider else None
+
     def analyze_clip_frames(
         self,
         frames: list[bytes],
@@ -588,6 +736,7 @@ class LightMLObjectDetector:
         entity_matcher: Any = None,
     ) -> ClipAnalysisResult:
         """Asynchronously analyze multiple sampled video clip frames across time."""
+        legacy_backend = self._legacy_backend()
         if not frames:
             return ClipAnalysisResult(
                 frames_analyzed=0,
@@ -596,6 +745,7 @@ class LightMLObjectDetector:
                 sustained_elimination=False,
                 best_frame_bytes=None,
                 best_confidence=0.0,
+                backend=legacy_backend,
                 telemetry={
                     "frames_analyzed": 0,
                     "elimination_frames": 0,
@@ -698,7 +848,18 @@ class LightMLObjectDetector:
             best_frame_bytes=best_frame_bytes,
             best_confidence=best_confidence,
             telemetry=telemetry,
+            backend=legacy_backend,
         )
+
+    def _legacy_backend(self) -> str:
+        """Return the backend the legacy clip analyzer can actually run on."""
+        if self.config is not None and self.config.enabled is False:
+            return "unavailable"
+        if self.onnx.available:
+            return "onnx"
+        if self.npu_runtime is not None and self.npu_runtime.is_available():
+            return "npu"
+        return "unavailable"
 
 
 class IlluminationFilter:

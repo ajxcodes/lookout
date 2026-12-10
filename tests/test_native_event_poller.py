@@ -1242,3 +1242,70 @@ async def test_local_only_camera_is_not_polled() -> None:
     await poller._tick()
     assert adapter.since_calls == []
     assert ingested == []
+
+
+async def test_poller_attaches_clip_window_and_frame_metadata(tmp_path: Any) -> None:
+    """TR-17: the poller attaches the recorded window and sampled frames."""
+    from pathlib import Path
+
+    class ClipCapableAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"clip" * 64)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-frames",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    clip_ready: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "evt-frames", "camera_id": camera_id}
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready.append(evt)
+        clip_done.set()
+
+    extractor_calls: list[tuple[str, int]] = []
+
+    def extractor(path: str, count: int) -> list[bytes]:
+        extractor_calls.append((path, count))
+        return [b"\xff\xd8frame-%d\xff\xd9" % index for index in range(count)]
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        clip_frame_extractor=extractor,
+        story_frames_per_clip=12,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert extractor_calls and extractor_calls[0][1] == 12
+    updated = clip_ready[0]
+    assert updated["clip_started_at"]
+    assert updated["clip_duration_seconds"] == 10.0
+    assert updated["clip_source"] == "provider"
+    assert updated["clip_media_uri"] == "/media/events/door_evt-frames.mp4"
+    assert len(updated["clip_frame_samples"]) == 12
+    assert len(updated["clip_frame_times"]) == 12

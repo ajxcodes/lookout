@@ -5,7 +5,43 @@ from __future__ import annotations
 from typing import Any
 
 from lookout.config.schema import RING_CONTINUOUS_UNSUPPORTED_REASON, CameraConfig
+from lookout.domain.frame_window import WindowPolicy
 from lookout.domain.models import ThreatLevel
+
+
+def window_policy_from(recorder: Any, duration: float | None = None) -> WindowPolicy:
+    """Coerce a recorder's window policy (or a test double) into ``WindowPolicy``.
+
+    Falls back to the documented 5 s-before/5 s-after defaults when the object
+    does not expose a policy at all.
+    """
+    provider = getattr(recorder, "effective_window_policy", None)
+    if not callable(provider):
+        provider = getattr(recorder, "window_policy", None)
+    if callable(provider):
+        try:
+            policy = provider(duration) if duration is not None else provider()
+        except TypeError:
+            try:
+                policy = provider()
+            except Exception:  # noqa: BLE001 - best-effort coercion
+                policy = None
+        except Exception:  # noqa: BLE001 - best-effort coercion
+            policy = None
+        if isinstance(policy, WindowPolicy):
+            return policy
+        if policy is not None:
+            try:
+                return WindowPolicy(
+                    pre_seconds=float(getattr(policy, "pre_seconds", 5.0)),
+                    post_seconds=float(getattr(policy, "post_seconds", 5.0)),
+                    max_side_seconds=float(getattr(policy, "max_side_seconds", 30.0)),
+                    step_seconds=float(getattr(policy, "step_seconds", 5.0)),
+                    quiet_seconds=float(getattr(policy, "quiet_seconds", 5.0)),
+                )
+            except (TypeError, ValueError):
+                pass
+    return WindowPolicy()
 
 
 def continuous_recording_support(cam: CameraConfig) -> tuple[bool, str | None]:

@@ -89,4 +89,8 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "is_pet_elimination": event.is_pet_elimination(),
         "bookmarked": bool(event.bookmarked or event.metadata.get("bookmarked", False)),
         "storage_tier": event.metadata.get("storage_tier", "local"),
+        "story": event.metadata.get("story"),
+        "pass2": event.metadata.get("pass2"),
+        "scene_id": event.metadata.get("scene_id"),
+        "corrected": bool(event.metadata.get("corrected", False)),
     }

@@ -712,6 +712,10 @@ class ContinuousRecorderService:
             return None
         return self._rings.get(str(camera_id))
 
+    def has_buffer(self, camera_id: str) -> bool:
+        """Whether the camera currently owns a rolling frame buffer."""
+        return self._ring_for(str(camera_id)) is not None
+
     def _ensure_ring(self, camera_id: str) -> FrameRing:
         ring = self._rings.get(camera_id)
         if ring is None:
@@ -942,15 +946,15 @@ class ContinuousRecorderService:
         """Resolve the absolute window around ``anchor`` for a camera."""
         return resolve_window(anchor, activity, self._window_policy())
 
-    def window_frames(
+    def window_samples(
         self,
         camera_id: str,
         anchor: datetime,
         *,
         activity: Sequence[datetime] = (),
         max_samples: int | None = None,
-    ) -> list[bytes]:
-        """Return evenly-spaced buffered frames across the resolved window."""
+    ) -> list[FrameSample]:
+        """Return evenly-spaced timestamped buffered frames across the window."""
         cid = str(camera_id)
         if not isinstance(anchor, datetime):
             return []
@@ -960,13 +964,29 @@ class ContinuousRecorderService:
             ring = self._rings.get(cid)
         if ring is None:
             return []
-        samples = [sample.data for sample in ring.between(window.start, window.end)]
+        samples = ring.between(window.start, window.end)
         count = (
             int(max_samples)
             if max_samples is not None
             else int(self._cfg("window_max_samples", 12))
         )
         return evenly_spaced(samples, count)
+
+    def window_frames(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        activity: Sequence[datetime] = (),
+        max_samples: int | None = None,
+    ) -> list[bytes]:
+        """Return evenly-spaced buffered frames across the resolved window."""
+        return [
+            sample.data
+            for sample in self.window_samples(
+                camera_id, anchor, activity=activity, max_samples=max_samples
+            )
+        ]
 
     def latest_frame(self, camera_id: str) -> bytes | None:
         """Return the newest fresh buffered frame, else ``None``."""

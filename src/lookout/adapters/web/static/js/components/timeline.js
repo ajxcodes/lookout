@@ -12,6 +12,16 @@ import {
   zonedDayKey,
   zonedHour,
 } from "../utils/timezone.js";
+import { storyFromEvent, storyTimelineRows } from "./story.js";
+
+function escapeStoryText(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
 
 export class TimelineList {
   constructor({ container, onSelectEvent, onDeleteEvent }) {
@@ -318,6 +328,26 @@ export class TimelineList {
         ? ` title="${eventTime.localTitle.replaceAll('"', "&quot;")}"`
         : "";
 
+      const story = storyFromEvent(evt);
+      const storyRows = storyTimelineRows(story);
+      const storySection = story
+        ? `<details class="event-story">
+            <summary class="event-story-summary">${escapeStoryText(story.summary || "What happened")}</summary>
+            <ul class="event-story-list">
+              ${storyRows
+                .map(
+                  (row) =>
+                    `<li class="event-story-row">${escapeStoryText(
+                      [row.time, row.action, row.entity, row.zone ? `(${row.zone})` : ""]
+                        .filter(Boolean)
+                        .join(" · ")
+                    )}</li>`
+                )
+                .join("")}
+            </ul>
+          </details>`
+        : "";
+
       card.innerHTML = `
         <div class="thumb-wrap">
           <img class="event-thumb" src="${thumbUrl}" alt="Event poster" onerror="this.src='${placeholderUrl}'" />
@@ -332,6 +362,7 @@ export class TimelineList {
             <span class="event-time"${timeTitleAttr}>${this.formatRelativeTime(evt.timestamp)}</span>
           </div>
           <div class="event-summary" title="${evt.summary || ""}">${evt.summary || "Motion detected"}</div>
+          ${storySection}
           ${entityBadges}
           <div class="telemetry-row">
             ${provBadge}
