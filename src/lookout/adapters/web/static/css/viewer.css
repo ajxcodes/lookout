@@ -1484,15 +1484,65 @@
 }
 
 .badge-stream.live_rtc {
-  background-color: var(--badge-live-bg);
-  color: var(--badge-live-fg);
-  border: 1px solid var(--badge-live-border);
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--badge-generic-border);
 }
 
 .badge-stream.on_demand {
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--badge-generic-border);
+}
+
+/* Truthful tile status. The stream-mode badge above is only mode metadata;
+   this badge is the single carrier of the live state (Connecting/Live/
+   Snapshot/Offline), including its colour. */
+.badge-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--badge-generic-border);
+}
+
+.badge-status[data-state="connecting"] {
   background-color: var(--badge-ondemand-bg);
   color: var(--badge-ondemand-fg);
-  border: 1px solid var(--badge-ondemand-border);
+  border-color: var(--badge-ondemand-border);
+}
+
+.badge-status[data-state="live"] {
+  background-color: var(--badge-live-bg);
+  color: var(--badge-live-fg);
+  border-color: var(--badge-live-border);
+}
+
+.badge-status[data-state="snapshotFallback"] {
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border-color: var(--badge-generic-border);
+}
+
+.badge-status[data-state="unavailable"] {
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--color-danger);
+}
+
+/* Focus-stage state badge. It sits on the video surface (not the auto-hiding
+   control bar) so the truthful state stays readable in every layout mode. */
+.focus-status-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 26;
+  pointer-events: none;
 }
 
 /* Media Badges in Timeline */
@@ -1922,7 +1972,10 @@
 .tile-badges {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .tile-stage {
@@ -2003,6 +2056,8 @@
   background-size: cover;
   background-position: center;
   display: flex;
+  flex-direction: column;
+  gap: 6px;
   align-items: center;
   justify-content: center;
 }
@@ -2042,7 +2097,23 @@
   pointer-events: none;
 }
 
+/* The state machine toggles the `hidden` property; these element-specific
+   display rules would otherwise beat the UA [hidden] rule. */
+.tile-video[hidden],
+.tile-overlay[hidden],
+.live-duration-badge[hidden],
 .tile-live-status[hidden] {
+  display: none;
+}
+
+/* CSS backstop for the same surface invariant the JS applier owns: only the
+   live state may show the video, and only the live state may hide the
+   snapshot overlay. */
+.camera-grid-tile[data-state="live"] .tile-overlay {
+  display: none;
+}
+
+.camera-grid-tile:not([data-state="live"]) .tile-video {
   display: none;
 }
 

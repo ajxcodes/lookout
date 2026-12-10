@@ -109,6 +109,9 @@
             <!-- Live WebRTC Video -->
             <video class="video-player" id="live-video" autoplay playsinline muted style="display:none;"></video>
 
+            <!-- Truthful live-state badge, driven by LivePlayer's state machine -->
+            <span class="badge-status focus-status-badge" id="live-status-badge" data-state="snapshotFallback">Snapshot</span>
+
             <!-- Recorded Event Video -->
             <video class="video-player" id="event-video" playsinline controls style="display:none;"></video>
 
@@ -124,7 +127,7 @@
               <button class="start-live-btn" id="start-live-btn" type="button">
                 ▶ Start Live Stream
               </button>
-              <div class="live-unavailable-status" id="live-unavailable-status" role="status" style="display:none;"></div>
+              <div class="live-unavailable-status" id="live-unavailable-status" role="status" hidden></div>
             </div>
           </div>
 

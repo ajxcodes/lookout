@@ -8,11 +8,19 @@ import { buildCameraManagementControls } from "./camera-management.js";
 import {
   LIVE_MAX_ATTEMPTS,
   LIVE_MEDIA_READY_TIMEOUT_MS,
+  LIVE_RECONNECT_GRACE_MS,
+  LIVE_STABLE_RESET_MS,
   liveUnavailableControlTitle,
   liveUnavailableMessage,
   retryDelayForAttempt,
   SNAPSHOT_FALLBACK_POLL_MS,
 } from "../utils/live-health.js";
+import {
+  LiveTileStateMachine,
+  surfacesForState,
+  TileState,
+  tileStateBadge,
+} from "../utils/live-tile-state.js";
 import { formatClock, formatLocalClockTitle } from "../utils/timezone.js";
 
 function resolveWsUrl(path) {
@@ -31,6 +39,16 @@ function resolveWsUrl(path) {
   const host = window.location.host;
   const clean = resolved.startsWith("/") ? resolved : "/" + resolved;
   return `${wsProto}//${host}${clean}`;
+}
+
+/**
+ * Node timers keep a process alive; browser timers are numeric and ignore
+ * unref(). The headless DOM harnesses rely on this so a rendered tile cannot
+ * hold node open.
+ */
+function unrefTimer(timer) {
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return timer;
 }
 
 // camera-gear-btn moved to focus view per AC20
@@ -94,7 +112,7 @@ export class LiveGrid {
     } catch (_) {
       this.selectedCameraIds = null;
     }
-    this.streamPlayers = new Map(); // cameraId -> { pc, ws, video, overlay, isLive }
+    this.streamPlayers = new Map(); // cameraId -> record (state machine owns the surfaces)
     this.intersectionObserver = null;
     this.isTabVisible = !document.hidden;
     // Session-only playback state. Effective paused = globalPaused
@@ -206,18 +224,45 @@ export class LiveGrid {
       const provider = (cam.provider_badge || (cam.camera_type === "ring" ? "ring" : (cam.camera_type === "wyze" ? "wyze" : "generic"))).toLowerCase();
       const streamMode = cam.stream_mode || (provider === "ring" ? "on_demand" : "live_rtc");
 
+      // Header built with DOM APIs: camera names are no longer injected as
+      // HTML, and the status badge can be driven by the state machine.
       const header = document.createElement("div");
       header.className = "tile-header";
-      header.innerHTML = `
-        <div class="tile-title">
-          <span class="cam-icon" title="Camera icon (decorative)">${icon}</span>
-          <span class="cam-name">${cam.name || cam.id}</span>
-        </div>
-        <div class="tile-badges">
-          <span class="badge-provider ${provider}" title="Provider badge">${provider.charAt(0).toUpperCase() + provider.slice(1)}</span>
-          <span class="badge-stream ${streamMode}" title="Stream mode badge">${streamMode === "live_rtc" ? "● Live RTC" : "● On-Demand"}</span>
-        </div>
-      `;
+
+      const title = document.createElement("div");
+      title.className = "tile-title";
+      const iconEl = document.createElement("span");
+      iconEl.className = "cam-icon";
+      iconEl.title = "Camera icon (decorative)";
+      iconEl.textContent = icon;
+      const nameEl = document.createElement("span");
+      nameEl.className = "cam-name";
+      nameEl.textContent = cam.name || cam.id;
+      title.appendChild(iconEl);
+      title.appendChild(nameEl);
+      header.appendChild(title);
+
+      const badges = document.createElement("div");
+      badges.className = "tile-badges";
+      const providerBadge = document.createElement("span");
+      providerBadge.className = `badge-provider ${provider}`;
+      providerBadge.title = "Provider badge";
+      providerBadge.textContent = provider.charAt(0).toUpperCase() + provider.slice(1);
+      badges.appendChild(providerBadge);
+
+      // Mode metadata only: never a live-status claim.
+      const modeBadge = document.createElement("span");
+      modeBadge.className = `badge-stream ${streamMode}`;
+      modeBadge.title = "Stream mode";
+      modeBadge.textContent = streamMode === "live_rtc" ? "RTC" : "On-demand";
+      badges.appendChild(modeBadge);
+
+      const statusBadge = document.createElement("span");
+      statusBadge.className = "badge-status";
+      statusBadge.textContent = tileStateBadge(TileState.CONNECTING);
+      badges.appendChild(statusBadge);
+
+      header.appendChild(badges);
       tile.appendChild(header);
 
       const stage = document.createElement("div");
@@ -231,46 +276,36 @@ export class LiveGrid {
       video.playsInline = true;
       video.muted = this.isMuted(cam.id);
       video.poster = snapUrl;
-      video.style.display = streamMode === "live_rtc" ? "block" : "none";
       stage.appendChild(video);
 
       const overlay = document.createElement("div");
       overlay.className = "tile-overlay";
       overlay.style.backgroundImage = `url("${snapUrl}")`;
-      // Poster background shown initially during negotiation or for on_demand
-      overlay.style.display = "flex";
 
-      if (streamMode === "on_demand") {
-        const liveBtn = document.createElement("button");
-        liveBtn.className = "tile-live-btn";
-        liveBtn.textContent = "▶ Start Live";
-        liveBtn.type = "button";
-        liveBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          // A user-initiated Retry live click always gets a fresh attempt budget.
-          const clickRecord = this.streamPlayers.get(cam.id);
-          if (clickRecord) clickRecord.liveAttempts = 0;
-          if (cam.provider_badge === "ring" || cam.camera_type === "ring") {
-            if (
-              cam.live_stream_url ||
-              cam.live_source ||
-              cam.has_live_stream ||
-              cam.has_live_source
-            ) {
-              this.startTileLiveWebRTC(cam, video, overlay, `${cam.id}_live`);
-            } else {
-              this.startTileLiveWebRTC(cam, video, overlay, cam.id);
-            }
-          } else {
-            this.startTileLiveWebRTC(cam, video, overlay);
-          }
-        });
-        overlay.appendChild(liveBtn);
-      }
+      // Every tile owns a retry control; the state machine decides visibility
+      // and label. On-demand tiles use it to start, failed tiles to recover.
+      const liveBtn = document.createElement("button");
+      liveBtn.className = "tile-live-btn";
+      liveBtn.textContent = "▶ Start Live";
+      liveBtn.type = "button";
+      liveBtn.hidden = true;
+      liveBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const clickRecord = this.streamPlayers.get(cam.id);
+        if (clickRecord) clickRecord.machine.attempts = 0;
+        this.startTileLiveWebRTC(cam, video, overlay, this._liveStreamSource(cam));
+      });
+      overlay.appendChild(liveBtn);
+
+      const liveStatus = document.createElement("div");
+      liveStatus.className = "tile-live-status";
+      liveStatus.setAttribute("role", "status");
+      liveStatus.hidden = true;
+      overlay.appendChild(liveStatus);
 
       const clockBadge = document.createElement("div");
       clockBadge.className = "live-duration-badge tile-clock-badge";
-      clockBadge.style.display = "none";
+      clockBadge.hidden = true;
       const clockSpan = document.createElement("span");
       clockSpan.className = "duration-timer";
       clockBadge.innerHTML = `<span class="live-indicator-dot" title="Live indicator dot">🔴</span> LIVE `;
@@ -476,9 +511,11 @@ export class LiveGrid {
         this.intersectionObserver.observe(tile);
       }
 
-      // Store player record
-      this.streamPlayers.set(cam.id, {
+      // Store the player record before applying state: the applier reads the
+      // record back through the map for the control/notify hooks.
+      const record = {
         camera: cam,
+        tile,
         video,
         overlay,
         stage,
@@ -488,23 +525,42 @@ export class LiveGrid {
         pc: null,
         ws: null,
         isLive: false,
+        state: TileState.CONNECTING,
         streamMode,
+        streamSrc: null,
         streamControls,
         playBtn,
         muteBtn,
         controlsVisible: false,
         controlsHideTimer: null,
-        liveAttempts: 0,
+        machine: null,
+        liveBtn,
+        liveStatus,
+        statusBadge,
         liveRetryTimer: null,
         mediaReadyTimer: null,
-        liveFailureHandled: false,
-        lastLiveFailureReason: "",
-        liveUnavailable: false,
-        liveStatus: null,
+        graceTimer: null,
+        graceBaselineTime: 0,
+        stableTimer: null,
+        snapshotPoll: null,
+        failureHandledToken: null,
         captureMenu: menu,
         captureSnapshotItem: snapshotItem,
         captureRecordItem: recordItem,
+      };
+      record.machine = new LiveTileStateMachine({
+        apply: (state, detail) => this._applyTileState(record, state, detail),
+        canGoLive: () => this._tileHasFrames(record),
+        initialState:
+          streamMode === "on_demand" ? TileState.SNAPSHOT_FALLBACK : TileState.CONNECTING,
+        maxAttempts: LIVE_MAX_ATTEMPTS,
       });
+      this.streamPlayers.set(cam.id, record);
+
+      const initial =
+        streamMode === "on_demand" ? TileState.SNAPSHOT_FALLBACK : TileState.CONNECTING;
+      this._applyTileState(record, initial, { reason: "" });
+
       // Keep re-rendered tiles consistent with the session pause/mute state.
       this._syncTileControls(cam.id);
       this._syncCaptureControls(cam.id);
@@ -517,17 +573,97 @@ export class LiveGrid {
     });
   }
 
-  /** Clear a tile's bounded-retry and no-media timers. */
-  _clearLiveTimers(record) {
-    if (!record) return;
-    if (record.liveRetryTimer) {
-      clearTimeout(record.liveRetryTimer);
-      record.liveRetryTimer = null;
+  /**
+   * The only writer of a tile's surfaces, status badge, retry control, status
+   * line and `isLive` flag. Invoked exclusively by the tile's state machine.
+   */
+  _applyTileState(record, next, detail = {}) {
+    record.state = next;
+    record.isLive = next === TileState.LIVE;
+    const surfaces = surfacesForState(next);
+
+    if (record.video) record.video.hidden = !surfaces.video;
+    if (record.overlay) record.overlay.hidden = !surfaces.overlay;
+    if (record.video && record.overlay && record.video.hidden === record.overlay.hidden) {
+      // Structural invariant: this must be impossible. Self-heal to the overlay
+      // via the attribute so the surface assignment above stays the single
+      // `.hidden =` write in this applier (asserted by the source guard).
+      record.overlay.removeAttribute("hidden");
+      console.error(`Live tile ${record.camera.id} violated the surface invariant`);
     }
-    if (record.mediaReadyTimer) {
-      clearTimeout(record.mediaReadyTimer);
-      record.mediaReadyTimer = null;
+
+    record.tile.dataset.state = next;
+    if (record.statusBadge) {
+      record.statusBadge.dataset.state = next;
+      record.statusBadge.textContent = tileStateBadge(next);
     }
+
+    const retryVisible =
+      next === TileState.SNAPSHOT_FALLBACK || next === TileState.UNAVAILABLE;
+    // An un-started on-demand tile is not a failure. Without a reason and with
+    // a fresh budget it keeps the plain "Start Live" affordance and must not
+    // render the failure status line or claim `data-live-unavailable`.
+    const idleStart = retryVisible && record.machine.attempts === 0 && !detail.reason;
+    const statusVisible = retryVisible && !idleStart;
+    if (record.liveBtn) {
+      record.liveBtn.hidden = !retryVisible;
+      record.liveBtn.disabled = false;
+      if (retryVisible) {
+        if (idleStart) {
+          record.liveBtn.textContent = "▶ Start Live";
+        } else {
+          record.liveBtn.textContent = "↻ Retry live";
+        }
+        record.liveBtn.setAttribute(
+          "aria-label",
+          `Retry live stream for ${record.camera.name || record.camera.id}`
+        );
+        record.liveBtn.title = "Live unavailable — retry the live stream";
+      }
+    }
+
+    const cam = record.camera;
+    const reason = detail.reason || "";
+    if (record.liveStatus) {
+      record.liveStatus.hidden = !statusVisible;
+      if (statusVisible) record.liveStatus.textContent = liveUnavailableMessage(cam, reason);
+    }
+    if (record.overlay) {
+      record.overlay.dataset.liveUnavailable = String(statusVisible);
+      if (detail.reason) record.overlay.dataset.liveFallbackReason = detail.reason;
+      else delete record.overlay.dataset.liveFallbackReason;
+    }
+
+    if (next === TileState.LIVE) {
+      this._stopSnapshotPolling(record);
+      this._clearGrace(record);
+      record.stableTimer = unrefTimer(
+        setTimeout(() => {
+          record.machine.attempts = 0;
+          record.stableTimer = null;
+        }, LIVE_STABLE_RESET_MS)
+      );
+    } else {
+      if (record.stableTimer) {
+        clearTimeout(record.stableTimer);
+        record.stableTimer = null;
+      }
+      if (record.clockInterval) {
+        clearInterval(record.clockInterval);
+        record.clockInterval = null;
+      }
+      if (record.clockBadge) record.clockBadge.hidden = true;
+      this._startSnapshotPolling(record);
+    }
+    this._syncTileControls(record.camera.id);
+    this._notifyLiveState();
+  }
+
+  /** A tile counts as playable only when real video frames arrived. */
+  _tileHasFrames(record) {
+    if (!record || !record.video) return false;
+    const video = record.video;
+    return video.videoWidth > 0 || (video.readyState >= 2 && video.currentTime > 0);
   }
 
   /** A tile counts as playable only when real video frames arrived. */
@@ -548,160 +684,193 @@ export class LiveGrid {
     if (this.onLiveStateChange) this.onLiveStateChange(this.hasPlayableCamera());
   }
 
-  /** Render the user-facing "Live unavailable — showing snapshot" status. */
-  _setLiveStatus(cam, record, reason, overlay, liveBtn) {
-    if (!overlay) return;
-    let el = record.liveStatus;
-    if (!el || !el.isConnected || !overlay.contains(el)) {
-      el = document.createElement("div");
-      el.className = "tile-live-status";
-      el.setAttribute("role", "status");
-      overlay.appendChild(el);
-      record.liveStatus = el;
-    }
-    const delay = retryDelayForAttempt(record.liveAttempts || 0);
-    el.textContent = liveUnavailableMessage(cam, reason);
-    el.style.display = "block";
-    overlay.dataset.liveUnavailable = "true";
-    if (liveBtn) {
-      liveBtn.disabled = false;
-      liveBtn.textContent = "↻ Retry live";
-      liveBtn.setAttribute("aria-label", `Retry live stream for ${cam.name || cam.id}`);
-      liveBtn.title = "Live unavailable — retry the live stream";
-      if (delay !== null) {
-        liveBtn.dataset.retryPending = "true";
-      } else {
-        delete liveBtn.dataset.retryPending;
-      }
-    }
+  _refreshSnapshotBackground(record) {
+    if (!record || !record.overlay) return;
+    const snapUrl = resolveUrl(
+      `/api/cameras/${encodeURIComponent(record.camera.id)}/snapshot?t=${Date.now()}`
+    );
+    record.overlay.style.backgroundImage = `url("${snapUrl}")`;
   }
 
-  _hideLiveStatus(record, overlay) {
-    if (record && record.liveStatus) record.liveStatus.style.display = "none";
-    if (overlay) overlay.dataset.liveUnavailable = "false";
+  _startSnapshotPolling(record) {
+    if (!record || !record.overlay || record.snapshotPoll) return;
+    const poll = () => {
+      if (!record.overlay) return;
+      const nextUrl = resolveUrl(
+        `/api/cameras/${encodeURIComponent(record.camera.id)}/snapshot?t=${Date.now()}`
+      );
+      record.overlay.style.backgroundImage = `url("${nextUrl}")`;
+    };
+    poll();
+    record.snapshotPoll = setInterval(poll, SNAPSHOT_FALLBACK_POLL_MS);
+    unrefTimer(record.snapshotPoll);
+  }
+
+  _stopSnapshotPolling(record) {
+    if (!record || !record.snapshotPoll) return;
+    clearInterval(record.snapshotPoll);
+    record.snapshotPoll = null;
+  }
+
+  _clearGrace(record) {
+    if (!record || !record.graceTimer) return;
+    clearTimeout(record.graceTimer);
+    record.graceTimer = null;
+  }
+
+  /**
+   * A signalling close or a transient disconnect is tolerated for the grace
+   * window. If real frames keep advancing the attempt stays live; a frozen
+   * last frame (videoWidth>0, currentTime stalled) is not "live".
+   */
+  _scheduleFallback(record, token, reason) {
+    if (!record || !record.machine.isCurrent(token)) return;
+    if (record.graceTimer) return;
+    if (!record.video) {
+      this._fallbackForAttempt(record, token, reason);
+      return;
+    }
+    record.graceBaselineTime = record.video.currentTime || 0;
+    record.graceTimer = unrefTimer(
+      setTimeout(() => {
+        record.graceTimer = null;
+        if (!record.machine.isCurrent(token)) return;
+        const stillLive = record.machine.state === TileState.LIVE;
+        const advanced =
+          record.video && record.video.currentTime > (record.graceBaselineTime || 0);
+        if (!stillLive || !advanced) this._fallbackForAttempt(record, token, reason);
+      }, LIVE_RECONNECT_GRACE_MS)
+    );
+  }
+
+  /**
+   * Tear down the current transport/media so at most one live PC/WS exists per
+   * tile and a stale attempt cannot keep decoding behind a snapshot.
+   */
+  _teardownAttempt(record, { keepSnapshotPoll = true } = {}) {
+    if (!record) return;
+    if (record.liveRetryTimer) {
+      clearTimeout(record.liveRetryTimer);
+      record.liveRetryTimer = null;
+    }
+    if (record.mediaReadyTimer) {
+      clearTimeout(record.mediaReadyTimer);
+      record.mediaReadyTimer = null;
+    }
+    this._clearGrace(record);
+    if (record.stableTimer) {
+      clearTimeout(record.stableTimer);
+      record.stableTimer = null;
+    }
+    if (record.ws) {
+      try {
+        record.ws.close();
+      } catch (_) {}
+      record.ws = null;
+    }
+    if (record.pc) {
+      try {
+        record.pc.close();
+      } catch (_) {}
+      record.pc = null;
+    }
+    if (record.video) {
+      const stream = record.video.srcObject;
+      if (stream && typeof stream.getTracks === "function") {
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch (_) {}
+        });
+      }
+      record.video.srcObject = null;
+      record.video.pause();
+      if (typeof record.video.removeAttribute === "function") {
+        record.video.removeAttribute("src");
+      }
+    }
+    if (!keepSnapshotPoll) this._stopSnapshotPolling(record);
+  }
+
+  /**
+   * Single failure entry point: ignore stale attempts, tear down the attempt,
+   * let the machine pick snapshotFallback/unavailable, then schedule the
+   * bounded retry when the budget allows one.
+   */
+  _fallbackForAttempt(record, token, reason) {
+    if (!record || !record.machine.isCurrent(token)) return;
+    if (record.failureHandledToken === token) return;
+    record.failureHandledToken = token;
+    const cam = record.camera;
+    const video = record.video;
+    const overlay = record.overlay;
+    const streamSrc = record.streamSrc || null;
+    const why = typeof reason === "string" && reason ? reason : "unknown";
+    console.warn(`Live tile ${cam.id} fell back to snapshots: ${why}`);
+    this._teardownAttempt(record);
+    const outcome = record.machine.fail(token, why);
+    if (outcome.ignored) return;
+    if (overlay) overlay.dataset.liveFallbackReason = why;
+    if (video) video.dataset.liveFallbackReason = why;
+    if (record.clockInterval) {
+      clearInterval(record.clockInterval);
+      record.clockInterval = null;
+    }
+    this._refreshSnapshotBackground(record);
+    if (outcome.retryDelay !== null) {
+      const delay = retryDelayForAttempt(record.machine.attempts);
+      if (delay !== null) {
+        record.liveRetryTimer = unrefTimer(
+          setTimeout(() => {
+            record.liveRetryTimer = null;
+            this.startTileLiveWebRTC(cam, video, overlay, streamSrc, { automatic: true });
+          }, delay)
+        );
+      }
+    }
+    this._syncTileControls(cam.id);
+    this._notifyLiveState();
+  }
+
+  /** Ring on-demand uses the `_live` substream; every other tile uses its id. */
+  _liveStreamSource(cam) {
+    if (cam.provider_badge === "ring" || cam.camera_type === "ring") {
+      if (cam.live_stream_url || cam.live_source || cam.has_live_stream || cam.has_live_source) {
+        return `${cam.id}_live`;
+      }
+    }
+    return null;
   }
 
   _formatCurrentClock() {
     return formatClock(new Date());
   }
 
-  startRingLive(cam, video, overlay, liveBtn) {
-    const record = this.streamPlayers.get(cam.id);
-    if (!record) return;
-    if (record.snapshotPoll) {
-      clearInterval(record.snapshotPoll);
-      record.snapshotPoll = null;
-      if (liveBtn) {
-        liveBtn.disabled = false;
-        liveBtn.textContent = "▶ Start Live";
-      }
-      if (overlay) {
-        overlay.style.display = "flex";
-        const snapUrl = resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/snapshot?t=${Date.now()}`);
-        overlay.style.backgroundImage = `url("${snapUrl}")`;
-      }
-      if (video) video.style.display = "none";
-      return;
-    }
-    if (liveBtn) {
-      liveBtn.disabled = false;
-      liveBtn.textContent = "⏹ Stop";
-    }
-    if (video) video.style.display = "none";
-    if (overlay) overlay.style.display = "flex";
-    const poll = () => {
-      if (!overlay) return;
-      const snapUrl = resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/snapshot?t=${Date.now()}`);
-      overlay.style.backgroundImage = `url("${snapUrl}")`;
-    };
-    poll();
-    record.snapshotPoll = setInterval(poll, SNAPSHOT_FALLBACK_POLL_MS);
-  }
-
   async startTileLiveWebRTC(cam, video, overlay, streamSrc = null, { automatic = false } = {}) {
     const record = this.streamPlayers.get(cam.id);
     if (!record) return;
-    // Automatic retries stop after the bounded budget; only a user-initiated
-    // Retry live click (or a fresh render) can start another sequence.
-    if (automatic && (record.liveAttempts || 0) >= LIVE_MAX_ATTEMPTS) return;
+    const token = record.machine.beginAttempt({ automatic });
+    if (token === null) return;
+    record.streamSrc = streamSrc;
+    record.failureHandledToken = null;
+    this._teardownAttempt(record);
+    record.machine.transition(TileState.CONNECTING, { reason: "" });
+    if (record.clockBadge) record.clockBadge.hidden = true;
 
-    if (record.liveAttempts === undefined) record.liveAttempts = 0;
-    if (!automatic) record.liveAttempts = 0;
-    record.liveAttempts += 1;
-    record.liveFailureHandled = false;
-    record.liveUnavailable = false;
-    this._clearLiveTimers(record);
-    this._hideLiveStatus(record, overlay);
-
-    const liveBtn = overlay ? overlay.querySelector(".tile-live-btn") : null;
-    if (liveBtn) {
-      liveBtn.disabled = true;
-      liveBtn.textContent = "⏳ Connecting...";
-    }
+    const restoreSnapshotFallback = (reason) => this._fallbackForAttempt(record, token, reason);
 
     // Catch attempts that negotiate but never deliver a frame (videoWidth=0).
-    record.mediaReadyTimer = setTimeout(() => {
-      if (!this._hasPlayableMedia(cam.id)) {
-        restoreSnapshotFallback("no playable video within 8s");
-      }
-    }, LIVE_MEDIA_READY_TIMEOUT_MS);
-
-    // Ensure snapshot overlay is visible initially during WebRTC negotiation
-    if (overlay) {
-      overlay.style.display = "flex";
-      const snapUrl = resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/snapshot?t=${Date.now()}`);
-      overlay.style.backgroundImage = `url("${snapUrl}")`;
-    }
-
-    const restoreSnapshotFallback = (reason, { scheduleRetry = true } = {}) => {
-      if (record) record.isLive = false;
-      const why = typeof reason === "string" ? reason : "unknown";
-      if (
-        record.liveFailureHandled &&
-        record.liveUnavailable &&
-        record.lastLiveFailureReason === why
-      ) {
-        return;
-      }
-      record.liveFailureHandled = true;
-      record.lastLiveFailureReason = why;
-      record.liveUnavailable = true;
-      console.warn(`Live tile ${cam.id} fell back to snapshots: ${why}`);
-      if (overlay) overlay.dataset.liveFallbackReason = why;
-      if (video) video.dataset.liveFallbackReason = why;
-      if (record.clockInterval) {
-        clearInterval(record.clockInterval);
-        record.clockInterval = null;
-      }
-      if (record.clockBadge) {
-        record.clockBadge.style.display = "none";
-      }
-      this._clearLiveTimers(record);
-      this._setLiveStatus(cam, record, why, overlay, liveBtn);
-      if (scheduleRetry) {
-        const delay = retryDelayForAttempt(record.liveAttempts || 0);
-        if (delay !== null) {
-          record.liveRetryTimer = setTimeout(() => {
-            record.liveRetryTimer = null;
-            this.startTileLiveWebRTC(cam, video, overlay, streamSrc, { automatic: true });
-          }, delay);
+    record.mediaReadyTimer = unrefTimer(
+      setTimeout(() => {
+        if (!record.machine.isCurrent(token)) return;
+        if (!this._tileHasFrames(record)) {
+          restoreSnapshotFallback("no playable video within 8s");
         }
-      }
-      if (video) video.style.display = "none";
-      if (overlay) {
-        overlay.style.display = "flex";
-        const snapUrl = resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/snapshot?t=${Date.now()}`);
-        overlay.style.backgroundImage = `url("${snapUrl}")`;
-        if (record.snapshotPoll) clearInterval(record.snapshotPoll);
-        record.snapshotPoll = setInterval(() => {
-          if (!overlay) return;
-          const nextUrl = resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/snapshot?t=${Date.now()}`);
-          overlay.style.backgroundImage = `url("${nextUrl}")`;
-        }, SNAPSHOT_FALLBACK_POLL_MS);
-      }
-      this._syncTileControls(cam.id);
-      this._notifyLiveState();
-    };
+      }, LIVE_MEDIA_READY_TIMEOUT_MS)
+    );
+
+    // The snapshot overlay is the visible surface while WebRTC negotiates.
+    this._refreshSnapshotBackground(record);
 
     const showClockIfNeeded = () => {
       const shouldShow =
@@ -712,35 +881,24 @@ export class LiveGrid {
       if (shouldShow && record.clockBadge && record.clockSpan && !record.clockInterval) {
         record.clockSpan.textContent = this._formatCurrentClock();
         record.clockBadge.title = formatLocalClockTitle();
-        record.clockBadge.style.display = "inline-flex";
+        record.clockBadge.hidden = false;
         record.clockInterval = setInterval(() => {
           record.clockSpan.textContent = this._formatCurrentClock();
         }, 1000);
+        unrefTimer(record.clockInterval);
       }
     };
 
     if (video) {
       const hideOverlayWhenReady = () => {
-        if (!video || (video.readyState < 2 && video.currentTime === 0)) return;
-        if (record && record.snapshotPoll) {
-          clearInterval(record.snapshotPoll);
-          record.snapshotPoll = null;
+        if (!record.machine.isCurrent(token)) return;
+        if (!this._tileHasFrames(record)) return;
+        this._clearGrace(record);
+        if (record.mediaReadyTimer) {
+          clearTimeout(record.mediaReadyTimer);
+          record.mediaReadyTimer = null;
         }
-        this._clearLiveTimers(record);
-        if (record) {
-          record.isLive = true;
-          record.liveAttempts = 0;
-          record.liveUnavailable = false;
-          record.liveFailureHandled = false;
-          record.lastLiveFailureReason = "";
-        }
-        this._hideLiveStatus(record, overlay);
-        if (overlay) overlay.style.display = "none";
-        if (liveBtn) {
-          liveBtn.disabled = false;
-          liveBtn.textContent = "▶ Start Live";
-          delete liveBtn.dataset.retryPending;
-        }
+        if (!record.machine.markLive(token)) return;
         this._syncTileControls(cam.id);
         this._notifyLiveState();
         showClockIfNeeded();
@@ -762,6 +920,7 @@ export class LiveGrid {
       record.pc = pc;
 
       pc.ontrack = (event) => {
+        if (!record.machine.isCurrent(token)) return;
         if (!video) return;
         if (event.streams && event.streams[0]) {
           video.srcObject = event.streams[0];
@@ -773,12 +932,16 @@ export class LiveGrid {
         if (!this.isPaused(cam.id)) {
           video.play().catch(() => {});
         }
-        video.style.display = "block";
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-          restoreSnapshotFallback(`pc ${pc.connectionState}`);
+        if (!record.machine.isCurrent(token)) return;
+        if (pc.connectionState === "connected") {
+          this._clearGrace(record);
+        } else if (pc.connectionState === "disconnected") {
+          this._scheduleFallback(record, token, "pc disconnected");
+        } else if (pc.connectionState === "failed") {
+          restoreSnapshotFallback("pc failed");
         }
       };
 
@@ -799,7 +962,9 @@ export class LiveGrid {
       }
 
       const offer = await pc.createOffer();
+      if (!record.machine.isCurrent(token)) return;
       await pc.setLocalDescription(offer);
+      if (!record.machine.isCurrent(token)) return;
 
       // Prefer substream if available to conserve bandwidth
       const streamId = streamSrc || cam.id;
@@ -809,24 +974,31 @@ export class LiveGrid {
       record.ws = ws;
 
       let timedOut = false;
-      const timeoutId = setTimeout(() => {
-        timedOut = true;
-        try { ws.close(); } catch {}
-        restoreSnapshotFallback("15s timeout");
-      }, 15000);
+      const timeoutId = unrefTimer(
+        setTimeout(() => {
+          timedOut = true;
+          try {
+            ws.close();
+          } catch {}
+          restoreSnapshotFallback("15s timeout");
+        }, 15000)
+      );
 
       const iceCandidates = [];
       let hasRemote = false;
 
       ws.onopen = () => {
+        if (!record.machine.isCurrent(token)) return;
         ws.send(JSON.stringify({ type: "webrtc/offer", value: offer.sdp }));
       };
 
       ws.onmessage = async (msgEvent) => {
+        if (!record.machine.isCurrent(token)) return;
         try {
           const data = JSON.parse(msgEvent.data);
           if (data.type === "webrtc/answer") {
             await pc.setRemoteDescription({ type: "answer", sdp: data.value });
+            if (!record.machine.isCurrent(token)) return;
             hasRemote = true;
             clearTimeout(timeoutId);
             while (iceCandidates.length > 0) {
@@ -860,41 +1032,35 @@ export class LiveGrid {
       };
 
       pc.onicecandidate = (iceEvent) => {
+        if (!record.machine.isCurrent(token)) return;
         if (iceEvent.candidate && ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
               type: "webrtc/candidate",
               value: iceEvent.candidate.candidate,
+              sdpMid: iceEvent.candidate.sdpMid,
+              sdpMLineIndex: iceEvent.candidate.sdpMLineIndex,
             })
           );
         }
       };
 
       ws.onerror = (err) => {
+        if (!record.machine.isCurrent(token)) return;
         clearTimeout(timeoutId);
-        restoreSnapshotFallback("ws error");
+        this._scheduleFallback(record, token, "ws error");
       };
 
       ws.onclose = () => {
+        if (!record.machine.isCurrent(token)) return;
         clearTimeout(timeoutId);
-        if (!hasRemote && !timedOut) restoreSnapshotFallback("ws close");
-      };
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: "webrtc/candidate",
-              value: e.candidate.candidate,
-              sdpMid: e.candidate.sdpMid,
-              sdpMLineIndex: e.candidate.sdpMLineIndex,
-            })
-          );
-        }
+        if (timedOut) return;
+        this._scheduleFallback(record, token, "ws close");
       };
 
       // Do not claim live success until media actually plays (H265/WebRTC may fail).
     } catch (err) {
+      if (!record.machine.isCurrent(token)) return;
       console.warn(`Live Grid tile connection failed for ${cam.id}:`, err);
       restoreSnapshotFallback("exception");
     }
@@ -1096,19 +1262,10 @@ export class LiveGrid {
         clearTimeout(record.controlsHideTimer);
         record.controlsHideTimer = null;
       }
-      this._clearLiveTimers(record);
+      this._teardownAttempt(record, { keepSnapshotPoll: false });
       if (record.clockInterval) {
         clearInterval(record.clockInterval);
         record.clockInterval = null;
-      }
-      if (record.ws) {
-        try { record.ws.close(); } catch {}
-      }
-      if (record.pc) {
-        try { record.pc.close(); } catch {}
-      }
-      if (record.video) {
-        record.video.srcObject = null;
       }
     });
     this.streamPlayers.clear();

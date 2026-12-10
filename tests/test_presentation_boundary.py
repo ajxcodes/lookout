@@ -187,8 +187,7 @@ def token_violations(name: str) -> list[tuple[str, str]]:
 INLINE_LAYOUT_DEBT: dict[tuple[str, str], int] = {
     ("app.js", "display"): 46,
     ("components/event-player.js", "display"): 17,
-    ("components/live-grid.js", "display"): 16,
-    ("components/live-player.js", "display"): 15,
+    ("components/live-player.js", "display"): 4,
     ("components/provider-auth-card.js", "display"): 8,
     ("components/scrubber.js", "display"): 2,
     ("components/settings-modal.js", "display"): 15,
