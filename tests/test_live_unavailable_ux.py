@@ -54,11 +54,11 @@ def test_grid_tiles_show_status_disable_controls_and_stop_polling_storm() -> Non
     src = GRID.read_text(encoding="utf-8")
     assert "liveUnavailableMessage(cam, reason)" in src
     assert 'liveBtn.textContent = "↻ Retry live";' in src
-    assert "retryDelayForAttempt(record.liveAttempts || 0)" in src
+    assert "retryDelayForAttempt(record.machine.attempts)" in src
     assert "this.startTileLiveWebRTC(cam, video, overlay, streamSrc, { automatic: true })" in src
     assert "LIVE_MAX_ATTEMPTS" in src
     assert "record.snapshotPoll = setInterval(poll, SNAPSHOT_FALLBACK_POLL_MS)" in src
-    assert "}, SNAPSHOT_FALLBACK_POLL_MS);" in src
+    assert "setInterval(poll, SNAPSHOT_FALLBACK_POLL_MS);" in src
     assert 'record.playBtn.setAttribute("aria-disabled", String(!playable));' in src
     assert 'record.muteBtn.setAttribute("aria-disabled", String(!playable));' in src
     assert "hasPlayableCamera()" in src

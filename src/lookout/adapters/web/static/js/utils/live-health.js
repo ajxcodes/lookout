@@ -11,6 +11,13 @@ export const LIVE_MAX_ATTEMPTS = 3;
 export const LIVE_RETRY_DELAYS_MS = [1000, 2500, 5000];
 export const SNAPSHOT_FALLBACK_POLL_MS = 2000;
 export const LIVE_MEDIA_READY_TIMEOUT_MS = 8000;
+// A signalling ws close or a transient pc "disconnected" is tolerated for this
+// long: if frames keep advancing the tile stays live, so a healthy MediaStream
+// is never torn down by a proxy that closes one pump early.
+export const LIVE_RECONNECT_GRACE_MS = 4000;
+// Staying live this long earns the automatic retry budget back, so a link that
+// flaps once an hour never exhausts the bounded retries permanently.
+export const LIVE_STABLE_RESET_MS = 10000;
 
 /** True for HTTP 5xx stream/signaling failures (the 502 retry storm source). */
 export function isLiveHttpFailure(status) {
