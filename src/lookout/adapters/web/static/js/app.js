@@ -123,6 +123,7 @@ class LookoutApp {
     this.displayClockPinToggle = document.getElementById("display-clock-pin-toggle");
     this.cleanViewToggle = document.getElementById("display-clean-view-toggle");
     this.cleanViewExitBtn = document.getElementById("clean-view-exit-btn");
+    this.revealControlsBtn = document.getElementById("focus-reveal-controls-btn");
     this.aiDetailsCloseBtn = document.getElementById("ai-details-close-btn");
     this.aiDrawerScrim = document.getElementById("ai-drawer-scrim");
     this.eventsToggle = document.getElementById("events-panel-toggle");
@@ -685,6 +686,7 @@ class LookoutApp {
     const wasActive = stage.classList.contains("clean-view");
     stage.classList.toggle("clean-view", on);
     if (this.cleanViewExitBtn) this.cleanViewExitBtn.hidden = !on;
+    this._syncRevealControls();
     if (this.cleanViewToggle) {
       this.cleanViewToggle.setAttribute("aria-pressed", String(on));
       this.cleanViewToggle.title = on
@@ -825,7 +827,9 @@ class LookoutApp {
   }
 
   /** Idle auto-hide is allowed while media is playing (or a still snapshot
-   *  fallback is shown) and neither focus nor hover is inside the control bar. */
+   *  fallback is shown) and neither focus nor hover is inside the control bar.
+   *  The snapshot fallback is revealed on demand through the dedicated reveal
+   *  affordance, so it can hide again on the idle timer. */
   _autoHideAllowed() {
     return (
       (this.isPlayerPlaying() || this._snapshotFallbackVisible()) &&
@@ -834,6 +838,17 @@ class LookoutApp {
       !this.displayMenuOpen &&
       !this._controlHasFocus()
     );
+  }
+
+  /** Keep the always-actionable reveal affordance in sync with the bar. It is
+   *  never inside the (possibly inert) control bar and sits at the bottom edge
+   *  so it can never cover the frame's top border. */
+  _syncRevealControls() {
+    const button = this.revealControlsBtn;
+    if (!button) return;
+    const show =
+      this.viewMode === "focus" && !this.controlsVisible && !this._cleanViewActive();
+    button.hidden = !show;
   }
 
   setControlsVisible(visible) {
@@ -849,6 +864,7 @@ class LookoutApp {
       this._hideDisplayMenu();
       this.disarmControlsIdleTimer();
     }
+    this._syncRevealControls();
   }
 
   disarmControlsIdleTimer() {
@@ -1045,6 +1061,11 @@ class LookoutApp {
       });
       stage.addEventListener("focusin", () => {
         if (this.viewMode !== "focus") return;
+        // Focusing the reveal affordance itself must not reveal (and hide) it
+        // before the user can activate it. Activating it is what reveals.
+        if (this.revealControlsBtn && document.activeElement === this.revealControlsBtn) {
+          return;
+        }
         this.controlsFocusWithin = Boolean(overlay && overlay.contains(document.activeElement));
         this.revealControls();
         if (this.controlsFocusWithin) this.disarmControlsIdleTimer();
@@ -1058,11 +1079,52 @@ class LookoutApp {
         });
       });
     }
+    // Tapping/clicking the stage anywhere that is not an action reveals the
+    // bar. This keeps a still snapshot's controls reachable even when its
+    // decorative overlay is pointer-events:none and swallows nothing.
+    if (stage) {
+      stage.addEventListener("click", (event) => {
+        if (this.viewMode !== "focus" || this._cleanViewActive()) return;
+        const target = event.target;
+        if (
+          target &&
+          target.closest &&
+          target.closest("button, a[href], input, select, textarea, [role='button']")
+        ) {
+          return;
+        }
+        if (!this.controlsVisible) this.revealControls();
+      });
+    }
     if (this.videoSurface) {
       this.videoSurface.addEventListener("click", (event) => {
         if (this.viewMode !== "focus") return;
         event.stopPropagation();
+        // Clean view keeps its explicit exit-on-tap behavior.
+        if (this._cleanViewActive()) {
+          this.toggleControls();
+          return;
+        }
+        // A tap while the bar is hidden is always a reveal; a visible bar
+        // keeps the established toggle behavior.
+        if (!this.controlsVisible) {
+          this.revealControls();
+          return;
+        }
         this.toggleControls();
+      });
+    }
+    if (this.revealControlsBtn) {
+      this.revealControlsBtn.addEventListener("click", (event) => {
+        this.revealControls();
+        // A keyboard activation hands focus to the now-visible bar so the
+        // controls are immediately reachable; a pointer click keeps its place.
+        if (event.detail === 0) {
+          const first = this.focusControlOverlay
+            ? this.focusControlOverlay.querySelector("button:not(:disabled)")
+            : null;
+          if (first) first.focus();
+        }
       });
     }
     if (overlay) {
@@ -1230,16 +1292,35 @@ class LookoutApp {
     }
   }
 
+  /** True while a modal/dialog layer is open. Global viewer shortcuts must
+   *  never fire underneath it (the modal owns Escape and every printable key). */
+  _modalOpen() {
+    const dialogs = document.querySelectorAll(
+      "[role='dialog'][aria-modal='true'], dialog[open], .modal-backdrop.open"
+    );
+    return Array.from(dialogs).some((dialog) => {
+      if (dialog.hidden) return false;
+      return (
+        dialog.open === true ||
+        dialog.classList.contains("open") ||
+        dialog.style.display === "flex"
+      );
+    });
+  }
+
   /** Esc leaves clean view / closes the phone drawer; `c` toggles clean view.
-   *  Never steals keys from inputs or modifier shortcuts. */
+   *  Never steals keys from inputs, editable content, an open modal, or
+   *  modifier shortcuts. */
   _handleCleanViewKey(event) {
     if (this.viewMode !== "focus") return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (this._modalOpen()) return;
     const active = document.activeElement;
     if (
       active &&
-      active.closest &&
-      active.closest("input, textarea, select, [contenteditable='true']")
+      (active.isContentEditable ||
+        (active.closest &&
+          active.closest("input, textarea, select, [contenteditable='true']")))
     ) {
       return;
     }
@@ -1622,6 +1703,7 @@ class LookoutApp {
     this._syncAiDrawer();
     if (this.liveGridSection) this.liveGridSection.style.display = "block";
     if (this.focusStage) this.focusStage.style.display = "none";
+    this._syncRevealControls();
     if (this.viewerMain) this.viewerMain.style.display = "grid";
     if (this.viewGridBtn) this.viewGridBtn.classList.add("active");
     if (this.viewFocusBtn) this.viewFocusBtn.classList.remove("active");
@@ -1698,7 +1780,8 @@ class LookoutApp {
     this.applyLivePauseState();
     // A still snapshot fallback has nothing to pause or scrub: starting with
     // the bar over the frame is exactly the "top 43px is covered" complaint.
-    // Live and event media keep the bar visible on entry; a tap reveals it.
+    // Live and event media keep the bar visible on entry; the dedicated reveal
+    // affordance (bottom edge, never over the top border) brings it back.
     const stillSnapshot =
       autoStartLive && this._snapshotFallbackVisible() && !this.isPlayerPlaying();
     this.setControlsVisible(!stillSnapshot);

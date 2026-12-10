@@ -241,6 +241,33 @@ def test_clean_view_control_keyboard_and_no_layout_jump() -> None:
     assert "scrubber" not in body
 
 
+def test_clean_view_shortcut_yields_to_modals_and_editable_targets() -> None:
+    app = APP_JS.read_text(encoding="utf-8")
+
+    key_body = _fn_body(app, "_handleCleanViewKey")
+    # The global `c` shortcut must not fire underneath a modal/dialog ...
+    assert "if (this._modalOpen()) return;" in key_body
+    # ... nor while a contenteditable element (not only a form control) owns focus.
+    assert "active.isContentEditable" in key_body
+
+    modal_body = _fn_body(app, "_modalOpen")
+    assert "aria-modal='true'" in modal_body
+    assert 'classList.contains("open")' in modal_body
+    assert 'dialog.style.display === "flex"' in modal_body
+
+
+def test_snapshot_layer_never_intercepts_the_focus_controls() -> None:
+    css = _css()
+    overlay = _rule_body(css, ".snapshot-overlay")
+    assert "pointer-events: none" in overlay
+
+    for selector in (
+        ".snapshot-overlay .start-live-btn",
+        ".snapshot-overlay .live-unavailable-status",
+    ):
+        assert "pointer-events: auto" in _rule_body(css, selector)
+
+
 # --- Stage re-fit ------------------------------------------------------------
 
 

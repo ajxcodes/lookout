@@ -226,6 +226,13 @@
           </div>
         </div>
 
+        <!-- Always-actionable reveal affordance for a still snapshot. It sits on
+             the bottom edge (never over the frame's top border) and is hidden
+             whenever the control bar is visible or clean view is active. -->
+        <button class="btn btn-sm focus-reveal-controls" id="focus-reveal-controls-btn"
+                type="button" hidden aria-label="Show camera controls"
+                title="Show camera controls">☰</button>
+
         <!-- Focus Mode AI Details & Telemetry Card -->
         <div class="focus-ai-details-card" id="focus-ai-details-card" style="display:none;">
           <div class="ai-details-header">

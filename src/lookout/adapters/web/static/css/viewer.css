@@ -631,6 +631,9 @@
   background-position: center;
   background-repeat: no-repeat;
   background-color: #0f172a;
+  /* Decorative layer: never intercept the focus control bar or the
+     video-surface tap target. Its own affordances opt back in below. */
+  pointer-events: none;
 }
 
 .snapshot-overlay::after {
@@ -638,6 +641,16 @@
   position: absolute;
   inset: 0;
   background: rgba(0, 0, 0, 0.4);
+}
+
+/* The snapshot layer is decorative: it must never intercept the focus control
+   bar or the video-surface tap target. Its own affordances opt back in. */
+.snapshot-overlay .start-live-btn {
+  pointer-events: auto;
+}
+
+.snapshot-overlay .live-unavailable-status {
+  pointer-events: auto;
 }
 
 .start-live-btn {
@@ -1870,10 +1883,42 @@
   opacity: 1;
 }
 
+/* On-demand reveal for a hidden control bar. The button is outside the bar
+   (so it is never inert) and anchored to the bottom edge, which keeps the
+   frame's top border clear while still giving pointer and keyboard users a
+   real way back to Settings and the rest of the controls. */
+.focus-reveal-controls {
+  position: absolute;
+  left: var(--space-sm);
+  bottom: var(--space-sm);
+  z-index: 40;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
+  line-height: 1;
+  border-radius: var(--radius-full);
+  opacity: 0.6;
+  transition: opacity var(--transition-fast);
+}
+
+.focus-reveal-controls:hover,
+.focus-reveal-controls:focus-visible {
+  opacity: 1;
+}
+
+.focus-reveal-controls[hidden] {
+  display: none;
+}
+
 .focus-stage.clean-view .focus-control-overlay,
 .focus-stage.clean-view .acoustic-panel,
 .focus-stage.clean-view > .focus-ai-details-card,
-.focus-stage.clean-view .ai-drawer-scrim {
+.focus-stage.clean-view .ai-drawer-scrim,
+.focus-stage.clean-view .focus-reveal-controls {
   display: none !important;
 }
 
