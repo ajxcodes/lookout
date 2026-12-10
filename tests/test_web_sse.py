@@ -113,3 +113,30 @@ def test_stream_filter_drops_non_matching_and_false_positive_events() -> None:
     ids = [payload["id"] for payload in default_payloads]
     assert vehicle.id in ids
     assert false_positive.id not in ids
+
+
+# TR-10 (issue #197)
+def test_stream_camera_scope_drops_out_of_scope_events() -> None:
+    """TR-10: a camera-scoped stream drops events broadcast for another camera."""
+    repo = InMemoryEventRepository()
+    app = create_app(repository=repo)
+
+    office = CameraEvent(
+        id="office-scope",
+        camera_id="office-cam",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.COURIER_DELIVERY,
+        threat_level=ThreatLevel.LOW,
+        summary="Office courier",
+    )
+    front_door = CameraEvent(
+        id="front-door-scope",
+        camera_id="front-door",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.COURIER_DELIVERY,
+        threat_level=ThreatLevel.LOW,
+        summary="Front door courier",
+    )
+
+    payloads = _stream_payloads(app, {"camera_id": "office-cam"}, [office, front_door])
+    assert [payload["id"] for payload in payloads] == [office.id]

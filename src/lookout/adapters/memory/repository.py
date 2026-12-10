@@ -5,7 +5,9 @@ from datetime import datetime
 from typing import Any
 
 from lookout.domain.event_filters import EventCountSummary
+from lookout.domain.histogram import EventHistogram, build_histogram
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
+from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
 from lookout.ports.egress import EventRepositoryPort
 
@@ -129,6 +131,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        cursor: EventCursor | None = None,
     ) -> list[CameraEvent]:
         """Find matching events with filtering and pagination."""
         results = [
@@ -151,8 +154,16 @@ class InMemoryEventRepository(EventRepositoryPort):
             )
         ]
 
-        # Sort newest first
-        results.sort(key=lambda e: e.timestamp, reverse=True)
+        # Total order: newest first, id descending to break timestamp ties, so
+        # equal timestamps can neither shift page membership nor duplicate a row.
+        results.sort(key=lambda e: (e.timestamp, e.id), reverse=True)
+        if cursor is not None:
+            results = [
+                event
+                for event in results
+                if event.timestamp < cursor.timestamp
+                or (event.timestamp == cursor.timestamp and event.id < cursor.event_id)
+            ]
         return results[offset : offset + limit]
 
     async def count(
@@ -190,6 +201,82 @@ class InMemoryEventRepository(EventRepositoryPort):
                 metadata_kinds=metadata_kinds,
             )
         )
+
+    async def count_by_camera(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> dict[str, int]:
+        """Return ``camera_id -> count`` for the same predicate as ``find``/``count``."""
+        counts: dict[str, int] = {}
+        for event in self._events.values():
+            if not self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                category=category,
+                categories=categories,
+                exclude_categories=exclude_categories,
+                min_threat=min_threat,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                metadata_kinds=metadata_kinds,
+            ):
+                continue
+            counts[event.camera_id] = counts.get(event.camera_id, 0) + 1
+        return counts
+
+    async def histogram(
+        self,
+        *,
+        start_time: datetime,
+        end_time: datetime,
+        bucket_count: int = 48,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> EventHistogram:
+        """Bucket the matched window's timestamps through the shared helper."""
+        timestamps = [
+            event.timestamp
+            for event in self._events.values()
+            if self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                category=category,
+                categories=categories,
+                exclude_categories=exclude_categories,
+                min_threat=min_threat,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                metadata_kinds=metadata_kinds,
+            )
+        ]
+        return build_histogram(timestamps, start_time, end_time, bucket_count)
 
     async def count_summary(
         self,

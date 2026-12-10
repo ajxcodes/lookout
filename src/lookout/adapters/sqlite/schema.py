@@ -31,7 +31,10 @@ CREATE TABLE IF NOT EXISTS camera_events (
 
 -- Indexes for performance
 CREATE INDEX IF NOT EXISTS idx_camera_events_timestamp ON camera_events(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_camera_events_timestamp_id ON camera_events(timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_camera_events_camera_id ON camera_events(camera_id);
+CREATE INDEX IF NOT EXISTS idx_camera_events_camera_timestamp_id
+    ON camera_events(camera_id, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_camera_events_threat_level ON camera_events(threat_level);
 CREATE INDEX IF NOT EXISTS idx_camera_events_category ON camera_events(category);
 CREATE INDEX IF NOT EXISTS idx_camera_events_zone_id ON camera_events(zone_id);

@@ -24,6 +24,8 @@ export class TimelineList {
     this.camerasMap = {};
     this.pageSize = 25;
     this.visibleCount = this.pageSize;
+    this.hasMore = false;
+    this.onRequestMore = null;
     this._observer = null;
     this.filterLabel = null;
     this.cameraSelectionEmpty = false;
@@ -73,6 +75,29 @@ export class TimelineList {
     this.render();
   }
 
+  /**
+   * Merge another server page by id, so a retry or an SSE-overlapped row
+   * cannot duplicate a card. Newest-first order is kept across pages.
+   */
+  appendEvents(events) {
+    if (!Array.isArray(events) || events.length === 0) return;
+    const merged = new Map(this.events.map((event) => [event.id, event]));
+    events.forEach((event) => merged.set(event.id, event));
+    this.events = [...merged.values()].sort(
+      (a, b) => new Date(b.timestamp) - new Date(a.timestamp)
+    );
+    this.render();
+  }
+
+  setHasMore(hasMore) {
+    this.hasMore = Boolean(hasMore);
+    this.render();
+  }
+
+  setOnRequestMore(fn) {
+    this.onRequestMore = typeof fn === "function" ? fn : null;
+  }
+
   addEvent(eventItem) {
     const existingIndex = this.events.findIndex((e) => e.id === eventItem.id);
     if (existingIndex >= 0) {
@@ -90,8 +115,14 @@ export class TimelineList {
   }
 
   loadMore() {
-    this.visibleCount = Math.min(this.events.length, this.visibleCount + this.pageSize);
-    this.render();
+    if (this.visibleCount < this.events.length) {
+      this.visibleCount = Math.min(this.events.length, this.visibleCount + this.pageSize);
+      this.render();
+      return;
+    }
+    if (this.hasMore && this.onRequestMore) {
+      this.onRequestMore();
+    }
   }
 
   setSelectedEvent(eventId) {
@@ -358,7 +389,7 @@ export class TimelineList {
     });
 
     // Infinite scroll sentinel
-    if (this.visibleCount < this.events.length) {
+    if (this.visibleCount < this.events.length || this.hasMore) {
       const sentinel = document.createElement("div");
       sentinel.className = "timeline-load-more-sentinel";
       sentinel.textContent = "Loading more...";

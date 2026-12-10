@@ -14,6 +14,7 @@ export class TimelineScrubber {
     this.onTimeSelect = onTimeSelect;
     this.events = [];
     this.total = 0; // server total when known; falls back to the loaded count
+    this.histogram = null; // server-side density for the whole filtered window
     this.bucketCount = 48; // 30-minute buckets across 24h
     this.playheadPosition = 0; // 0 to 1
     this.coverage = null; // read-only SD coverage snapshot for the focused camera
@@ -23,6 +24,11 @@ export class TimelineScrubber {
   setEvents(events, opts = {}) {
     this.events = events || [];
     this.total = Number.isFinite(opts.total) ? opts.total : this.events.length;
+    const histogram = opts.histogram;
+    this.histogram =
+      histogram && Array.isArray(histogram.buckets) && histogram.buckets.length > 0
+        ? histogram
+        : null;
     this.render();
   }
 
@@ -55,20 +61,30 @@ export class TimelineScrubber {
     const trackContainer = document.createElement("div");
     trackContainer.className = "scrubber-track-container";
 
-    // Calculate 24-hour event density
+    // Density window: the server histogram owns its own start/end, so the
+    // density and the hover-time mapping describe the filtered range rather
+    // than the last 24h of whatever rows happen to be loaded.
+    const histogram = this.histogram;
     const now = new Date();
-    const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-    const buckets = new Array(this.bucketCount).fill(0);
+    const windowStart = histogram
+      ? new Date(histogram.start)
+      : new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const windowEnd = histogram ? new Date(histogram.end) : now;
+    const windowMs = Math.max(1, windowEnd.getTime() - windowStart.getTime());
 
-    this.events.forEach((evt) => {
-      const evtTime = new Date(evt.timestamp);
-      const diff = evtTime.getTime() - dayAgo.getTime();
-      const frac = diff / (24 * 60 * 60 * 1000);
-      if (frac >= 0 && frac <= 1) {
-        const idx = Math.min(this.bucketCount - 1, Math.floor(frac * this.bucketCount));
-        buckets[idx]++;
-      }
-    });
+    let buckets;
+    if (histogram) {
+      buckets = histogram.buckets.map((bucket) => Number(bucket.count) || 0);
+    } else {
+      buckets = new Array(this.bucketCount).fill(0);
+      this.events.forEach((evt) => {
+        const frac = (new Date(evt.timestamp).getTime() - windowStart.getTime()) / windowMs;
+        if (frac >= 0 && frac <= 1) {
+          const idx = Math.min(this.bucketCount - 1, Math.floor(frac * this.bucketCount));
+          buckets[idx]++;
+        }
+      });
+    }
 
     const maxCount = Math.max(1, ...buckets);
 
@@ -106,7 +122,7 @@ export class TimelineScrubber {
       tooltip.style.display = "flex";
       tooltip.style.left = `${x + rect.left - scrubberWrap.getBoundingClientRect().left}px`;
 
-      const targetTime = new Date(dayAgo.getTime() + frac * 24 * 60 * 60 * 1000);
+      const targetTime = new Date(windowStart.getTime() + frac * windowMs);
       const timeStr = targetTime.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
       // Find closest event
@@ -143,7 +159,7 @@ export class TimelineScrubber {
       this.playheadPosition = frac;
       playhead.style.left = `${frac * 100}%`;
 
-      const targetTime = new Date(dayAgo.getTime() + frac * 24 * 60 * 60 * 1000);
+      const targetTime = new Date(windowStart.getTime() + frac * windowMs);
       if (this.onTimeSelect) {
         this.onTimeSelect(targetTime);
       }
