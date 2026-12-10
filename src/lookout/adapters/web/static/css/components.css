@@ -792,6 +792,18 @@
   border-color: var(--color-danger);
 }
 
+.capture-toast-success {
+  border-color: var(--color-success);
+}
+
+.capture-toast-progress {
+  border-color: var(--accent-primary);
+}
+
+.capture-toast-info {
+  border-color: var(--border-strong);
+}
+
 .capture-toast-header {
   display: flex;
   align-items: center;
@@ -837,6 +849,157 @@
   font-size: 0.8125rem;
   font-weight: 600;
   color: var(--accent-primary);
+}
+
+.capture-toast-action {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+/* ==========================================================================
+   Connection pill, list-load failures and destructive confirmation
+   ========================================================================== */
+
+.connection-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-muted-aa);
+}
+
+.connection-pill[hidden] {
+  display: none;
+}
+
+.connection-pill[data-state="live"] {
+  border-color: var(--color-success);
+  color: var(--color-success);
+}
+
+.connection-pill[data-state="reconnecting"] {
+  border-color: var(--color-warning);
+  color: var(--color-warning);
+}
+
+.connection-pill[data-state="offline"] {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+
+.timeline-list.is-stale {
+  opacity: 0.6;
+}
+
+.timeline-load-error,
+.grid-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-main);
+  font-size: 0.8125rem;
+}
+
+.grid-load-error {
+  grid-column: 1 / -1;
+}
+
+.timeline-load-error-text,
+.grid-load-error-text {
+  flex: 1 1 auto;
+}
+
+.list-error-retry {
+  flex: 0 0 auto;
+}
+
+.confirm-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 10100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background-color: var(--overlay-backdrop);
+}
+
+.confirm-layer[hidden] {
+  display: none;
+}
+
+.confirm-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: 28rem;
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-main);
+  box-shadow: var(--shadow-lg);
+}
+
+.confirm-title {
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.confirm-body {
+  font-size: 0.875rem;
+  color: var(--text-muted-aa);
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.confirm-cancel,
+.confirm-confirm {
+  font-size: 0.8125rem;
+}
+
+.cam-notif-status {
+  font-size: 0.75rem;
+  color: var(--color-success);
+}
+
+.cam-notif-status.is-error {
+  color: var(--color-danger);
+}
+
+.entity-edit-error,
+.cs-save-error {
+  font-size: 0.8125rem;
+  padding: var(--space-2);
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-sm);
+  color: var(--color-danger);
+}
+
+.entity-edit-error[hidden],
+.cs-save-error[hidden] {
+  display: none;
 }
 
 .tile-play-btn,

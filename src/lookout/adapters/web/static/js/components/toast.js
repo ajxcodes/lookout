@@ -1,6 +1,7 @@
 /**
- * Accessible capture toast stack with preview, download, error detail, and
- * auto-dismiss. Layout is entirely class-driven (no inline layout writes).
+ * Accessible notification stack with preview, download, error detail, action
+ * buttons and auto-dismiss. Layout is entirely class-driven (no inline layout
+ * writes). One stack serves capture previews and every mutation outcome.
  */
 
 export class ToastCenter {
@@ -16,6 +17,10 @@ export class ToastCenter {
     return this.container;
   }
 
+  /**
+   * Show one toast. `timeoutMs: null` means the kind decides: errors stay until
+   * dismissed (or replaced), everything else auto-dismisses after 6s.
+   */
   show({
     kind = "success",
     title = "",
@@ -25,13 +30,30 @@ export class ToastCenter {
     videoUrl = null,
     downloadUrl = null,
     filename = "capture",
-    timeoutMs = 6000,
+    timeoutMs = null,
+    action = null,
+    key = null,
+    keepOnAction = false,
   } = {}) {
     const stack = this.ensureContainer();
+
+    // Key-based dedupe: the newest toast replaces any earlier one with the
+    // same key, so a repeated load failure never piles up.
+    if (key !== null && key !== undefined) {
+      this.toasts
+        .filter((entry) => entry.key === key)
+        .slice()
+        .forEach((entry) => entry.remove());
+    }
+
     const toast = document.createElement("div");
-    toast.className =
-      kind === "error" ? "capture-toast capture-toast-error" : "capture-toast";
-    toast.setAttribute("role", "status");
+    toast.className = "capture-toast";
+    if (kind === "error") toast.classList.add("capture-toast-error");
+    else if (kind === "progress") toast.classList.add("capture-toast-progress");
+    else if (kind === "info") toast.classList.add("capture-toast-info");
+    else toast.classList.add("capture-toast-success");
+    toast.dataset.kind = kind;
+    toast.setAttribute("role", kind === "error" ? "alert" : "status");
 
     const header = document.createElement("div");
     header.className = "capture-toast-header";
@@ -93,11 +115,36 @@ export class ToastCenter {
     close.addEventListener("click", remove);
     toast.remove = remove;
 
-    if (stack) stack.appendChild(toast);
-    if (timeoutMs > 0) timer = setTimeout(remove, timeoutMs);
+    if (action && action.label) {
+      const actionBtn = document.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className = "capture-toast-action";
+      actionBtn.textContent = action.label;
+      actionBtn.addEventListener("click", () => {
+        try {
+          if (typeof action.onClick === "function") action.onClick();
+        } finally {
+          if (!keepOnAction) remove();
+        }
+      });
+      actions.appendChild(actionBtn);
+    }
 
-    const entry = { element: toast, remove };
+    if (stack) stack.appendChild(toast);
+    const effectiveTimeout =
+      timeoutMs === null ? (kind === "error" ? 0 : 6000) : timeoutMs;
+    if (effectiveTimeout > 0) timer = setTimeout(remove, effectiveTimeout);
+
+    const entry = { element: toast, remove, key };
     this.toasts.push(entry);
     return entry;
+  }
+
+  /** Remove every toast carrying `key` (used to clear a recovered surface). */
+  removeKey(key) {
+    this.toasts
+      .filter((entry) => entry.key === key)
+      .slice()
+      .forEach((entry) => entry.remove());
   }
 }

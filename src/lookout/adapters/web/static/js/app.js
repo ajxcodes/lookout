@@ -14,7 +14,12 @@ import { SettingsModal } from "./components/settings-modal.js";
 import { ZoomController } from "./components/zoom-controller.js";
 import { CaptureController } from "./components/capture-controller.js";
 import { ToastCenter } from "./components/toast.js";
+import { EventActions } from "./components/event-actions.js";
+import { confirmDestructive } from "./components/confirm-dialog.js";
 import { resolveUrl } from "./utils/url.js";
+import { apiFetch, readErrorDetail } from "./utils/api.js";
+import { runMutation } from "./utils/mutation.js";
+import { ConnectionState } from "./utils/connection-state.js";
 import { buildCameraSettingsPayload } from "./utils/camera-settings.js";
 import {
   eventTimeWithLocalHint,
@@ -202,6 +207,8 @@ class LookoutApp {
     this.captureSnapshotBtn = document.getElementById("capture-snapshot-btn");
     this.captureRecordBtn = document.getElementById("capture-record-btn");
     this.toastStack = document.getElementById("capture-toast-stack");
+    this.connectionPill = document.getElementById("connection-state-pill");
+    this.csSaveError = document.getElementById("cs-save-error");
   }
 
   _bindCaptureButtons() {
@@ -245,6 +252,11 @@ class LookoutApp {
 
   initComponents() {
     this.toastCenter = new ToastCenter({ container: this.toastStack });
+    this.connectionState = new ConnectionState({
+      pill: this.connectionPill,
+      onRetry: () => this._reconnectFeed(),
+      onStateChange: (state) => this._applyFeedState(state),
+    });
     this.aiHealthBanner = new AiHealthBanner({
       banner: this.aiDegradedBannerEl,
       text: this.aiDegradedTextEl,
@@ -375,9 +387,16 @@ class LookoutApp {
       onSelectEvent: (eventItem) => {
         this.playEvent(eventItem);
       },
-      onDeleteEvent: async (eventId) => {
-        await this.deleteEvent(eventId);
-      },
+      onDeleteEvent: (evt, meta) => this.deleteEvent(evt, meta),
+      onToggleBookmark: (evt, meta) => this.toggleBookmark(evt, meta),
+    });
+    this.timeline.setOnRetry(() => this.fetchEvents());
+    this.liveGrid.setOnRetry(() => this.fetchCameras());
+
+    this.eventActions = new EventActions({
+      timeline: this.timeline,
+      toastCenter: this.toastCenter,
+      onCommitted: (evt, ok) => this._afterEventDeleteCommitted(evt, ok),
     });
 
     if (this.scrubberEl) {
@@ -392,6 +411,9 @@ class LookoutApp {
     this.settingsModal = new SettingsModal({
       modalBackdrop: this.settingsModalEl,
       onClose: () => {},
+      toastCenter: this.toastCenter,
+      confirmFn: confirmDestructive,
+      fetchImpl: apiFetch,
       onAiModeChanged: (mode) => {
         console.log("Runtime AI mode updated to:", mode);
         this.refreshAiHealth();
@@ -1436,11 +1458,10 @@ class LookoutApp {
       this.csSaveBtn.addEventListener("click", () => this.saveCameraSettings());
     }
     if (this.csRemoveBtn) {
-      this.csRemoveBtn.addEventListener("click", () => {
-        if (this.currentSettingsCamera) {
-          this.removeCamera(this.currentSettingsCamera);
-          this.closeCameraSettings();
-        }
+      this.csRemoveBtn.addEventListener("click", async () => {
+        if (!this.currentSettingsCamera) return;
+        const removed = await this.removeCamera(this.currentSettingsCamera);
+        if (removed) this.closeCameraSettings();
       });
     }
     if (this.csReauthBtn) {
@@ -1668,6 +1689,26 @@ class LookoutApp {
         this.checkDeepLink(`?camera_id=${encodeURIComponent(e.data.camera)}`);
       }
     });
+
+    // Connection truth is browser truth: an offline event wins over any open
+    // stream, and a pending deferred delete is committed before the page hides.
+    window.addEventListener("offline", () => this.connectionState.wentOffline());
+    window.addEventListener("online", () => this.connectionState.wentOnline());
+    window.addEventListener("pagehide", () => this.eventActions.flush());
+  }
+
+  /** Mark the timeline stale whenever the feed is not actually Live. */
+  _applyFeedState(state) {
+    if (!this.timelineEl) return;
+    const feedLive = state === "live";
+    this.timelineEl.classList.toggle("is-stale", !feedLive);
+  }
+
+  /** Re-open the stream after the browser regains connectivity. */
+  _reconnectFeed() {
+    this.sseScopeKey = null;
+    this.connectSse();
+    this.fetchEvents();
   }
 
   returnToLive() {
@@ -1887,16 +1928,31 @@ class LookoutApp {
     this.fitFocusStage();
   }
 
-  async deleteEvent(eventId) {
-    try {
-      const res = await fetch(resolveUrl(`/api/events/${encodeURIComponent(eventId)}`), {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        this.timeline.removeEvent(eventId);
-      }
-    } catch (err) {
-      console.error("Failed to delete event:", err);
+  /** Delegate event deletion to the deferred, confirm-gated action owner. */
+  async deleteEvent(eventItem, meta) {
+    return this.eventActions.requestDelete(eventItem, meta);
+  }
+
+  async toggleBookmark(eventItem, meta) {
+    return this.eventActions.toggleBookmark(eventItem, meta);
+  }
+
+  /** Refresh aggregates and playback after a deferred delete settles. */
+  _afterEventDeleteCommitted(eventItem, ok) {
+    if (!ok) return;
+    this.events = this.timeline.events;
+    this.eventsTotal = Math.max(0, this.eventsTotal - 1);
+    this.fetchCameraCounts();
+    this.fetchFilterCounts();
+    this.fetchScrubberHistogram();
+    if (
+      this.currentEventItem &&
+      eventItem &&
+      this.currentEventItem.id === eventItem.id
+    ) {
+      this.currentEventItem = null;
+      this.timeline.setSelectedEvent(null);
+      this.returnToLive();
     }
   }
 
@@ -1904,52 +1960,21 @@ class LookoutApp {
   // (see components/camera-management.js) rather than attached after the fact
   // with a selector that did not match the real `.camera-grid-tile` elements.
 
-  async addCamera() {
-    try {
-      const id = window.prompt("Camera ID:");
-      if (!id) return;
-      const name = window.prompt("Display name:", id) || id;
-      const streamUrl = window.prompt("Stream URL (rtsp/http/https/ring/wyze):");
-      if (!streamUrl) return;
-      const provider = window.prompt("Native provider (ring/wyze/blank for generic):", "") || null;
-      const nativeDeviceId = provider ? window.prompt("Native device id:", "") || null : null;
-      const body = {
-        id: id.trim(),
-        name: name.trim(),
-        stream_url: streamUrl.trim(),
-        camera_type: provider || "generic",
-      };
-      if (provider) {
-        body.native_provider = provider.trim();
-        if (nativeDeviceId) body.native_device_id = nativeDeviceId.trim();
-      }
-      const res = await fetch(resolveUrl("/api/cameras"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) await this.fetchCameras();
-      else {
-        const data = await res.json().catch(() => ({}));
-        window.alert(data.detail || "Failed to add camera");
-      }
-    } catch (err) {
-      console.warn("Camera add failed:", err);
-    }
-  }
-
   async removeCamera(cam) {
     if (!window.confirm(`Remove camera '${cam.name || cam.id}'? Recorded history is kept.`)) {
-      return;
+      return false;
     }
-    try {
-      const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}`), {
-        method: "DELETE",
-      });
-      if (res.ok) await this.fetchCameras();
-    } catch (err) {
-      console.warn("Camera removal failed:", err);
-    }
+    const result = await runMutation({
+      label: `Remove camera ${cam.name || cam.id}`,
+      path: `api/cameras/${encodeURIComponent(cam.id)}`,
+      options: { method: "DELETE" },
+      fetchImpl: apiFetch,
+      toastCenter: this.toastCenter,
+      successMessage: `Removed ${cam.name || cam.id}`,
+      retry: true,
+    });
+    if (result.ok) await this.fetchCameras();
+    return result.ok;
   }
 
   toggleFullscreen() {
@@ -1976,6 +2001,10 @@ class LookoutApp {
   openCameraSettings(cam) {
     this.currentSettingsCamera = cam || null;
     if (!this.cameraSettingsModal) return;
+    if (this.csSaveError) {
+      this.csSaveError.hidden = true;
+      this.csSaveError.textContent = "";
+    }
     if (cam) {
       if (this.csCamName) this.csCamName.value = cam.name || "";
       if (this.csCamLocation) this.csCamLocation.value = cam.location || "";
@@ -2114,7 +2143,21 @@ class LookoutApp {
 
   async saveCameraSettings() {
     const cam = this.currentSettingsCamera;
-    if (!cam) return;
+    if (!cam || this._savingCameraSettings) return;
+    this._savingCameraSettings = true;
+    const saveBtn = this.csSaveBtn;
+    const originalLabel = saveBtn ? saveBtn.textContent : "Save";
+    const saveErrorEl =
+      this.csSaveError || document.getElementById("cs-save-error");
+    if (saveErrorEl) {
+      saveErrorEl.hidden = true;
+      saveErrorEl.textContent = "";
+    }
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving…";
+    }
+
     const payload = buildCameraSettingsPayload({
       name: this.csCamName ? this.csCamName.value : undefined,
       location: this.csCamLocation ? this.csCamLocation.value : undefined,
@@ -2129,93 +2172,144 @@ class LookoutApp {
       notifyPass2: this.csCamNotifyPass2 ? this.csCamNotifyPass2.checked : undefined,
       icon: this.csCamIcon ? this.csCamIcon.value : undefined,
     });
+
     try {
-      const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/settings`), {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      const result = await runMutation({
+        label: "Save camera settings",
+        path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
+        options: {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        fetchImpl: apiFetch,
+        toastCenter: this.toastCenter,
+        control: null,
+        showProgress: false,
       });
-      if (res.ok) await this.fetchCameras();
-    } catch (err) {
-      console.warn("Camera settings save failed:", err);
-    }
-    if (
-      this.csMotionTagGroup &&
-      this.csMotionTagGroup.style.display !== "none" &&
-      this.csCamMotionTag &&
-      this.csCamMotionTag.checked !== this._motionTagBaseline
-    ) {
-      try {
-        const mtRes = await fetch(
-          resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/motion_tag`),
-          {
+      if (!result.ok) {
+        if (saveErrorEl) {
+          saveErrorEl.textContent =
+            (result.error && result.error.message) || "Couldn't save camera settings.";
+          saveErrorEl.hidden = false;
+        }
+        return;
+      }
+
+      const failures = [];
+      if (
+        this.csMotionTagGroup &&
+        this.csMotionTagGroup.style.display !== "none" &&
+        this.csCamMotionTag &&
+        this.csCamMotionTag.checked !== this._motionTagBaseline
+      ) {
+        const mtResult = await runMutation({
+          label: "Motion tagging",
+          path: `api/cameras/${encodeURIComponent(cam.id)}/motion_tag`,
+          options: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: this.csCamMotionTag.checked }),
-          }
-        );
-        if (mtRes.ok) {
-          const mtData = await mtRes.json();
-          cam.motion_tag_enabled = mtData.enabled === true;
+          },
+          fetchImpl: apiFetch,
+          toastCenter: null,
+          showProgress: false,
+        });
+        if (mtResult.ok) {
+          cam.motion_tag_enabled = mtResult.data && mtResult.data.enabled === true;
           this._motionTagBaseline = cam.motion_tag_enabled;
+        } else {
+          failures.push(
+            `Motion tagging: ${(mtResult.error && mtResult.error.message) || "failed"}`
+          );
         }
-      } catch (err) {
-        console.warn("Motion tag save failed:", err);
       }
-    }
-    if (
-      this.csPanScanGroup &&
-      this.csPanScanGroup.style.display !== "none" &&
-      this.csCamPanScan &&
-      this.csCamPanScan.checked !== this._panScanBaseline
-    ) {
-      try {
-        const psRes = await fetch(
-          resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/pan_scan`),
-          {
+      if (
+        this.csPanScanGroup &&
+        this.csPanScanGroup.style.display !== "none" &&
+        this.csCamPanScan &&
+        this.csCamPanScan.checked !== this._panScanBaseline
+      ) {
+        const psResult = await runMutation({
+          label: "Pan Scan",
+          path: `api/cameras/${encodeURIComponent(cam.id)}/pan_scan`,
+          options: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: this.csCamPanScan.checked }),
-          }
-        );
-        if (psRes.ok) {
-          const psData = await psRes.json();
-          cam.pan_scan_enabled = psData.enabled === true;
+          },
+          fetchImpl: apiFetch,
+          toastCenter: null,
+          showProgress: false,
+        });
+        if (psResult.ok) {
+          cam.pan_scan_enabled = psResult.data && psResult.data.enabled === true;
           this._panScanBaseline = cam.pan_scan_enabled;
+        } else {
+          failures.push(
+            `Pan Scan: ${(psResult.error && psResult.error.message) || "failed"}`
+          );
         }
-      } catch (err) {
-        console.warn("Pan Scan save failed:", err);
       }
-    }
-    if (this.csWyzePushGroup && this.csWyzePushGroup.style.display !== "none") {
-      const baseline = this._pushSettingsBaseline || {};
-      for (const row of this.csWyzePushRows) {
-        const key = row.getAttribute("data-push-key");
-        const input = row.querySelector("input[type=checkbox]");
-        if (!key || !input) continue;
-        if (!Object.prototype.hasOwnProperty.call(baseline, key)) continue;
-        if (input.checked === baseline[key]) continue;
-        try {
-          const pushRes = await fetch(
-            resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/wyze_push_settings`),
-            {
+      if (this.csWyzePushGroup && this.csWyzePushGroup.style.display !== "none") {
+        const baseline = this._pushSettingsBaseline || {};
+        for (const row of this.csWyzePushRows) {
+          const key = row.getAttribute("data-push-key");
+          const input = row.querySelector("input[type=checkbox]");
+          if (!key || !input) continue;
+          if (!Object.prototype.hasOwnProperty.call(baseline, key)) continue;
+          if (input.checked === baseline[key]) continue;
+          const pushResult = await runMutation({
+            label: `Wyze push ${key}`,
+            path: `api/cameras/${encodeURIComponent(cam.id)}/wyze_push_settings`,
+            options: {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ key, enabled: input.checked }),
-            }
-          );
-          if (pushRes.ok) {
-            const pushData = await pushRes.json();
-            cam.wyze_push_settings = (pushData && pushData.settings) || {};
+            },
+            fetchImpl: apiFetch,
+            toastCenter: null,
+            showProgress: false,
+          });
+          if (pushResult.ok) {
+            cam.wyze_push_settings =
+              (pushResult.data && pushResult.data.settings) || {};
             baseline[key] = input.checked;
+          } else {
+            failures.push(
+              `Wyze push ${key}: ${(pushResult.error && pushResult.error.message) || "failed"}`
+            );
           }
-        } catch (err) {
-          console.warn("Wyze push settings save failed:", err);
         }
+        this._pushSettingsBaseline = baseline;
       }
-      this._pushSettingsBaseline = baseline;
+
+      if (failures.length > 0) {
+        if (saveErrorEl) {
+          saveErrorEl.textContent = `Camera saved, but some settings failed: ${failures.join(
+            "; "
+          )}`;
+          saveErrorEl.hidden = false;
+        }
+        return;
+      }
+
+      await this.fetchCameras();
+      if (this.toastCenter) {
+        this.toastCenter.show({
+          kind: "success",
+          title: "Camera settings saved",
+          message: cam.name || cam.id,
+        });
+      }
+      this.closeCameraSettings();
+    } finally {
+      this._savingCameraSettings = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = originalLabel;
+      }
     }
-    this.closeCameraSettings();
   }
 
   autoGenerateCamId() {
@@ -2325,26 +2419,28 @@ class LookoutApp {
         this.addCamSubmit.disabled = true;
         this.addCamSubmit.textContent = "Adding...";
       }
-      const res = await fetch(resolveUrl("/api/cameras"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      const result = await runMutation({
+        label: "Add camera",
+        path: "api/cameras",
+        options: {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        fetchImpl: apiFetch,
+        toastCenter: null,
+        showProgress: false,
       });
-      if (res.ok) {
+      if (result.ok) {
         this.showAddCamStatus("Camera added successfully", "success");
         await this.fetchCameras();
         setTimeout(() => this.closeAddCameraModal(), 800);
       } else {
-        let detail = "Failed to add camera";
-        try {
-          const data = await res.json();
-          detail = data.detail || detail;
-        } catch (_) {}
-        this.showAddCamStatus(detail, "error");
+        this.showAddCamStatus(
+          (result.error && result.error.message) || "Failed to add camera",
+          "error"
+        );
       }
-    } catch (err) {
-      this.showAddCamStatus("Network error: " + err.message, "error");
-      console.warn("Camera addition failed:", err);
     } finally {
       if (this.addCamSubmit) {
         this.addCamSubmit.disabled = false;
@@ -2433,11 +2529,51 @@ class LookoutApp {
     }
   }
 
+  _dismissToast(key) {
+    if (this.toastCenter) this.toastCenter.removeKey(key);
+  }
+
+  /** One deduped sticky error toast per failed surface, with a Retry action. */
+  _showLoadErrorToast(key, title, message, onRetry) {
+    if (!this.toastCenter) return;
+    this.toastCenter.show({
+      kind: "error",
+      title,
+      message,
+      timeoutMs: 0,
+      key,
+      action: { label: "Retry", onClick: onRetry },
+    });
+  }
+
+  _setSurfaceLoadError(surface, detail) {
+    const why = detail || "request failed";
+    if (surface === "cameras") {
+      const message = `Couldn't load cameras — ${why}. Retry.`;
+      if (this.liveGrid) this.liveGrid.setLoadError(message);
+      this._showLoadErrorToast("load-cameras", "Couldn't load cameras", message, () =>
+        this.fetchCameras()
+      );
+      return;
+    }
+    const message = `Couldn't load events — ${why}. Retry.`;
+    if (this.timeline) this.timeline.setLoadError(message);
+    if (this.timelineEl) this.timelineEl.classList.add("is-stale");
+    this._showLoadErrorToast("load-events", "Couldn't load events", message, () =>
+      this.fetchEvents()
+    );
+  }
+
   async fetchCameras() {
     try {
-      const res = await fetch(resolveUrl("/api/cameras"));
-      if (!res.ok) return;
+      const res = await apiFetch("api/cameras");
+      if (!res.ok) {
+        this._setSurfaceLoadError("cameras", await readErrorDetail(res));
+        return;
+      }
       const data = await res.json();
+      if (this.liveGrid) this.liveGrid.setLoadError(null);
+      this._dismissToast("load-cameras");
       this.cameras = data.cameras || [];
       this.liveGrid.setCameras(this.cameras);
       this.timeline.setCameras(this.cameras);
@@ -2460,7 +2596,7 @@ class LookoutApp {
       }
       this.switchToGrid();
     } catch (err) {
-      console.warn("Failed to fetch cameras:", err);
+      this._setSurfaceLoadError("cameras", err && err.message);
     }
   }
 
@@ -2520,6 +2656,9 @@ class LookoutApp {
     // while it is in flight are buffered and merged back after the replace.
     let sseLoadBuffer = null;
     try {
+      // A scope change commits any deferred delete instead of hiding it.
+      if (!append && this.eventActions) await this.eventActions.flush();
+
       if (this._gridSelectionEmpty()) {
         // No camera scope: never issue a global request and label the empty
         // camera selection distinctly from a filter miss.
@@ -2527,6 +2666,8 @@ class LookoutApp {
         this.eventsTotal = 0;
         this.nextCursor = null;
         this.hasMore = false;
+        this.timeline.setLoadError(null);
+        this._dismissToast("load-events");
         this.timeline.setFilterContext({
           label: this.categoryFilter.getActiveLabel(),
           ...this._timelineEmptyContext(),
@@ -2557,14 +2698,26 @@ class LookoutApp {
         params.append("cursor", this.nextCursor);
       }
 
-      const res = await fetch(resolveUrl(`/api/events?${params.toString()}`));
-      if (!res.ok) return;
+      const res = await apiFetch(`api/events?${params.toString()}`);
+      if (!res.ok) {
+        this._setSurfaceLoadError("events", await readErrorDetail(res));
+        return;
+      }
       const data = await res.json();
-      const events = data.events || [];
+      const events = (data.events || []).filter(
+        (eventData) =>
+          !this.eventActions || !this.eventActions.isSuppressed(eventData.id)
+      );
       this.eventsTotal = Number(data.total) || (append ? this.eventsTotal : events.length);
       this.nextCursor = data.next_cursor || null;
       this.hasMore = Boolean(data.has_more);
 
+      this.timeline.setLoadError(null);
+      this._dismissToast("load-events");
+      this._dismissToast("load-counts");
+      this._applyFeedState(
+        this.connectionState ? this.connectionState.state : "reconnecting"
+      );
       this.timeline.setFilterContext({
         label: this.categoryFilter.getActiveLabel(),
         ...this._timelineEmptyContext(),
@@ -2587,7 +2740,7 @@ class LookoutApp {
       await this.fetchScrubberHistogram();
       await this.fetchFilterCounts();
     } catch (err) {
-      console.warn("Failed to fetch events:", err);
+      this._setSurfaceLoadError("events", err && err.message);
     } finally {
       if (this._sseLoadBuffer === sseLoadBuffer) this._sseLoadBuffer = null;
     }
@@ -2597,6 +2750,7 @@ class LookoutApp {
   _mergeSseLoadBuffer(buffer) {
     if (!Array.isArray(buffer) || buffer.length === 0) return;
     buffer.forEach((eventData) => {
+      if (this.eventActions && this.eventActions.isSuppressed(eventData.id)) return;
       this.timeline.addEvent(eventData);
     });
   }
@@ -2619,11 +2773,24 @@ class LookoutApp {
     try {
       const params = this._cameraScopeParams();
       const res = await fetch(resolveUrl(`/api/events/counts?${params.toString()}`));
-      if (!res.ok) return;
+      if (!res.ok) {
+        this._showLoadErrorToast(
+          "load-counts",
+          "Couldn't load event counts",
+          `Couldn't load event counts — ${(await readErrorDetail(res)) || "request failed"}. Retry.`,
+          () => this.fetchEvents()
+        );
+        return;
+      }
       const data = await res.json();
       this.categoryFilter.setCounts(data.counts || {});
     } catch (err) {
-      console.warn("Failed to fetch filter counts:", err);
+      this._showLoadErrorToast(
+        "load-counts",
+        "Couldn't load event counts",
+        `Couldn't load event counts — ${(err && err.message) || "request failed"}. Retry.`,
+        () => this.fetchEvents()
+      );
     }
   }
 
@@ -2637,14 +2804,27 @@ class LookoutApp {
       const params = this._cameraScopeParams();
       params.append("filter", this.activeCategory || "all");
       const res = await fetch(resolveUrl(`/api/events/camera-counts?${params.toString()}`));
-      if (!res.ok) return;
+      if (!res.ok) {
+        this._showLoadErrorToast(
+          "load-counts",
+          "Couldn't load event counts",
+          `Couldn't load event counts — ${(await readErrorDetail(res)) || "request failed"}. Retry.`,
+          () => this.fetchEvents()
+        );
+        return;
+      }
       const data = await res.json();
       this.cameraSwitcher.setEventCounts(data.counts || {});
       if (Number.isFinite(Number(data.total))) {
         this.eventsTotal = Number(data.total);
       }
     } catch (err) {
-      console.warn("Failed to fetch camera counts:", err);
+      this._showLoadErrorToast(
+        "load-counts",
+        "Couldn't load event counts",
+        `Couldn't load event counts — ${(err && err.message) || "request failed"}. Retry.`,
+        () => this.fetchEvents()
+      );
     }
   }
 
@@ -2666,9 +2846,21 @@ class LookoutApp {
       const res = await fetch(resolveUrl(`/api/events/histogram?${params.toString()}`));
       if (res.ok) {
         this.scrubberHistogram = await res.json();
+      } else {
+        this._showLoadErrorToast(
+          "load-counts",
+          "Couldn't load event counts",
+          `Couldn't load event counts — ${(await readErrorDetail(res)) || "request failed"}. Retry.`,
+          () => this.fetchEvents()
+        );
       }
     } catch (err) {
-      console.warn("Failed to fetch scrubber histogram:", err);
+      this._showLoadErrorToast(
+        "load-counts",
+        "Couldn't load event counts",
+        `Couldn't load event counts — ${(err && err.message) || "request failed"}. Retry.`,
+        () => this.fetchEvents()
+      );
     }
     this._syncScrubber();
   }
@@ -2695,6 +2887,7 @@ class LookoutApp {
       this.sseEventSource = null;
     }
     this.sseScopeKey = null;
+    if (this.connectionState) this.connectionState.idle();
   }
 
   /**
@@ -2746,6 +2939,7 @@ class LookoutApp {
     if (this.sseEventSource && this.sseScopeKey === scopeKey) return;
     this._closeSseStream();
     this.sseScopeKey = scopeKey;
+    if (this.connectionState) this.connectionState.reconnecting();
 
     const params = new URLSearchParams();
     params.append("filter", this.activeCategory || "all");
@@ -2754,9 +2948,19 @@ class LookoutApp {
       `${resolveUrl("/api/events/stream")}?${params.toString()}`
     );
 
+    this.sseEventSource.onopen = () => {
+      const recovering = this.connectionState.consecutiveFailures > 0;
+      this.connectionState.opened();
+      // A recovery open refreshes the feed; the startup open does not refetch.
+      if (recovering) this.fetchEvents();
+    };
+
     this.sseEventSource.addEventListener("camera_event", async (e) => {
       try {
         const eventData = JSON.parse(e.data);
+        if (this.eventActions && this.eventActions.isSuppressed(eventData.id)) {
+          return;
+        }
         const isNew = !this.timeline.events.some((ev) => ev.id === eventData.id);
         this.timeline.addEvent(eventData);
         if (this._sseLoadBuffer) this._sseLoadBuffer.push(eventData);
@@ -2800,7 +3004,8 @@ class LookoutApp {
     });
 
     this.sseEventSource.onerror = () => {
-      // Reconnection handled automatically by browser EventSource
+      // The browser retries EventSource itself; the pill must not claim Live.
+      this.connectionState.failed();
     };
   }
 

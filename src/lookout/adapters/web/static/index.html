@@ -14,6 +14,7 @@
   <header class="app-header">
     <div class="brand-section">
       <a class="brand-logo" href="#" id="brand-home-link" style="text-decoration:none;color:inherit;font-weight:700;font-size:1.125rem;">Lookout</a>
+      <span class="connection-pill" id="connection-state-pill" role="status" aria-live="polite" data-state="reconnecting">Reconnecting…</span>
       <!-- brand-mark -->
     </div>
 
@@ -414,6 +415,7 @@
         <div class="setting-group" id="camera-notifications-setting-group">
           <label class="setting-label">Camera Notification Granularity</label>
           <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
+          <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
           <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
         </div>
 
@@ -692,6 +694,7 @@
           <label class="setting-label">Authentication</label>
           <button class="btn" id="cs-reauth-btn" type="button">Reauthenticate</button>
         </div>
+        <div class="cs-save-error" id="cs-save-error" role="alert" hidden></div>
         <div style="display:flex;gap:8px;justify-content:space-between;align-items:center;">
           <button class="btn btn-danger" id="cs-remove-btn" type="button">Remove camera</button>
           <div style="display:flex;gap:8px;">
@@ -780,5 +783,6 @@
 
   <!-- Shared manual-capture toast stack (Grid and Focus). -->
   <div id="capture-toast-stack" class="capture-toast-stack" aria-live="polite"></div>
+  <div class="confirm-layer" id="confirm-layer" hidden></div>
 </body>
 </html>
