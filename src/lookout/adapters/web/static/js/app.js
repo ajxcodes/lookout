@@ -47,6 +47,7 @@ class LookoutApp {
     this._loadingEvents = false;
     this.scrubberHistogram = null; // server-side 24h density for the filtered window
     this.sseScopeKey = null; // scope+chip key so reconnects are idempotent
+    this._sseLoadBuffer = null; // stream rows captured during a first-page load
     this.activeCamera = null;
     this.activeCategory = "all";
     this.viewMode = "grid"; // Default primary main landing view
@@ -2190,6 +2191,9 @@ class LookoutApp {
    * cursor so rows fetched before an SSE insert keep their positions.
    */
   async _loadEventsPage({ append = false } = {}) {
+    // A first-page response replaces the timeline, so stream rows that arrive
+    // while it is in flight are buffered and merged back after the replace.
+    let sseLoadBuffer = null;
     try {
       if (this._gridSelectionEmpty()) {
         // No camera scope: never issue a global request and label the empty
@@ -2209,6 +2213,16 @@ class LookoutApp {
         this._closeSseStream();
         this.categoryFilter.setCounts({});
         return;
+      }
+
+      if (!append) {
+        // Subscribe before the page request and its aggregate refreshes: a
+        // pushed event must not be lost while the viewer is still loading.
+        // connectSse() is idempotent on the scope key, so repeated first-page
+        // loads reuse the existing stream instead of opening a second one.
+        this.connectSse();
+        sseLoadBuffer = [];
+        this._sseLoadBuffer = sseLoadBuffer;
       }
 
       const params = this._cameraScopeParams();
@@ -2234,6 +2248,7 @@ class LookoutApp {
         this.timeline.appendEvents(events);
       } else {
         this.timeline.setEvents(events);
+        this._mergeSseLoadBuffer(sseLoadBuffer);
       }
       this.events = this.timeline.events;
       this.timeline.setHasMore(this.hasMore);
@@ -2246,11 +2261,19 @@ class LookoutApp {
       await this.fetchCameraCounts();
       await this.fetchScrubberHistogram();
       await this.fetchFilterCounts();
-
-      if (!append) this.connectSse();
     } catch (err) {
       console.warn("Failed to fetch events:", err);
+    } finally {
+      if (this._sseLoadBuffer === sseLoadBuffer) this._sseLoadBuffer = null;
     }
+  }
+
+  /** Re-apply rows the stream delivered while a first-page replace was in flight. */
+  _mergeSseLoadBuffer(buffer) {
+    if (!Array.isArray(buffer) || buffer.length === 0) return;
+    buffer.forEach((eventData) => {
+      this.timeline.addEvent(eventData);
+    });
   }
 
   async loadNextEventsPage() {
@@ -2411,6 +2434,7 @@ class LookoutApp {
         const eventData = JSON.parse(e.data);
         const isNew = !this.timeline.events.some((ev) => ev.id === eventData.id);
         this.timeline.addEvent(eventData);
+        if (this._sseLoadBuffer) this._sseLoadBuffer.push(eventData);
         this.events = this.timeline.events;
 
         const isManualCapture =
