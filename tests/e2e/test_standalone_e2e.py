@@ -88,11 +88,14 @@ def test_standalone_dashboard_camera_switcher_and_timeline(
     # In Grid mode, timeline shows all events
     expect(page.locator(".event-card")).to_have_count(2)
 
-    # Camera chips show provider badges (Ring, Wyze, Generic)
-    expect(page.locator(".badge-provider").first).to_be_visible()
-    badge_texts = page.locator(".badge-provider").all_text_contents()
+    # Provider badges live in the Cameras menu; chips stay compact.
+    page.locator("#cameras-menu-btn").click()
+    expect(page.locator(".cameras-menu-item .badge-provider").first).to_be_visible()
+    badge_texts = page.locator(".cameras-menu-item .badge-provider").all_text_contents()
     assert any("Generic" in t for t in badge_texts)
     assert any("Ring" in t for t in badge_texts)
+    page.locator("#cameras-menu-btn").click()
+    expect(page.locator("#cameras-menu")).to_be_hidden()
 
     # Multi-selection filters grid tiles
     expect(page.locator(".camera-grid-tile")).to_have_count(2)

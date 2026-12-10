@@ -93,7 +93,7 @@ export class El {
     const i = a.indexOf(fn);
     if (i >= 0) a.splice(i, 1);
   }
-  dispatch(type) {
+  dispatch(type, init) {
     const e = {
       type,
       target: this,
@@ -104,6 +104,7 @@ export class El {
       },
       preventDefault() {},
     };
+    if (init && typeof init === "object") Object.assign(e, init);
     (this.listeners[type] || []).forEach((fn) => fn(e));
     return e;
   }
@@ -121,6 +122,9 @@ export class El {
   }
   getAttribute(name) {
     return this[name] ?? null;
+  }
+  removeAttribute(name) {
+    delete this[name];
   }
   matches(sel) {
     if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));

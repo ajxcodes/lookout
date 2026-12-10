@@ -164,12 +164,21 @@ async function main() {
   const dots = container.querySelectorAll(".cam-health");
   assert(dots.length === 4, `expected 4 health dots, got ${dots.length}`);
   assert(dots[0].dataset.health === "backoff", "backoff must win over silence");
-  assert(dots[0].textContent.includes("5m ago"), "age must render in minutes");
+  assert(dots[0].title.includes("5m ago"), "age must render in the dot title");
   assert(dots[1].dataset.health === "silent", "silence must win over an ok status");
-  assert(dots[1].textContent.includes("2h ago"), "age must render in hours");
+  assert(dots[1].title.includes("2h ago"), "age must render in the dot title");
   assert(dots[2].dataset.health === "degraded", "non-ok status must render degraded");
-  assert(dots[2].textContent.includes("3d ago"), "age must render in days");
+  assert(dots[2].title.includes("3d ago"), "age must render in the dot title");
   assert(dots[3].dataset.health === "ok", "healthy camera must render ok");
+
+  // Compact chips carry only the dot; the visible age lives in the menu rows.
+  const menuList = documentShim.getElementById("cameras-menu-list");
+  const menuHealth = menuList.querySelectorAll(".cam-health");
+  assert(menuHealth.length === 4, `expected 4 menu health cells, got ${menuHealth.length}`);
+  assert(
+    menuHealth[0].textContent.includes("5m ago"),
+    "the menu row must render the age as visible text"
+  );
 
   // ---- Truthful provenance chip
   const unavailable = TelemetryRenderer.getProvenanceBadge([
