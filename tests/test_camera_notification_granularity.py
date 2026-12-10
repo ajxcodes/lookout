@@ -230,3 +230,82 @@ def test_patch_camera_settings_persists_notification_granularity(tmp_path: Path)
     assert updated_cam.notification_min_threat == ThreatLevel.HIGH
     assert updated_cam.notification_event_types == ["sound", "ding"]
     assert updated_cam.notify_pass1 is False
+
+
+def _info_service() -> EventProcessingService:
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://localhost/cam1",
+                notification_min_threat=ThreatLevel.INFO,
+            )
+        ]
+    )
+    return EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=MockNotificationAdapter(),
+        config=cfg,
+        notification_threshold=ThreatLevel.INFO,
+    )
+
+
+def _event(
+    category: EventCategory,
+    *,
+    metadata: dict[str, object] | None = None,
+    threat: ThreatLevel = ThreatLevel.INFO,
+) -> CameraEvent:
+    return CameraEvent(
+        id=f"evt-{category.value}",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=category,
+        threat_level=threat,
+        summary=f"{category.value} on cam1",
+        metadata=metadata or {},
+    )
+
+
+def test_should_notify_suppresses_false_positive_at_info_threshold() -> None:
+    """TR-13 (AC5): a false positive never pages, on either pass."""
+    service = _info_service()
+    false_positive = _event(EventCategory.FALSE_POSITIVE)
+    assert service.should_notify(false_positive, pass_num=1) is False
+    assert service.should_notify(false_positive, pass_num=2) is False
+    assert service.should_notify(_event(EventCategory.KNOWN_PET), pass_num=1) is True
+
+
+def test_should_notify_suppresses_no_detection_abstained() -> None:
+    """TR-14 (AC5): no-detection abstentions are silent; the AI-disabled marker is not."""
+    service = _info_service()
+    no_detection = _event(
+        EventCategory.ABSTAINED,
+        metadata={"kind": "motion", "abstain_reason": "no_detections"},
+    )
+    ai_disabled = _event(
+        EventCategory.ABSTAINED,
+        metadata={"kind": "motion", "abstain_reason": "ai_disabled_for_camera"},
+    )
+    assert service.should_notify(no_detection, pass_num=1) is False
+    assert service.should_notify(ai_disabled, pass_num=1) is True
+
+
+def test_pass2_does_not_renotify_previously_ignored_event() -> None:
+    """TR-15 (AC5): a corrected row keeps its Pass 1 silence."""
+    service = _info_service()
+    corrected = _event(
+        EventCategory.UNKNOWN_VISITOR,
+        threat=ThreatLevel.MEDIUM,
+        metadata={
+            "kind": "motion",
+            "pass1_state": {
+                "category": EventCategory.FALSE_POSITIVE.value,
+                "threat": int(ThreatLevel.INFO),
+                "summary": "False positive",
+            },
+        },
+    )
+    assert service.should_notify(corrected, pass_num=2) is False
+    assert service.should_notify(corrected, pass_num=1) is True

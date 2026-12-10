@@ -863,6 +863,16 @@ class CascadeConfig(BaseModel):
         description="Minimum confidence required to accept tier result before cascading",
     )
 
+    @field_validator("fallback_category")
+    @classmethod
+    def _validate_fallback_category(cls, value: EventCategory) -> EventCategory:
+        if value not in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR):
+            raise ValueError(
+                "fallback_category must be 'abstained' or 'unknown_visitor': "
+                "a neutral fallback must never claim a false positive"
+            )
+        return value
+
 
 class FaceRecognitionConfig(BaseModel):
     """Configuration for local biometric face recognition."""
@@ -1062,6 +1072,13 @@ class StoryConfig(BaseModel):
     )
     notification_requires_change: bool = Field(
         default=True, description="Send a Pass 2 notification only when something changed"
+    )
+    review_ignored_events: bool = Field(
+        default=True,
+        description=(
+            "Whether Pass 2 temporal evidence may review an ignored (false positive) event "
+            "and correct it additively; the row is never deleted"
+        ),
     )
 
 

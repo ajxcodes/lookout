@@ -71,12 +71,21 @@ Local candidates are deduped against provider events within
 
 ## AI toggle
 
-AI runs inside `EventProcessingService.ingest_raw_event`, reusing the light-ML
+AI runs inside `EventProcessingService.classify_raw_event`, reusing the light-ML
 detector, vision cascade, face recognition, and audio path. `detection_ai_enabled:
 false` sets a payload-level `skip_ai` only for local candidates; provider
 payloads are never affected. The event is still persisted and broadcast as
 pass 1, with `metadata["abstain_reason"] == "ai_disabled_for_camera"`, and the
 pass-2 enrichment/notification is skipped.
+
+An AI-enabled candidate whose cascade abstains with `no_detections` or
+`unmapped_detections` is a no-detection result, not a false positive: it is
+dropped before a row, snapshot, clip or SSE broadcast is written, and the
+`ai_runs` counter records the pass without a classification. A no-detection
+vision result never overrides a meaningful provider tag (`Pet`, `Person`,
+`Vehicle`): the result is demoted to an abstention so tag promotion still
+resolves the event. `detection_ai_enabled: false` remains the explicit
+exception and still stores its unclassified motion event.
 
 ## Observability
 

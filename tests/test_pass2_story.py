@@ -476,20 +476,11 @@ async def test_standing_pet_is_not_reclassified_as_elimination() -> None:
     assert stored.metadata["sustained_elimination"] is False
 
 
-async def test_empty_scene_and_false_positive_are_skipped() -> None:
+async def test_empty_scene_is_skipped() -> None:
     app, repo, recorder = _app_with(EmptyDetector())
     empty = await _run(app, repo, _event("evt-empty"))
     assert empty.metadata["pass2"]["skip_reason"] == "empty_scene"
     assert recorder.sent == []
-
-    app2, repo2, recorder2 = _app_with(StoryDetector())
-    false_positive = await _run(
-        app2,
-        repo2,
-        _event("evt-false", category=EventCategory.FALSE_POSITIVE, summary="False positive"),
-    )
-    assert false_positive.metadata["pass2"]["skip_reason"] == "false_positive"
-    assert recorder2.sent == []
 
 
 async def test_saved_clip_and_analysis_window_share_one_resolved_window() -> None:
@@ -751,3 +742,45 @@ async def test_provider_clip_window_is_clamped_and_marked_when_it_exceeds_source
     assert datetime.fromisoformat(window["end"]) == ANCHOR + timedelta(seconds=5)
     assert window["capped_by_source"] is True
     assert stored.metadata["pass2"]["frames_source"] == "event"
+
+
+async def test_false_positive_with_sustained_track_is_corrected_with_provenance() -> None:
+    """TR-10 (AC4): sustained multi-frame evidence repairs an ignored row."""
+    app, repo, recorder = _app_with(StoryDetector())
+    stored = await _run(
+        app,
+        repo,
+        _event(
+            "evt-fp-corrected",
+            category=EventCategory.FALSE_POSITIVE,
+            summary="False positive",
+            frame_count=4,
+        ),
+    )
+
+    assert stored.category == EventCategory.UNKNOWN_VISITOR
+    assert stored.metadata["corrected"] is True
+    correction = stored.metadata["pass2_correction"]
+    assert correction["original"]["category"] == EventCategory.FALSE_POSITIVE.value
+    assert correction["provenance"]["backend"] == "onnx"
+    assert correction["provenance"]["frames"] == 4
+    assert stored.metadata["ignored_review"]["outcome"] == "corrected"
+    assert recorder.sent == [], "a corrected ignored row keeps its Pass 1 silence"
+
+
+async def test_false_positive_without_evidence_is_retained_and_marked_reviewed() -> None:
+    """TR-11 (AC4): an empty scene keeps the row hidden and records the review."""
+    app, repo, recorder = _app_with(EmptyDetector())
+    event = _event(
+        "evt-fp-retained",
+        category=EventCategory.FALSE_POSITIVE,
+        summary="False positive",
+    )
+
+    stored = await _run(app, repo, event)
+
+    assert stored.category == EventCategory.FALSE_POSITIVE
+    assert await repo.get_by_id(event.id) is not None
+    assert stored.metadata["ignored_review"]["outcome"] == "retained"
+    assert stored.metadata["pass2"]["skip_reason"] == "empty_scene"
+    assert recorder.sent == []

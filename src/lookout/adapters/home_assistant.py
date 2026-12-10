@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from lookout.domain.copy import describe_event
+from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.models import CameraEvent
 from lookout.ports.egress import NotificationPort
 
@@ -266,6 +267,10 @@ class HomeAssistantEgressAdapter(NotificationPort):
         self, event: CameraEvent, target: str | None = None, message: str | None = None
     ) -> bool:
         if event.is_pet_elimination() and not self.allow_pet_elimination:
+            return False
+        # Defense in depth: an ignored event never reaches the HA event or
+        # logbook API, even if a caller bypasses the service's notification gate.
+        if is_ignored_event(event):
             return False
         body = self._payload(event, message)
         text = body["message"]

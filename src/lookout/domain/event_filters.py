@@ -16,6 +16,11 @@ scope aggregate into the exact chip -> int map. Counts are membership counts
 categories), so ``all`` is not the sum of the remaining rows. ``all`` excludes
 false positives; ``all_events`` includes them; ``ignored`` is the audit path.
 
+The ``ignored`` chip and every egress gate resolve through
+:func:`is_ignored_event`, the one canonical definition of an ignored event, so
+the viewer, the notification path and the Home Assistant adapter can never
+disagree about what is hidden.
+
 This module imports only :mod:`lookout.domain.models` and the standard
 library, keeping the domain free of adapter and web-framework dependencies.
 """
@@ -222,6 +227,18 @@ ALIASES: dict[str, str] = {
 
 #: Default chip when no filter token is supplied: false positives are hidden.
 DEFAULT_FILTER_KEY = "all"
+
+
+def is_ignored_event(event: CameraEvent) -> bool:
+    """Return True exactly for an event the ``ignored`` chip exposes.
+
+    ``false_positive`` is the only ignored category: the ``all``/``doorbell``/
+    ``threat`` chips exclude it, the ``ignored`` chip selects it, and the
+    notification and Home Assistant egress gates refuse it. A ``None`` or
+    non-dict ``metadata`` is tolerated because the decision only reads the
+    category.
+    """
+    return event.category is EventCategory.FALSE_POSITIVE
 
 
 def _category_spec(category: EventCategory) -> EventFilterSpec:

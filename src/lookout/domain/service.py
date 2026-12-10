@@ -10,6 +10,11 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
 from lookout.domain.copy import describe_pet_elimination, resolve_zone_name
+from lookout.domain.event_filters import is_ignored_event
+from lookout.domain.evidence import (
+    is_no_evidence_classification,
+    is_no_evidence_vision_result,
+)
 from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.models import (
     CameraEvent,
@@ -157,6 +162,15 @@ class EventProcessingService(EventIngressPort):
             return configured
         return 3
 
+    def _evidence_confidence_threshold(self) -> float:
+        """Resolve the cascade confidence floor used by the no-evidence gate."""
+        cascade = getattr(self.config, "cascade", None)
+        configured = getattr(cascade, "min_confidence", 0.5)
+        try:
+            return float(configured)
+        except (TypeError, ValueError):
+            return 0.5
+
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
 
@@ -265,7 +279,18 @@ class EventProcessingService(EventIngressPort):
     async def ingest_raw_event(
         self, camera_id: str, payload: bytes | dict[str, Any]
     ) -> CameraEvent:
-        """Process incoming raw trigger into fully evaluated and persisted CameraEvent."""
+        """Classify an incoming raw trigger, then persist and dispatch it."""
+        return await self.process_event(await self.classify_raw_event(camera_id, payload))
+
+    async def classify_raw_event(
+        self, camera_id: str, payload: bytes | dict[str, Any]
+    ) -> CameraEvent:
+        """Classify an incoming raw trigger into a fully evaluated CameraEvent.
+
+        Persistence is deliberately separate: the local-candidate pre-filter
+        decides whether a classified candidate deserves a row, so this method
+        never saves or notifies.
+        """
         image_bytes = b""
         audio_bytes: bytes | None = None
         metadata: dict[str, Any] = {}
@@ -442,6 +467,14 @@ class EventProcessingService(EventIngressPort):
                     metrics = vis_metrics
                 provenance.append(vis_prov)
 
+                # A false positive with no object evidence is an abstention, not
+                # a resolved rejection. Demoting it lets a meaningful provider
+                # tag (Pet/Person/Vehicle) resolve the event below.
+                evidence_threshold = self._evidence_confidence_threshold()
+                if is_no_evidence_vision_result(category, metrics, vis_prov, evidence_threshold):
+                    category = EventCategory.ABSTAINED
+                    abstain_reason = getattr(vis_prov, "abstain_reason", None) or "no_detections"
+
             if self.face_recognition is not None and image_bytes and not resident_id:
                 faces = await self.face_recognition.identify_faces(image_bytes)
                 if faces:
@@ -558,7 +591,7 @@ class EventProcessingService(EventIngressPort):
             native_event_id=native_event_id,
         )
 
-        return await self.process_event(event)
+        return event
 
     @staticmethod
     def _parse_event_timestamp(raw_ts: Any) -> datetime:
@@ -622,6 +655,22 @@ class EventProcessingService(EventIngressPort):
 
     def should_notify(self, event: CameraEvent, pass_num: int = 1) -> bool:
         """Evaluate per-camera notification granularity rules for Pass 1 or Pass 2."""
+        # An ignored row never pages anyone, on either pass.
+        if is_ignored_event(event):
+            return False
+        # No-detection motion is not an alert; the AI-disabled marker is exempt.
+        if is_no_evidence_classification(event):
+            return False
+        # A row whose Pass 1 state was ignored stays silent even after a Pass 2
+        # correction moves it into the visible feed.
+        metadata = event.metadata if isinstance(event.metadata, dict) else {}
+        pass1_state = metadata.get("pass1_state")
+        if (
+            pass_num == 2
+            and isinstance(pass1_state, dict)
+            and pass1_state.get("category") == EventCategory.FALSE_POSITIVE.value
+        ):
+            return False
         # Manual captures are viewer/SSE-only by default; never push them.
         if event.category == EventCategory.MANUAL_CAPTURE or (
             isinstance(event.metadata, dict) and event.metadata.get("kind") == "manual_capture"
@@ -910,6 +959,7 @@ class EventProcessingService(EventIngressPort):
                 category=event.category,
                 min_detections=int(getattr(story_cfg, "candidate_min_detections", 1) or 0),
                 min_confidence=float(getattr(story_cfg, "min_track_confidence", 0.35) or 0.0),
+                review_ignored=bool(getattr(story_cfg, "review_ignored_events", True)),
             )
             if not candidate:
                 skip_reason = candidate_reason
@@ -973,6 +1023,7 @@ class EventProcessingService(EventIngressPort):
                     getattr(timed_result, "sustained_elimination", False)
                     or (getattr(analysis, "sustained_elimination", False) if analysis else False)
                 ),
+                backend=backend,
             )
             if correction is not None:
                 correction_payload = correction.to_dict()
@@ -1074,6 +1125,27 @@ class EventProcessingService(EventIngressPort):
                             f"Detected {event.category.value.replace('_', ' ')} "
                             f"on camera {event.camera_id}"
                         )
+
+        # An ignored row gets an additive review record: corrected when the
+        # story supplied sustained evidence, retained (still hidden) otherwise.
+        # The row itself is never deleted or rewritten.
+        if stored_pass1.get("category") == EventCategory.FALSE_POSITIVE.value:
+            review_reason: str | None = None
+            if corrected:
+                last_correction = event.metadata.get("pass2_correction")
+                if isinstance(last_correction, dict):
+                    raw_reason = last_correction.get("reason")
+                    review_reason = raw_reason if isinstance(raw_reason, str) else None
+            if review_reason is None:
+                review_reason = skip_reason or "no_sustained_evidence"
+            event.metadata["ignored_review"] = {
+                "reviewed_at": datetime.now(UTC).isoformat(),
+                "source": "pass2_story",
+                "backend": backend,
+                "frames_analyzed": frames_analyzed,
+                "outcome": "corrected" if corrected else "retained",
+                "reason": review_reason,
+            }
 
         # Build the audit block last so category/threat/summary mutations from
         # the entity matcher and VLM cascade are reflected in the digest that
