@@ -2483,6 +2483,27 @@ class LookoutApp {
     );
   }
 
+  /**
+   * Counts that let the timeline choose the same empty state as the Live Grid:
+   * total cameras, enabled cameras, and (in grid view) the enabled subset of
+   * the user's persisted selection.
+   */
+  _timelineEmptyContext() {
+    const cameras = Array.isArray(this.cameras) ? this.cameras : [];
+    const enabled = cameras.filter((c) => c.enabled !== false);
+    let selectedCameraCount = null;
+    if (this.viewMode === "grid") {
+      const selected = new Set(this.cameraSwitcher.getSelectedCameraIds());
+      selectedCameraCount =
+        selected.size === 0 ? 0 : enabled.filter((c) => selected.has(c.id)).length;
+    }
+    return {
+      cameraCount: cameras.length,
+      enabledCameraCount: enabled.length,
+      selectedCameraCount,
+    };
+  }
+
   async fetchEvents() {
     this.nextCursor = null;
     this.hasMore = false;
@@ -2508,7 +2529,7 @@ class LookoutApp {
         this.hasMore = false;
         this.timeline.setFilterContext({
           label: this.categoryFilter.getActiveLabel(),
-          cameraSelectionEmpty: true,
+          ...this._timelineEmptyContext(),
         });
         this.timeline.setHasMore(false);
         this.timeline.setEvents([]);
@@ -2546,7 +2567,7 @@ class LookoutApp {
 
       this.timeline.setFilterContext({
         label: this.categoryFilter.getActiveLabel(),
-        cameraSelectionEmpty: false,
+        ...this._timelineEmptyContext(),
       });
       if (append) {
         this.timeline.appendEvents(events);

@@ -526,7 +526,7 @@ class LightMLObjectDetector:
             )
 
         # Vehicle / Car
-        if any(cue in payload_lower for cue in (b"car", b"vehicle", b"civic", b"honda")):
+        if any(cue in payload_lower for cue in (b"car", b"vehicle")):
             boxes.append(
                 BoundingBox(
                     label="vehicle",
@@ -539,7 +539,7 @@ class LightMLObjectDetector:
             )
 
         # Pet / Dog / Cat
-        if any(cue in payload_lower for cue in (b"dog", b"pet", b"mochi", b"cat")):
+        if any(cue in payload_lower for cue in (b"dog", b"pet", b"cat")):
             boxes.append(
                 BoundingBox(
                     label="dog",

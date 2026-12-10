@@ -5,11 +5,16 @@ from __future__ import annotations
 import inspect
 import logging
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
-from lookout.domain.copy import describe_pet_elimination, resolve_zone_name
+from lookout.domain.copy import (
+    describe_pet_elimination,
+    pet_name_for_event,
+    resolve_zone_name,
+)
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
     is_no_evidence_classification,
@@ -143,13 +148,7 @@ class EventProcessingService(EventIngressPort):
     @staticmethod
     def _event_pet_name(event: CameraEvent) -> str | None:
         """Return the best available pet display name, never a synthesized one."""
-        if event.metrics is not None:
-            for box in event.metrics.bounding_boxes:
-                if box.entity_name:
-                    return box.entity_name
-        if event.matched_entities and event.matched_entities[0]:
-            return event.matched_entities[0]
-        return event.pet_id
+        return pet_name_for_event(event)
 
     def _posture_min_frames(self) -> int:
         """Resolve the configured consecutive-evidence requirement."""
@@ -536,10 +535,15 @@ class EventProcessingService(EventIngressPort):
             elif category == EventCategory.ACOUSTIC_ANOMALY:
                 summary = f"Sound alarm detected on camera {camera_id}"
             elif category == EventCategory.PET_ELIMINATION:
-                pet_display_name = (
-                    next((b.entity_name for b in metrics.bounding_boxes if b.entity_name), None)
-                    or (matched_entities[0] if matched_entities else None)
-                    or pet_id
+                pet_display_name = pet_name_for_event(
+                    SimpleNamespace(
+                        metrics=metrics,
+                        matched_entities=matched_entities,
+                        pet_id=pet_id,
+                        vehicle_id=vehicle_id,
+                        resident_id=resident_id,
+                        metadata=metadata,
+                    )
                 )
                 if pet_display_name:
                     metadata["pet_name"] = pet_display_name

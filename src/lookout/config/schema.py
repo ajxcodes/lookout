@@ -54,9 +54,9 @@ class VehicleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(..., description="Unique vehicle identifier")
-    name: str = Field(..., description="Vehicle name or label (e.g. Silver Honda Civic)")
-    make: str | None = Field(default=None, description="Vehicle make (e.g. Honda)")
-    model: str | None = Field(default=None, description="Vehicle model (e.g. Civic)")
+    name: str = Field(..., description="Vehicle name or label (e.g. Blue Sedan)")
+    make: str | None = Field(default=None, description="Vehicle make (e.g. Toyota)")
+    model: str | None = Field(default=None, description="Vehicle model (e.g. Corolla)")
     color: str | None = Field(default=None, description="Vehicle color (e.g. silver)")
     license_plate: str | None = Field(default=None, description="License plate number")
     enrolled_photos: list[str] = Field(

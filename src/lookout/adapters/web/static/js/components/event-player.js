@@ -9,6 +9,7 @@ import {
 } from "../utils/timezone.js";
 import { ZoomController } from "./zoom-controller.js";
 import { renderStoryInto, storyFromEvent } from "./story.js";
+import { humanizeCategory } from "./categories.js";
 
 export class EventPlayer {
   constructor({
@@ -139,7 +140,7 @@ export class EventPlayer {
           ? `<span class="meta-time-local" title="Browser local time (${getDisplayTimezone()}): ${timeInfo.local}">Local: ${timeInfo.local}</span>`
           : "";
         const timeStr = timeInfo.primary || formatInDisplayZone(new Date(eventItem.timestamp));
-        const categoryStr = (eventItem.category || "Motion").replace(/_/g, " ");
+        const categoryStr = humanizeCategory(eventItem.category || "Motion");
         const entities = (eventItem.matched_entities || []).join(", ");
         this.snapshotMeta.innerHTML = `
           <span class="snapshot-badge">📸 Snapshot</span>
@@ -535,20 +536,21 @@ export function updateAiDetailsCard(eventItem) {
     chipsEl.innerHTML = "";
     const chipItems = [];
 
-    // Matched entities
+    // Matched entities, typed by catalog evidence (never a brand-name guess).
+    const entityTypes = eventItem.matched_entity_types || {};
     if (eventItem.matched_entities && Array.isArray(eventItem.matched_entities)) {
       eventItem.matched_entities.forEach((entity) => {
-        const lower = entity.toLowerCase();
+        const entityType = entityTypes[entity];
         let icon = "🏷️";
         let label = entity;
-        if (lower.includes("dog") || lower.includes("pet") || lower.includes("cat")) {
+        if (entityType === "pet") {
           icon = "🐾";
-        } else if (lower.includes("courier") || lower.includes("package") || lower.includes("delivery")) {
+        } else if (entityType === "courier") {
           icon = "📦";
           label = label.toLowerCase().includes("package") ? label : `${label} Package`;
-        } else if (lower.includes("person") || lower.includes("resident")) {
+        } else if (entityType === "resident") {
           icon = "👤";
-        } else if (lower.includes("car") || lower.includes("civic") || lower.includes("vehicle")) {
+        } else if (entityType === "vehicle") {
           icon = "🚗";
         }
         chipItems.push({ icon, label });
@@ -567,7 +569,7 @@ export function updateAiDetailsCard(eventItem) {
       } else if (cat.includes("vehicle") || cat.includes("car")) {
         chipItems.push({ icon: "🚗", label: "Vehicle" });
       } else {
-        chipItems.push({ icon: "👁️", label: eventItem.category.replace(/_/g, " ") });
+        chipItems.push({ icon: "👁️", label: humanizeCategory(eventItem.category) });
       }
     }
 

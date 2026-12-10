@@ -14,7 +14,7 @@ export function infer_camera_icon(nameOrLocation) {
   const s = nameOrLocation.toLowerCase();
   if (s.includes("door") || s.includes("front") || s.includes("entry")) return "🚪";
   if (s.includes("backyard") || s.includes("yard") || s.includes("garden")) return "🌲";
-  if (s.includes("crate") || s.includes("kennel") || s.includes("mochi crate")) return "🐾";
+  if (s.includes("crate") || s.includes("kennel")) return "🐾";
   if (s.includes("pan") || s.includes("dog") || s.includes("cat")) return "🐶";
   if (s.includes("office") || s.includes("desk") || s.includes("work")) return "💼";
   if (s.includes("driveway") || s.includes("garage") || s.includes("car")) return "🚗";

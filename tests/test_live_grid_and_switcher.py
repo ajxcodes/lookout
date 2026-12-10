@@ -114,6 +114,9 @@ def test_camera_selection_grid_focus_and_empty_events() -> None:
     switcher_js = sw_path.read_text(encoding="utf-8")
     grid_path = Path("src/lookout/adapters/web/static/js/components/live-grid.js")
     live_grid_js = grid_path.read_text(encoding="utf-8")
+    empty_state_js = Path("src/lookout/adapters/web/static/js/components/empty-state.js").read_text(
+        encoding="utf-8"
+    )
 
     assert "getSelectedCameraIds" in switcher_js
     assert "cameraIds.length === 1" in app_js
@@ -125,7 +128,11 @@ def test_camera_selection_grid_focus_and_empty_events() -> None:
     assert "events = []" in app_js
     assert "checkDeepLink" in app_js
     assert "targetEventId" in app_js
-    assert "No camera feeds selected in Live Grid" in live_grid_js
+    # Issue #202: the grid and timeline share one actionable empty-state model.
+    assert "resolveEmptyState(" in live_grid_js
+    assert "No cameras selected — choose a camera in the Cameras menu to see events" in (
+        empty_state_js
+    )
 
 
 def test_ntfy_action_buttons_and_deep_links() -> None:
@@ -158,7 +165,10 @@ def test_ring_timestamp_overlay_and_focus_autoplay() -> None:
 
     # Camera card metadata auto-infers timestamp_overlay for Ring
     ring_cam = CameraConfig(
-        id="front_door", name="Front Door", stream_url="rtsp://127.0.0.1:8554/front_door"
+        id="front_door",
+        name="Front Door",
+        stream_url="rtsp://127.0.0.1:8554/front_door",
+        camera_type="ring",
     )
     ring_data = build_camera_card_data(ring_cam)
     assert ring_data["timestamp_overlay"] is True
