@@ -354,9 +354,33 @@ export class LiveGrid {
         menu.hidden = true;
         menuBtn.setAttribute("aria-expanded", "false");
       };
+      // Tiles can be short (4-column density on a small screen). Clamp the
+      // menu's scrollable height to the space below its anchor so the whole
+      // menu box stays inside the tile instead of being clipped by
+      // `.camera-grid-tile { overflow: hidden }`.
+      const fitMenuWithinTile = () => {
+        const tileRect = tile.getBoundingClientRect();
+        const menuRect = menu.getBoundingClientRect();
+        const available = Math.floor(tileRect.bottom - menuRect.top) - 1;
+        menu.style.setProperty(
+          "--tile-menu-max-height",
+          `${Math.max(available, 0)}px`
+        );
+      };
       const openMenu = () => {
+        // Only one tile menu may be open at a time. The button's
+        // stopPropagation() keeps the document outside-click handler from
+        // running, so close the others explicitly before opening this one.
+        document.querySelectorAll(".tile-controls").forEach((wrapper) => {
+          if (wrapper === controls) return;
+          const otherMenu = wrapper.querySelector(".tile-menu");
+          if (otherMenu) otherMenu.hidden = true;
+          const otherButton = wrapper.querySelector(".tile-menu-btn");
+          if (otherButton) otherButton.setAttribute("aria-expanded", "false");
+        });
         menu.hidden = false;
         menuBtn.setAttribute("aria-expanded", "true");
+        fitMenuWithinTile();
         this._syncCaptureControls(cam.id);
       };
       menuBtn.addEventListener("click", (e) => {

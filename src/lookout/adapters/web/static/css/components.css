@@ -700,9 +700,15 @@
 }
 
 .tile-menu {
+  /* Anchor to the bottom edge of the controls strip and drop down over the
+     stage. Anchoring to the strip's top (bottom: var(--space-4)) pushed the
+     menu above the tile, where `overflow: hidden` clipped the first items. */
   position: absolute;
   right: var(--space-1);
-  bottom: var(--space-4);
+  top: calc(100% + var(--space-1));
+  bottom: auto;
+  max-height: var(--tile-menu-max-height, 100vh);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-0-5);
@@ -711,7 +717,9 @@
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-md);
-  z-index: 20;
+  /* Above the per-tile stream controls (z-index 25) so the drop-down is
+     never intercepted by the hover-only pause/mute buttons. */
+  z-index: 30;
 }
 
 .tile-menu[hidden] {

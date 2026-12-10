@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Locator, Page, expect
 
 pytestmark = pytest.mark.e2e
 
@@ -283,19 +283,66 @@ def test_setup_provider_cards_expose_rotate_controls(
     expect(page.locator("#modal-credentials")).to_be_hidden()
 
 
+def _assert_capture_menu_usable(tile: Locator, menu: Locator, labels: tuple[str, ...]) -> None:
+    """Prove a tile menu opens inside the tile and its items are clickable.
+
+    ``to_be_visible()`` ignores ancestor overflow clipping, which is how the
+    first cut of issue #192 shipped a ``📸 Snapshot`` item clipped above the
+    tile. The bounding-box check catches out-of-tile geometry and the trial
+    click proves the item receives pointer events at its centre.
+    """
+    tile_box = tile.bounding_box()
+    menu_box = menu.bounding_box()
+    assert tile_box is not None and menu_box is not None
+    assert menu_box["x"] >= tile_box["x"], (menu_box, tile_box)
+    assert menu_box["y"] >= tile_box["y"], (menu_box, tile_box)
+    assert menu_box["x"] + menu_box["width"] <= tile_box["x"] + tile_box["width"] + 0.5, (
+        menu_box,
+        tile_box,
+    )
+    assert menu_box["y"] + menu_box["height"] <= tile_box["y"] + tile_box["height"] + 0.5, (
+        menu_box,
+        tile_box,
+    )
+    for label in labels:
+        item = menu.locator(".tile-menu-item", has_text=label)
+        expect(item).to_be_visible()
+        expect(item).to_be_in_viewport()
+        item.click(trial=True)
+
+
 def test_standalone_ptz_controls_gated_on_ptz_enabled(page: Page, standalone_base_url: str) -> None:
     """Verify PTZ controls render only for ptz_enabled cameras."""
     page.goto(standalone_base_url)
 
     expect(page.locator(".brand-logo")).to_be_visible()
 
-    # Backyard camera is ptz_enabled -> its tile should expose PTZ controls
+    # Issue #192 replaces the old always-visible emoji strip with one per-tile
+    # "⋯" menu. The menu is hidden until opened, and PTZ actions (including
+    # "⏹ Stop") live inside a .tile-ptz-panel that only renders for PTZ cameras.
+    # Backyard camera is ptz_enabled -> opening its menu exposes the PTZ panel.
     backyard_tile = page.locator('.camera-grid-tile[data-camera-id="backyard"]')
     expect(backyard_tile).to_be_visible()
-    # PTZ d-pad buttons present (stop button uses stop symbol)
-    expect(backyard_tile.locator("button", has_text="⏹")).to_be_visible()
+    backyard_tile.locator(".tile-menu-btn").click()
+    backyard_menu = backyard_tile.locator(".tile-menu")
+    expect(backyard_menu).to_be_visible()
+    # The menu must open fully inside the tile, not above it, and every action
+    # (capture + PTZ stop) must be clickable where it is painted.
+    expect(backyard_menu.locator(".tile-ptz-panel")).to_be_visible()
+    _assert_capture_menu_usable(
+        backyard_tile, backyard_menu, ("📸 Snapshot", "⏺ Record clip", "⏹ Stop")
+    )
 
-    # Front-porch camera is NOT ptz_enabled -> no PTZ stop button
+    # Front-porch camera is NOT ptz_enabled -> opening its menu shows the shared
+    # capture items but structurally no PTZ panel and no stop item.
     front_tile = page.locator('.camera-grid-tile[data-camera-id="front-porch"]')
     expect(front_tile).to_be_visible()
-    expect(front_tile.locator("button", has_text="⏹")).to_have_count(0)
+    front_tile.locator(".tile-menu-btn").click()
+    front_menu = front_tile.locator(".tile-menu")
+    expect(front_menu).to_be_visible()
+    # Only one tile menu may be open at a time.
+    expect(backyard_menu).to_be_hidden()
+    expect(backyard_tile.locator(".tile-menu-btn")).to_have_attribute("aria-expanded", "false")
+    expect(front_menu.locator(".tile-ptz-panel")).to_have_count(0)
+    expect(front_menu.locator(".tile-menu-item", has_text="⏹")).to_have_count(0)
+    _assert_capture_menu_usable(front_tile, front_menu, ("📸 Snapshot", "⏺ Record clip"))
