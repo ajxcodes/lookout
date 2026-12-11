@@ -1053,3 +1053,88 @@ async def test_status_exposes_effective_rtsp_port_and_redacted_bind_error(tmp_pa
     finally:
         occupied_sock.close()
         await client.aclose()
+
+
+def _missing_stream_frame_handler(api: FakeGo2Rtc, frames: dict[str, int]) -> Any:
+    """Return a handler that 500s on frame capture until the stream is present."""
+    original = api.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/frame.jpeg":
+            frames["n"] += 1
+            if "cam1" not in api.streams:
+                return httpx.Response(500, text="producer not ready")
+            return httpx.Response(200, content=JPEG)
+        return original(request)
+
+    return handler
+
+
+async def test_frame_reregisters_stream_when_process_still_running(tmp_path: Any) -> None:
+    """TR-7: a stream dropped while go2rtc runs is re-registered and retried once."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    frames = {"n": 0}
+    client._transport = httpx.MockTransport(_missing_stream_frame_handler(api, frames))
+    try:
+        await manager.start()
+        manager.streams["cam1"] = "rtsp://example/cam1"
+        assert api.streams == {}
+
+        assert await manager.frame("cam1") == JPEG
+        assert frames["n"] == 2
+        assert api.puts == [("cam1", "rtsp://example/cam1")]
+        assert manager.retry_after("cam1") == 0.0
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_frame_skips_reregistration_inside_retry_cooldown(tmp_path: Any) -> None:
+    """TR-8: a reconnect cooldown bounds the retry and raises the original error."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    frames = {"n": 0}
+    client._transport = httpx.MockTransport(_missing_stream_frame_handler(api, frames))
+    try:
+        await manager.start()
+        manager.streams["cam1"] = "rtsp://example/cam1"
+        manager.record_stream_error("cam1", MediaCaptureError("Snapshot failed"))
+
+        with pytest.raises(MediaCaptureError):
+            await manager.frame("cam1")
+
+        assert api.puts == []
+        assert manager.retry_after("cam1") > 0
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_frame_records_error_when_go2rtc_api_unreachable(tmp_path: Any) -> None:
+    """An unreachable go2rtc API must not replace the original capture error."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        manager.streams["cam1"] = "rtsp://example/cam1"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/streams":
+                raise httpx.ConnectError("go2rtc unreachable", request=request)
+            if request.url.path == "/api/frame.jpeg":
+                return httpx.Response(500, text="producer not ready")
+            return httpx.Response(404)
+
+        client._transport = httpx.MockTransport(handler)
+
+        with pytest.raises(MediaCaptureError):
+            await manager.frame("cam1")
+
+        assert manager.retry_after("cam1") > 0
+        health = manager.stream_health("cam1")
+        assert health["consecutive_failures"] == 1
+        assert health["error"]
+    finally:
+        await manager.stop()
+        await client.aclose()

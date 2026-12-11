@@ -895,21 +895,61 @@ class NativeStreamManager(VideoRecorderPort):
         return resp.content
 
     async def frame(self, camera_id: str) -> bytes:
-        """Capture a JPEG frame from a go2rtc stream."""
+        """Capture a JPEG frame from a go2rtc stream.
+
+        A capture failure first tries to repair a stream go2rtc dropped while
+        the process is still alive; only a repaired stream earns one retry
+        before the original error is recorded and re-raised.
+        """
         cam_id = str(camera_id)
         try:
-            content = await self._request_media(
-                "/api/frame.jpeg", {"src": cam_id}, error_context="Snapshot"
-            )
-            if not content.startswith(_JPEG_MAGIC):
-                raise MediaCaptureError(
-                    f"Snapshot for '{cam_id}' is not a JPEG ({len(content)} bytes)"
-                )
+            return await self._capture_jpeg(cam_id)
+        except MediaCaptureError as exc:
+            if not await self._reregister_missing_stream(cam_id):
+                self.record_stream_error(cam_id, exc)
+                raise
+        try:
+            return await self._capture_jpeg(cam_id)
         except MediaCaptureError as exc:
             self.record_stream_error(cam_id, exc)
             raise
-        self._clear_stream_failure(cam_id)
+
+    async def _capture_jpeg(self, camera_id: str) -> bytes:
+        """Capture and validate one JPEG frame, clearing any stream failure."""
+        content = await self._request_media(
+            "/api/frame.jpeg", {"src": camera_id}, error_context="Snapshot"
+        )
+        if not content.startswith(_JPEG_MAGIC):
+            raise MediaCaptureError(
+                f"Snapshot for '{camera_id}' is not a JPEG ({len(content)} bytes)"
+            )
+        self._clear_stream_failure(camera_id)
         return content
+
+    async def _reregister_missing_stream(self, camera_id: str) -> bool:
+        """Re-register a stream go2rtc dropped while the process is still alive.
+
+        Returns ``True`` only when a genuinely missing stream was re-registered
+        and the caller may retry the capture once. A running process with a
+        healthy stream, a stored reconnect cooldown, no known source, or an
+        unreachable go2rtc API all return ``False`` so the bounded retry never
+        masks a real outage.
+        """
+        cam_id = str(camera_id)
+        try:
+            if not self.running:
+                return False
+            if self.retry_after(cam_id) > 0:
+                return False
+            source = self.streams.get(cam_id)
+            if not source:
+                return False
+            if await self._stream_exists(cam_id):
+                return False
+            await self.ensure_stream(cam_id, source)
+        except (MediaCaptureError, httpx.HTTPError, OSError):
+            return False
+        return True
 
     async def negotiate_consumer(self, camera_id: str) -> None:
         """Prime an on-demand stream by forcing a frame/keyframe capture.

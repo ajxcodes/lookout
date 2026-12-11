@@ -429,6 +429,7 @@ class RuntimeHealthProbe:
             "buffer_pressure_cameras": [],
             "local_candidates": 0,
             "deduped": 0,
+            "sampling_errors": 0,
             "unhealthy_cameras": [],
             "failure_reasons": {},
         }
@@ -454,6 +455,7 @@ class RuntimeHealthProbe:
         total_ai_runs = 0
         total_ai_classified = 0
         total_recorded = 0
+        total_sampling_errors = 0
         required = False
         for camera_id, entry in status.items():
             if not isinstance(entry, dict):
@@ -472,6 +474,7 @@ class RuntimeHealthProbe:
             ai_runs = int(local.get("ai_runs") or 0)
             ai_classified = int(local.get("ai_classified") or 0)
             recorded = int(local.get("recorded") or 0)
+            sampling_errors = int(local.get("sampling_errors") or 0)
             cameras[cid] = {
                 "state": entry.get("state"),
                 "running": bool(entry.get("running", False)),
@@ -488,10 +491,24 @@ class RuntimeHealthProbe:
                 "ai_classified": ai_classified,
                 "ai_skipped": int(local.get("ai_skipped") or 0),
                 "recorded": recorded,
+                "sampling_errors": sampling_errors,
+                "dropped_busy": int(local.get("dropped_busy") or 0),
+                "consecutive_sampling_failures": int(
+                    local.get("consecutive_sampling_failures") or 0
+                ),
+                "sampling_interval_seconds": local.get("sampling_interval_seconds"),
+                "threshold": local.get("threshold"),
+                "min_frames": local.get("min_frames"),
+                "cooldown_seconds": local.get("cooldown_seconds"),
                 "last_motion_at": local.get("last_motion_at"),
                 "last_ai_at": local.get("last_ai_at"),
                 "last_recorded_at": local.get("last_recorded_at"),
                 "last_sampling_error": local.get("last_sampling_error"),
+                "last_sampling_error_at": local.get("last_sampling_error_at"),
+                "last_successful_sample_at": local.get("last_successful_sample_at"),
+                "last_sampling_recovered_at": local.get("last_sampling_recovered_at"),
+                "sampling_status": local.get("sampling_status"),
+                "sampling_status_detail": local.get("sampling_status_detail"),
             }
             total_bytes += buffer_bytes
             total_candidates += candidates
@@ -499,6 +516,7 @@ class RuntimeHealthProbe:
             total_ai_runs += ai_runs
             total_ai_classified += ai_classified
             total_recorded += recorded
+            total_sampling_errors += sampling_errors
             if entry.get("enabled") or local.get("enabled"):
                 required = True
             if buffer.get("pressure"):
@@ -520,6 +538,7 @@ class RuntimeHealthProbe:
                 "buffer_pressure_cameras": sorted(pressure_cameras),
                 "local_candidates": total_candidates,
                 "deduped": total_deduped,
+                "sampling_errors": total_sampling_errors,
                 "ai_runs": total_ai_runs,
                 "ai_classified": total_ai_classified,
                 "recorded": total_recorded,

@@ -51,6 +51,23 @@ _DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
 _DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
 _DEFAULT_CAMERA_SENSITIVITY = 0.5
 
+# Age formatting bounds for the sampling-health wording. Seconds are shown
+# below ``90``, minutes below ``90`` minutes, hours below ``48`` hours, and
+# whole days above that so a stale camera reads at a glance.
+_AGE_MAX_SECONDS = 90.0
+_AGE_MAX_MINUTES = 90.0
+_AGE_MAX_HOURS = 48.0
+_SECONDS_PER_MINUTE = 60.0
+_MINUTES_PER_HOUR = 60.0
+_HOURS_PER_DAY = 24.0
+
+# Sampling status tokens and fallbacks shared by status and health payloads.
+_SAMPLING_STATUS_FAILING = "failing"
+_SAMPLING_STATUS_OK = "ok"
+_SAMPLING_STATUS_UNKNOWN = "unknown"
+_SAMPLING_UNKNOWN_DETAIL = "awaiting first sample"
+_SAMPLING_ERROR_FALLBACK = "capture_error"
+
 # Continuous-recorder failure classification. These reasons let health/status
 # distinguish an RTSP port collision from a missing go2rtc stream.
 FAILURE_RTSP_PORT_CONFLICT = "rtsp_port_conflict"
@@ -142,12 +159,55 @@ class _LocalDetectionMetrics:
     last_ai_at: datetime | None = None
     last_recorded_at: datetime | None = None
     last_sampling_error: str | None = None
+    consecutive_sampling_failures: int = 0
+    last_sampling_error_at: datetime | None = None
+    last_successful_sample_at: datetime | None = None
+    last_sampling_recovered_at: datetime | None = None
 
 
 def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _format_age_seconds(seconds: float) -> str:
+    """Render a non-negative age as seconds, minutes, hours, or days."""
+    value = max(0.0, float(seconds))
+    if value < _AGE_MAX_SECONDS:
+        return f"{int(value)}s"
+    minutes = value / _SECONDS_PER_MINUTE
+    if minutes < _AGE_MAX_MINUTES:
+        return f"{int(minutes)}m"
+    hours = minutes / _MINUTES_PER_HOUR
+    if hours < _AGE_MAX_HOURS:
+        return f"{hours:.1f}h"
+    return f"{int(hours / _HOURS_PER_DAY)}d"
+
+
+def _sampling_health(metrics: _LocalDetectionMetrics) -> tuple[str, str]:
+    """Derive an actionable sampling status from the recorded metrics."""
+    now = datetime.now(UTC)
+    streak = metrics.consecutive_sampling_failures
+    if streak > 0:
+        token = metrics.last_sampling_error or _SAMPLING_ERROR_FALLBACK
+        error_at = metrics.last_sampling_error_at
+        age = _format_age_seconds((now - error_at).total_seconds() if error_at else 0.0)
+        return (
+            _SAMPLING_STATUS_FAILING,
+            f"{streak} consecutive capture error(s); last {token} {age} ago; retrying with backoff",
+        )
+    last_success = metrics.last_successful_sample_at
+    if last_success is not None:
+        age = _format_age_seconds((now - last_success).total_seconds())
+        if metrics.last_sampling_recovered_at is not None:
+            token = metrics.last_sampling_error or _SAMPLING_ERROR_FALLBACK
+            return (
+                _SAMPLING_STATUS_OK,
+                f"sampling healthy; last frame {age} ago; recovered from {token}",
+            )
+        return _SAMPLING_STATUS_OK, f"sampling healthy; last frame {age} ago"
+    return _SAMPLING_STATUS_UNKNOWN, _SAMPLING_UNKNOWN_DETAIL
 
 
 _PathBase = type(Path())
@@ -843,7 +903,20 @@ class ContinuousRecorderService:
         """Count a failed sample and retain only a safe token/class name."""
         metrics = self._metrics_for(camera_id)
         metrics.sampling_errors += 1
+        metrics.consecutive_sampling_failures += 1
         metrics.last_sampling_error = token
+        metrics.last_sampling_error_at = datetime.now(UTC)
+
+    def _note_sampling_success(self, camera_id: str) -> int:
+        """Record a successful sample and return the failure streak it broke."""
+        metrics = self._metrics_for(camera_id)
+        streak = metrics.consecutive_sampling_failures
+        now = datetime.now(UTC)
+        if streak > 0:
+            metrics.last_sampling_recovered_at = now
+        metrics.consecutive_sampling_failures = 0
+        metrics.last_successful_sample_at = now
+        return streak
 
     async def _sample_loop(self, camera_id: str) -> None:
         """Sample frames from the camera's provider into its ring."""
@@ -883,16 +956,36 @@ class ContinuousRecorderService:
                 frame = await result if inspect.isawaitable(result) else result
                 if frame:
                     self.ingest_frame(camera_id, bytes(frame))
+                    streak = self._note_sampling_success(camera_id)
+                    if streak:
+                        logger.info(
+                            "Frame sampling recovered for %s after %d consecutive failure(s)",
+                            camera_id,
+                            streak,
+                        )
                     failures = 0
                 else:
                     failures += 1
                     self._note_sampling_error(camera_id, "empty_frame")
+                    if failures == 1:
+                        logger.warning(
+                            "Frame sampling failed for %s: %s; retrying with backoff",
+                            camera_id,
+                            "empty_frame",
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - sampling is best effort
                 failures += 1
-                self._note_sampling_error(camera_id, type(exc).__name__)
-                logger.debug("Frame sampling failed for %s: %s", camera_id, exc)
+                token = type(exc).__name__
+                self._note_sampling_error(camera_id, token)
+                if failures == 1:
+                    logger.warning(
+                        "Frame sampling failed for %s: %s; retrying with backoff",
+                        camera_id,
+                        token,
+                    )
+                logger.debug("Frame sampling failed for %s: %s", camera_id, redact_error(exc))
             if ring_mode:
                 # Start-to-start cadence: the ~5.8 s Ring snapshot latency is
                 # part of the interval rather than added on top of it.
@@ -1071,6 +1164,7 @@ class ContinuousRecorderService:
         min_frames = self._detection_min_frames(cam) if cam is not None else None
         cooldown = self._detection_cooldown_seconds(cam) if cam is not None else None
         interval = self._detection_interval_seconds(cam) if cam is not None else None
+        sampling_status, sampling_status_detail = _sampling_health(metrics)
         return {
             "enabled": enabled,
             "mode": self._detection_mode(cam) if cam is not None else "cloud",
@@ -1083,6 +1177,7 @@ class ContinuousRecorderService:
             "deduped": metrics.deduped,
             "dropped_busy": metrics.dropped_busy,
             "sampling_errors": metrics.sampling_errors,
+            "consecutive_sampling_failures": metrics.consecutive_sampling_failures,
             "ai_runs": metrics.ai_runs,
             "ai_classified": metrics.ai_classified,
             "ai_skipped": metrics.ai_skipped,
@@ -1100,6 +1195,17 @@ class ContinuousRecorderService:
             if metrics.last_recorded_at is not None
             else None,
             "last_sampling_error": metrics.last_sampling_error,
+            "last_sampling_error_at": metrics.last_sampling_error_at.isoformat()
+            if metrics.last_sampling_error_at is not None
+            else None,
+            "last_successful_sample_at": metrics.last_successful_sample_at.isoformat()
+            if metrics.last_successful_sample_at is not None
+            else None,
+            "last_sampling_recovered_at": metrics.last_sampling_recovered_at.isoformat()
+            if metrics.last_sampling_recovered_at is not None
+            else None,
+            "sampling_status": sampling_status,
+            "sampling_status_detail": sampling_status_detail,
             "last_suppressed_reason": metrics.last_suppressed_reason,
         }
 
