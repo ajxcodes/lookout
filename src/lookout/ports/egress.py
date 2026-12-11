@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from lookout.domain.identity import EntityIdentityEvidence
+
 if TYPE_CHECKING:
     from lookout.domain.event_filters import EventCountSummary
     from lookout.domain.histogram import EventHistogram
@@ -73,6 +75,20 @@ class FaceRecognitionPort(Protocol):
 
     async def identify_faces(self, image_bytes: bytes) -> list[tuple[str, float]]:
         """Identify enrolled resident faces; returns list of (resident_id, confidence)."""
+        ...
+
+
+@runtime_checkable
+class EntityIdentityPort(Protocol):
+    """Port for recognition providers supplying saved-entity identity evidence.
+
+    Providers that cannot associate a face, pet, or vehicle with a specific box
+    omit ``box_index``; the matcher then applies that evidence only to a frame
+    with exactly one box of the claimed class.
+    """
+
+    async def identify_entities(self, image_bytes: bytes) -> list[EntityIdentityEvidence]:
+        """Identify saved entities in an image; returns scored evidence claims."""
         ...
 
 

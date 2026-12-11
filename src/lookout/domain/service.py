@@ -12,8 +12,11 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
 from lookout.domain.copy import (
     describe_pet_elimination,
+    event_subject_names,
+    neutral_subject_phrase_for_category,
     pet_name_for_event,
     resolve_zone_name,
+    unknown_subject_phrase,
 )
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
@@ -26,6 +29,10 @@ from lookout.domain.frame_window import (
     WindowPolicy,
     fit_window_to_media,
     resolve_window,
+)
+from lookout.domain.identity import (
+    EntityIdentityEvidence,
+    resident_evidence_from_matches,
 )
 from lookout.domain.models import (
     CameraEvent,
@@ -50,6 +57,7 @@ from lookout.domain.story import (
 )
 from lookout.ports.egress import (
     AudioClassifierPort,
+    EntityIdentityPort,
     EventRepositoryPort,
     FaceRecognitionPort,
     NotificationPort,
@@ -123,6 +131,7 @@ class EventProcessingService(EventIngressPort):
         pet_classifier: Any = None,
         zone_evaluator: Any = None,
         entity_matcher: Any = None,
+        identity_provider: EntityIdentityPort | None = None,
         notification_threshold: ThreatLevel = ThreatLevel.LOW,
         notification_target: str = "default",
         config: Any = None,
@@ -139,6 +148,7 @@ class EventProcessingService(EventIngressPort):
         self.pet_classifier = pet_classifier
         self.zone_evaluator = zone_evaluator
         self.entity_matcher = entity_matcher
+        self.identity_provider = identity_provider
         self.notification_threshold = notification_threshold
         self.notification_target = notification_target
         self.config = config
@@ -155,6 +165,78 @@ class EventProcessingService(EventIngressPort):
     def _event_pet_name(event: CameraEvent) -> str | None:
         """Return the best available pet display name, never a synthesized one."""
         return pet_name_for_event(event)
+
+    @staticmethod
+    def _merge_identity_evidence(
+        evidence: list[EntityIdentityEvidence],
+    ) -> list[EntityIdentityEvidence]:
+        """Dedupe evidence by target, keeping the strongest claim for each."""
+        merged: dict[tuple[str, str, int | None], EntityIdentityEvidence] = {}
+        for item in evidence:
+            key = (item.entity_type, item.entity_id, item.box_index)
+            existing = merged.get(key)
+            if existing is None or item.confidence > existing.confidence:
+                merged[key] = item
+        return list(merged.values())
+
+    async def _identify_faces(self, image_bytes: bytes) -> list[tuple[str, float]]:
+        """Return best-effort face matches; recognition failure degrades to none."""
+        if self.face_recognition is None:
+            return []
+        try:
+            result: Any = self.face_recognition.identify_faces(image_bytes)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - recognition is best effort
+            logger.debug("Face recognition failed during ingest", exc_info=True)
+            return []
+        return list(result or [])
+
+    async def _provider_evidence(self, image_bytes: bytes) -> list[EntityIdentityEvidence]:
+        """Return best-effort evidence from the configured identity provider."""
+        if self.identity_provider is None:
+            return []
+        try:
+            result: Any = self.identity_provider.identify_entities(image_bytes)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - recognition is best effort
+            logger.debug("Identity provider failed during ingest", exc_info=True)
+            return []
+        return list(result or [])
+
+    async def _identity_evidence(
+        self,
+        image_bytes: bytes,
+        *,
+        face_matches: list[tuple[str, float]] | None = None,
+    ) -> list[EntityIdentityEvidence]:
+        """Combine provider evidence with resident face evidence, deduped."""
+        evidence = await self._provider_evidence(image_bytes)
+        matches = (
+            face_matches if face_matches is not None else await self._identify_faces(image_bytes)
+        )
+        evidence.extend(resident_evidence_from_matches(matches))
+        return self._merge_identity_evidence(evidence)
+
+    def _resident_display_name(self, resident_id: str) -> str | None:
+        """Return the catalog/config display name for a resident id, never the id."""
+        catalogs: list[Any] = []
+        residents = getattr(self.entity_matcher, "residents", None)
+        if residents:
+            catalogs.append(residents)
+        configured = getattr(self.config, "residents", None)
+        if configured:
+            catalogs.append(configured)
+        for catalog in catalogs:
+            for resident in catalog:
+                if getattr(resident, "id", None) != resident_id:
+                    continue
+                name = getattr(resident, "name", None)
+                if isinstance(name, str) and name.strip():
+                    return name
+                return None
+        return None
 
     def _posture_min_frames(self) -> int:
         """Resolve the configured consecutive-evidence requirement."""
@@ -366,6 +448,17 @@ class EventProcessingService(EventIngressPort):
             summary = f"Unclassified activity on camera {camera_id}"
             threat_level = self._evaluate_threat_level(category)
         elif not is_glare:
+            # Identity evidence is computed once per ingest and reused by the
+            # matcher, the face block, and the Pass 2 story path. Recognition is
+            # best effort: failure degrades to unknown, never a blocked ingest.
+            face_matches: list[tuple[str, float]] = []
+            identity_evidence: list[EntityIdentityEvidence] = []
+            if image_bytes:
+                face_matches = await self._identify_faces(image_bytes)
+                identity_evidence = await self._identity_evidence(
+                    image_bytes, face_matches=face_matches
+                )
+
             # Stage 1: Light ML Object Detector
             if self.light_ml_detector is not None and image_bytes:
                 boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
@@ -439,7 +532,11 @@ class EventProcessingService(EventIngressPort):
                         r_id,
                         p_id,
                         v_id,
-                    ) = self.entity_matcher.match_entities_for_boxes(boxes, frame_bytes=image_bytes)
+                    ) = self.entity_matcher.match_entities_for_boxes(
+                        boxes,
+                        frame_bytes=image_bytes,
+                        evidence=identity_evidence,
+                    )
                     metrics.bounding_boxes = ann_boxes
                     matched_entities = list(m_names)
                     metrics.tracked_entities = list(m_names)
@@ -480,14 +577,18 @@ class EventProcessingService(EventIngressPort):
                     category = EventCategory.ABSTAINED
                     abstain_reason = getattr(vis_prov, "abstain_reason", None) or "no_detections"
 
-            if self.face_recognition is not None and image_bytes and not resident_id:
-                faces = await self.face_recognition.identify_faces(image_bytes)
-                if faces:
-                    best_face, _ = faces[0]
-                    resident_id = best_face
-                    category = EventCategory.VERIFIED_RESIDENT
-                    if best_face not in matched_entities:
-                        matched_entities.append(best_face)
+            if (
+                self.face_recognition is not None
+                and image_bytes
+                and not resident_id
+                and face_matches
+            ):
+                best_face, _ = face_matches[0]
+                resident_id = best_face
+                category = EventCategory.VERIFIED_RESIDENT
+                display_name = self._resident_display_name(best_face)
+                if display_name is not None and display_name not in matched_entities:
+                    matched_entities.append(display_name)
 
             if self.audio_classifier is not None and audio_bytes:
                 label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
@@ -556,10 +657,20 @@ class EventProcessingService(EventIngressPort):
                 summary = describe_pet_elimination(pet_display_name, zone_name)
             elif category == EventCategory.ABSTAINED:
                 summary = f"Unclassified activity on camera {camera_id}"
-            elif matched_entities:
-                summary = f"Detected {', '.join(matched_entities)} on camera {camera_id}"
             else:
-                summary = f"Detected {category.value.replace('_', ' ')} on camera {camera_id}"
+                subject_names = event_subject_names(metrics.bounding_boxes, category)
+                subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
+                if subject_names:
+                    summary = f"Detected {', '.join(subject_names)} on camera {camera_id}"
+                elif subject_phrase is not None:
+                    summary = f"Detected {subject_phrase} on camera {camera_id}"
+                elif matched_entities:
+                    summary = f"Detected {', '.join(matched_entities)} on camera {camera_id}"
+                else:
+                    subject = neutral_subject_phrase_for_category(
+                        category
+                    ) or category.value.replace("_", " ")
+                    summary = f"Detected {subject} on camera {camera_id}"
         else:
             threat_level = ThreatLevel.INFO
 
@@ -879,7 +990,7 @@ class EventProcessingService(EventIngressPort):
                     if pet_name:
                         event.summary = f"Detected {pet_name} on camera {event.camera_id}"
                     else:
-                        event.summary = f"Detected known pet on camera {event.camera_id}"
+                        event.summary = f"Detected unknown pet on camera {event.camera_id}"
 
                 max_consecutive = int(
                     analysis.telemetry.get("max_consecutive_elimination_frames", 0)
@@ -939,6 +1050,13 @@ class EventProcessingService(EventIngressPort):
 
         timed_result: Any = None
         if effective_timed and story_enabled:
+            # Story identity evidence is bounded by the sampled frame count and is
+            # best effort: no provider/face gallery means class-noun-only prose.
+            story_frame_limit = int(getattr(story_cfg, "frames_per_clip", 12) or 12)
+            evidence_by_frame: list[list[EntityIdentityEvidence]] = [
+                await self._identity_evidence(frame.data)
+                for frame in effective_timed[:story_frame_limit]
+            ]
             timed_fn = getattr(detector, "analyze_timed_frames", None)
             if callable(timed_fn):
                 try:
@@ -948,6 +1066,7 @@ class EventProcessingService(EventIngressPort):
                         pet_classifier=self.pet_classifier,
                         zone_evaluator=self.zone_evaluator,
                         entity_matcher=self.entity_matcher,
+                        evidence_by_frame=evidence_by_frame,
                     )
                     if inspect.isawaitable(timed_result):
                         timed_result = await timed_result
@@ -1085,7 +1204,12 @@ class EventProcessingService(EventIngressPort):
         # The enrolled catalog is authoritative in Pass 2 as well: annotate the event
         # from sampled frames and resolve its category before any VLM re-classification.
         if self.entity_matcher is not None and frame_samples:
-            self.entity_matcher.annotate_event(event, frame_bytes=frame_samples[0])
+            pass2_evidence = await self._identity_evidence(frame_samples[0])
+            self.entity_matcher.annotate_event(
+                event,
+                frame_bytes=frame_samples[0],
+                evidence=pass2_evidence,
+            )
             if self._is_unresolved(event.category):
                 if event.resident_id:
                     event.category = EventCategory.VERIFIED_RESIDENT
@@ -1152,10 +1276,21 @@ class EventProcessingService(EventIngressPort):
                             f"on camera {event.camera_id}"
                         )
                     else:
-                        event.summary = (
-                            f"Detected {event.category.value.replace('_', ' ')} "
-                            f"on camera {event.camera_id}"
-                        )
+                        # The VLM supplies a class, not an identity. Reuse the
+                        # same subject-aware copy as Stage 1 so re-classifying an
+                        # unnamed detection never claims it is "known".
+                        boxes = event.metrics.bounding_boxes if event.metrics is not None else []
+                        subject_names = event_subject_names(boxes, event.category)
+                        subject_phrase = unknown_subject_phrase(boxes, event.category)
+                        if subject_names:
+                            subject = ", ".join(subject_names)
+                        elif subject_phrase is not None:
+                            subject = subject_phrase
+                        else:
+                            subject = neutral_subject_phrase_for_category(
+                                event.category
+                            ) or event.category.value.replace("_", " ")
+                        event.summary = f"Detected {subject} on camera {event.camera_id}"
 
         # An ignored row gets an additive review record: corrected when the
         # story supplied sustained evidence, retained (still hidden) otherwise.

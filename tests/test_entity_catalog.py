@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.config.schema import PetConfig, ResidentConfig, VehicleConfig
+from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
@@ -91,7 +92,10 @@ def test_entity_visual_feature_matching_replaces_generic_labels() -> None:
 
     annotated_event = matcher.annotate_event(
         event,
-        frame_bytes=b"Silver Honda Civic car parked in driveway while Mochi dog plays",
+        evidence=[
+            EntityIdentityEvidence("vehicle", "veh-1", 0.9, box_index=0),
+            EntityIdentityEvidence("pet", "pet-1", 0.9, box_index=1),
+        ],
     )
 
     assert "Silver Honda Civic" in annotated_event.matched_entities

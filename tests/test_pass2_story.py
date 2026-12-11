@@ -889,7 +889,9 @@ async def test_local_candidate_persists_probed_clip_window(tmp_path: Path) -> No
 
 async def test_pass2_digest_reflects_final_reclassification() -> None:
     class ResidentMatcher:
-        def annotate_event(self, event: Any, frame_bytes: Any = None) -> None:
+        def annotate_event(
+            self, event: Any, frame_bytes: Any = None, *, evidence: Any = None
+        ) -> None:
             event.resident_id = "resident-1"
 
     app, repo, _recorder = _app_with(StoryDetector())

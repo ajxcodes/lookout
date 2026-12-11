@@ -244,6 +244,16 @@ face_recognition:
   gallery_dir: "./data/faces"
   enabled: true
 
+entity_matching:
+  # Identity is evidence-only: a box is named only when recognition evidence
+  # clears min_confidence and beats the runner-up by ambiguity_margin.
+  min_confidence: 0.6
+  ambiguity_margin: 0.1
+  # Explicit prior for deployments with no recognition model: when exactly one
+  # entity of a class is enrolled, name every box of that class. This is NOT
+  # recognition and defaults off; leave it off unless you accept false names.
+  allow_singleton_match: false
+
 immich:
   url: "http://localhost:2283"
   api_key: "immich-api-token"

@@ -1011,13 +1011,18 @@ def create_app(
                 else None
             ),
             zone_evaluator=SpatialZoneEvaluator(zones=active_config.zones if active_config else []),
-            entity_matcher=EntityCatalogMatcher(
-                residents=active_config.residents if active_config else [],
-                pets=active_config.pets if active_config else [],
-                vehicles=active_config.vehicles if active_config else [],
-            )
-            if active_config
-            else None,
+            entity_matcher=(
+                EntityCatalogMatcher(
+                    residents=active_config.residents,
+                    pets=active_config.pets,
+                    vehicles=active_config.vehicles,
+                    min_confidence=active_config.entity_matching.min_confidence,
+                    ambiguity_margin=active_config.entity_matching.ambiguity_margin,
+                    allow_singleton_match=active_config.entity_matching.allow_singleton_match,
+                )
+                if active_config
+                else None
+            ),
             config=active_config,
         )
     )
