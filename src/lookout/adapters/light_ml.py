@@ -610,6 +610,7 @@ class LightMLObjectDetector:
 
         classifier = pet_classifier or self.pet_classifier
         z_evaluator = zone_evaluator or self.zone_evaluator
+        matcher = entity_matcher or self.entity_matcher
         observations: list[FrameObservation] = []
         tracked_entities: list[str] = []
         traversed_zones: list[str] = []
@@ -629,8 +630,21 @@ class LightMLObjectDetector:
             backend = outcome.backend
             provider = self._active_provider_label()
             analyzed += 1
+            boxes = list(outcome.boxes)
+            if matcher is not None and boxes:
+                try:
+                    boxes, _names, _resident_id, _pet_id, _vehicle_id = (
+                        matcher.match_entities_for_boxes(
+                            boxes,
+                            frame_bytes=frame.data,
+                            allow_singleton_match=False,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - matcher names are best effort
+                    logger.debug("Entity matcher failed for timed story frame", exc_info=True)
+                    boxes = list(outcome.boxes)
             frame_elimination = False
-            for box in outcome.boxes:
+            for box in boxes:
                 label = str(box.label)
                 entity = str(box.entity_name or label)
                 confidence = float(box.confidence)

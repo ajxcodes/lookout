@@ -42,8 +42,15 @@ class EntityCatalogMatcher:
         self,
         boxes: list[BoundingBox],
         frame_bytes: bytes | None = None,
+        *,
+        allow_singleton_match: bool = True,
     ) -> tuple[list[BoundingBox], list[str], str | None, str | None, str | None]:
         """Match bounding boxes against enrolled entities.
+
+        ``allow_singleton_match`` keeps the historical "one enrolled entity
+        names every box of that class" fallback for existing callers. The story
+        path passes ``False`` so a single enrolled vehicle is not stamped onto
+        every vehicle in the frame.
 
         Returns:
             (annotated_boxes, matched_entity_names, resident_id, pet_id, vehicle_id)
@@ -69,7 +76,9 @@ class EntityCatalogMatcher:
                 for resident in self.residents:
                     # Match name against payload or match enrolled
                     res_name_lower = resident.name.lower()
-                    if res_name_lower in payload_lower or len(self.residents) == 1:
+                    if res_name_lower in payload_lower or (
+                        allow_singleton_match and len(self.residents) == 1
+                    ):
                         entity_id = resident.id
                         entity_name = resident.name
                         found_resident_id = resident.id
@@ -90,7 +99,7 @@ class EntityCatalogMatcher:
                         or (make_lower and make_lower in payload_lower)
                         or (model_lower and model_lower in payload_lower)
                         or (color_lower and color_lower in payload_lower)
-                        or len(self.vehicles) == 1
+                        or (allow_singleton_match and len(self.vehicles) == 1)
                     )
                     if matches:
                         entity_id = vehicle.id
@@ -108,7 +117,7 @@ class EntityCatalogMatcher:
                     matches = (
                         pet_name_lower in payload_lower
                         or species_lower in label_lower
-                        or len(self.pets) == 1
+                        or (allow_singleton_match and len(self.pets) == 1)
                     )
                     if matches:
                         entity_id = pet.id
