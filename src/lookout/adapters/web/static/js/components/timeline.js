@@ -26,11 +26,12 @@ function escapeStoryText(value) {
 }
 
 export class TimelineList {
-  constructor({ container, onSelectEvent, onDeleteEvent, onToggleBookmark }) {
+  constructor({ container, onSelectEvent, onDeleteEvent, onToggleBookmark, onPlayStory }) {
     this.container = container;
     this.onSelectEvent = onSelectEvent;
     this.onDeleteEvent = onDeleteEvent;
     this.onToggleBookmark = onToggleBookmark;
+    this.onPlayStory = onPlayStory;
     this.events = [];
     this.selectedEventId = null;
     this.cameras = [];
@@ -466,19 +467,26 @@ export class TimelineList {
       const storySection = story
         ? `<details class="event-story">
             <summary class="event-story-summary">${escapeStoryText(story.summary || "What happened")}</summary>
-            <ul class="event-story-list">
-              ${storyRows
-                .map(
-                  (row) =>
-                    `<li class="event-story-row">${escapeStoryText(
-                      [row.time, row.action, row.entity, row.zone ? `(${row.zone})` : ""]
-                        .filter(Boolean)
-                        .join(" · ")
-                    )}</li>`
-                )
-                .join("")}
-            </ul>
+            <div class="event-story-body">
+              <ul class="event-story-list">
+                ${storyRows
+                  .map(
+                    (row) =>
+                      `<li class="event-story-row">${escapeStoryText(
+                        [row.time, row.action, row.entity, row.zone ? `(${row.zone})` : ""]
+                          .filter(Boolean)
+                          .join(" · ")
+                      )}</li>`
+                  )
+                  .join("")}
+              </ul>
+            </div>
           </details>`
+        : "";
+      const storyPlayButton = story
+        ? `<button class="btn btn-sm event-story-play" type="button" data-story-play="${escapeStoryText(evt.id)}" aria-label="${escapeStoryText(
+            `Play story: ${story.summary || "What happened"}`
+          )}">▶ Play story</button>`
         : "";
 
       card.innerHTML = `
@@ -496,6 +504,7 @@ export class TimelineList {
           </div>
           <div class="event-summary">${escapeStoryText(evt.summary || "Motion detected")}</div>
           ${storySection}
+          ${storyPlayButton}
           ${entityBadges}
           <div class="telemetry-row">
             ${provBadge}
@@ -509,6 +518,16 @@ export class TimelineList {
       `;
 
       card.addEventListener("click", (e) => {
+        const playStoryBtn = e.target.closest(".event-story-play");
+        if (playStoryBtn) {
+          e.stopPropagation();
+          this.selectedEventId = evt.id;
+          this.render();
+          if (this.onPlayStory) {
+            this.onPlayStory(evt);
+          }
+          return;
+        }
         if (e.target.closest(".btn-icon-delete") || e.target.closest(".btn-icon-bookmark")) return;
         this.selectedEventId = evt.id;
         this.render();

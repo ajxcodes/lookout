@@ -8,7 +8,13 @@ import {
   getDisplayTimezone,
 } from "../utils/timezone.js";
 import { ZoomController } from "./zoom-controller.js";
-import { renderStoryInto, storyFromEvent } from "./story.js";
+import {
+  renderStoryInto,
+  renderStoryPlaybackInto,
+  storyFromEvent,
+  storyPlaybackModel,
+  syncStoryPlayback,
+} from "./story.js";
 import { humanizeCategory } from "./categories.js";
 
 export class EventPlayer {
@@ -38,18 +44,33 @@ export class EventPlayer {
     this.currentSpeed = 1.0;
     this.isLooping = false;
     this.currentEvent = null;
+    this.storyButton = document.getElementById("player-story-btn");
+    this.storyPanel = document.getElementById("player-story-panel");
+    this.storySummary = document.getElementById("player-story-summary");
+    this.storyTimeline = document.getElementById("player-story-timeline");
+    this.storyStatus = document.getElementById("player-story-status");
+    this.storyEmpty = document.getElementById("player-story-empty");
+    this.storyClose = document.getElementById("player-story-close");
+    this.storyModel = null;
+    this._storyOpen = false;
 
     this.bindEvents();
     this.initLightbox();
   }
 
   bindEvents() {
+    this.bindStoryEvents();
     if (!this.video) return;
 
     this.video.addEventListener("timeupdate", () => {
+      this._syncStoryPlayback();
       if (this.onTimeUpdate) {
         this.onTimeUpdate(this.video.currentTime, this.video.duration);
       }
+    });
+
+    this.video.addEventListener("seeked", () => {
+      this._syncStoryPlayback();
     });
 
     this.video.addEventListener("ended", () => {
@@ -76,6 +97,84 @@ export class EventPlayer {
     }
   }
 
+  bindStoryEvents() {
+    if (this.storyButton) {
+      this.storyButton.addEventListener("click", () => {
+        this.setStoryOpen(!this._storyOpen, { focus: true });
+      });
+    }
+    if (this.storyClose) {
+      this.storyClose.addEventListener("click", () => this.setStoryOpen(false, { focus: true }));
+    }
+    if (this.storyPanel) {
+      this.storyPanel.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        if (!this._storyOpen) return;
+        event.stopPropagation();
+        this.setStoryOpen(false, { focus: true });
+      });
+    }
+  }
+
+  /** Render the player-owned story panel for the loaded event. */
+  renderStory(eventItem) {
+    const story = storyFromEvent(eventItem);
+    this.storyModel = story ? storyPlaybackModel(story, eventItem) : null;
+
+    if (!story) {
+      if (this.storyButton) this.storyButton.hidden = true;
+      if (this.storySummary) this.storySummary.textContent = "";
+      if (this.storyTimeline) {
+        this.storyTimeline.innerHTML = "";
+        delete this.storyTimeline.dataset.storyActiveIndex;
+      }
+      if (this.storyEmpty) this.storyEmpty.hidden = true;
+      if (this.storyStatus) this.storyStatus.textContent = "";
+      this.setStoryOpen(false);
+      return;
+    }
+
+    if (this.storyButton) this.storyButton.hidden = false;
+    if (this.storySummary) {
+      this.storySummary.textContent = this.storyModel.summary || "What happened";
+    }
+    const rowCount = this.storyTimeline
+      ? renderStoryPlaybackInto(this.storyTimeline, this.storyModel)
+      : 0;
+    if (this.storyEmpty) this.storyEmpty.hidden = rowCount > 0;
+    if (this.storyStatus) this.storyStatus.textContent = "";
+    this.updateStoryPlayback(this.isSnapshotOnly() ? null : this.video?.currentTime ?? 0);
+  }
+
+  /** Open/close the story panel; focus moves in on open and back on close. */
+  setStoryOpen(open, { focus = false } = {}) {
+    const next = this.storyModel ? Boolean(open) : false;
+    this._storyOpen = next;
+    if (this.storyPanel) this.storyPanel.hidden = !next;
+    if (this.storyButton) {
+      this.storyButton.setAttribute("aria-expanded", next ? "true" : "false");
+    }
+    if (next && focus && this.storyPanel) {
+      this.storyPanel.focus();
+    } else if (!next && focus && this.storyButton && !this.storyButton.hidden) {
+      this.storyButton.focus();
+    }
+    return next;
+  }
+
+  /** Highlight the story action that matches a playback time. */
+  updateStoryPlayback(currentTime) {
+    if (!this.storyModel || !this.storyTimeline) return -1;
+    return syncStoryPlayback(this.storyTimeline, this.storyStatus, this.storyModel, currentTime);
+  }
+
+  _syncStoryPlayback() {
+    if (!this.storyModel) return -1;
+    if (this.isSnapshotOnly()) return this.updateStoryPlayback(null);
+    const time = this.video && Number.isFinite(this.video.currentTime) ? this.video.currentTime : null;
+    return this.updateStoryPlayback(time);
+  }
+
   stop() {
     if (this.videoContainer) {
       this.videoContainer.classList.remove("snapshot-only");
@@ -93,6 +192,16 @@ export class EventPlayer {
     if (aiDetails) {
       aiDetails.style.display = "none";
     }
+    this.storyModel = null;
+    this.setStoryOpen(false);
+    if (this.storyButton) this.storyButton.hidden = true;
+    if (this.storySummary) this.storySummary.textContent = "";
+    if (this.storyTimeline) {
+      this.storyTimeline.innerHTML = "";
+      delete this.storyTimeline.dataset.storyActiveIndex;
+    }
+    if (this.storyEmpty) this.storyEmpty.hidden = true;
+    if (this.storyStatus) this.storyStatus.textContent = "";
     this.currentEvent = null;
   }
 
@@ -170,6 +279,7 @@ export class EventPlayer {
 
   loadEvent(eventItem) {
     this.currentEvent = eventItem;
+    this.renderStory(eventItem);
     this.updateAiDetailsCard(eventItem);
 
     const isPurged = Boolean(eventItem.metadata && eventItem.metadata.media_purged);
