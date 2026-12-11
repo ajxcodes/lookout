@@ -7,7 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from lookout.adapters.continuous_recorder import ContinuousRecorderService
+from lookout.adapters.continuous_recorder import (
+    ContinuousRecorderService,
+    classify_recorder_failure,
+)
 from lookout.config.schema import CameraConfig, LookoutConfig
 
 
@@ -671,3 +674,220 @@ async def test_wait_for_first_segment_uses_running_loop(
 
     assert result is False
     assert recorded_calls
+
+
+class _EffectiveManager:
+    def __init__(
+        self,
+        *,
+        port: int = 8554,
+        bound: bool | None = True,
+        error: str | None = None,
+    ) -> None:
+        self.rtsp_port = port
+        self.rtsp_bound = bound
+        self.last_bind_error = error
+
+
+def test_build_ffmpeg_command_uses_manager_effective_rtsp_port() -> None:
+    """TR-12: the ffmpeg input follows the manager's effective port live."""
+    manager = _EffectiveManager(port=19554)
+    recorder = ContinuousRecorderService(
+        config=LookoutConfig(),
+        cameras=[_Cam("cam1")],
+        storage_base_path="/tmp/scratchpad",
+        native_stream_manager=manager,
+    )
+    first = " ".join(recorder.build_ffmpeg_command("cam1"))
+    assert "rtsp://127.0.0.1:19554/cam1" in first
+    assert ":8554" not in first
+
+    manager.rtsp_port = 19555
+    second = " ".join(recorder.build_ffmpeg_command("cam1"))
+    assert "rtsp://127.0.0.1:19555/cam1" in second
+
+
+@pytest.mark.asyncio
+async def test_recorder_skips_spawn_when_rtsp_listener_unbound() -> None:
+    """TR-13: an unbound listener blocks ffmpeg and names the conflict."""
+    calls: list[object] = []
+
+    async def factory(*_args, **_kwargs):
+        calls.append(1)
+        raise RuntimeError("ffmpeg must not be spawned")
+
+    manager = _EffectiveManager(
+        port=19554,
+        bound=False,
+        error="listen tcp 127.0.0.1:8554: bind: address already in use",
+    )
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/scratchpad",
+        native_stream_manager=manager,
+        process_factory=factory,
+        health_check_seconds=0.1,
+    )
+    await recorder.start()
+    await asyncio.sleep(0.2)
+    status = recorder.status()["cam1"]
+
+    assert calls == []
+    assert status["state"] == "unhealthy"
+    assert status["failure_reason"] == "rtsp_port_conflict"
+    assert "wyze-bridge" in (status["last_error"] or "")
+    assert "native_rtsp_port" in (status["last_error"] or "")
+    await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_recorder_classifies_describe_404_as_stream_missing() -> None:
+    """TR-14: a DESCRIBE 404 is classified as a missing stream."""
+
+    class P:
+        def __init__(self) -> None:
+            self.returncode = 1
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(b"method DESCRIBE failed: 404 Not Found\n")
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            return 1
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    async def factory() -> P:
+        return P()
+
+    manager = _EffectiveManager(port=19554, bound=True)
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/scratchpad",
+        native_stream_manager=manager,
+        process_factory=factory,
+    )
+    await recorder.start()
+    for _ in range(200):
+        entry = recorder.status().get("cam1") or {}
+        if entry.get("state") == "unhealthy" and entry.get("failure_reason"):
+            break
+        await asyncio.sleep(0.01)
+    status = recorder.status()["cam1"]
+    await recorder.stop()
+
+    assert status["failure_reason"] == "stream_missing"
+    assert "404" in (status["last_error"] or "")
+
+
+def test_classify_ffmpeg_failure_prefers_bind_conflict() -> None:
+    """TR-15: failure classification prioritises bind collisions."""
+    assert (
+        classify_recorder_failure("bind: address already in use", rtsp_bound=True)
+        == "rtsp_port_conflict"
+    )
+    assert classify_recorder_failure("", rtsp_bound=False) == "rtsp_port_conflict"
+    assert (
+        classify_recorder_failure("method DESCRIBE failed: 404 Not Found", rtsp_bound=True)
+        == "stream_missing"
+    )
+    assert classify_recorder_failure("", rtsp_bound=True) == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_recorder_reaches_recording_healthy_with_effective_port_when_bound(
+    tmp_path: Path,
+) -> None:
+    """TR-16: a bound manager plus a real segment yields recording/healthy."""
+    segment_dir = tmp_path / "continuous" / "cam1"
+    segment_dir.mkdir(parents=True)
+    (segment_dir / "2026-12-11_00-00-00.mp4").write_bytes(b"x" * 16)
+
+    class P:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stderr = None
+            self._event = asyncio.Event()
+
+        async def wait(self) -> int:
+            await self._event.wait()
+            return self.returncode or 0
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self._event.set()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self._event.set()
+
+    async def factory(*_args, **_kwargs):
+        return P()
+
+    observed: list[list[str]] = []
+    manager = _EffectiveManager(port=19554, bound=True)
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        native_stream_manager=manager,
+        process_factory=factory,
+        health_check_seconds=0.2,
+    )
+    original = recorder.build_ffmpeg_command
+
+    def capture(camera_id, **kwargs):
+        command = original(camera_id, **kwargs)
+        observed.append(command)
+        return command
+
+    recorder.build_ffmpeg_command = capture
+    await recorder.start()
+    for _ in range(100):
+        entry = recorder.status().get("cam1") or {}
+        if entry.get("state") == "recording":
+            break
+        await asyncio.sleep(0.01)
+    status = recorder.status()["cam1"]
+    await recorder.stop()
+
+    assert status["state"] == "recording"
+    assert status["healthy"] is True
+    assert status["failure_reason"] is None
+    assert observed
+    assert any("rtsp://127.0.0.1:19554/cam1" in " ".join(cmd) for cmd in observed)

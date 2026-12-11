@@ -245,6 +245,19 @@ lookback window) and `filtered_kind` (rows rejected by kind or as live sessions)
 `runtime_health.max_poll_age_seconds` is independent of the lookback: it
 only flags stale poll attempts.
 
+**Embedded go2rtc RTSP port.** The embedded go2rtc RTSP listener is loopback-only
+and feeds continuous recording. Its default port `8554` is commonly owned by a
+host-network legacy `wyze-bridge`/go2rtc. Lookout verifies the actual listener
+from the child log; when `go2rtc.native_rtsp_port` is occupied and
+`go2rtc.native_rtsp_port_auto_fallback` is enabled (the default) it selects a
+free port from the reserved `19554-19574` range. `api/native/status` and
+`health` (`checks.stream_manager`) expose `requested_rtsp_port`, `rtsp_port`,
+`rtsp_port_source`, `rtsp_bound`, `rtsp_port_conflict` and a redacted
+`last_bind_error`. A failed bind reports the `rtsp_port_in_use` health reason
+and the recorder reports `failure_reason: rtsp_port_conflict` instead of a
+generic 404; a verified fallback reports `rtsp_port_fallback` (degraded). Stop
+the legacy bridge or pin `go2rtc.native_rtsp_port` to a free port to resolve it.
+
 Sidecars remain supported as an optional fallback for deployments that already run them. Use
 `docker-compose.sidecar.yml` to link Lookout with external stream ingestors:
 - **alexxit/go2rtc**: WebRTC gateway and low-latency media hub.

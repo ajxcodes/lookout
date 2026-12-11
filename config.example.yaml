@@ -133,9 +133,20 @@ continuous_recording:
 #     detection_mode: "both"            # keep cloud events and add local detection
 #     detection_cooldown_seconds: 45.0
 
+# Embedded go2rtc (native Wyze/Ring streaming). The API and RTSP listeners are
+# loopback-only. The RTSP listener feeds continuous recording. `native_rtsp_port`
+# defaults to 8554, which is commonly owned by a host-network legacy
+# wyze-bridge/go2rtc. Lookout verifies the actual listener; with
+# `native_rtsp_port_auto_fallback` enabled it uses a free port from the reserved
+# 19554-19574 range instead. The effective port, bind state and redacted bind
+# error are exposed by /api/native/status and /health.
 go2rtc:
   api_url: "http://localhost:1984"
   timeout_seconds: 10.0
+  native_api_port: 11984
+  native_rtsp_port: 8554
+  native_rtsp_port_auto_fallback: true
+  native_runtime_dir: null
 
 # Native event polling. The lookback is re-queried on every tick; it must
 # comfortably exceed measured cloud-history latency (Ring history lands ~70s

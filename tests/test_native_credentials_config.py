@@ -367,3 +367,29 @@ def test_native_status_surfaces_per_camera_silence(tmp_path: Path) -> None:
     assert body["event_poller_camera_silence"]["office"]["silent"] is True
     assert body["event_poller"]["cameras"]["office"]["silent"] is True
     assert body["event_poller_counters"]["filtered_stale"] == 2
+
+
+def test_native_status_exposes_rtsp_diagnostics_without_secrets(tmp_path: Path) -> None:
+    """TR-20: RTSP diagnostics are exposed and the bind error is redacted."""
+    client, app = _client(tmp_path)
+    manager = app.state.native_stream_manager
+    manager.requested_rtsp_port = 8554
+    manager.rtsp_port = 19554
+    manager.rtsp_port_source = "fallback"
+    manager.rtsp_bound = False
+    manager.rtsp_port_conflict = True
+    manager.last_bind_error = (
+        "listen tcp 127.0.0.1:8554: bind: address already in use token=SECRET123"
+    )
+
+    response = client.get("/api/native/status")
+
+    assert response.status_code == 200
+    body = response.json()["stream_manager"]
+    assert body["requested_rtsp_port"] == 8554
+    assert body["rtsp_port"] == 19554
+    assert body["rtsp_port_source"] == "fallback"
+    assert body["rtsp_bound"] is False
+    assert body["rtsp_port_conflict"] is True
+    assert body["last_bind_error"] is not None
+    assert "SECRET123" not in response.text

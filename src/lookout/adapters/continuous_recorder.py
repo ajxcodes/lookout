@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from PIL import Image
 
+from lookout.adapters.native_stream_manager import redact_error
 from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.config.schema import (
     RING_CONTINUOUS_UNSUPPORTED_REASON,
@@ -49,6 +50,35 @@ _MOTION_THUMBNAIL_SIZE = (64, 64)
 _DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
 _DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
 _DEFAULT_CAMERA_SENSITIVITY = 0.5
+
+# Continuous-recorder failure classification. These reasons let health/status
+# distinguish an RTSP port collision from a missing go2rtc stream.
+FAILURE_RTSP_PORT_CONFLICT = "rtsp_port_conflict"
+FAILURE_STREAM_MISSING = "stream_missing"
+FAILURE_AUTH = "auth_failed"
+FAILURE_UNREACHABLE = "unreachable"
+FAILURE_UNKNOWN = "unknown"
+
+
+def classify_recorder_failure(stderr: str | None, *, rtsp_bound: bool | None = True) -> str:
+    """Classify ffmpeg/failure text into an actionable recording failure reason."""
+    text = (stderr or "").lower()
+    if rtsp_bound is False or "address already in use" in text:
+        return FAILURE_RTSP_PORT_CONFLICT
+    if ("describe" in text and "404" in text) or "404 not found" in text:
+        return FAILURE_STREAM_MISSING
+    if "401" in text or "unauthorized" in text:
+        return FAILURE_AUTH
+    if (
+        "connection refused" in text
+        or "connection reset" in text
+        or "timed out" in text
+        or "timeout" in text
+        or "could not connect" in text
+        or "connection failure" in text
+    ):
+        return FAILURE_UNREACHABLE
+    return FAILURE_UNKNOWN
 
 
 def _awaitable_dict_cls() -> Any:
@@ -307,6 +337,9 @@ class ContinuousRecorderService:
         if native_rtsp_port is None:
             native_rtsp_port = 8554
         self.native_rtsp_port = int(native_rtsp_port)
+        # Optional manager owning the embedded go2rtc listener. When present its
+        # effective (possibly fallback) port and bind state win at build time.
+        self.native_stream_manager = kwargs.get("native_stream_manager")
 
         # Cameras.
         cameras = kwargs.get("cameras")
@@ -593,6 +626,7 @@ class ContinuousRecorderService:
             "segments_written": 0,
             "bytes_written": 0,
             "last_error": unsupported_reason if (enabled and not supported) else None,
+            "failure_reason": None,
             "restart_count": 0,
             "backoff_seconds": 1,
         }
@@ -1179,9 +1213,36 @@ class ContinuousRecorderService:
     # ------------------------------------------------------------------
     # FFmpeg command
     # ------------------------------------------------------------------
+    def _effective_rtsp_port(self) -> int:
+        """Return the manager's effective listener port, else the config value."""
+        manager = self.native_stream_manager
+        if manager is not None:
+            port = getattr(manager, "rtsp_port", None)
+            if port is not None:
+                try:
+                    return int(port)
+                except (TypeError, ValueError):
+                    pass
+        return int(self.native_rtsp_port)
+
+    def _rtsp_listener_state(self) -> tuple[bool, str | None]:
+        """Return ``(available, redacted_bind_error)`` for the embedded listener.
+
+        A missing manager or an unverified (``None``) bind state is treated as
+        available; only an explicit ``False`` blocks supervision.
+        """
+        manager = self.native_stream_manager
+        if manager is None:
+            return (True, None)
+        if getattr(manager, "rtsp_bound", None) is False:
+            error = getattr(manager, "last_bind_error", None)
+            return (False, redact_error(error) or None)
+        return (True, None)
+
     def build_ffmpeg_command(self, camera_id: Any, **kwargs: Any) -> list[str]:
         cid = str(camera_id)
-        port = int(kwargs.get("native_rtsp_port", self.native_rtsp_port))
+        explicit_port = kwargs.get("native_rtsp_port")
+        port = int(explicit_port) if explicit_port is not None else self._effective_rtsp_port()
         segment_seconds = int(kwargs.get("segment_seconds", self.segment_seconds))
         output = str(self._segment_path(cid))
 
@@ -1275,6 +1336,7 @@ class ContinuousRecorderService:
         *,
         error: str | None,
         terminate_proc: Any = None,
+        failure_reason: str | None = None,
     ) -> None:
         state = self._state.setdefault(
             camera_id,
@@ -1284,6 +1346,7 @@ class ContinuousRecorderService:
         state["running"] = False
         state["healthy"] = False
         state["last_error"] = error
+        state["failure_reason"] = failure_reason
         if state.get("enabled") and state.get("supported"):
             logger.warning("Continuous recording unhealthy for camera %s: %s", camera_id, error)
         self._healthy_ids.discard(camera_id)
@@ -1456,11 +1519,30 @@ class ContinuousRecorderService:
             await self._notify_preload_change()
             return
 
+        # A failed RTSP bind means ffmpeg would connect to whichever foreign
+        # process owns the port (typically the legacy wyze-bridge go2rtc) and
+        # 404. Refuse to spawn and report an actionable reason instead.
+        listener_available, bind_error = self._rtsp_listener_state()
+        if not listener_available:
+            port = self._effective_rtsp_port()
+            detail = bind_error or "the RTSP listener is not bound"
+            message = (
+                f"Embedded go2rtc RTSP listener is unavailable on 127.0.0.1:{port} "
+                f"({detail}). Another process, commonly the legacy wyze-bridge "
+                "(host-network) go2rtc, owns the port. Stop the legacy bridge or set "
+                "go2rtc.native_rtsp_port to a free port."
+            )
+            await self._mark_unhealthy(
+                cid, error=message, failure_reason=FAILURE_RTSP_PORT_CONFLICT
+            )
+            return
+
         state["state"] = "starting"
         state["enabled"] = True
         state["supported"] = True
         state["unsupported_reason"] = None
         state["last_error"] = None
+        state["failure_reason"] = None
         state["running"] = False
 
         proc: Any | None = None
@@ -1520,7 +1602,15 @@ class ContinuousRecorderService:
                     )
                     if stderr_tail:
                         err = f"{err}: {stderr_tail}"
-                await self._mark_unhealthy(cid, error=err, terminate_proc=proc)
+                failure_reason = classify_recorder_failure(
+                    stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
+                )
+                await self._mark_unhealthy(
+                    cid,
+                    error=err,
+                    terminate_proc=proc,
+                    failure_reason=failure_reason,
+                )
                 return
 
             # Healthy: real segment observed.
@@ -1528,6 +1618,7 @@ class ContinuousRecorderService:
             state["running"] = True
             state["healthy"] = True
             state["last_error"] = None
+            state["failure_reason"] = None
             self._set_healthy(cid, True)
             self._refresh_segment_stats(cid)
             self._start_sampler(cid)
@@ -1558,7 +1649,15 @@ class ContinuousRecorderService:
                 err = f"{err}: {stderr_tail}"
             # Refresh stats in case a final segment landed.
             self._refresh_segment_stats(cid)
-            await self._mark_unhealthy(cid, error=err, terminate_proc=proc)
+            failure_reason = classify_recorder_failure(
+                stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
+            )
+            await self._mark_unhealthy(
+                cid,
+                error=err,
+                terminate_proc=proc,
+                failure_reason=failure_reason,
+            )
             return
 
         except asyncio.CancelledError:

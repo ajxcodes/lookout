@@ -546,3 +546,13 @@ def test_cascade_fallback_category_rejects_false_positive() -> None:
         == EventCategory.UNKNOWN_VISITOR
     )
     assert CascadeConfig().fallback_category == EventCategory.ABSTAINED
+
+
+def test_go2rtc_rtsp_fallback_default_is_documented() -> None:
+    """TR-21: the RTSP fallback flag defaults on and matches config.example.yaml."""
+    from lookout.config.schema import Go2RtcConfig
+
+    assert Go2RtcConfig().native_rtsp_port == 8554
+    assert Go2RtcConfig().native_rtsp_port_auto_fallback is True
+    example = load_config(Path(__file__).parent.parent / "config.example.yaml").go2rtc
+    assert example.native_rtsp_port_auto_fallback is True
