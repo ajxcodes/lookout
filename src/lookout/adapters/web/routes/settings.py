@@ -8,6 +8,14 @@ from typing import Annotated, Any
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from lookout.config.compat import inspect_config_document
+from lookout.config.deep_links import normalize_public_url, resolve_deep_link
+from lookout.providers.config_io import (
+    ConfigWriteError,
+    atomic_write_document,
+    read_config_document,
+)
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["settings"])
@@ -17,6 +25,22 @@ class AiModeRequest(BaseModel):
     """Payload to dynamically mutate the runtime AI cascade mode."""
 
     mode: str = Field(..., description="Target AI mode: auto, local_only, gemini_only, off")
+
+
+class LinksSettingsRequest(BaseModel):
+    """Payload for the shared notification/media link base."""
+
+    public_url: str | None = None
+
+
+def _links_snapshot(config: Any) -> dict[str, Any]:
+    """Return the persisted public URL plus the effective base and its source."""
+    base, source = resolve_deep_link(config)
+    return {
+        "public_url": getattr(config, "public_url", None) if config is not None else None,
+        "deep_link_base": base,
+        "deep_link_source": source,
+    }
 
 
 def _get_gallery_dir(request: Request) -> Path:
@@ -56,6 +80,74 @@ async def set_ai_mode(payload: AiModeRequest, request: Request) -> dict[str, Any
         except ValueError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
     return {"active_mode": payload.mode.lower(), "status": "updated"}
+
+
+@router.get("/settings/links")
+async def get_links_settings(request: Request) -> dict[str, Any]:
+    """Return the configured public URL and the effective notification link base."""
+    return _links_snapshot(getattr(request.app.state, "config", None))
+
+
+@router.put("/settings/links")
+async def update_links_settings(payload: LinksSettingsRequest, request: Request) -> dict[str, Any]:
+    """Persist only ``public_url`` and rebind the notification dispatcher."""
+    config = getattr(request.app.state, "config", None)
+    if config is None:
+        raise HTTPException(status_code=404, detail="Not configured")
+
+    try:
+        value = normalize_public_url(payload.public_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path is None:
+        raise HTTPException(status_code=409, detail="Configuration path unavailable")
+    path = Path(config_path)
+
+    preserved: list[str] = []
+    if path.exists():
+        try:
+            existing = read_config_document(path)
+        except ConfigWriteError as err:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Existing configuration at {path} could not be read; refusing to overwrite"
+                ),
+            ) from err
+        candidate = dict(existing)
+        candidate["public_url"] = value
+        compatibility = inspect_config_document(candidate)
+        if compatibility.unknown_fields:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Configuration at {path} was written by a newer Lookout "
+                    f"(unknown field(s): {', '.join(compatibility.unknown_fields)}). "
+                    "Refusing to overwrite; upgrade Lookout instead of rewriting it."
+                ),
+            )
+        if not compatibility.compatible:
+            reason = compatibility.reason or "config_invalid"
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Configuration at {path} failed validation ({reason}); refusing to overwrite"
+                ),
+            )
+        preserved = [key for key in existing if key != "public_url"]
+    else:
+        candidate = config.model_dump(mode="json")
+        candidate["public_url"] = value
+
+    atomic_write_document(candidate, path, preserved_blocks=preserved)
+    config.public_url = value
+
+    from lookout.adapters.web.app import rebind_notification
+
+    rebind_notification(request.app)
+    return {"status": "ok", **_links_snapshot(config)}
 
 
 @router.get("/settings/faces")

@@ -73,6 +73,11 @@ export class SettingsModal {
     this.nativeDiscoveryPanel = null;
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
     this.homeAssistantContainer = this.modal ? this.modal.querySelector("#home-assistant-settings") : null;
+    this.publicUrlInput = this.modal ? this.modal.querySelector("#setting-public-url") : null;
+    this.savePublicUrlBtn = this.modal ? this.modal.querySelector("#save-public-url-btn") : null;
+    this.publicUrlEffective = this.modal
+      ? this.modal.querySelector("#public-url-effective")
+      : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
     this.currentResetScope = null;
     this._lastFocused = null;
@@ -135,6 +140,12 @@ export class SettingsModal {
     const tablist = this.modal.querySelector(".settings-nav");
     if (tablist) {
       tablist.addEventListener("keydown", (event) => this._handleTabKeydown(event));
+    }
+
+    if (this.savePublicUrlBtn) {
+      this.savePublicUrlBtn.addEventListener("click", () => {
+        void this.savePublicUrl();
+      });
     }
 
     if (this.themeSelect) {
@@ -1551,6 +1562,57 @@ export class SettingsModal {
     }
   }
 
+  publicUrlSourceLabel(source) {
+    if (source === "ha_ingress") return "Home Assistant ingress";
+    if (source === "home_assistant") return "Home Assistant";
+    if (source === "public_url") return "public URL";
+    return "unconfigured";
+  }
+
+  async loadPublicUrl() {
+    if (!this.publicUrlInput) return;
+    try {
+      const res = await this.fetchImpl("api/settings/links");
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      this.publicUrlInput.value = data.public_url || "";
+      if (this.publicUrlEffective) {
+        this.publicUrlEffective.style.color = "";
+        this.publicUrlEffective.textContent = data.deep_link_base
+          ? `${data.deep_link_base} (${this.publicUrlSourceLabel(data.deep_link_source)})`
+          : "no base configured — notification links are omitted";
+      }
+    } catch (_) {
+      // Keep the field usable when the endpoint is unavailable.
+    }
+  }
+
+  async savePublicUrl() {
+    const value = this.publicUrlInput ? this.publicUrlInput.value.trim() : "";
+    if (value && !/^https?:\/\/[^\s]+$/i.test(value)) {
+      if (this.publicUrlEffective) {
+        this.publicUrlEffective.textContent = "Enter an absolute http:// or https:// URL.";
+        this.publicUrlEffective.style.color = "#ef4444";
+      }
+      return;
+    }
+    const result = await runMutation({
+      label: "Save notification link base",
+      path: "api/settings/links",
+      options: {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ public_url: value || null }),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.savePublicUrlBtn,
+      showProgress: false,
+      successMessage: "Notification link base saved",
+    });
+    if (result.ok) await this.loadPublicUrl();
+  }
+
   async loadHomeAssistant() {
     if (!this.homeAssistantContainer) return;
     this.homeAssistantContainer.innerHTML = '<div style="font-size:0.8rem;color:var(--text-muted);">Loading Home Assistant settings...</div>';
@@ -1740,6 +1802,8 @@ export class SettingsModal {
       this.homeAssistantContainer.innerHTML = '<div style="font-size:0.8rem;color:#ef4444;">Failed to load Home Assistant settings.</div>';
       console.warn("Failed to load HA settings:", err);
     }
+
+    await this.loadPublicUrl();
   }
 }
 

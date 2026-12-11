@@ -229,7 +229,11 @@ def test_notification_failure_is_reported_inline(
     expect(pill).to_contain_text("Invalid notification destination")
     assert "Ping Delivered" not in pill.text_content()
     assert ping_requests == [
-        {"target_type": "ntfy", "destination": "http://ntfy.local:8089/cameras"}
+        {
+            "target_type": "ntfy",
+            "destination": "http://ntfy.local:8089/cameras",
+            "public_url": None,
+        }
     ]
 
 

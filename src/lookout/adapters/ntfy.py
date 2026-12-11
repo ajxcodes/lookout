@@ -22,7 +22,6 @@ from lookout.ports.egress import NotificationPort
 logger = logging.getLogger(__name__)
 
 _DEFAULT_NTFY_SERVER = "https://ntfy.sh"
-_DEFAULT_DEEP_LINK_BASE = "http://localhost:8000"
 
 SUPPORTED_NOTIFICATION_TARGET_TYPES = frozenset({"ntfy"})
 
@@ -224,18 +223,15 @@ class NtfyDispatcher(NotificationPort):
             or app_base_url
             or os.environ.get("LOOKOUT_BASE_URL")
             or base_url
-            or _DEFAULT_DEEP_LINK_BASE
         )
         # Avoid using ntfy server as deep link base if base_url was ntfy server.
-        if (
-            deep_base.rstrip("/").endswith(_DEFAULT_NTFY_SERVER.rstrip("/"))
-            or "ntfy.sh" in deep_base
-        ):
-            deep_base = _DEFAULT_DEEP_LINK_BASE
-        self.deep_link_base_url = str(deep_base).rstrip("/")
-        self.media_base_url = str(
-            media_base_url or os.environ.get("LOOKOUT_BASE_URL") or ""
-        ).rstrip("/")
+        if deep_base is not None:
+            candidate = str(deep_base).rstrip("/")
+            if candidate.endswith(_DEFAULT_NTFY_SERVER.rstrip("/")) or "ntfy.sh" in candidate:
+                deep_base = None
+        self.deep_link_base_url: str | None = str(deep_base).rstrip("/") if deep_base else None
+        media_base = media_base_url or os.environ.get("LOOKOUT_BASE_URL")
+        self.media_base_url: str | None = str(media_base).rstrip("/") if media_base else None
         self.use_companion_app = bool(use_companion_app or kwargs.pop("use_companion_app", False))
         self.url = self.topic_url
         self.topic = topic if topic is not None else (channel or name or target or destination)
@@ -437,45 +433,34 @@ class NtfyDispatcher(NotificationPort):
                 headers["Filename"] = filename
 
         if self.use_companion_app:
-            ha_path = (
-                "cameras/events"
-                if "/cameras/events" in self.deep_link_base_url
-                else "lookout/viewer"
-            )
+            deep_base = self.deep_link_base_url or ""
+            ha_path = "cameras/events" if "/cameras/events" in deep_base else "lookout/viewer"
             ha_app_event = f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&event_id={event.id}"
             ha_app_live = (
                 f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&live=true"
             )
-            browser_base = self.media_base_url or self.deep_link_base_url.rstrip("/")
-            browser_url = (
-                f"{browser_base}/?camera_id={event.camera_id}&event_id={event.id}"
-                if self.media_base_url
-                else f"{self.deep_link_base_url}?camera_id={event.camera_id}&event_id={event.id}"
-            )
-            actions = (
-                f"view, View in App, {ha_app_event}; "
-                f"view, Live Stream, {ha_app_live}; "
-                f"view, Web Browser, {browser_url}"
-            )
+            actions = f"view, View in App, {ha_app_event}; view, Live Stream, {ha_app_live}"
+            if self.media_base_url:
+                browser_url = (
+                    f"{self.media_base_url}/?camera_id={event.camera_id}&event_id={event.id}"
+                )
+                actions = f"{actions}; view, Web Browser, {browser_url}"
             headers["Actions"] = actions
             headers["Click"] = ha_app_event
-        else:
-            base_clean = self.deep_link_base_url.rstrip("/")
-            if "?" in self.deep_link_base_url:
-                sep = "&" if "?" in self.deep_link_base_url else "?"
-                event_url = (
-                    f"{self.deep_link_base_url}{sep}camera_id={event.camera_id}&event_id={event.id}"
-                )
-                stream_url = f"{self.deep_link_base_url}{sep}camera_id={event.camera_id}&live=true"
+        elif self.deep_link_base_url:
+            base = self.deep_link_base_url
+            base_clean = base.rstrip("/")
+            if "?" in base:
+                sep = "&" if "?" in base else "?"
+                event_url = f"{base}{sep}camera_id={event.camera_id}&event_id={event.id}"
+                stream_url = f"{base}{sep}camera_id={event.camera_id}&live=true"
             elif base_clean.endswith(("/lookout", "/lookout/viewer", "/cameras/events")):
                 # Home Assistant panel_iframe / Lovelace view path
-                event_url = (
-                    f"{self.deep_link_base_url}?camera_id={event.camera_id}&event_id={event.id}"
-                )
-                stream_url = f"{self.deep_link_base_url}?camera_id={event.camera_id}&live=true"
+                event_url = f"{base}?camera_id={event.camera_id}&event_id={event.id}"
+                stream_url = f"{base}?camera_id={event.camera_id}&live=true"
             else:
-                event_url = f"{self.deep_link_base_url}/events/{event.id}"
-                stream_url = f"{self.deep_link_base_url}/cameras/{event.camera_id}/live"
+                event_url = f"{base}/events/{event.id}"
+                stream_url = f"{base}/cameras/{event.camera_id}/live"
             actions = f"view, View Event, {event_url}; view, Live Stream, {stream_url}"
             headers["Actions"] = actions
             headers["Click"] = event_url
@@ -508,9 +493,13 @@ class NtfyDispatcher(NotificationPort):
             elif candidate not in ("", "default"):
                 url = f"{self.server_url.rstrip('/')}/{candidate}"
         redacted = redact_destination(url)
+        headers: dict[str, str] = {"Title": "Lookout Setup Test", "Markdown": "yes"}
+        if self.deep_link_base_url:
+            headers["Click"] = self.deep_link_base_url
+            headers["Actions"] = f"view, Open Lookout, {self.deep_link_base_url}"
         try:
             client = self._get_client()
-            resp = await client.post(url, content="Lookout Setup Test Ping")
+            resp = await client.post(url, content="Lookout Setup Test Ping", headers=headers)
             status = int(resp.status_code)
             self.last_status_code = status
             if status >= 400:
@@ -558,6 +547,7 @@ class NotificationRuntime:
         target_name: str | None = None,
         target_type: str | None = None,
         destination: str | None = None,
+        deep_link_base: str | None = None,
         unsupported: list[dict[str, Any]] | None = None,
         clock: Any = None,
     ) -> None:
@@ -567,6 +557,7 @@ class NotificationRuntime:
         self.target_name = target_name
         self.target_type = target_type
         self.destination = destination
+        self.deep_link_base = deep_link_base
         self.unsupported_targets = [dict(item) for item in (unsupported or [])]
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
@@ -687,6 +678,8 @@ class NotificationRuntime:
                 if self.destination is not None
                 else None,
                 "threshold": int(self.threshold),
+                "deep_link_base": self.deep_link_base,
+                "links_configured": self.deep_link_base is not None,
                 "unsupported_targets": [dict(item) for item in self.unsupported_targets],
                 "last_attempt_at": self._last_attempt_at.isoformat()
                 if self._last_attempt_at is not None

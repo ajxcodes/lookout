@@ -21,6 +21,7 @@ from lookout.config.compat import (
     ConfigCompatibility,
     inspect_config_document,
 )
+from lookout.config.deep_links import get_deep_link_base, normalize_public_url
 from lookout.config.schema import LookoutConfig
 from lookout.config.setup_wizard import (
     is_blank_secret_value,
@@ -192,6 +193,12 @@ class NotificationTestRequest(BaseModel):
         ..., description="Notification destination type (only ntfy is implemented)"
     )
     destination: str = Field(..., description="ntfy topic URL or bare topic name")
+    public_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional public Lookout URL typed in the wizard; blank defers to the stored config"
+        ),
+    )
 
 
 @router.get("/setup/status")
@@ -462,9 +469,17 @@ async def test_notification_target(
         server = getattr(dispatcher, "server_url", None) or "https://ntfy.sh"
         resolved = f"{str(server).rstrip('/')}/{dest.lstrip('/')}"
 
+    try:
+        override = normalize_public_url(payload.public_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    base = get_deep_link_base(
+        getattr(request.app.state, "config", None), public_url_override=override
+    )
+
     async with httpx.AsyncClient(timeout=3.0) as client:
-        dispatcher = NtfyDispatcher(destination=resolved, client=client)
-        return await dispatcher.ping()
+        dispatcher = NtfyDispatcher(destination=resolved, deep_link_base_url=base, client=client)
+        return {**await dispatcher.ping(), "deep_link_base": base}
 
 
 @router.post("/setup/finalize")

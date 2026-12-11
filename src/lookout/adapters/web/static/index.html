@@ -479,6 +479,15 @@
             <p class="setting-desc">Connection settings, test, and sync status.</p>
             <div id="home-assistant-settings"></div>
           </div>
+          <div class="setting-group" id="public-url-setting-group">
+            <label class="setting-label" for="setting-public-url">Notification link base</label>
+            <p class="setting-desc">Public base URL used for links in notifications and for attached media. Leave blank to omit links entirely — Lookout never links to localhost. Home Assistant ingress takes precedence when configured.</p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input class="input-control" id="setting-public-url" type="url" inputmode="url" placeholder="https://lookout.example.com" aria-describedby="public-url-effective">
+              <button class="btn btn-primary" id="save-public-url-btn" type="button">Save</button>
+            </div>
+            <p class="setting-desc" id="public-url-effective" role="status" aria-live="polite"></p>
+          </div>
         </section>
 
         <!-- Camera Management: native discovery + per-camera notification cards -->
