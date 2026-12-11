@@ -539,3 +539,53 @@ async def test_sampling_failure_logs_one_warning_then_info_on_recovery(
     assert len(infos) == 1, [record.getMessage() for record in infos]
     assert "recovered" in infos[0].getMessage().lower()
     assert "SECRET123" not in caplog.text
+
+
+def _fake_buffered_encode(monkeypatch: pytest.MonkeyPatch, *, probed: float | None) -> None:
+    """Replace the ffmpeg run and duration probe with deterministic doubles."""
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        Path(cmd[-1]).write_bytes(b"fake-mp4")
+        return type("Completed", (), {"returncode": 0, "stderr": b""})()
+
+    monkeypatch.setattr("lookout.adapters.continuous_recorder.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "lookout.adapters.continuous_recorder._probe_duration",
+        lambda *_args, **_kwargs: probed,
+    )
+
+
+def test_clip_window_info_extends_post_when_pre_roll_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC).replace(microsecond=0)
+    for second in range(11):
+        recorder.ingest_frame("cam1", _jpeg(second), at=anchor + timedelta(seconds=second))
+    _fake_buffered_encode(monkeypatch, probed=10.0)
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.window.duration_seconds == pytest.approx(10.0)
+    assert info.window.start == anchor
+    assert info.partial is True
+    assert info.partial_reason == "pre_roll_unavailable"
+
+
+def test_clip_window_info_uses_full_buffer_and_reports_media_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC).replace(microsecond=0)
+    for second in range(-5, 6):
+        recorder.ingest_frame("cam1", _jpeg(second), at=anchor + timedelta(seconds=second))
+    _fake_buffered_encode(monkeypatch, probed=10.0)
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.window.start == anchor - timedelta(seconds=5)
+    assert info.window.end == anchor + timedelta(seconds=5)
+    assert info.window.duration_seconds == pytest.approx(10.0)
+    assert info.partial is False

@@ -69,6 +69,31 @@ Local candidates are deduped against provider events within
   unique per emitted candidate, including two candidates inside one dedupe
   window.
 
+## Story media alignment
+
+The persisted clip is the source of truth for every story timestamp:
+
+- Manual captures and provider clips probe the saved file (`ffprobe` through
+  `ClipFrameExtractor.probe_duration`) and store the actual payload as
+  `clip_started_at`, `clip_duration_seconds`, `clip_partial`, and
+  `clip_partial_reason`; the requested span is retained separately as
+  `clip_requested_duration_seconds`. A provider clip's timeline starts at the
+  event timestamp because that is the only start time the provider API exposes.
+- The analysis window is clamped to the media span. A story is `partial` with
+  one of `clamped_to_media`, `analysis_window_subset`, `media_bounds_invalid`,
+  or `media_duration_unavailable` when it does not cover the full known media.
+  Serialization drops timeline actions outside the window and clamps track
+  edges, so no story timestamp can lie outside the saved media.
+- A `leaves` action requires observed absence: at least one sampled frame after
+  the track's last observation, reaching the clip end, for a minimum of one
+  second. An entity still visible at the clip end never "leaves".
+- The summary names every salient entity. A track is salient when
+  `frame_count >= 2` or `max_confidence >= 0.5`; if none qualify, all tracks
+  are used. Groups are ordered by frame count, then confidence, then first
+  appearance, so a person is never silently dropped in favour of a pet.
+- If `ffprobe` is unavailable, captures still succeed but the affected story is
+  marked partial instead of claiming a duration the media cannot prove.
+
 ## AI toggle
 
 AI runs inside `EventProcessingService.classify_raw_event`, reusing the light-ML

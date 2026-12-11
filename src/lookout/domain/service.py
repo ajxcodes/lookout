@@ -20,7 +20,13 @@ from lookout.domain.evidence import (
     is_no_evidence_classification,
     is_no_evidence_vision_result,
 )
-from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
+from lookout.domain.frame_window import (
+    MediaBounds,
+    TimeWindow,
+    WindowPolicy,
+    fit_window_to_media,
+    resolve_window,
+)
 from lookout.domain.models import (
     CameraEvent,
     DetectionMetrics,
@@ -736,6 +742,7 @@ class EventProcessingService(EventIngressPort):
         timed_frames: list[TimedFrame] | None = None,
         window: dict[str, Any] | None = None,
         frames_source: str = "event",
+        media_bounds: MediaBounds | None = None,
     ) -> CameraEvent | None:
         """Enrich existing event with asynchronous multi-frame video clip and audio analysis."""
         event = await self.repository.get_by_id(event_id)
@@ -919,6 +926,15 @@ class EventProcessingService(EventIngressPort):
                 for at, data in zip(synthetic_times, frame_samples, strict=False)
             ]
 
+        # The persisted clip is the source of truth: never analyse a sampled
+        # frame that lies outside the media that was actually saved.
+        if media_bounds is not None and effective_timed:
+            effective_timed = [
+                frame
+                for frame in effective_timed
+                if media_bounds.contains(frame.at, tolerance=0.05)
+            ]
+
         timed_result: Any = None
         if effective_timed and story_enabled:
             timed_fn = getattr(detector, "analyze_timed_frames", None)
@@ -969,13 +985,20 @@ class EventProcessingService(EventIngressPort):
                 skip_reason = candidate_reason
 
         story_window = self._resolve_story_window(window, effective_timed, event.timestamp)
+        story_window, partial, partial_reason = fit_window_to_media(story_window, media_bounds)
         story: Story | None = None
         tracks: list[Any] = []
         actions: tuple[Any, ...] = ()
         scene_id: str | None = None
         if skip_reason is None and timed_result is not None:
-            tracks = build_tracks(observations)
-            actions = build_timeline(tracks, anchor=event.timestamp, window_end=story_window.end)
+            tracks = build_tracks(observations, bounds=media_bounds)
+            actions = build_timeline(
+                tracks,
+                anchor=event.timestamp,
+                window_start=story_window.start,
+                window_end=story_window.end,
+                sample_times=[frame.at for frame in effective_timed],
+            )
             summary = summarize_story(actions, tracks)
             merge_seconds = float(getattr(story_cfg, "scene_merge_seconds", 120.0) or 120.0)
             scene_id = scene_id_for(event.camera_id, event.timestamp, window_seconds=merge_seconds)
@@ -987,6 +1010,8 @@ class EventProcessingService(EventIngressPort):
                 backend=backend,
                 frames_analyzed=frames_analyzed,
                 scene_id=scene_id,
+                partial=partial,
+                partial_reason=partial_reason,
             )
             story_payload = story.to_dict()
             event.metadata["story"] = story_payload
@@ -1184,6 +1209,8 @@ class EventProcessingService(EventIngressPort):
             "notified_digest": previous_pass2.get("notified_digest"),
             "scene_id": scene_id or event.metadata.get("scene_id"),
             "corrected": corrected,
+            "partial": partial,
+            "partial_reason": partial_reason,
         }
 
         if event.category == EventCategory.ABSTAINED:

@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from lookout.adapters.continuous_recorder import ClipWindowInfo
 from lookout.adapters.sqlite.repository import _row_to_event
 from lookout.adapters.web.app import create_app
 from lookout.adapters.web.helpers import build_camera_card_data
 from lookout.adapters.web.serialization import serialize_event
 from lookout.config.schema import CameraConfig, LookoutConfig, StorageConfig
 from lookout.domain.errors import CaptureFailedError
-from lookout.domain.frame_window import WindowPolicy
+from lookout.domain.frame_window import TimeWindow, WindowPolicy
 from lookout.domain.models import CameraEvent, DetectionMetrics, EventCategory, ThreatLevel
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,6 +114,20 @@ class ClipRecorder:
         out = self.tmp_path / "buffered-clip.mp4"
         out.write_bytes(CLIP)
         return out
+
+
+class InfoClipRecorder(ClipRecorder):
+    """Recorder double exposing the actual encoded media span."""
+
+    def clip_window_info(self, _camera_id: str, anchor: Any, **_kwargs: Any) -> ClipWindowInfo:
+        out = self.tmp_path / "buffered-clip.mp4"
+        out.write_bytes(CLIP)
+        return ClipWindowInfo(
+            path=out,
+            window=TimeWindow(start=anchor, end=anchor + timedelta(seconds=10)),
+            partial=True,
+            partial_reason="pre_roll_unavailable",
+        )
 
 
 def _build(tmp_path: Path, recorder: Any = None, ptz: Any = None, **camera_kwargs: Any):
@@ -231,6 +246,39 @@ def test_clip_window_respects_non_default_duration(tmp_path: Path) -> None:
     assert body["window"] == {"pre": 2.0, "post": 2.0}
     assert body["event"]["duration"] == 4.0
     assert body["event"]["metrics"]["duration_seconds"] == 4.0
+
+
+# TR-17 / AC4
+def test_buffered_ten_second_request_reports_probed_media_duration(tmp_path: Path) -> None:
+    app, client = _build(tmp_path, recorder=InfoClipRecorder(tmp_path))
+    app.state.clip_duration_probe = lambda _path: 10.0
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["window"] == {"pre": 0.0, "post": 10.0}
+    assert body["event"]["metrics"]["duration_seconds"] == 10.0
+    assert body["event"]["metadata"]["clip_duration_seconds"] == 10.0
+    assert body["event"]["metadata"]["clip_partial"] is True
+
+
+# TR-18 / AC4
+def test_on_demand_clip_reports_probed_duration_and_starts_at_request(tmp_path: Path) -> None:
+    app, client = _build(
+        tmp_path,
+        recorder=FakeRecorder(frame=None, clip=None),
+        ptz=FakePtz(tmp_path),
+    )
+    app.state.clip_duration_probe = lambda _path: 7.5
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "on_demand"
+    assert body["event"]["metrics"]["duration_seconds"] == 7.5
+    assert body["window"] == {"pre": 0.0, "post": 7.5}
 
 
 # TR-7 / AC6

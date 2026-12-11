@@ -7,12 +7,14 @@ the rolling ``snapshots/<camera>.jpg`` cache and never sends notifications.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import logging
 import os
 import shutil
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +23,7 @@ from typing import Any
 from lookout.adapters.web.broadcast import SSEBroadcastHub
 from lookout.config.schema import CameraConfig, LookoutConfig
 from lookout.domain.errors import CaptureFailedError
-from lookout.domain.frame_window import WindowPolicy, resolve_window
+from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.models import CameraEvent, DetectionMetrics, EventCategory, ThreatLevel
 from lookout.ports.egress import EventRepositoryPort
 
@@ -56,6 +58,7 @@ class ManualCaptureService:
         media_dir: Path,
         recorder: Any = None,
         ptz_service: Any = None,
+        duration_probe: Callable[[Path], float | None] | None = None,
     ) -> None:
         self.config = config
         self.repository = repository
@@ -63,6 +66,7 @@ class ManualCaptureService:
         self.media_dir = Path(media_dir)
         self.recorder = recorder
         self.ptz_service = ptz_service
+        self.duration_probe = duration_probe
 
     # ------------------------------------------------------------------
     # Public captures
@@ -123,44 +127,93 @@ class ManualCaptureService:
 
         source = "buffer"
         clip_path: Path | None = None
+        information: Any = None
         if self.recorder is not None:
-            try:
-                result = self.recorder.clip_window(
-                    camera_id,
-                    anchor,
-                    duration=requested,
-                    activity=activity,
-                    wait_for_post=True,
-                )
-                if inspect.isawaitable(result):
-                    result = await result
-                candidate = self._coerce_capture_path(result)
-                if (
-                    candidate is not None
-                    and candidate.is_file()
-                    and candidate.stat().st_size > 0
-                    and candidate.suffix.lower() == ".mp4"
-                ):
-                    clip_path = candidate
-            except Exception as exc:  # noqa: BLE001 - fall through to on-demand
-                logger.debug("Buffered clip unavailable for %s: %s", camera_id, exc)
+            info_fn = getattr(self.recorder, "clip_window_info", None)
+            if callable(info_fn):
+                try:
+                    result = info_fn(
+                        camera_id,
+                        anchor,
+                        duration=requested,
+                        activity=activity,
+                        wait_for_post=True,
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
+                    candidate = self._coerce_capture_path(getattr(result, "path", None))
+                    if self._valid_clip(candidate):
+                        clip_path = candidate
+                        information = result
+                except Exception as exc:  # noqa: BLE001 - fall through to legacy
+                    logger.debug("Buffered clip window unavailable for %s: %s", camera_id, exc)
+            if clip_path is None:
+                try:
+                    result = self.recorder.clip_window(
+                        camera_id,
+                        anchor,
+                        duration=requested,
+                        activity=activity,
+                        wait_for_post=True,
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
+                    candidate = self._coerce_capture_path(result)
+                    if self._valid_clip(candidate):
+                        clip_path = candidate
+                except Exception as exc:  # noqa: BLE001 - fall through to on-demand
+                    logger.debug("Buffered clip unavailable for %s: %s", camera_id, exc)
 
         if clip_path is None:
             source = "on_demand"
+            started_at = datetime.now(UTC)
             clip_path = await self._on_demand_clip(camera_id, requested)
-            window_payload: dict[str, float] = {"pre": 0.0, "post": requested}
-            duration_seconds = requested
+            window = TimeWindow(
+                start=started_at,
+                end=started_at + timedelta(seconds=requested),
+            )
         else:
-            window_payload = {
-                "pre": max(0.0, (anchor - window.start).total_seconds()),
-                "post": max(0.0, (window.end - anchor).total_seconds()),
-            }
-            duration_seconds = window.duration_seconds
+            info_window = getattr(information, "window", None)
+            if isinstance(info_window, TimeWindow):
+                window = info_window
 
         dest = self._adopt_media(
             clip_path, self.media_dir / "events" / self._unique_name(camera_id, "mp4")
         )
         media_uri = f"/media/events/{dest.name}"
+
+        # The persisted file is the source of truth: report the probed duration
+        # and derive the window from it instead of the requested span.
+        probed = await self._probe_duration(dest)
+        duration_seconds = window.duration_seconds
+        actual_start = window.start
+        actual_end = window.end
+        if probed is not None and probed > 0:
+            duration_seconds = probed
+            if source == "buffer" and probed < window.duration_seconds - 0.05:
+                # A shortened encode is the tail of the requested window.
+                actual_start = window.end - timedelta(seconds=probed)
+            else:
+                actual_start = window.start
+            actual_end = actual_start + timedelta(seconds=probed)
+        window_payload: dict[str, float]
+        if source == "on_demand":
+            # The request time is the start; report the probed span directly.
+            window_payload = {"pre": 0.0, "post": duration_seconds}
+        else:
+            window_payload = {
+                "pre": max(0.0, (anchor - actual_start).total_seconds()),
+                "post": max(0.0, (actual_end - anchor).total_seconds()),
+            }
+
+        clip_partial = bool(getattr(information, "partial", False))
+        clip_partial_reason = getattr(information, "partial_reason", None)
+        if probed is None and self.duration_probe is not None and dest.is_file():
+            clip_partial = True
+            clip_partial_reason = "media_duration_unavailable"
+        elif probed is not None and probed < window.duration_seconds - 0.75:
+            clip_partial = True
+            clip_partial_reason = "buffer_underflow"
 
         snapshot_uri: str | None = None
         if self.recorder is not None:
@@ -194,6 +247,11 @@ class ManualCaptureService:
                 "capture_type": "clip",
                 "source": source,
                 "window": window_payload,
+                "clip_started_at": actual_start.isoformat(),
+                "clip_duration_seconds": duration_seconds,
+                "clip_requested_duration_seconds": requested,
+                "clip_partial": clip_partial,
+                "clip_partial_reason": clip_partial_reason,
             },
         )
         await self._save_and_broadcast(event)
@@ -251,6 +309,31 @@ class ManualCaptureService:
                 f"Manual clip failed for camera '{camera_id}': capture file missing or invalid"
             )
         return source
+
+    async def _probe_duration(self, path: Path) -> float | None:
+        """Probe the persisted media duration, or ``None`` when unavailable."""
+        probe = self.duration_probe
+        if probe is None:
+            return None
+        try:
+            value = await asyncio.to_thread(probe, path)
+        except Exception as exc:  # noqa: BLE001 - probing is best effort
+            logger.debug("Clip duration probe failed for %s: %s", path, exc)
+            return None
+        try:
+            duration = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+        return duration if duration > 0 else None
+
+    @staticmethod
+    def _valid_clip(candidate: Path | None) -> bool:
+        return bool(
+            candidate is not None
+            and candidate.is_file()
+            and candidate.stat().st_size > 0
+            and candidate.suffix.lower() == ".mp4"
+        )
 
     # ------------------------------------------------------------------
     # Policy / persistence helpers

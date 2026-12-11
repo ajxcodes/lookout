@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import io
+import json
 import logging
 import os
 import subprocess
@@ -13,7 +14,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -143,6 +144,16 @@ class LocalCandidate:
     clip_seconds: float = 0.0
 
 
+@dataclass(frozen=True)
+class ClipWindowInfo:
+    """The actual encoded media span of one buffered clip."""
+
+    path: Path
+    window: TimeWindow
+    partial: bool = False
+    partial_reason: str | None = None
+
+
 @dataclass
 class _LocalDetectionMetrics:
     candidates: int = 0
@@ -169,6 +180,51 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _ffprobe_for(ffmpeg_path: str) -> str:
+    """Derive the ffprobe sibling for a configured ffmpeg binary."""
+    path = Path(str(ffmpeg_path))
+    name = path.name
+    if name.startswith("ffmpeg"):
+        return str(path.with_name(name.replace("ffmpeg", "ffprobe", 1)))
+    return "ffprobe"
+
+
+def _probe_duration(path: Path, *, ffmpeg_path: str = "ffmpeg") -> float | None:
+    """Return the media duration in seconds, or ``None`` when it cannot be read."""
+    try:
+        completed = subprocess.run(
+            [
+                _ffprobe_for(ffmpeg_path),
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    raw = completed.stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    try:
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            duration = float(parsed["format"]["duration"])
+        else:
+            duration = float(raw)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return duration if duration > 0 else None
 
 
 def _format_age_seconds(seconds: float) -> str:
@@ -282,6 +338,12 @@ class FrameRing:
         lower = _utc(start)
         upper = _utc(end)
         return [sample for sample in self._samples if lower <= sample.at <= upper]
+
+    def bounds(self) -> tuple[datetime, datetime] | None:
+        """Return the earliest and latest buffered sample times."""
+        if not self._samples:
+            return None
+        return self._samples[0].at, self._samples[-1].at
 
     def stats(self) -> dict[str, Any]:
         """Describe occupancy and pressure for status/health reporting."""
@@ -1238,7 +1300,7 @@ class ContinuousRecorderService:
             str(output),
         ]
 
-    def clip_window(
+    def clip_window_info(
         self,
         camera_id: str,
         anchor: datetime,
@@ -1247,12 +1309,11 @@ class ContinuousRecorderService:
         activity: Sequence[datetime] = (),
         wait_for_post: bool = True,
     ) -> Any:
-        """Encode the buffered pre/post window into an MP4 (best effort).
+        """Encode the buffered pre/post window and report the actual media span.
 
-        Returns a ``Path`` when the window can be encoded immediately, ``None``
-        when there is not enough buffered media, or an awaitable that waits for
-        the future post window before encoding. Callers reconcile the two with
-        ``inspect.isawaitable``.
+        Returns a :class:`ClipWindowInfo` when the window can be encoded
+        immediately, ``None`` when there is not enough buffered media, or an
+        awaitable that waits for the future post window before encoding.
         """
         cid = str(camera_id)
         ring = self._rings.get(cid)
@@ -1260,10 +1321,36 @@ class ContinuousRecorderService:
             return None
         policy = self.effective_window_policy(duration)
         anchor_utc = _utc(anchor)
-        window = resolve_window(anchor_utc, activity, policy)
-        timeout = max(10.0, 3.0 * max(1.0, float(duration or window.duration_seconds)))
+        requested = resolve_window(anchor_utc, activity, policy)
+        requested_span = requested.duration_seconds
+        partial = False
+        partial_reason: str | None = None
 
-        def _encode() -> Path | None:
+        # The ring cannot provide frames before its earliest sample. Preserve
+        # the requested span by extending the post side instead of silently
+        # shortening the clip.
+        effective_start = requested.start
+        effective_end = requested.end
+        bounds = ring.bounds()
+        if bounds is not None:
+            earliest = bounds[0]
+            if earliest > effective_start:
+                effective_start = earliest
+                effective_end = max(
+                    effective_end, effective_start + timedelta(seconds=requested_span)
+                )
+            if effective_start > requested.start + timedelta(seconds=0.5):
+                partial = True
+                partial_reason = "pre_roll_unavailable"
+        window = TimeWindow(
+            start=effective_start,
+            end=effective_end,
+            extended_before=requested.extended_before,
+            extended_after=requested.extended_after,
+        )
+        timeout = max(10.0, 3.0 * max(1.0, float(duration or requested_span)))
+
+        def _encode() -> ClipWindowInfo | None:
             samples = ring.between(window.start, window.end)
             if len(samples) < 2:
                 return None
@@ -1272,7 +1359,9 @@ class ContinuousRecorderService:
             stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
             output = output_dir / f"{cid}_buffered_{stamp}.mp4"
             span = (samples[-1].at - samples[0].at).total_seconds()
-            fps = min(30.0, max(1.0, (len(samples) - 1) / span)) if span > 0 else self._buffer_fps()
+            # ``fps = frames / span`` makes the encoded duration follow the
+            # sampled media span instead of overshooting by one frame.
+            fps = min(30.0, max(1.0, len(samples) / span)) if span > 0 else self._buffer_fps()
             cmd = self.build_frame_clip_command(fps, output)
             try:
                 completed = subprocess.run(
@@ -1299,22 +1388,78 @@ class ContinuousRecorderService:
                 return None
             if not output.is_file() or output.stat().st_size == 0:
                 return None
-            return output
+            probed = _probe_duration(output, ffmpeg_path=str(self.ffmpeg_path))
+            actual_end = (
+                samples[0].at + timedelta(seconds=probed)
+                if probed is not None and probed > 0
+                else samples[-1].at
+            )
+            actual = TimeWindow(
+                start=samples[0].at,
+                end=actual_end,
+                extended_before=requested.extended_before,
+                extended_after=requested.extended_after,
+            )
+            if actual.duration_seconds < requested_span - 0.75:
+                return ClipWindowInfo(
+                    path=output,
+                    window=actual,
+                    partial=True,
+                    partial_reason="buffer_underflow",
+                )
+            return ClipWindowInfo(
+                path=output,
+                window=actual,
+                partial=partial,
+                partial_reason=partial_reason,
+            )
 
         now = datetime.now(UTC)
         delay = (window.end - now).total_seconds()
         if wait_for_post and delay > 0:
-            wait_seconds = min(delay, max(0.0, policy.max_side_seconds))
+            wait_seconds = min(delay, max(0.0, float(policy.max_side_seconds), requested_span))
 
-            async def _deferred() -> Path | None:
+            async def _deferred() -> ClipWindowInfo | None:
                 await asyncio.sleep(wait_seconds)
                 return _encode()
 
             return _deferred()
         encoded = _encode()
-        if encoded is None:
+        return encoded
+
+    def clip_window(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        duration: float | None = None,
+        activity: Sequence[datetime] = (),
+        wait_for_post: bool = True,
+    ) -> Any:
+        """Encode the buffered pre/post window into an MP4 (best effort).
+
+        Returns a ``Path`` when the window can be encoded immediately, ``None``
+        when there is not enough buffered media, or an awaitable that waits for
+        the future post window before encoding. Callers reconcile the two with
+        ``inspect.isawaitable``.
+        """
+        result = self.clip_window_info(
+            camera_id,
+            anchor,
+            duration=duration,
+            activity=activity,
+            wait_for_post=wait_for_post,
+        )
+        if inspect.isawaitable(result):
+
+            async def _deferred_path() -> Path | None:
+                info = await result
+                return info.path if info is not None else None
+
+            return _deferred_path()
+        if result is None:
             return None
-        return _AwaitablePath(encoded)
+        return _AwaitablePath(result.path)
 
     # ------------------------------------------------------------------
     # FFmpeg command

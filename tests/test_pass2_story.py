@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from lookout.adapters.clip_frames import ClipFrameExtractor, split_jpeg_stream
+from lookout.adapters.continuous_recorder import ClipWindowInfo
 from lookout.adapters.light_ml import ClipAnalysisResult
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.web.app import create_app
 from lookout.config.schema import CameraConfig, LookoutConfig
-from lookout.domain.frame_window import WindowPolicy, resolve_window
+from lookout.domain.frame_window import MediaBounds, TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
 from lookout.domain.story import (
     FrameObservation,
@@ -360,6 +361,98 @@ def test_timeline_records_enter_approach_pause_and_leave() -> None:
     assert timestamps == sorted(timestamps)
 
 
+def test_timeline_does_not_report_leaving_when_entity_is_present_at_clip_end() -> None:
+    end = ANCHOR + timedelta(seconds=12)
+    samples = [ANCHOR + timedelta(seconds=0.5 * index) for index in range(25)]
+    vehicle = [
+        FrameObservation(samples[index], "vehicle", "vehicle", 0.9, (0.1, 0.2, 0.4, 0.8))
+        for index in range(24)  # last observed at 11.5 s, final sample at 12.0 s
+    ]
+    track = build_tracks(vehicle)[0]
+    actions = build_timeline(
+        [track],
+        anchor=ANCHOR + timedelta(seconds=6),
+        window_start=ANCHOR,
+        window_end=end,
+        sample_times=samples,
+    )
+    assert "leaves" not in [action.action for action in actions]
+
+
+def test_timeline_reports_leaving_only_after_observed_absence_to_clip_end() -> None:
+    end = ANCHOR + timedelta(seconds=12)
+    samples = [ANCHOR + timedelta(seconds=0.5 * index) for index in range(25)]
+    person = [
+        FrameObservation(samples[index], "person", "person", 0.9, (0.1, 0.2, 0.4, 0.8))
+        for index in range(17)  # last observed at 8.0 s
+    ]
+    track = build_tracks(person)[0]
+    actions = build_timeline(
+        [track],
+        anchor=ANCHOR + timedelta(seconds=6),
+        window_start=ANCHOR,
+        window_end=end,
+        sample_times=samples,
+    )
+    leaves = [action for action in actions if action.action == "leaves"]
+    assert leaves
+    assert leaves[0].at <= end
+
+
+def test_story_dict_drops_timeline_and_track_timestamps_outside_media_window() -> None:
+    window = TimeWindow(start=ANCHOR, end=ANCHOR + timedelta(seconds=8))
+    out_of_bounds = StoryAction(
+        at=ANCHOR + timedelta(seconds=10),
+        action="enters",
+        entity="person",
+        confidence=0.9,
+    )
+    observations = [
+        FrameObservation(
+            ANCHOR + timedelta(seconds=offset), "person", "person", 0.9, (0.1, 0.2, 0.4, 0.8)
+        )
+        for offset in (0, 4, 8)
+    ]
+    story = Story(
+        summary="A person entered.",
+        timeline=(out_of_bounds,),
+        tracks=tuple(build_tracks(observations)),
+        window=window,
+        backend="onnx",
+        frames_analyzed=10,
+    )
+    payload = story.to_dict()
+    assert payload["timeline"] == []
+    for track in payload["tracks"]:
+        assert datetime.fromisoformat(track["first_at"]) >= window.start
+        assert datetime.fromisoformat(track["last_at"]) <= window.end
+
+
+def test_story_summary_names_every_salient_entity() -> None:
+    pet = [
+        FrameObservation(
+            ANCHOR + timedelta(seconds=index), "Mochi", "dog", 0.8, (0.2, 0.4, 0.5, 0.8)
+        )
+        for index in range(3)
+    ]
+    person = [
+        FrameObservation(
+            ANCHOR + timedelta(seconds=index), "person", "person", 0.9, (0.1, 0.2, 0.4, 0.8)
+        )
+        for index in range(5)
+    ]
+    tracks = build_tracks(person + pet)
+    actions = build_timeline(
+        tracks,
+        anchor=ANCHOR + timedelta(seconds=2),
+        window_start=ANCHOR,
+        window_end=ANCHOR + timedelta(seconds=12),
+        sample_times=[ANCHOR + timedelta(seconds=index) for index in range(13)],
+    )
+    summary = summarize_story(actions, tracks).lower()
+    assert "person" in summary and "pet" in summary
+
+
 def test_story_dict_is_json_safe() -> None:
     observations = _person_observations(
         [TimedFrame(ANCHOR + timedelta(seconds=i), b"f") for i in (-2, 0, 2)]
@@ -613,6 +706,94 @@ async def test_buffer_probe_extends_analysis_window_to_the_cap() -> None:
     assert stored.metadata["pass2"]["analyzed"] is True
 
 
+async def test_story_marks_partial_when_window_is_clamped_to_media() -> None:
+    app, repo, _recorder = _app_with(StoryDetector())
+    event = _event("evt-clamped", frame_count=10)
+    await repo.save(event)
+    frames = list(event.metadata["clip_frame_samples"])
+    timed = [
+        TimedFrame(at=ANCHOR + timedelta(seconds=0.9 * index), data=b"f") for index in range(10)
+    ]
+
+    enriched = await app.state.event_service.enrich_event_from_media(
+        event.id,
+        frames,
+        timed_frames=timed,
+        window={
+            "start": (ANCHOR - timedelta(seconds=10)).isoformat(),
+            "end": (ANCHOR + timedelta(seconds=4)).isoformat(),
+        },
+        media_bounds=MediaBounds(ANCHOR, ANCHOR + timedelta(seconds=8)),
+    )
+
+    assert enriched is not None
+    story = enriched.metadata["story"]
+    assert story["partial"] is True
+    assert story["partial_reason"] == "clamped_to_media"
+    assert story["window"]["start"] == ANCHOR.isoformat()
+    assert story["window"]["end"] == (ANCHOR + timedelta(seconds=4)).isoformat()
+
+
+async def test_story_marks_partial_when_analysis_window_is_a_media_subset() -> None:
+    app, repo, _recorder = _app_with(StoryDetector())
+    event = _event("evt-subset", frame_count=5)
+    await repo.save(event)
+    frames = list(event.metadata["clip_frame_samples"])
+    timed = [TimedFrame(at=ANCHOR + timedelta(seconds=index), data=b"f") for index in range(5)]
+
+    enriched = await app.state.event_service.enrich_event_from_media(
+        event.id,
+        frames,
+        timed_frames=timed,
+        window={
+            "start": (ANCHOR - timedelta(seconds=2)).isoformat(),
+            "end": (ANCHOR + timedelta(seconds=2)).isoformat(),
+        },
+        media_bounds=MediaBounds(ANCHOR - timedelta(seconds=5), ANCHOR + timedelta(seconds=5)),
+    )
+
+    assert enriched is not None
+    story = enriched.metadata["story"]
+    assert story["partial"] is True
+    assert story["partial_reason"] == "analysis_window_subset"
+
+
+async def test_provider_story_window_covers_probed_clip_and_stays_inside_media(
+    tmp_path: Path,
+) -> None:
+    app, repo, _recorder = _app_with(StoryDetector())
+    media_file = tmp_path / "provider.mp4"
+    media_file.write_bytes(b"fake-mp4")
+    app.state.media_dir = tmp_path
+    app.state.clip_duration_probe = lambda _path: 8.45
+    event = CameraEvent(
+        id="evt-provider-probed",
+        camera_id="cam1",
+        timestamp=ANCHOR,
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="Provider motion",
+        media_uri="/media/events/provider.mp4",
+        metadata={
+            "clip_started_at": ANCHOR.isoformat(),
+            "clip_duration_seconds": 8.45,
+            "clip_source": "provider",
+        },
+    )
+    times = [ANCHOR + timedelta(seconds=8.45 * index / 9) for index in range(10)]
+    event.metadata["clip_frame_samples"] = [b"\xff\xd8f\xff\xd9" for _ in times]
+    event.metadata["clip_frame_times"] = [moment.isoformat() for moment in times]
+
+    stored = await _run(app, repo, event)
+
+    media_end = ANCHOR + timedelta(seconds=8.45)
+    window = stored.metadata["window"]
+    assert window["end"] == media_end.isoformat()
+    for action in stored.metadata["story"]["timeline"]:
+        assert datetime.fromisoformat(action["at"]) <= media_end
+    assert stored.metadata["story"]["partial"] is False
+
+
 async def test_local_candidate_clip_and_analysis_share_one_extended_window(
     tmp_path: Path,
 ) -> None:
@@ -649,6 +830,62 @@ async def test_local_candidate_clip_and_analysis_share_one_extended_window(
     assert exercised[-1].metadata["clip_duration_seconds"] == 60.0
     assert datetime.fromisoformat(window["end"]) == ANCHOR + timedelta(seconds=30)
     assert round(window["extended_after"], 1) == 25.0
+
+
+async def test_local_candidate_persists_probed_clip_window(tmp_path: Path) -> None:
+    app, repo, _recorder = _app_with(StoryDetector())
+    clip_window = TimeWindow(start=ANCHOR, end=ANCHOR + timedelta(seconds=10))
+    clip_file = tmp_path / "buffered.mp4"
+    clip_file.write_bytes(b"fake-mp4")
+
+    class InfoRecorder(Recorder):
+        def has_buffer(self, camera_id: str) -> bool:
+            return True
+
+        def window_samples(
+            self,
+            camera_id: str,
+            anchor: datetime,
+            *,
+            activity: Any = (),
+            max_samples: int | None = None,
+        ) -> list[Any]:
+            return [
+                _Sample(ANCHOR + timedelta(seconds=index), b"\xff\xd8f\xff\xd9")
+                for index in range(11)
+            ]
+
+        def clip_window_info(
+            self,
+            camera_id: str,
+            anchor: datetime,
+            *,
+            duration: float | None = None,
+            activity: Any = (),
+            wait_for_post: bool = True,
+        ) -> ClipWindowInfo:
+            return ClipWindowInfo(path=clip_file, window=clip_window)
+
+    app.state.continuous_recorder = InfoRecorder()
+    app.state.clip_duration_probe = lambda _path: 10.0
+
+    class Candidate:
+        camera_id = "cam1"
+        at = ANCHOR
+        frame = b"\xff\xd8f\xff\xd9"
+        candidate_id = "cand-probed"
+        motion_score = 0.5
+        provider = "local"
+
+    await app.state.on_local_candidate(Candidate())
+
+    stored = await repo.find(camera_id="cam1")
+    exercised = [event for event in stored if isinstance(event.metadata.get("story_window"), dict)]
+    assert exercised
+    metadata = exercised[-1].metadata
+    assert metadata["clip_started_at"] == ANCHOR.isoformat()
+    assert metadata["clip_duration_seconds"] == 10.0
+    assert metadata["story_window"]["duration_seconds"] == 10.0
 
 
 async def test_pass2_digest_reflects_final_reclassification() -> None:
