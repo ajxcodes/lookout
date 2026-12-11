@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
+from typing import Any
 
 from lookout.config.schema import PetConfig, ResidentConfig, VehicleConfig
 from lookout.domain.copy import entity_type_for_label
@@ -24,6 +25,14 @@ class EntityCatalogMatcher:
     providers supply :class:`EntityIdentityEvidence`; a box is named only when
     catalog-backed evidence clears the confidence floor and beats the runner-up
     by the ambiguity margin.
+
+    An optional ``photo_matcher`` (a
+    :class:`~lookout.adapters.photo_recognition.PhotoRecognitionAdapter` or any
+    duck-typed equivalent) contributes reference-photo scores as ordinary
+    evidence. Those scores pass through the same ``min_confidence`` and
+    ``ambiguity_margin`` gate, the singleton opt-in is never consulted for photo
+    matching, and ``frame_bytes`` is used only to crop detection boxes for photo
+    scoring — it is never searched for catalog text.
     """
 
     def __init__(
@@ -34,6 +43,7 @@ class EntityCatalogMatcher:
         allow_singleton_match: bool = False,
         min_confidence: float = 0.6,
         ambiguity_margin: float = 0.1,
+        photo_matcher: Any | None = None,
     ) -> None:
         self.residents = residents or []
         self.pets = pets or []
@@ -41,6 +51,7 @@ class EntityCatalogMatcher:
         self.allow_singleton_match = allow_singleton_match
         self.min_confidence = min_confidence
         self.ambiguity_margin = ambiguity_margin
+        self.photo_matcher: Any = photo_matcher
 
     def register_vehicle(self, vehicle: VehicleConfig) -> None:
         """Register or update a vehicle profile."""
@@ -116,6 +127,49 @@ class EntityCatalogMatcher:
                 per_box[item.entity_id] = max(per_box.get(item.entity_id, 0.0), confidence)
         return candidates
 
+    def _merge_photo_candidates(
+        self,
+        candidates: dict[int, dict[str, float]],
+        boxes: list[BoundingBox],
+        box_types: list[str | None],
+        frame_bytes: bytes,
+    ) -> None:
+        """Merge validated reference-photo scores into the per-box candidate map."""
+        try:
+            photo_scores = self.photo_matcher.match_boxes(
+                boxes,
+                box_types,
+                frame_bytes,
+                pets=self.pets,
+                vehicles=self.vehicles,
+            )
+        except Exception:  # noqa: BLE001 - photo matching is best effort
+            logger.debug("Photo matcher failed", exc_info=True)
+            return
+        if not isinstance(photo_scores, dict):
+            return
+
+        for index, scores in photo_scores.items():
+            if not isinstance(index, int) or not 0 <= index < len(boxes):
+                continue
+            box_type = box_types[index]
+            if box_type not in ("pet", "vehicle"):
+                continue
+            if not isinstance(scores, dict):
+                continue
+            catalog = self._catalog(box_type)
+            valid_ids = {entry.id for entry in catalog}
+            per_box = candidates.setdefault(index, {})
+            for entity_id, score in scores.items():
+                if entity_id not in valid_ids:
+                    continue
+                if isinstance(score, bool) or not isinstance(score, (int, float)):
+                    continue
+                value = float(score)
+                if not math.isfinite(value):
+                    continue
+                per_box[entity_id] = max(per_box.get(entity_id, 0.0), value)
+
     def match_entities_for_boxes(
         self,
         boxes: list[BoundingBox],
@@ -128,13 +182,15 @@ class EntityCatalogMatcher:
     ) -> tuple[list[BoundingBox], list[str], str | None, str | None, str | None]:
         """Match bounding boxes against enrolled entities using identity evidence.
 
-        ``frame_bytes`` is retained for call-site compatibility but is ignored for
-        identity: image bytes are never searched for catalog text.
+        ``frame_bytes`` is used only to crop detection boxes for reference-photo
+        scoring when a ``photo_matcher`` is configured; image bytes are never
+        searched for catalog text. Photo scores pass through the same threshold
+        and ambiguity gate as every other evidence provider.
 
         ``allow_singleton_match`` defaults to the constructor policy. ``True`` is
         an explicit operator opt-in for deployments with no recognition model;
         it is a prior, not recognition, and never overrides ambiguous or
-        low-confidence evidence.
+        low-confidence evidence. Photo matching never consults this opt-in.
 
         Returns:
             (annotated_boxes, matched_entity_names, resident_id, pet_id, vehicle_id)
@@ -147,6 +203,8 @@ class EntityCatalogMatcher:
 
         box_types = [entity_type_for_label(box.label) for box in boxes]
         candidates = self._applicable_candidates(boxes, box_types, evidence or ())
+        if self.photo_matcher is not None and frame_bytes:
+            self._merge_photo_candidates(candidates, boxes, box_types, frame_bytes)
 
         annotated_boxes: list[BoundingBox] = []
         supports: list[tuple[str, str, float]] = []

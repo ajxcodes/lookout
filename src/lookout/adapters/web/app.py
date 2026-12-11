@@ -45,6 +45,7 @@ from lookout.adapters.ntfy import (
     NtfyDispatcher,
     redact_destination,
 )
+from lookout.adapters.photo_recognition import PhotoRecognitionAdapter
 from lookout.adapters.ring_native import RingNativeAdapter
 from lookout.adapters.runtime_health import (
     RuntimeHealthConfig,
@@ -75,6 +76,7 @@ from lookout.adapters.web.routes import (
     system_router,
     zones_router,
 )
+from lookout.adapters.web.routes.entities import hydrate_entity_matcher_from_members
 from lookout.adapters.wyze_hl import HualaiBridgePropertyTransport, WyzeHlMotionTagAdapter
 from lookout.adapters.wyze_iot_cloud import WyzeIotCloudAdapter, WyzeMotionTagAdapter
 from lookout.adapters.wyze_motion_tag_router import WyzeMotionTagRouter
@@ -874,6 +876,13 @@ def create_app(
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             app.state.storage_service.start()
 
+        try:
+            hydrated = await hydrate_entity_matcher_from_members(app)
+            if hydrated:
+                logger.info("Hydrated %d pet/vehicle entities into the entity matcher", hydrated)
+        except Exception as exc:  # noqa: BLE001 - startup hydration is best effort
+            logger.warning("Could not hydrate entity matcher from members: %s", exc)
+
         ha_sync_startup = getattr(app.state, "ha_sync", None)
         if ha_sync_startup is not None:
             try:
@@ -991,6 +1000,15 @@ def create_app(
         else FaceRecognitionAdapter()
     )
 
+    active_photo_matcher = (
+        PhotoRecognitionAdapter(
+            media_dir,
+            min_similarity=active_config.entity_matching.photo_similarity_threshold,
+        )
+        if active_config
+        else None
+    )
+
     active_event_service: EventProcessingService = (
         event_service
         if event_service is not None
@@ -1019,6 +1037,7 @@ def create_app(
                     min_confidence=active_config.entity_matching.min_confidence,
                     ambiguity_margin=active_config.entity_matching.ambiguity_margin,
                     allow_singleton_match=active_config.entity_matching.allow_singleton_match,
+                    photo_matcher=active_photo_matcher,
                 )
                 if active_config
                 else None

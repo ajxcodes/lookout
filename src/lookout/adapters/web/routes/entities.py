@@ -10,6 +10,7 @@ from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
 from lookout.adapters.sqlite.members import HouseholdMember, HouseholdMembersRepository
+from lookout.config.schema import PetConfig, VehicleConfig
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,253 @@ def _get_entity_photos_dir(request: Request, entity_id: str) -> Path:
     entity_dir = base_dir / entity_id
     entity_dir.mkdir(parents=True, exist_ok=True)
     return entity_dir
+
+
+def _photo_filename(value: str) -> str:
+    """Return the basename of a stored photo reference or filename."""
+    clean = str(value).split("?", 1)[0].split("#", 1)[0]
+    return Path(clean).name
+
+
+def _photo_ref(entity_id: str, filename: str) -> str:
+    """Return the canonical media reference for an entity photo."""
+    return f"/media/entities/{entity_id}/{_photo_filename(filename)}"
+
+
+async def _catalog_record(request: Request, entity_id: str) -> dict[str, Any] | None:
+    """Resolve an entity from the members repo, runtime catalog, config, or matcher."""
+    repo: HouseholdMembersRepository | None = getattr(request.app.state, "members_repo", None)
+    if repo is not None:
+        try:
+            member = await repo.get_by_id(entity_id)
+        except Exception as exc:  # noqa: BLE001 - catalog lookup is best effort
+            logger.warning("Could not read member '%s': %s", entity_id, exc)
+            member = None
+        if member is not None:
+            attributes = dict(member.attributes or {})
+            return {
+                "id": member.id,
+                "name": member.name,
+                "entity_type": member.member_type,
+                "species": member.species,
+                "attributes": attributes,
+                "emoji": attributes.get("emoji"),
+                "enrolled_photos": list(member.enrolled_faces),
+                "enrolled_faces": list(member.enrolled_faces),
+            }
+
+    custom_entities: dict[str, dict[str, Any]] = getattr(request.app.state, "custom_entities", {})
+    if entity_id in custom_entities:
+        record = dict(custom_entities[entity_id])
+        record["attributes"] = dict(record.get("attributes") or {})
+        record["enrolled_photos"] = list(
+            record.get("enrolled_photos") or record.get("enrolled_faces") or []
+        )
+        return record
+
+    config = getattr(request.app.state, "config", None)
+    if config is not None:
+        for pet in getattr(config, "pets", []):
+            if pet.id == entity_id:
+                return {
+                    "id": pet.id,
+                    "name": pet.name,
+                    "entity_type": "pet",
+                    "species": pet.species,
+                    "attributes": {
+                        "breed": pet.breed,
+                        "color": pet.color,
+                    },
+                    "emoji": pet.emoji,
+                    "enrolled_photos": list(pet.enrolled_photos),
+                    "enrolled_faces": [],
+                }
+        for vehicle in getattr(config, "vehicles", []):
+            if vehicle.id == entity_id:
+                return {
+                    "id": vehicle.id,
+                    "name": vehicle.name,
+                    "entity_type": "vehicle",
+                    "attributes": {
+                        "make": vehicle.make,
+                        "model": vehicle.model,
+                        "color": vehicle.color,
+                        "license_plate": vehicle.license_plate,
+                    },
+                    "emoji": vehicle.emoji,
+                    "enrolled_photos": list(vehicle.enrolled_photos),
+                    "enrolled_faces": [],
+                }
+
+    svc = getattr(request.app.state, "event_service", None)
+    matcher = getattr(svc, "entity_matcher", None) if svc is not None else None
+    if matcher is not None:
+        for pet in getattr(matcher, "pets", []):
+            if pet.id == entity_id:
+                return {
+                    "id": pet.id,
+                    "name": pet.name,
+                    "entity_type": "pet",
+                    "species": pet.species,
+                    "attributes": {"breed": pet.breed, "color": pet.color},
+                    "emoji": pet.emoji,
+                    "enrolled_photos": list(pet.enrolled_photos),
+                    "enrolled_faces": [],
+                }
+        for vehicle in getattr(matcher, "vehicles", []):
+            if vehicle.id == entity_id:
+                return {
+                    "id": vehicle.id,
+                    "name": vehicle.name,
+                    "entity_type": "vehicle",
+                    "attributes": {
+                        "make": vehicle.make,
+                        "model": vehicle.model,
+                        "color": vehicle.color,
+                        "license_plate": vehicle.license_plate,
+                    },
+                    "emoji": vehicle.emoji,
+                    "enrolled_photos": list(vehicle.enrolled_photos),
+                    "enrolled_faces": [],
+                }
+    return None
+
+
+def _mutated_photo_list(photos: list[str], ref: str, *, remove: bool) -> list[str]:
+    """Append or remove one canonical reference, deduplicating by filename."""
+    filename = _photo_filename(ref)
+    kept = [str(photo) for photo in photos if _photo_filename(str(photo)) != filename]
+    return kept if remove else [*kept, ref]
+
+
+async def _persist_photo_ref(
+    request: Request, entity_id: str, filename: str, *, remove: bool
+) -> list[str] | None:
+    """Mirror a photo upload/delete into every catalog surface for a pet/vehicle."""
+    record = await _catalog_record(request, entity_id)
+    if record is None or record.get("entity_type") not in ("pet", "vehicle"):
+        return None
+    ref = _photo_ref(entity_id, filename)
+
+    custom_entities: dict[str, dict[str, Any]] = getattr(request.app.state, "custom_entities", {})
+    if entity_id in custom_entities:
+        current = list(
+            custom_entities[entity_id].get("enrolled_photos")
+            or custom_entities[entity_id].get("enrolled_faces")
+            or []
+        )
+        custom_entities[entity_id]["enrolled_photos"] = _mutated_photo_list(
+            current, ref, remove=remove
+        )
+
+    repo: HouseholdMembersRepository | None = getattr(request.app.state, "members_repo", None)
+    if repo is not None:
+        try:
+            member = await repo.get_by_id(entity_id)
+            if member is None and not remove:
+                attributes = dict(record.get("attributes") or {})
+                emoji = record.get("emoji")
+                if emoji and "emoji" not in attributes:
+                    attributes["emoji"] = emoji
+                member = HouseholdMember(
+                    id=entity_id,
+                    name=str(record.get("name") or entity_id),
+                    member_type=str(record.get("entity_type")),
+                    species=record.get("species"),
+                    attributes=attributes,
+                )
+            if member is not None:
+                member.enrolled_faces = _mutated_photo_list(
+                    list(member.enrolled_faces), ref, remove=remove
+                )
+                await repo.save(member)
+        except Exception as exc:  # noqa: BLE001 - persistence is best effort
+            logger.warning("Could not persist photo reference for '%s': %s", entity_id, exc)
+
+    config = getattr(request.app.state, "config", None)
+    if config is not None:
+        for pet in getattr(config, "pets", []):
+            if pet.id == entity_id:
+                pet.enrolled_photos = _mutated_photo_list(
+                    list(pet.enrolled_photos), ref, remove=remove
+                )
+        for vehicle in getattr(config, "vehicles", []):
+            if vehicle.id == entity_id:
+                vehicle.enrolled_photos = _mutated_photo_list(
+                    list(vehicle.enrolled_photos), ref, remove=remove
+                )
+
+    svc = getattr(request.app.state, "event_service", None)
+    matcher = getattr(svc, "entity_matcher", None) if svc is not None else None
+    if matcher is not None:
+        for pet in getattr(matcher, "pets", []):
+            if pet.id == entity_id:
+                pet.enrolled_photos = _mutated_photo_list(
+                    list(pet.enrolled_photos), ref, remove=remove
+                )
+        for vehicle in getattr(matcher, "vehicles", []):
+            if vehicle.id == entity_id:
+                vehicle.enrolled_photos = _mutated_photo_list(
+                    list(vehicle.enrolled_photos), ref, remove=remove
+                )
+
+    updated = await _catalog_record(request, entity_id)
+    if updated is None:
+        return None
+    return list(updated.get("enrolled_photos") or [])
+
+
+async def hydrate_entity_matcher_from_members(app: Any) -> int:
+    """Register persisted pet/vehicle members into the live entity matcher.
+
+    Resident rows are deliberately skipped: their ``enrolled_faces`` are face
+    gallery references, and the deterministic face pseudo-embedding must never
+    become pet/vehicle photo evidence. Returns the number of registered entries.
+    """
+    repo: HouseholdMembersRepository | None = getattr(app.state, "members_repo", None)
+    svc = getattr(app.state, "event_service", None)
+    matcher = getattr(svc, "entity_matcher", None) if svc is not None else None
+    if repo is None or matcher is None:
+        return 0
+
+    registered = 0
+    try:
+        members = await repo.list_members()
+    except Exception as exc:  # noqa: BLE001 - hydration is best effort
+        logger.warning("Could not hydrate entity matcher from members: %s", exc)
+        return 0
+
+    for member in members:
+        attributes = dict(member.attributes or {})
+        emoji = attributes.get("emoji")
+        if member.member_type == "vehicle":
+            matcher.register_vehicle(
+                VehicleConfig(
+                    id=member.id,
+                    name=member.name,
+                    make=attributes.get("make"),
+                    model=attributes.get("model"),
+                    color=attributes.get("color"),
+                    license_plate=attributes.get("license_plate"),
+                    enrolled_photos=list(member.enrolled_faces),
+                    emoji=emoji or "🚗",
+                )
+            )
+            registered += 1
+        elif member.member_type == "pet":
+            matcher.register_pet(
+                PetConfig(
+                    id=member.id,
+                    name=member.name,
+                    species=member.species or "dog",
+                    breed=attributes.get("breed"),
+                    color=attributes.get("color"),
+                    enrolled_photos=list(member.enrolled_faces),
+                    emoji=emoji or "🐶",
+                )
+            )
+            registered += 1
+    return registered
 
 
 @router.get("/entities")
@@ -336,10 +584,13 @@ async def upload_entity_photo(
             dest_path.unlink(missing_ok=True)
         raise
 
+    photos = await _persist_photo_ref(request, entity_id, filename, remove=False)
+
     return {
         "status": "ok",
         "filename": filename,
-        "path": f"/media/entities/{entity_id}/{filename}",
+        "path": _photo_ref(entity_id, filename),
+        "enrolled_photos": photos or [],
     }
 
 
@@ -355,7 +606,13 @@ async def delete_entity_photo(
     target_file = target_dir / safe_filename
     if target_file.exists():
         target_file.unlink()
-        return {"status": "ok", "deleted": True, "filename": safe_filename}
+        photos = await _persist_photo_ref(request, entity_id, safe_filename, remove=True)
+        return {
+            "status": "ok",
+            "deleted": True,
+            "filename": safe_filename,
+            "enrolled_photos": photos or [],
+        }
     raise HTTPException(
         status_code=404, detail=f"Photo '{safe_filename}' not found for entity '{entity_id}'"
     )

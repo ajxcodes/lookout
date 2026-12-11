@@ -9,6 +9,7 @@ import { ProviderAuthPanel } from "./provider-auth-card.js";
 import { NativeDiscoveryPanel } from "./native-discovery.js";
 import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
 import { slugifyEntityId } from "../utils/entity-form.js";
+import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
 import { readThemePreference, setThemePreference } from "../utils/theme.js";
@@ -726,6 +727,7 @@ export class SettingsModal {
               <button class="btn entity-delete" style="padding:2px 6px;font-size:0.6875rem;" title="Delete entity">✕</button>
             </div>
           `;
+          this._renderEntityPhotos(row, ent);
 
           row.querySelector(".entity-edit").addEventListener("click", renderEdit);
           row.querySelector(".entity-delete").addEventListener("click", async (ev) => {
@@ -850,6 +852,105 @@ export class SettingsModal {
     } catch (err) {
       console.warn("Failed to load entities:", err);
     }
+  }
+
+  /**
+   * Append reference-photo controls for a vehicle or pet row.
+   *
+   * Residents, things, and unknown types never get these controls: the face
+   * gallery stays the resident surface. Only the path list is persisted; the
+   * API stores the file under the entity media directory.
+   */
+  _renderEntityPhotos(row, ent) {
+    if (!row || !ent || (ent.entity_type !== "vehicle" && ent.entity_type !== "pet")) return;
+
+    const wrap = document.createElement("div");
+    wrap.className = "entity-photos";
+
+    const grid = document.createElement("div");
+    grid.className = "faces-grid";
+    const photos = Array.isArray(ent.enrolled_photos) ? ent.enrolled_photos : [];
+    const placeholderUrl = resolveUrl("/static/placeholder.jpg");
+
+    photos.forEach((photo) => {
+      const filename = entityPhotoFilename(photo);
+      if (!filename) return;
+      const card = document.createElement("div");
+      card.className = "face-card";
+
+      const img = document.createElement("img");
+      img.className = "face-img";
+      img.src = resolveUrl(entityPhotoUrl(ent.id, photo));
+      img.alt = ent.name;
+      img.addEventListener("error", () => {
+        img.src = placeholderUrl;
+      });
+
+      const del = document.createElement("button");
+      del.className = "face-card-del";
+      del.title = "Delete photo";
+      del.textContent = "✕";
+      del.addEventListener("click", async (ev) => {
+        const confirmed = await this.confirmFn({
+          title: "Delete this photo?",
+          body: `Delete “${filename}” from ${ent.name}? The image cannot be restored.`,
+          confirmLabel: "Delete photo",
+          cancelLabel: "Cancel",
+        });
+        if (!confirmed) return;
+        const result = await runMutation({
+          label: `Delete ${ent.name} photo`,
+          path: `api/entities/${encodeURIComponent(ent.id)}/photos/${encodeURIComponent(filename)}`,
+          options: { method: "DELETE" },
+          fetchImpl: this.fetchImpl,
+          toastCenter: this.toastCenter,
+          control: ev.currentTarget || ev.target || null,
+          showProgress: false,
+          successMessage: "Photo deleted",
+        });
+        if (result.ok) await this.loadEntities();
+      });
+
+      card.appendChild(img);
+      card.appendChild(del);
+      grid.appendChild(card);
+    });
+
+    const addBtn = document.createElement("button");
+    addBtn.className = "btn";
+    addBtn.textContent = "Add photo";
+    addBtn.title = `Add a reference photo for ${ent.name}`;
+    addBtn.dataset.entityPhotoAdd = "1";
+
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/jpeg,image/png,image/webp,image/bmp,image/gif";
+    input.dataset.entityPhotoInput = "1";
+    input.hidden = true;
+
+    addBtn.addEventListener("click", () => input.click());
+    input.addEventListener("change", async () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const formData = new FormData();
+      formData.append("file", file);
+      const result = await runMutation({
+        label: `Upload ${ent.name} photo`,
+        path: `api/entities/${encodeURIComponent(ent.id)}/photos`,
+        options: { method: "POST", body: formData },
+        fetchImpl: this.fetchImpl,
+        toastCenter: this.toastCenter,
+        showProgress: false,
+        successMessage: "Photo uploaded",
+      });
+      if (result.ok) await this.loadEntities();
+      input.value = "";
+    });
+
+    wrap.appendChild(grid);
+    wrap.appendChild(addBtn);
+    wrap.appendChild(input);
+    row.appendChild(wrap);
   }
 
   _entityFieldValue(element) {
