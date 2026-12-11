@@ -1,7 +1,15 @@
 """Serialization helpers for domain entities in web API responses."""
 
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
+from fastapi import Request
+
+from lookout.adapters.web.media_bounds import DurationProbe, resolve_story_media_bounds
 from lookout.domain.copy import describe_event, matched_entity_types
 from lookout.domain.models import (
     BoundingBox,
@@ -10,6 +18,7 @@ from lookout.domain.models import (
     EventCategory,
     InferenceProvenance,
 )
+from lookout.domain.story_bounds import clamp_story_to_media
 
 
 def serialize_bounding_box(box: BoundingBox) -> dict[str, Any]:
@@ -95,3 +104,82 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "scene_id": event.metadata.get("scene_id"),
         "corrected": bool(event.metadata.get("corrected", False)),
     }
+
+
+async def serialize_event_for_read(
+    event: CameraEvent,
+    *,
+    media_dir: str | Path | None,
+    duration_probe: DurationProbe | None = None,
+) -> dict[str, Any]:
+    """Serialize an event, projecting a stored story onto its real media bounds.
+
+    The stored row is never mutated: the story is deep-copied by
+    :func:`clamp_story_to_media` and the response metadata is a shallow copy
+    whose ``story`` points at that projection. An in-bounds story keeps the
+    existing payload objects unchanged.
+    """
+    payload = serialize_event(event)
+    story = payload.get("story")
+    if not isinstance(story, dict):
+        return payload
+
+    bounds = await resolve_story_media_bounds(
+        event,
+        media_dir,
+        duration_probe,
+        stored_window=story.get("window") or event.metadata.get("window"),
+    )
+    if bounds is None:
+        return payload
+
+    projected = clamp_story_to_media(story, bounds)
+    if projected == story:
+        return payload
+
+    payload["story"] = projected
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        payload["metadata"] = {**metadata, "story": projected}
+    return payload
+
+
+async def serialize_events_for_read(
+    events: Iterable[CameraEvent],
+    *,
+    media_dir: str | Path | None,
+    duration_probe: DurationProbe | None = None,
+    concurrency: int = 4,
+) -> list[dict[str, Any]]:
+    """Serialize many events, bounding parallel probe work on list responses."""
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _one(event: CameraEvent) -> dict[str, Any]:
+        async with semaphore:
+            return await serialize_event_for_read(
+                event,
+                media_dir=media_dir,
+                duration_probe=duration_probe,
+            )
+
+    return list(await asyncio.gather(*(_one(event) for event in events)))
+
+
+async def serialize_request_event(request: Request, event: CameraEvent) -> dict[str, Any]:
+    """Serialize one event for a route, reading the probe from app state."""
+    return await serialize_event_for_read(
+        event,
+        media_dir=getattr(request.app.state, "media_dir", None),
+        duration_probe=getattr(request.app.state, "media_duration_probe", None),
+    )
+
+
+async def serialize_request_events(
+    request: Request, events: Iterable[CameraEvent]
+) -> list[dict[str, Any]]:
+    """Serialize many events for a route, reading the probe from app state."""
+    return await serialize_events_for_read(
+        events,
+        media_dir=getattr(request.app.state, "media_dir", None),
+        duration_probe=getattr(request.app.state, "media_duration_probe", None),
+    )
