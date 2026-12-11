@@ -29,6 +29,7 @@ from lookout.config.schema import (
     PetConfig,
     ResidentConfig,
 )
+from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import (
     BoundingBox,
     DetectionMetrics,
@@ -594,6 +595,16 @@ class _BoxDetector:
         return self.boxes, 12.0
 
 
+class _FixtureIdentityProvider:
+    """Identity provider stub returning scripted recognition evidence."""
+
+    def __init__(self, evidence: list[EntityIdentityEvidence]) -> None:
+        self.evidence = evidence
+
+    async def identify_entities(self, image_bytes: bytes) -> list[EntityIdentityEvidence]:
+        return list(self.evidence)
+
+
 class _StubVision:
     """Minimal vision stub returning a fixed category with provenance."""
 
@@ -675,6 +686,9 @@ async def test_catalog_matched_resident_drives_verified_resident() -> None:
         repository=InMemoryEventRepository(),
         light_ml_detector=detector,
         entity_matcher=matcher,
+        identity_provider=_FixtureIdentityProvider(
+            [EntityIdentityEvidence("resident", "resident-alvin", 0.93, box_index=0)]
+        ),
     )
     event = await service.ingest_raw_event("cam-porch", CATALOG_RESIDENT_SAMPLE)
     assert event.matched_entities == ["Alvin"]
@@ -693,6 +707,9 @@ async def test_catalog_matched_pet_survives_vlm_and_audio_overrides() -> None:
         repository=InMemoryEventRepository(),
         light_ml_detector=detector,
         entity_matcher=matcher,
+        identity_provider=_FixtureIdentityProvider(
+            [EntityIdentityEvidence("pet", "pet-mochi", 0.90, box_index=0)]
+        ),
         vision_inference=_StubVision(EventCategory.FALSE_POSITIVE, 0.95),
     )
     payload = dict(CATALOG_PET_SAMPLE)

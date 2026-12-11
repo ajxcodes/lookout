@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
 from lookout.config.schema import LightMLConfig, PolygonZoneConfig
+from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import BoundingBox
 from lookout.domain.story import FrameObservation, TimedFrame
 
@@ -590,6 +591,8 @@ class LightMLObjectDetector:
         pet_classifier: PetPostureClassifier | None = None,
         zone_evaluator: SpatialZoneEvaluator | None = None,
         entity_matcher: Any = None,
+        *,
+        evidence_by_frame: Sequence[Sequence[EntityIdentityEvidence]] | None = None,
         **_kwargs: Any,
     ) -> ClipAnalysisResult:
         """Analyze timestamped frames with the *real* backend and record observations.
@@ -622,7 +625,7 @@ class LightMLObjectDetector:
         consecutive_elimination = 0
         max_consecutive_elimination = 0
 
-        for frame in frames:
+        for index, frame in enumerate(frames):
             outcome = self.detect_outcome(frame.data)
             if outcome.backend == "unavailable":
                 unavailable_reason = outcome.unavailable_reason
@@ -632,11 +635,17 @@ class LightMLObjectDetector:
             analyzed += 1
             boxes = list(outcome.boxes)
             if matcher is not None and boxes:
+                frame_evidence = (
+                    evidence_by_frame[index]
+                    if evidence_by_frame and index < len(evidence_by_frame)
+                    else None
+                )
                 try:
                     boxes, _names, _resident_id, _pet_id, _vehicle_id = (
                         matcher.match_entities_for_boxes(
                             boxes,
                             frame_bytes=frame.data,
+                            evidence=frame_evidence,
                             allow_singleton_match=False,
                         )
                     )

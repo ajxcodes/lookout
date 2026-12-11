@@ -3,25 +3,44 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Sequence
 
 from lookout.config.schema import PetConfig, ResidentConfig, VehicleConfig
+from lookout.domain.copy import entity_type_for_label
+from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import BoundingBox, CameraEvent
 
 logger = logging.getLogger(__name__)
 
+_CLASS_TYPES = ("resident", "pet", "vehicle")
+
 
 class EntityCatalogMatcher:
-    """Matches detected bounding boxes against enrolled people, pets, and vehicles."""
+    """Matches detected bounding boxes against enrolled people, pets, and vehicles.
+
+    Identity is evidence-only. A single enrolled entity is never treated as a
+    match, and catalog names are never recovered from image bytes. Recognition
+    providers supply :class:`EntityIdentityEvidence`; a box is named only when
+    catalog-backed evidence clears the confidence floor and beats the runner-up
+    by the ambiguity margin.
+    """
 
     def __init__(
         self,
         residents: list[ResidentConfig] | None = None,
         pets: list[PetConfig] | None = None,
         vehicles: list[VehicleConfig] | None = None,
+        allow_singleton_match: bool = False,
+        min_confidence: float = 0.6,
+        ambiguity_margin: float = 0.1,
     ) -> None:
         self.residents = residents or []
         self.pets = pets or []
         self.vehicles = vehicles or []
+        self.allow_singleton_match = allow_singleton_match
+        self.min_confidence = min_confidence
+        self.ambiguity_margin = ambiguity_margin
 
     def register_vehicle(self, vehicle: VehicleConfig) -> None:
         """Register or update a vehicle profile."""
@@ -38,118 +57,200 @@ class EntityCatalogMatcher:
         self.residents = [r for r in self.residents if r.id != resident.id]
         self.residents.append(resident)
 
+    def _catalog(self, entity_type: str) -> list[ResidentConfig | PetConfig | VehicleConfig]:
+        if entity_type == "resident":
+            return list(self.residents)
+        if entity_type == "pet":
+            return list(self.pets)
+        if entity_type == "vehicle":
+            return list(self.vehicles)
+        return []
+
+    @staticmethod
+    def _entry_by_id(
+        catalog: Sequence[ResidentConfig | PetConfig | VehicleConfig], entity_id: str
+    ) -> ResidentConfig | PetConfig | VehicleConfig | None:
+        return next((entry for entry in catalog if entry.id == entity_id), None)
+
+    @staticmethod
+    def _entry_by_name(
+        catalog: Sequence[ResidentConfig | PetConfig | VehicleConfig], entity_name: str
+    ) -> ResidentConfig | PetConfig | VehicleConfig | None:
+        return next((entry for entry in catalog if entry.name == entity_name), None)
+
+    def _applicable_candidates(
+        self,
+        boxes: list[BoundingBox],
+        box_types: list[str | None],
+        evidence: Sequence[EntityIdentityEvidence],
+    ) -> dict[int, dict[str, float]]:
+        """Return per-box candidates, honoring the evidence targeting rules."""
+        indices_by_type: dict[str, list[int]] = {class_type: [] for class_type in _CLASS_TYPES}
+        for index, box_type in enumerate(box_types):
+            if box_type in indices_by_type:
+                indices_by_type[box_type].append(index)
+
+        candidates: dict[int, dict[str, float]] = {}
+        for item in evidence:
+            if item.entity_type not in _CLASS_TYPES:
+                continue
+            catalog = self._catalog(item.entity_type)
+            if self._entry_by_id(catalog, item.entity_id) is None:
+                continue
+            if not isinstance(item.confidence, (int, float)) or math.isnan(item.confidence):
+                continue
+
+            if item.box_index is not None:
+                index = item.box_index
+                if 0 <= index < len(boxes) and box_types[index] == item.entity_type:
+                    target_indices = [index]
+                else:
+                    target_indices = []
+            else:
+                class_indices = indices_by_type[item.entity_type]
+                target_indices = class_indices if len(class_indices) == 1 else []
+
+            for index in target_indices:
+                per_box = candidates.setdefault(index, {})
+                confidence = float(item.confidence)
+                per_box[item.entity_id] = max(per_box.get(item.entity_id, 0.0), confidence)
+        return candidates
+
     def match_entities_for_boxes(
         self,
         boxes: list[BoundingBox],
         frame_bytes: bytes | None = None,
         *,
-        allow_singleton_match: bool = True,
+        evidence: Sequence[EntityIdentityEvidence] | None = None,
+        allow_singleton_match: bool | None = None,
+        min_confidence: float | None = None,
+        ambiguity_margin: float | None = None,
     ) -> tuple[list[BoundingBox], list[str], str | None, str | None, str | None]:
-        """Match bounding boxes against enrolled entities.
+        """Match bounding boxes against enrolled entities using identity evidence.
 
-        ``allow_singleton_match`` keeps the historical "one enrolled entity
-        names every box of that class" fallback for existing callers. The story
-        path passes ``False`` so a single enrolled vehicle is not stamped onto
-        every vehicle in the frame.
+        ``frame_bytes`` is retained for call-site compatibility but is ignored for
+        identity: image bytes are never searched for catalog text.
+
+        ``allow_singleton_match`` defaults to the constructor policy. ``True`` is
+        an explicit operator opt-in for deployments with no recognition model;
+        it is a prior, not recognition, and never overrides ambiguous or
+        low-confidence evidence.
 
         Returns:
             (annotated_boxes, matched_entity_names, resident_id, pet_id, vehicle_id)
         """
-        if isinstance(frame_bytes, bytes):
-            payload_lower = frame_bytes.decode("utf-8", errors="ignore").lower()
-        else:
-            payload_lower = str(frame_bytes or "").lower()
-        matched_names: list[str] = []
+        effective_singleton = (
+            self.allow_singleton_match if allow_singleton_match is None else allow_singleton_match
+        )
+        effective_min = self.min_confidence if min_confidence is None else min_confidence
+        effective_margin = self.ambiguity_margin if ambiguity_margin is None else ambiguity_margin
+
+        box_types = [entity_type_for_label(box.label) for box in boxes]
+        candidates = self._applicable_candidates(boxes, box_types, evidence or ())
+
         annotated_boxes: list[BoundingBox] = []
-        found_resident_id: str | None = None
-        found_pet_id: str | None = None
-        found_vehicle_id: str | None = None
+        supports: list[tuple[str, str, float]] = []
 
-        for box in boxes:
-            entity_id: str | None = box.entity_id
-            entity_name: str | None = box.entity_name
+        for index, box in enumerate(boxes):
+            box_type = box_types[index]
+            entity_id = box.entity_id
+            entity_name = box.entity_name
+            annotated = entity_id is not None or entity_name is not None
+            support_confidence = float(box.confidence)
 
-            label_lower = box.label.lower()
+            per_box = candidates.get(index, {})
+            if not annotated and per_box:
+                ranked = sorted(per_box.items(), key=lambda item: (-item[1], item[0]))
+                top_id, top_confidence = ranked[0]
+                runner_up = ranked[1][1] if len(ranked) > 1 else None
+                ambiguous = runner_up is not None and top_confidence - runner_up < effective_margin
+                if top_confidence >= effective_min and not ambiguous:
+                    catalog = self._catalog(box_type) if box_type in _CLASS_TYPES else []
+                    entry = self._entry_by_id(catalog, top_id)
+                    if entry is not None:
+                        entity_id = entry.id
+                        entity_name = entry.name
+                        support_confidence = top_confidence
+            elif not annotated and not per_box and effective_singleton and box_type in _CLASS_TYPES:
+                catalog = self._catalog(box_type)
+                if len(catalog) == 1:
+                    entry = catalog[0]
+                    entity_id = entry.id
+                    entity_name = entry.name
+                    support_confidence = 0.0
 
-            # Person matching
-            if "person" in label_lower or "visitor" in label_lower:
-                for resident in self.residents:
-                    # Match name against payload or match enrolled
-                    res_name_lower = resident.name.lower()
-                    if res_name_lower in payload_lower or (
-                        allow_singleton_match and len(self.residents) == 1
-                    ):
-                        entity_id = resident.id
-                        entity_name = resident.name
-                        found_resident_id = resident.id
-                        if resident.name not in matched_names:
-                            matched_names.append(resident.name)
-                        break
+            if box_type in _CLASS_TYPES:
+                catalog = self._catalog(box_type)
+                resolved: ResidentConfig | PetConfig | VehicleConfig | None = None
+                if entity_id is not None:
+                    resolved = self._entry_by_id(catalog, entity_id)
+                if resolved is None and entity_name is not None:
+                    resolved = self._entry_by_name(catalog, entity_name)
+                if resolved is not None:
+                    entity_id = resolved.id
+                    entity_name = resolved.name
+                    supports.append((box_type, resolved.id, support_confidence))
+                else:
+                    # Catalog authority: a foreign or stale pre-annotation must
+                    # not reach event copy, typed badges, or story prose.
+                    entity_id = None
+                    entity_name = None
 
-            # Vehicle matching
-            elif "vehicle" in label_lower or "car" in label_lower or "truck" in label_lower:
-                for vehicle in self.vehicles:
-                    v_name_lower = vehicle.name.lower()
-                    make_lower = (vehicle.make or "").lower()
-                    model_lower = (vehicle.model or "").lower()
-                    color_lower = (vehicle.color or "").lower()
-
-                    matches = (
-                        v_name_lower in payload_lower
-                        or (make_lower and make_lower in payload_lower)
-                        or (model_lower and model_lower in payload_lower)
-                        or (color_lower and color_lower in payload_lower)
-                        or (allow_singleton_match and len(self.vehicles) == 1)
-                    )
-                    if matches:
-                        entity_id = vehicle.id
-                        entity_name = vehicle.name
-                        found_vehicle_id = vehicle.id
-                        if vehicle.name not in matched_names:
-                            matched_names.append(vehicle.name)
-                        break
-
-            # Pet matching
-            elif "dog" in label_lower or "pet" in label_lower or "cat" in label_lower:
-                for pet in self.pets:
-                    pet_name_lower = pet.name.lower()
-                    species_lower = pet.species.lower()
-                    matches = (
-                        pet_name_lower in payload_lower
-                        or species_lower in label_lower
-                        or (allow_singleton_match and len(self.pets) == 1)
-                    )
-                    if matches:
-                        entity_id = pet.id
-                        entity_name = pet.name
-                        found_pet_id = pet.id
-                        if pet.name not in matched_names:
-                            matched_names.append(pet.name)
-                        break
-
-            annotated_box = BoundingBox(
-                label=box.label,
-                confidence=box.confidence,
-                x_min=box.x_min,
-                y_min=box.y_min,
-                x_max=box.x_max,
-                y_max=box.y_max,
-                entity_id=entity_id,
-                entity_name=entity_name,
+            annotated_boxes.append(
+                BoundingBox(
+                    label=box.label,
+                    confidence=box.confidence,
+                    x_min=box.x_min,
+                    y_min=box.y_min,
+                    x_max=box.x_max,
+                    y_max=box.y_max,
+                    entity_id=entity_id,
+                    entity_name=entity_name,
+                )
             )
-            annotated_boxes.append(annotated_box)
 
-        return annotated_boxes, matched_names, found_resident_id, found_pet_id, found_vehicle_id
+        matched_names: list[str] = []
+        for box in annotated_boxes:
+            box_type = entity_type_for_label(box.label)
+            if box_type not in _CLASS_TYPES:
+                continue
+            catalog = self._catalog(box_type)
+            resolved = None
+            if box.entity_id is not None:
+                resolved = self._entry_by_id(catalog, box.entity_id)
+            if resolved is None and box.entity_name is not None:
+                resolved = self._entry_by_name(catalog, box.entity_name)
+            if resolved is not None and resolved.name not in matched_names:
+                matched_names.append(resolved.name)
+
+        found: dict[str, str] = {}
+        found_support: dict[str, tuple[float, str]] = {}
+        for box_type, entity_id, confidence in supports:
+            current = found_support.get(box_type)
+            if current is None or (-confidence, entity_id) < (-current[0], current[1]):
+                found_support[box_type] = (confidence, entity_id)
+                found[box_type] = entity_id
+
+        return (
+            annotated_boxes,
+            matched_names,
+            found.get("resident"),
+            found.get("pet"),
+            found.get("vehicle"),
+        )
 
     def annotate_event(
         self,
         event: CameraEvent,
         frame_bytes: bytes | None = None,
+        *,
+        evidence: Sequence[EntityIdentityEvidence] | None = None,
     ) -> CameraEvent:
         """Annotate event and its bounding boxes with matched catalog entity names."""
         boxes, names, res_id, pet_id, veh_id = self.match_entities_for_boxes(
             event.metrics.bounding_boxes,
             frame_bytes=frame_bytes,
+            evidence=evidence,
         )
         event.metrics.bounding_boxes = boxes
 

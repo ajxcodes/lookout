@@ -895,6 +895,32 @@ class FaceRecognitionConfig(BaseModel):
     enabled: bool = Field(default=True, description="Whether face recognition is active")
 
 
+class EntityMatchingConfig(BaseModel):
+    """Confidence and ambiguity policy for saved-entity identity evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_confidence: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Minimum evidence confidence before a box may be named",
+    )
+    ambiguity_margin: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        description=("Required confidence lead over the runner-up; a closer result stays unknown"),
+    )
+    allow_singleton_match: bool = Field(
+        default=False,
+        description=(
+            "Explicit operator opt-in that names every box of a class when exactly "
+            "one entity is enrolled. This is a prior, not recognition, and defaults off"
+        ),
+    )
+
+
 class ImmichConfig(BaseModel):
     """Configuration for self-hosted Immich gallery synchronization."""
 
@@ -1132,6 +1158,7 @@ class LookoutConfig(BaseModel):
     opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     face_recognition: FaceRecognitionConfig = Field(default_factory=FaceRecognitionConfig)
+    entity_matching: EntityMatchingConfig = Field(default_factory=EntityMatchingConfig)
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
     audio_classifier: AudioClassifierConfig = Field(default_factory=AudioClassifierConfig)
     vehicles: list[VehicleConfig] = Field(default_factory=list)
