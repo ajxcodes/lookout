@@ -3,17 +3,33 @@
 This module deliberately depends only on the standard library and the leaf
 ``lookout.domain.frame_window`` helpers so the architecture fitness guards keep
 the domain layer free of adapter/config imports.
+
+Media-bounds rules
+------------------
+When a media span is known, observations outside it are ignored
+(:func:`build_tracks`) and :meth:`Story.to_dict` is the final guard: timeline
+actions outside the story window are dropped and track edges are clamped. A
+``leaves`` action is only emitted after observed absence through the clip end,
+with at least one sampled frame after the last observation and a minimum
+absence of one second.
+
+Salience rule
+-------------
+A track is salient when ``frame_count >= 2`` or ``max_confidence >= 0.5``; if
+no track qualifies every track is used. :func:`summarize_story` groups salient
+tracks by subject noun and names every group, so a person can never be dropped
+in favour of a pet (or the other way around).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
-from lookout.domain.frame_window import TimeWindow
+from lookout.domain.frame_window import MediaBounds, TimeWindow
 
 STORY_VERSION = 1
 
@@ -25,6 +41,12 @@ PACKAGE_LABELS = frozenset({"package", "box", "parcel"})
 _MAX_TIMELINE_ACTIONS = 24
 _MAX_TRACKS = 8
 _DEFAULT_MIN_CONFIDENCE = 0.35
+# A timestamp this close to a window edge is clamped to the edge, not dropped.
+_WINDOW_EDGE_TOLERANCE_SECONDS = 0.001
+# Sampled absence through the clip end must span at least this long.
+_MIN_ABSENCE_SECONDS = 1.0
+# A sampled time this close to the window end counts as reaching the end.
+_SAMPLE_EDGE_TOLERANCE_SECONDS = 0.05
 
 _ACTION_ORDER = {
     "enters": 0,
@@ -41,6 +63,20 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _clamp_to_window(moment: datetime, start: datetime, end: datetime) -> datetime | None:
+    """Return ``moment`` clamped to the window, or ``None`` when it is outside."""
+    value = _utc(moment)
+    if value < start - timedelta(seconds=_WINDOW_EDGE_TOLERANCE_SECONDS):
+        return None
+    if value > end + timedelta(seconds=_WINDOW_EDGE_TOLERANCE_SECONDS):
+        return None
+    if value < start:
+        return start
+    if value > end:
+        return end
+    return value
 
 
 def _bbox_area(bbox: tuple[float, float, float, float]) -> float:
@@ -128,22 +164,59 @@ class Story:
     frames_analyzed: int
     scene_id: str | None = None
     version: int = STORY_VERSION
+    partial: bool = False
+    partial_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-safe representation with no raw frames or arrays."""
+        """Return a JSON-safe representation with no raw frames or arrays.
+
+        When the story window is known, serialization enforces the media-bound
+        invariant: actions outside the window are dropped, near-edge timestamps
+        are clamped, and track edges are clamped to the same span.
+        """
         window: dict[str, Any] | None = None
+        window_start: datetime | None = None
+        window_end: datetime | None = None
         if self.window is not None:
+            window_start = _utc(self.window.start)
+            window_end = _utc(self.window.end)
             window = {
-                "start": _utc(self.window.start).isoformat(),
-                "end": _utc(self.window.end).isoformat(),
+                "start": window_start.isoformat(),
+                "end": window_end.isoformat(),
                 "extended_before": round(float(self.window.extended_before), 3),
                 "extended_after": round(float(self.window.extended_after), 3),
                 "duration_seconds": round(float(self.window.duration_seconds), 3),
             }
+
+        bounded_actions: list[StoryAction] = []
+        for action in self.timeline:
+            if window_start is not None and window_end is not None:
+                clamped = _clamp_to_window(action.at, window_start, window_end)
+                if clamped is None:
+                    continue
+                if clamped != _utc(action.at):
+                    action = replace(action, at=clamped)
+            bounded_actions.append(action)
+
+        bounded_tracks: list[Track] = []
+        for track in self.tracks:
+            first_at = _utc(track.first_at)
+            last_at = _utc(track.last_at)
+            if window_start is not None and window_end is not None:
+                if last_at < window_start - timedelta(
+                    seconds=_WINDOW_EDGE_TOLERANCE_SECONDS
+                ) or first_at > window_end + timedelta(seconds=_WINDOW_EDGE_TOLERANCE_SECONDS):
+                    continue
+                first_at = min(max(first_at, window_start), window_end)
+                last_at = min(max(last_at, window_start), window_end)
+                if last_at < first_at:
+                    continue
+            bounded_tracks.append(replace(track, first_at=first_at, last_at=last_at))
+
         return {
             "version": self.version,
             "summary": self.summary,
-            "timeline": [action.to_dict() for action in self.timeline[:_MAX_TIMELINE_ACTIONS]],
+            "timeline": [action.to_dict() for action in bounded_actions[:_MAX_TIMELINE_ACTIONS]],
             "tracks": [
                 {
                     "entity": track.entity,
@@ -156,12 +229,14 @@ class Story:
                     "first_bbox": [round(float(v), 4) for v in track.first_bbox],
                     "last_bbox": [round(float(v), 4) for v in track.last_bbox],
                 }
-                for track in self.tracks[:_MAX_TRACKS]
+                for track in bounded_tracks[:_MAX_TRACKS]
             ],
             "window": window,
             "backend": self.backend,
             "frames_analyzed": self.frames_analyzed,
             "scene_id": self.scene_id,
+            "partial": self.partial,
+            "partial_reason": self.partial_reason,
         }
 
 
@@ -199,10 +274,23 @@ class StoryCorrection:
 
 
 def build_tracks(
-    observations: Sequence[FrameObservation], *, gap_seconds: float = 5.0
+    observations: Sequence[FrameObservation],
+    *,
+    gap_seconds: float = 5.0,
+    bounds: MediaBounds | None = None,
 ) -> list[Track]:
-    """Group observations by entity, splitting when the inter-frame gap is large."""
+    """Group observations by entity, splitting when the inter-frame gap is large.
+
+    When ``bounds`` is known, observations outside the saved media span are
+    ignored so a fabricated sample cannot create a track beyond the clip.
+    """
     ordered = sorted(observations, key=lambda obs: _utc(obs.at))
+    if bounds is not None:
+        ordered = [
+            observation
+            for observation in ordered
+            if bounds.contains(observation.at, tolerance=0.05)
+        ]
     by_entity: dict[str, list[FrameObservation]] = {}
     for observation in ordered:
         by_entity.setdefault(str(observation.entity), []).append(observation)
@@ -271,13 +359,62 @@ def _pause_runs(
     return runs
 
 
+def _normalize_sample_times(
+    samples: Sequence[datetime], *, start: datetime, end: datetime
+) -> list[datetime]:
+    """Normalize sampled times and keep them inside the window, ending at ``end``."""
+    moments = sorted({_utc(moment) for moment in samples if isinstance(moment, datetime)})
+    tolerance = timedelta(seconds=_SAMPLE_EDGE_TOLERANCE_SECONDS)
+    kept = [moment for moment in moments if start - tolerance <= moment <= end + tolerance]
+    if not kept or kept[-1] < end:
+        kept.append(end)
+    return kept
+
+
+def _confirmed_absence(
+    last_at: datetime,
+    samples: Sequence[datetime],
+    *,
+    window_end: datetime,
+    min_absence_seconds: float,
+    min_absent_samples: int,
+) -> bool:
+    """Whether sampled frames prove the entity was absent through the clip end."""
+    if not samples:
+        return False
+    final_sample = samples[-1]
+    if final_sample < window_end - timedelta(seconds=_SAMPLE_EDGE_TOLERANCE_SECONDS):
+        return False
+    absent = [moment for moment in samples if moment > last_at]
+    if len(absent) < max(1, int(min_absent_samples)):
+        return False
+    return (final_sample - last_at).total_seconds() >= max(0.0, float(min_absence_seconds))
+
+
 def build_timeline(
-    tracks: Sequence[Track], *, anchor: datetime, window_end: datetime
+    tracks: Sequence[Track],
+    *,
+    anchor: datetime,
+    window_end: datetime,
+    window_start: datetime | None = None,
+    sample_times: Sequence[datetime] = (),
+    min_absence_seconds: float = _MIN_ABSENCE_SECONDS,
+    min_absent_samples: int = 1,
 ) -> tuple[StoryAction, ...]:
     """Derive a deterministic structured timeline from tracked entities."""
     anchor_utc = _utc(anchor)
     end_utc = _utc(window_end)
-    window_start = anchor_utc - timedelta(seconds=max(0.0, (end_utc - anchor_utc).total_seconds()))
+    if window_start is not None:
+        start_utc = _utc(window_start)
+    else:
+        start_utc = anchor_utc - timedelta(seconds=max(0.0, (end_utc - anchor_utc).total_seconds()))
+    raw_samples: list[datetime]
+    if sample_times:
+        raw_samples = [moment for moment in sample_times if isinstance(moment, datetime)]
+    else:
+        raw_samples = [observation.at for track in tracks for observation in track.observations]
+        raw_samples.append(end_utc)
+    samples = _normalize_sample_times(raw_samples, start=start_utc, end=end_utc)
     actions: list[StoryAction] = []
 
     for track in tracks:
@@ -285,7 +422,7 @@ def build_timeline(
         label = track.label.lower()
         base_confidence = float(track.max_confidence)
 
-        if _utc(track.first_at) > window_start:
+        if _utc(track.first_at) > start_utc:
             actions.append(
                 StoryAction(
                     at=_utc(track.first_at),
@@ -359,7 +496,13 @@ def build_timeline(
                 )
                 break
 
-        if _utc(track.last_at) < end_utc:
+        if _confirmed_absence(
+            _utc(track.last_at),
+            samples,
+            window_end=end_utc,
+            min_absence_seconds=min_absence_seconds,
+            min_absent_samples=min_absent_samples,
+        ):
             actions.append(
                 StoryAction(
                     at=_utc(track.last_at),
@@ -371,25 +514,30 @@ def build_timeline(
             )
 
     actions.sort(key=lambda action: (_utc(action.at), _ACTION_ORDER.get(action.action, 99)))
-    return tuple(actions[:_MAX_TIMELINE_ACTIONS])
+    bounded: list[StoryAction] = []
+    for action in actions:
+        clamped = _clamp_to_window(action.at, start_utc, end_utc)
+        if clamped is None:
+            continue
+        if clamped != _utc(action.at):
+            action = replace(action, at=clamped)
+        bounded.append(action)
+    return tuple(bounded[:_MAX_TIMELINE_ACTIONS])
 
 
-def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> str:
-    """Build a short deterministic sentence from the timeline and tracks."""
-    if not tracks and not actions:
-        return "No activity detected in the clip."
+def _subject_for_label(label: str) -> str:
+    """Map one detection label to the summary's subject noun."""
+    lowered = str(label).lower()
+    if lowered in PET_LABELS:
+        return "pet"
+    if lowered in VEHICLE_LABELS:
+        return "vehicle"
+    if lowered == "person":
+        return "person"
+    return lowered or "object"
 
-    primary = tracks[0] if tracks else None
-    label = (primary.label if primary is not None else "object").lower()
-    if label in PET_LABELS:
-        subject = "pet"
-    elif label in VEHICLE_LABELS:
-        subject = "vehicle"
-    elif label == "person":
-        subject = "person"
-    else:
-        subject = label or "object"
 
+def _verbs_for_actions(actions: Sequence[StoryAction]) -> list[str]:
     action_names = [action.action for action in actions]
     verbs: list[str] = []
     if "enters" in action_names:
@@ -407,17 +555,54 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
         verbs.append("squatted")
     if "leaves" in action_names:
         verbs.append("left")
+    return verbs
 
+
+def _describe_subject(subject: str, actions: Sequence[StoryAction], tracks: Sequence[Track]) -> str:
+    verbs = _verbs_for_actions(actions)
     zone = next((action.zone_id for action in actions if action.zone_id), None)
     zone_suffix = f" in {zone}" if zone else ""
     if verbs:
-        return f"A {subject} {' , '.join(verbs)}{zone_suffix}.".replace(" , ", ", ")
-
-    track = tracks[0] if tracks else None
-    seconds = 0.0
-    if track is not None:
-        seconds = max(0.0, (_utc(track.last_at) - _utc(track.first_at)).total_seconds())
+        return f"A {subject} {', '.join(verbs)}{zone_suffix}."
+    track = max(tracks, key=lambda item: (item.frame_count, item.max_confidence))
+    seconds = max(0.0, (_utc(track.last_at) - _utc(track.first_at)).total_seconds())
     return f"A {subject} was tracked for {round(seconds)} s{zone_suffix}."
+
+
+def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> str:
+    """Build a short deterministic sentence naming every salient subject.
+
+    A track is salient when it was seen at least twice or reached a confidence
+    of ``0.5``; when nothing qualifies every track is used. This is the
+    documented dominant-entity rule: no silent ``tracks[0]`` pick.
+    """
+    if not tracks and not actions:
+        return "No activity detected in the clip."
+
+    salient = [track for track in tracks if track.frame_count >= 2 or track.max_confidence >= 0.5]
+    if not salient:
+        salient = list(tracks)
+    if not salient:
+        return "No activity detected in the clip."
+
+    groups: dict[str, list[Track]] = {}
+    for track in salient:
+        groups.setdefault(_subject_for_label(track.label), []).append(track)
+    ordered = sorted(
+        groups.items(),
+        key=lambda item: (
+            -max(track.frame_count for track in item[1]),
+            -max(track.max_confidence for track in item[1]),
+            min(_utc(track.first_at) for track in item[1]),
+        ),
+    )
+
+    clauses: list[str] = []
+    for subject, group in ordered:
+        entities = {track.entity for track in group}
+        group_actions = [action for action in actions if action.entity in entities]
+        clauses.append(_describe_subject(subject, group_actions, group))
+    return " ".join(clauses)
 
 
 def activity_times(
@@ -470,7 +655,7 @@ def evenly_spaced_times(start: datetime, end: datetime, count: int) -> list[date
     if count <= 1 or end_utc <= start_utc:
         return [start_utc]
     step = (end_utc - start_utc) / (count - 1)
-    return [start_utc + step * index for index in range(count)]
+    return [start_utc + step * index for index in range(count - 1)] + [end_utc]
 
 
 def scene_id_for(camera_id: str, at: datetime, *, window_seconds: float) -> str:

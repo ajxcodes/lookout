@@ -1480,6 +1480,109 @@
   font-size: 0.75rem;
 }
 
+/* ==========================================================================
+   Player story overlay (#238)
+   A DOM overlay sibling of the <video>; it never writes to the media bytes.
+   ========================================================================== */
+
+.player-story-panel {
+  position: absolute;
+  top: var(--space-sm);
+  right: var(--space-sm);
+  bottom: var(--space-sm);
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(22rem, 92%);
+  max-height: calc(100% - var(--space-lg));
+  padding: var(--space-3);
+  overflow-y: auto;
+  color: var(--text-on-dark-strong);
+  background-color: var(--surface-overlay-strong);
+  border: 1px solid var(--border-on-dark);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+}
+
+.player-story-panel[hidden] {
+  display: none;
+}
+
+.player-story-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.player-story-title {
+  margin: 0;
+  color: var(--text-on-dark-strong);
+  font-size: 0.95rem;
+}
+
+.player-story-close {
+  flex: 0 0 auto;
+}
+
+.player-story-summary {
+  margin: 0;
+  color: var(--text-on-dark-subtle);
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
+.player-story-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.player-story-row {
+  color: var(--text-on-dark-muted);
+  font-size: 0.8rem;
+}
+
+.player-story-row-active {
+  color: var(--text-on-dark-strong);
+  font-weight: 600;
+}
+
+.player-story-empty {
+  margin: 0;
+  color: var(--text-on-dark-muted);
+  font-size: 0.8rem;
+}
+
+.player-story-empty[hidden] {
+  display: none;
+}
+
+.player-story-toggle[hidden] {
+  display: none;
+}
+
+.event-story-body {
+  display: block;
+}
+
+.event-story-play {
+  margin-top: var(--space-1);
+}
+
+@media (max-width: 640px) {
+  .player-story-panel {
+    top: var(--space-1);
+    right: var(--space-1);
+    bottom: var(--space-1);
+    width: calc(100% - var(--space-2));
+    max-height: calc(100% - var(--space-2));
+  }
+}
+
 @media (max-width: 640px) {
   .storage-form-grid,
   .cam-ha-fields {

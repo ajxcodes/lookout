@@ -471,6 +471,13 @@ class Go2RtcConfig(BaseModel):
         le=65535,
         description="Loopback RTSP listener port for embedded go2rtc (H.264 transcoding)",
     )
+    native_rtsp_port_auto_fallback: bool = Field(
+        default=True,
+        description=(
+            "Fall back to a free port from the reserved 19554-19574 range when the "
+            "configured embedded go2rtc RTSP port is occupied"
+        ),
+    )
 
 
 _LEGACY_WYZE_AUTH_FIELDS = frozenset({"totp_key", "api_id"})

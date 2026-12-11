@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -15,6 +17,7 @@ from lookout.adapters.continuous_recorder import (
     ContinuousRecorderService,
     FrameRing,
 )
+from lookout.adapters.native_stream_manager import MediaCaptureError
 from lookout.config.schema import CameraConfig, LookoutConfig
 
 
@@ -438,3 +441,151 @@ async def test_ring_snapshot_failure_records_sampling_error_and_backs_off(
     assert detection["candidates"] == 0
     assert detection["last_sampling_error"] == "ValueError"
     assert secret not in str(detection)
+
+
+def _detection_only_recorder(tmp_path: Path, frame_provider: Any) -> ContinuousRecorderService:
+    cfg = LookoutConfig(
+        continuous_recording={
+            "enabled": False,
+            "local_detection_enabled": False,
+            "motion_min_frames": 1,
+            "candidate_cooldown_seconds": 60.0,
+        },
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://go2rtc.local/cam1",
+                provider="wyze",
+                native_provider="wyze",
+                detection_mode="local",
+                detection_interval_seconds=0.02,
+                continuous_recording=False,
+            )
+        ],
+    )
+    return ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        frame_provider=frame_provider,
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_reports_failing_sampling_streak_with_actionable_detail(
+    tmp_path: Path,
+) -> None:
+    async def provider(_camera_id: str) -> bytes:
+        raise MediaCaptureError("Snapshot failed (HTTP 500)")
+
+    recorder = _detection_only_recorder(tmp_path, provider)
+    await recorder.start()
+    try:
+        for _ in range(100):
+            detection = recorder.status()["cam1"]["local_detection"]
+            if detection["consecutive_sampling_failures"] >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+        detection = recorder.status()["cam1"]["local_detection"]
+        assert detection["consecutive_sampling_failures"] >= 2
+        assert detection["sampling_status"] == "failing"
+        assert detection["last_sampling_error_at"] is not None
+        assert detection["last_successful_sample_at"] is None
+        assert "MediaCaptureError" in detection["sampling_status_detail"]
+        assert "backoff" in detection["sampling_status_detail"]
+    finally:
+        await recorder.stop()
+
+
+@pytest.mark.asyncio
+async def test_sampling_failure_logs_one_warning_then_info_on_recovery(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls = {"n": 0}
+
+    async def provider(_camera_id: str) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise MediaCaptureError("Snapshot failed https://example.invalid/?sig=SECRET123")
+        return _jpeg()
+
+    recorder = _detection_only_recorder(tmp_path, provider)
+    with caplog.at_level(logging.INFO, logger="lookout.adapters.continuous_recorder"):
+        await recorder.start()
+        try:
+            for _ in range(100):
+                detection = recorder.status()["cam1"]["local_detection"]
+                if detection["last_sampling_recovered_at"] is not None:
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            await recorder.stop()
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "lookout.adapters.continuous_recorder"
+        and record.levelno == logging.WARNING
+    ]
+    infos = [
+        record
+        for record in caplog.records
+        if record.name == "lookout.adapters.continuous_recorder" and record.levelno == logging.INFO
+    ]
+    assert len(warnings) == 1, [record.getMessage() for record in warnings]
+    assert "MediaCaptureError" in warnings[0].getMessage()
+    assert len(infos) == 1, [record.getMessage() for record in infos]
+    assert "recovered" in infos[0].getMessage().lower()
+    assert "SECRET123" not in caplog.text
+
+
+def _fake_buffered_encode(monkeypatch: pytest.MonkeyPatch, *, probed: float | None) -> None:
+    """Replace the ffmpeg run and duration probe with deterministic doubles."""
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        Path(cmd[-1]).write_bytes(b"fake-mp4")
+        return type("Completed", (), {"returncode": 0, "stderr": b""})()
+
+    monkeypatch.setattr("lookout.adapters.continuous_recorder.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "lookout.adapters.continuous_recorder._probe_duration",
+        lambda *_args, **_kwargs: probed,
+    )
+
+
+def test_clip_window_info_extends_post_when_pre_roll_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC).replace(microsecond=0)
+    for second in range(11):
+        recorder.ingest_frame("cam1", _jpeg(second), at=anchor + timedelta(seconds=second))
+    _fake_buffered_encode(monkeypatch, probed=10.0)
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.window.duration_seconds == pytest.approx(10.0)
+    assert info.window.start == anchor
+    assert info.partial is True
+    assert info.partial_reason == "pre_roll_unavailable"
+
+
+def test_clip_window_info_uses_full_buffer_and_reports_media_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC).replace(microsecond=0)
+    for second in range(-5, 6):
+        recorder.ingest_frame("cam1", _jpeg(second), at=anchor + timedelta(seconds=second))
+    _fake_buffered_encode(monkeypatch, probed=10.0)
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.window.start == anchor - timedelta(seconds=5)
+    assert info.window.end == anchor + timedelta(seconds=5)
+    assert info.window.duration_seconds == pytest.approx(10.0)
+    assert info.partial is False

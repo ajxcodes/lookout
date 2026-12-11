@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import stat
 from typing import Any
 
@@ -825,4 +826,315 @@ async def test_go2rtc_fallback_rejects_header_only_mp4(
         assert path.endswith(".jpg")
         assert "header-only" in caplog.text
     finally:
+        await client.aclose()
+
+
+def _occupied_loopback_port() -> tuple[socket.socket, int]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    return sock, int(sock.getsockname()[1])
+
+
+def _free_loopback_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    sock.close()
+    return port
+
+
+def _rtsp_config(runtime: Any, *, port: int, auto_fallback: bool) -> LookoutConfig:
+    return LookoutConfig(
+        go2rtc=Go2RtcConfig(
+            native_api_port=11984,
+            native_rtsp_port=port,
+            native_rtsp_port_auto_fallback=auto_fallback,
+            native_runtime_dir=str(runtime),
+        )
+    )
+
+
+def _rtsp_manager(
+    tmp_path: Any,
+    api: FakeGo2Rtc,
+    *,
+    port: int,
+    auto_fallback: bool,
+    factory: Any,
+    fallback_ports: list[int] | None = None,
+) -> tuple[NativeStreamManager, httpx.AsyncClient]:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(api.handler))
+    binary = tmp_path / "go2rtc"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    kwargs: dict[str, Any] = {}
+    if fallback_ports is not None:
+        kwargs["rtsp_fallback_ports"] = fallback_ports
+    manager = NativeStreamManager(
+        config=_rtsp_config(tmp_path, port=port, auto_fallback=auto_fallback),
+        binary_path=str(binary),
+        runtime_dir=tmp_path,
+        client=client,
+        process_factory=factory,
+        **kwargs,
+    )
+    return manager, client
+
+
+async def test_rtsp_port_falls_back_when_configured_port_is_occupied(tmp_path: Any) -> None:
+    """TR-7: an occupied configured port falls back to a verified free port."""
+    occupied_sock, occupied = _occupied_loopback_port()
+    free = _free_loopback_port()
+    api = FakeGo2Rtc()
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=occupied,
+        auto_fallback=True,
+        factory=lambda *_args: _return_process(),
+        fallback_ports=[free],
+    )
+    try:
+        await manager.start()
+        assert manager.requested_rtsp_port == occupied
+        assert manager.rtsp_port == free
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_bind_collision_without_fallback_is_reported(tmp_path: Any) -> None:
+    """TR-8: fallback disabled keeps the requested port and reports the bind error."""
+    occupied_sock, occupied = _occupied_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+
+    async def factory(*_args: Any) -> FakeProcess:
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f'ERR [rtsp] listen error="listen tcp 127.0.0.1:{occupied}: '
+                'bind: address already in use"\n'
+            )
+        return FakeProcess()
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=occupied,
+        auto_fallback=False,
+        factory=factory,
+    )
+    try:
+        await manager.start()
+        assert manager.rtsp_bound is False
+        assert manager.rtsp_port == occupied
+        assert "address already in use" in (manager.last_bind_error or "")
+        status = await manager.status()
+        assert status["rtsp_bound"] is False
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_bind_is_verified_from_child_log(tmp_path: Any) -> None:
+    """TR-9: a real listen addr line verifies the configured port."""
+    port = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> FakeProcess:
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{manager_box['m'].rtsp_port}\n")
+        return FakeProcess()
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=port,
+        auto_fallback=True,
+        factory=factory,
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_bound is True
+        assert manager.rtsp_port_source == "configured"
+        assert manager.rtsp_port_conflict is False
+        await manager.stop()
+    finally:
+        await client.aclose()
+
+
+async def test_rtsp_post_start_race_retries_once_on_a_new_port(tmp_path: Any) -> None:
+    """TR-10: a post-start collision retries exactly once on a different port."""
+    requested = _free_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    attempts: list[int] = []
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> FakeProcess:
+        port = manager_box["m"].rtsp_port
+        attempts.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            if len(attempts) == 1:
+                handle.write(
+                    f'ERR [rtsp] listen error="listen tcp 127.0.0.1:{port}: '
+                    'bind: address already in use"\n'
+                )
+            else:
+                handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        return FakeProcess()
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert len(attempts) == 2
+        assert attempts[0] != attempts[1]
+        assert attempts[1] == fallback
+        assert manager.rtsp_bound is True
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_conflict is True
+        await manager.stop()
+    finally:
+        await client.aclose()
+
+
+async def test_status_exposes_effective_rtsp_port_and_redacted_bind_error(tmp_path: Any) -> None:
+    """TR-11: status carries the effective port and a redacted bind error."""
+    occupied_sock, occupied = _occupied_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+
+    async def factory(*_args: Any) -> FakeProcess:
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f'ERR [rtsp] listen error="listen tcp 127.0.0.1:{occupied}: '
+                'bind: address already in use"\n'
+            )
+        return FakeProcess()
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=occupied,
+        auto_fallback=False,
+        factory=factory,
+    )
+    try:
+        await manager.start()
+        status = await manager.status()
+        assert "address already in use" in (status["last_bind_error"] or "")
+        assert "127.0.0.1" not in (status["last_bind_error"] or "")
+        assert status["rtsp_url"] == f"rtsp://127.0.0.1:{status['rtsp_port']}"
+        assert status["requested_rtsp_port"] == occupied
+        assert status["rtsp_port_source"] == "configured"
+        assert status["rtsp_port_conflict"] is True
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+def _missing_stream_frame_handler(api: FakeGo2Rtc, frames: dict[str, int]) -> Any:
+    """Return a handler that 500s on frame capture until the stream is present."""
+    original = api.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/frame.jpeg":
+            frames["n"] += 1
+            if "cam1" not in api.streams:
+                return httpx.Response(500, text="producer not ready")
+            return httpx.Response(200, content=JPEG)
+        return original(request)
+
+    return handler
+
+
+async def test_frame_reregisters_stream_when_process_still_running(tmp_path: Any) -> None:
+    """TR-7: a stream dropped while go2rtc runs is re-registered and retried once."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    frames = {"n": 0}
+    client._transport = httpx.MockTransport(_missing_stream_frame_handler(api, frames))
+    try:
+        await manager.start()
+        manager.streams["cam1"] = "rtsp://example/cam1"
+        assert api.streams == {}
+
+        assert await manager.frame("cam1") == JPEG
+        assert frames["n"] == 2
+        assert api.puts == [("cam1", "rtsp://example/cam1")]
+        assert manager.retry_after("cam1") == 0.0
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_frame_skips_reregistration_inside_retry_cooldown(tmp_path: Any) -> None:
+    """TR-8: a reconnect cooldown bounds the retry and raises the original error."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    frames = {"n": 0}
+    client._transport = httpx.MockTransport(_missing_stream_frame_handler(api, frames))
+    try:
+        await manager.start()
+        manager.streams["cam1"] = "rtsp://example/cam1"
+        manager.record_stream_error("cam1", MediaCaptureError("Snapshot failed"))
+
+        with pytest.raises(MediaCaptureError):
+            await manager.frame("cam1")
+
+        assert api.puts == []
+        assert manager.retry_after("cam1") > 0
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_frame_records_error_when_go2rtc_api_unreachable(tmp_path: Any) -> None:
+    """An unreachable go2rtc API must not replace the original capture error."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        manager.streams["cam1"] = "rtsp://example/cam1"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/streams":
+                raise httpx.ConnectError("go2rtc unreachable", request=request)
+            if request.url.path == "/api/frame.jpeg":
+                return httpx.Response(500, text="producer not ready")
+            return httpx.Response(404)
+
+        client._transport = httpx.MockTransport(handler)
+
+        with pytest.raises(MediaCaptureError):
+            await manager.frame("cam1")
+
+        assert manager.retry_after("cam1") > 0
+        health = manager.stream_health("cam1")
+        assert health["consecutive_failures"] == 1
+        assert health["error"]
+    finally:
+        await manager.stop()
         await client.aclose()

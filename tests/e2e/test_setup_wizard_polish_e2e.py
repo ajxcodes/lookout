@@ -207,7 +207,10 @@ def test_notification_failure_is_reported_inline(
     """TR-6: a failed notification test never claims the ping was delivered."""
     base_url = unconfigured_server["standalone_base_url"]
 
+    ping_requests: list[dict[str, Any]] = []
+
     def fulfill_notification(route: Any) -> None:
+        ping_requests.append(route.request.post_data_json)
         route.fulfill(
             status=200,
             content_type="application/json",
@@ -216,12 +219,18 @@ def test_notification_failure_is_reported_inline(
 
     page.route("**/api/setup/test-notification", fulfill_notification)
     _open_step(page, base_url, 4)
+    # The wizard no longer seeds a hardcoded destination, so the client guard
+    # only lets the ping through when the field is filled explicitly.
+    page.locator("#notif-dest").fill("http://ntfy.local:8089/cameras")
     page.locator("#btn-test-notif").click()
 
     pill = page.locator("#notif-status-pill")
     expect(pill).to_have_class(re.compile("error"))
     expect(pill).to_contain_text("Invalid notification destination")
     assert "Ping Delivered" not in pill.text_content()
+    assert ping_requests == [
+        {"target_type": "ntfy", "destination": "http://ntfy.local:8089/cameras"}
+    ]
 
 
 def test_admin_providers_panel_shows_loading_state_before_cards(

@@ -11,7 +11,7 @@ import shutil
 import socket
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,6 +50,15 @@ _DEFAULT_RECONNECT_BACKOFF = 30.0
 _MAX_RECONNECT_BACKOFF = 300.0
 _LOG_TAIL_LINES = 200
 
+# Embedded go2rtc RTSP port allocation. 8554 is commonly owned by a legacy
+# host-network wyze-bridge/go2rtc, so when the configured port is busy Lookout
+# can fall back to this reserved loopback range.
+RTSP_FALLBACK_PORTS: tuple[int, ...] = tuple(range(19554, 19575))
+_RTSP_VERIFY_TIMEOUT_DEFAULT = 3.0
+_RTSP_LISTEN_ADDR_RE = re.compile(r"\[rtsp\]\s+listen\s+addr=127\.0\.0\.1:(\d+)")
+_RTSP_LISTEN_ERROR_RE = re.compile(r"\[rtsp\]\s+listen\s+error=(.*)")
+_RTSP_PORT_IN_LINE_RE = re.compile(r"127\.0\.0\.1:(\d+)")
+
 _SENSITIVE_KV_RE = re.compile(
     r"\b(refresh[-_]?token|access[-_]?token|api[-_]?key|p2p_id|password|passwd|secret|"
     r"credential|token|auth|sig|uid|enr|mac|did)\b\s*[=:]\s*([^\s,&\"']+)",
@@ -74,6 +83,26 @@ def redact_error(text: Any) -> str:
     result = _MAC_RE.sub("[redacted]", result)
     result = _IPV4_RE.sub("[redacted]", result)
     return result
+
+
+def rtsp_diagnostics(manager: Any) -> dict[str, Any]:
+    """Return redacted embedded-go2rtc RTSP listener diagnostics for status/health.
+
+    Uses ``getattr`` defaults so lightweight test doubles without the new
+    attributes remain valid.
+    """
+    requested = getattr(manager, "requested_rtsp_port", None)
+    port = getattr(manager, "rtsp_port", None)
+    raw_error = getattr(manager, "last_bind_error", None)
+    return {
+        "requested_rtsp_port": requested,
+        "rtsp_port": port,
+        "rtsp_port_source": getattr(manager, "rtsp_port_source", None) or "configured",
+        "rtsp_bound": getattr(manager, "rtsp_bound", None),
+        "rtsp_port_conflict": bool(getattr(manager, "rtsp_port_conflict", False)),
+        "last_bind_error": redact_error(raw_error) or None,
+        "rtsp_url": f"rtsp://127.0.0.1:{port}" if port else None,
+    }
 
 
 class Go2RtcUnavailableError(RuntimeError):
@@ -106,6 +135,8 @@ class NativeStreamManager(VideoRecorderPort):
         client: httpx.AsyncClient | None = None,
         process_factory: Callable[..., Awaitable[Any]] | None = None,
         readiness_timeout: float = 12.0,
+        rtsp_port_auto_fallback: bool | None = None,
+        rtsp_fallback_ports: Sequence[int] | None = None,
         **kwargs: Any,
     ) -> None:
         logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -127,12 +158,24 @@ class NativeStreamManager(VideoRecorderPort):
             or Path(tempfile.gettempdir()) / "lookout-go2rtc"
         )
         self.api_port = int(api_port or getattr(go2rtc_cfg, "native_api_port", 11984) or 11984)
-        self.rtsp_port = int(
-            rtsp_port
-            or getattr(go2rtc_cfg, "native_rtsp_port", None)
-            or os.environ.get("LOOKOUT_RTSP_PORT")
-            or 18556
+        self._rtsp_port_override = int(rtsp_port) if rtsp_port is not None else None
+        self._rtsp_fallback_override = rtsp_port_auto_fallback
+        self._rtsp_fallback_ports_override = (
+            tuple(int(port) for port in rtsp_fallback_ports)
+            if rtsp_fallback_ports is not None
+            else None
         )
+        self.rtsp_verify_timeout = float(
+            kwargs.get("rtsp_verify_timeout", _RTSP_VERIFY_TIMEOUT_DEFAULT)
+        )
+        # Requested intent and effective listener state. ``rtsp_port`` is kept
+        # as the effective port written into go2rtc.yaml for compatibility.
+        self.requested_rtsp_port = self._configured_rtsp_port()
+        self.rtsp_port = self.requested_rtsp_port
+        self.rtsp_port_source = "configured"
+        self.rtsp_bound: bool | None = None
+        self.rtsp_port_conflict = False
+        self.last_bind_error: str | None = None
         self.webrtc_port = int(
             webrtc_port
             or getattr(go2rtc_cfg, "native_webrtc_port", None)
@@ -196,8 +239,74 @@ class NativeStreamManager(VideoRecorderPort):
             "install go2rtc on PATH, or use the Lookout Docker image (which bundles it)."
         )
 
-    def _pick_port(self) -> int:
+    def _configured_rtsp_port(self) -> int:
+        """Resolve the operator's requested RTSP port from override/config/env."""
+        if self._rtsp_port_override is not None:
+            return int(self._rtsp_port_override)
+        go2rtc_cfg = getattr(self.config, "go2rtc", None)
+        return int(
+            getattr(go2rtc_cfg, "native_rtsp_port", None)
+            or os.environ.get("LOOKOUT_RTSP_PORT")
+            or 8554
+        )
+
+    def _auto_fallback_enabled(self) -> bool:
+        """Whether an occupied configured RTSP port may fall back to a free port."""
+        if self._rtsp_fallback_override is not None:
+            return bool(self._rtsp_fallback_override)
+        go2rtc_cfg = getattr(self.config, "go2rtc", None)
+        return bool(getattr(go2rtc_cfg, "native_rtsp_port_auto_fallback", True))
+
+    @staticmethod
+    def _is_loopback_port_free(port: int) -> bool:
+        """Probe loopback without SO_REUSEADDR so an active listener is detected."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                return False
+        return True
+
+    def _resolve_rtsp_port(self, *, exclude: set[int]) -> tuple[int, str, bool]:
+        """Return ``(port, source, requested_busy)`` for the RTSP listener.
+
+        When the requested port is unavailable and auto-fallback is enabled,
+        prefer the reserved 19554-19574 range and finally an ephemeral port.
+        """
+        requested = self.requested_rtsp_port
+        requested_busy = requested in exclude
+        if not requested_busy and self._is_loopback_port_free(requested):
+            return (requested, "configured", False)
+        requested_busy = True
+
+        if not self._auto_fallback_enabled():
+            return (requested, "configured", True)
+
+        candidates = self._rtsp_fallback_ports_override or RTSP_FALLBACK_PORTS
+        for port in candidates:
+            if port == requested or port in exclude:
+                continue
+            if port == self.api_port or port == self.webrtc_port:
+                continue
+            if self._is_loopback_port_free(port):
+                return (port, "fallback", True)
+
+        # Last resort: bind an ephemeral loopback port rather than fail the
+        # whole embedded stream manager when the reserved range is exhausted.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", 0))
+            except OSError as exc:  # pragma: no cover - host-level exhaustion
+                raise Go2RtcUnavailableError(
+                    "Could not allocate a loopback RTSP port for embedded go2rtc"
+                ) from exc
+            return (int(sock.getsockname()[1]), "ephemeral", True)
+
+    def _pick_port(self, exclude: set[int] | None = None) -> int:
+        excluded = set(exclude or ())
         for port in (self.api_port, 0):
+            if port in excluded:
+                continue
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
@@ -303,28 +412,129 @@ class NativeStreamManager(VideoRecorderPort):
         detail = f": {last_error}" if last_error else ""
         raise Go2RtcUnavailableError(f"go2rtc did not become ready{detail}")
 
+    def _read_log_since(self, offset: int, limit: int = 65536) -> str:
+        """Return the go2rtc log tail written after ``offset`` (empty on error)."""
+        path = self.runtime_dir / "go2rtc.log"
+        try:
+            with path.open("rb") as handle:
+                handle.seek(max(0, int(offset)))
+                data = handle.read(limit)
+        except (OSError, ValueError):
+            return ""
+        return data.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _parse_rtsp_bind(text: str, port: int) -> tuple[bool | None, str | None]:
+        """Classify child-log RTSP lines for ``port`` as bound/failed/unknown."""
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            addr = _RTSP_LISTEN_ADDR_RE.search(line)
+            if addr is not None:
+                if int(addr.group(1)) == port:
+                    return (True, line)
+                continue
+            if _RTSP_LISTEN_ERROR_RE.search(line) is not None:
+                match = _RTSP_PORT_IN_LINE_RE.search(line)
+                if match is None or int(match.group(1)) == port:
+                    return (False, line)
+        return (None, None)
+
+    async def _wait_for_rtsp_bind(self, offset: int, port: int) -> tuple[bool | None, str | None]:
+        """Poll the child log for the actual RTSP bind verdict."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, self.rtsp_verify_timeout)
+        while True:
+            state, line = self._parse_rtsp_bind(self._read_log_since(offset), port)
+            if state is not None:
+                return (state, line)
+            if loop.time() >= deadline:
+                return (None, None)
+            await asyncio.sleep(0.1)
+
     async def _start_process(self) -> None:
         if self.running:
             return
         binary = self._resolve_binary()
         if self._process is not None:
             await self._stop_process_locked(clear_streams=False)
-        self.api_port = self._pick_port()
-        self._api_url = f"http://127.0.0.1:{self.api_port}"
-        self._write_config()
-        config_path = self.runtime_dir / "go2rtc.yaml"
-        factory = self._process_factory or self._default_process_factory
-        try:
-            self._process = await factory(binary, config_path)
-            self._started = True
-            self.last_error = None
-            await self._wait_ready()
-        except BaseException:
-            # A failed or cancelled start must not leave a half-open process,
-            # HTTP client or log handle behind.
-            await self._stop_process_locked(clear_streams=False)
-            raise
-        logger.info("Embedded go2rtc listening on %s (binary=%s)", self._api_url, binary)
+        # Reset RTSP state before each start so a reloaded config is re-probed.
+        self.requested_rtsp_port = self._configured_rtsp_port()
+        self.rtsp_port = self.requested_rtsp_port
+        self.rtsp_port_source = "configured"
+        self.rtsp_bound = None
+        self.rtsp_port_conflict = False
+        self.last_bind_error = None
+        fallback_enabled = self._auto_fallback_enabled()
+        attempted: set[int] = set()
+        attempt = 0
+        while True:
+            attempt += 1
+            self.api_port = self._pick_port(exclude={self.requested_rtsp_port, self.webrtc_port})
+            self._api_url = f"http://127.0.0.1:{self.api_port}"
+            port, source, requested_busy = self._resolve_rtsp_port(exclude=attempted)
+            self.rtsp_port = port
+            self.rtsp_port_source = source
+            self._write_config()
+            config_path = self.runtime_dir / "go2rtc.yaml"
+            factory = self._process_factory or self._default_process_factory
+            log_path = self.runtime_dir / "go2rtc.log"
+            verify = self._process_factory is None or log_path.exists()
+            try:
+                log_offset = log_path.stat().st_size
+            except OSError:
+                log_offset = 0
+            try:
+                self._process = await factory(binary, config_path)
+                self._started = True
+                self.last_error = None
+                await self._wait_ready()
+                verdict: bool | None = None
+                bind_line: str | None = None
+                if verify:
+                    verdict, bind_line = await self._wait_for_rtsp_bind(log_offset, port)
+                if verdict is None and requested_busy and not fallback_enabled:
+                    verdict = False
+                    bind_line = (
+                        f'listen error="listen tcp 127.0.0.1:{port}: '
+                        'bind: address already in use" (pre-flight probe)'
+                    )
+                if verdict is False:
+                    if fallback_enabled and attempt == 1:
+                        attempted.add(port)
+                        await self._stop_process_locked(clear_streams=False)
+                        logger.warning(
+                            "Embedded go2rtc RTSP port %s unavailable (%s); retrying once on a "
+                            "free port",
+                            port,
+                            redact_error(bind_line),
+                        )
+                        continue
+                    self.rtsp_bound = False
+                    self.rtsp_port_conflict = True
+                    self.last_bind_error = bind_line
+                    logger.warning(
+                        "Embedded go2rtc RTSP listener unavailable on 127.0.0.1:%s: %s. "
+                        "Stop the legacy wyze-bridge or set go2rtc.native_rtsp_port.",
+                        port,
+                        redact_error(bind_line),
+                    )
+                    break
+                self.rtsp_bound = True if verdict else None
+                self.rtsp_port_conflict = bool(requested_busy or source != "configured")
+                self.last_bind_error = None
+                break
+            except BaseException:
+                # A failed or cancelled start must not leave a half-open process,
+                # HTTP client or log handle behind.
+                await self._stop_process_locked(clear_streams=False)
+                raise
+        logger.info(
+            "Embedded go2rtc listening on %s (binary=%s, rtsp=127.0.0.1:%s source=%s)",
+            self._api_url,
+            binary,
+            self.rtsp_port,
+            self.rtsp_port_source,
+        )
 
     async def start(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Start go2rtc, or add a stream when called with camera/source arguments."""
@@ -352,6 +562,11 @@ class NativeStreamManager(VideoRecorderPort):
         process, self._process = self._process, None
         self._started = False
         self._api_url = None
+        # A stopped listener is no longer bound; keep the last-known port/source
+        # so diagnostics still show which port was in use.
+        self.rtsp_bound = None
+        self.rtsp_port_conflict = False
+        self.last_bind_error = None
         if clear_streams:
             self.streams.clear()
         if process is not None:
@@ -680,21 +895,61 @@ class NativeStreamManager(VideoRecorderPort):
         return resp.content
 
     async def frame(self, camera_id: str) -> bytes:
-        """Capture a JPEG frame from a go2rtc stream."""
+        """Capture a JPEG frame from a go2rtc stream.
+
+        A capture failure first tries to repair a stream go2rtc dropped while
+        the process is still alive; only a repaired stream earns one retry
+        before the original error is recorded and re-raised.
+        """
         cam_id = str(camera_id)
         try:
-            content = await self._request_media(
-                "/api/frame.jpeg", {"src": cam_id}, error_context="Snapshot"
-            )
-            if not content.startswith(_JPEG_MAGIC):
-                raise MediaCaptureError(
-                    f"Snapshot for '{cam_id}' is not a JPEG ({len(content)} bytes)"
-                )
+            return await self._capture_jpeg(cam_id)
+        except MediaCaptureError as exc:
+            if not await self._reregister_missing_stream(cam_id):
+                self.record_stream_error(cam_id, exc)
+                raise
+        try:
+            return await self._capture_jpeg(cam_id)
         except MediaCaptureError as exc:
             self.record_stream_error(cam_id, exc)
             raise
-        self._clear_stream_failure(cam_id)
+
+    async def _capture_jpeg(self, camera_id: str) -> bytes:
+        """Capture and validate one JPEG frame, clearing any stream failure."""
+        content = await self._request_media(
+            "/api/frame.jpeg", {"src": camera_id}, error_context="Snapshot"
+        )
+        if not content.startswith(_JPEG_MAGIC):
+            raise MediaCaptureError(
+                f"Snapshot for '{camera_id}' is not a JPEG ({len(content)} bytes)"
+            )
+        self._clear_stream_failure(camera_id)
         return content
+
+    async def _reregister_missing_stream(self, camera_id: str) -> bool:
+        """Re-register a stream go2rtc dropped while the process is still alive.
+
+        Returns ``True`` only when a genuinely missing stream was re-registered
+        and the caller may retry the capture once. A running process with a
+        healthy stream, a stored reconnect cooldown, no known source, or an
+        unreachable go2rtc API all return ``False`` so the bounded retry never
+        masks a real outage.
+        """
+        cam_id = str(camera_id)
+        try:
+            if not self.running:
+                return False
+            if self.retry_after(cam_id) > 0:
+                return False
+            source = self.streams.get(cam_id)
+            if not source:
+                return False
+            if await self._stream_exists(cam_id):
+                return False
+            await self.ensure_stream(cam_id, source)
+        except (MediaCaptureError, httpx.HTTPError, OSError):
+            return False
+        return True
 
     async def negotiate_consumer(self, camera_id: str) -> None:
         """Prime an on-demand stream by forcing a frame/keyframe capture.
@@ -912,6 +1167,7 @@ class NativeStreamManager(VideoRecorderPort):
             "binary": self.binary_path,
             "error": self.last_error,
         }
+        base.update(rtsp_diagnostics(self))
         if self.running:
             with contextlib.suppress(Exception):
                 client = await self._get_client()

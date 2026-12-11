@@ -39,7 +39,12 @@ from lookout.adapters.native_stream_manager import (
     NativeStreamManager,
     redact_error,
 )
-from lookout.adapters.ntfy import NtfyDispatcher
+from lookout.adapters.ntfy import (
+    SUPPORTED_NOTIFICATION_TARGET_TYPES,
+    NotificationRuntime,
+    NtfyDispatcher,
+    redact_destination,
+)
 from lookout.adapters.ring_native import RingNativeAdapter
 from lookout.adapters.runtime_health import (
     RuntimeHealthConfig,
@@ -76,11 +81,12 @@ from lookout.adapters.wyze_native import WyzeNativeAdapter, build_wyze_ptz_adapt
 from lookout.adapters.wyze_pan_scan import WyzePanScanAdapter
 from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
 from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
+from lookout.config.compat import describe_load_error
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
 from lookout.domain.evidence import should_persist_local_candidate
-from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
+from lookout.domain.frame_window import MediaBounds, TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.local_detection import choose_dedupe_target, resolve_detection_mode
 from lookout.domain.models import EventCategory, ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
@@ -367,6 +373,23 @@ async def _proxy_websocket_to_upstream(websocket: WebSocket, upstream_url: str) 
             await websocket.close()
 
 
+def _target_type(target: Any) -> str:
+    return str(getattr(target, "target_type", "") or "").strip().lower()
+
+
+def _build_dispatcher(cfg: LookoutConfig, target: Any) -> NtfyDispatcher:
+    ha_url = (cfg.home_assistant_url or "").rstrip("/")
+    public_url = (cfg.public_url or "").rstrip("/")
+    # Shared with the HA sync manager so ntfy and discovery links stay in sync.
+    deep_base = get_deep_link_base(cfg)
+    return NtfyDispatcher(
+        destination=target.destination,
+        deep_link_base_url=deep_base,
+        media_base_url=public_url or None,
+        use_companion_app=bool(ha_url),
+    )
+
+
 def _build_notification(
     cfg: LookoutConfig | None,
 ) -> tuple[NtfyDispatcher | None, ThreatLevel, str]:
@@ -374,21 +397,88 @@ def _build_notification(
     if cfg is None:
         return None, ThreatLevel.LOW, "default"
     target = next(
-        (t for t in cfg.notification_targets if t.enabled and t.target_type == "ntfy"), None
+        (
+            t
+            for t in cfg.notification_targets
+            if t.enabled and _target_type(t) in SUPPORTED_NOTIFICATION_TARGET_TYPES
+        ),
+        None,
     )
     if target is None:
         return None, ThreatLevel.LOW, "default"
-    ha_url = (cfg.home_assistant_url or "").rstrip("/")
-    public_url = (cfg.public_url or "").rstrip("/")
-    # Shared with the HA sync manager so ntfy and discovery links stay in sync.
-    deep_base = get_deep_link_base(cfg)
-    dispatcher = NtfyDispatcher(
-        destination=target.destination,
-        deep_link_base_url=deep_base,
-        media_base_url=public_url or None,
-        use_companion_app=bool(ha_url),
+    return _build_dispatcher(cfg, target), target.min_threat_level, "default"
+
+
+def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntime | None:
+    """Build the observable notification runtime; ``None`` only for a missing config."""
+    if cfg is None:
+        return None
+    selected = None
+    unsupported: list[dict[str, Any]] = []
+    for target in cfg.notification_targets:
+        if not getattr(target, "enabled", True):
+            continue
+        target_type = _target_type(target)
+        if target_type in SUPPORTED_NOTIFICATION_TARGET_TYPES:
+            if selected is None:
+                selected = target
+            continue
+        redacted = redact_destination(getattr(target, "destination", None))
+        unsupported.append(
+            {
+                "name": target.name,
+                "target_type": target_type,
+                "destination": redacted,
+            }
+        )
+        logger.error(
+            "Notification target %s has unsupported type %r (destination %s); "
+            "this build only dispatches ntfy",
+            target.name,
+            target_type,
+            redacted,
+        )
+    if selected is None:
+        return NotificationRuntime(
+            dispatcher=None,
+            threshold=ThreatLevel.LOW,
+            target="default",
+            target_name=None,
+            target_type=None,
+            destination=None,
+            unsupported=unsupported,
+        )
+    dispatcher = _build_dispatcher(cfg, selected)
+    return NotificationRuntime(
+        dispatcher=dispatcher,
+        threshold=selected.min_threat_level,
+        target="default",
+        target_name=selected.name,
+        target_type=_target_type(selected),
+        destination=selected.destination,
+        unsupported=unsupported,
     )
-    return dispatcher, target.min_threat_level, "default"
+
+
+def rebind_notification(app: FastAPI) -> None:
+    """Rebuild and swap the notification runtime after a config change.
+
+    The new runtime is installed before the previous one is closed so an
+    in-flight dispatch keeps its client and records a failure instead of
+    crashing.
+    """
+    previous = getattr(app.state, "notification_runtime", None)
+    runtime = _build_notification_runtime(getattr(app.state, "config", None))
+    app.state.notification_runtime = runtime
+    service = getattr(app.state, "event_service", None)
+    if service is not None:
+        service.notification = runtime
+        if runtime is not None:
+            service.notification_threshold = runtime.threshold
+            service.notification_target = runtime.target
+    if previous is not None and previous is not runtime:
+        with suppress(Exception):
+            previous.close()
 
 
 def rebind_native_runtime(app: FastAPI) -> None:
@@ -454,7 +544,11 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         config=config,
         cameras=(config.cameras if config is not None else []),
         storage_base_path=media_dir,
-        native_rtsp_port=getattr(getattr(config, "go2rtc", None), "native_rtsp_port", None),
+        native_rtsp_port=(
+            getattr(manager, "rtsp_port", None)
+            or getattr(getattr(config, "go2rtc", None), "native_rtsp_port", None)
+        ),
+        native_stream_manager=manager,
         on_preload_change=_on_continuous_preload_change,
         frame_provider=frame_provider,
         snapshot_provider=snapshot_provider,
@@ -494,6 +588,7 @@ def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
         failure_backoff_seconds=60.0,
         max_concurrent_clips=runtime_health_config.max_concurrent_clips,
         clip_frame_extractor=lambda path, count: extractor.extract(path, count=count),
+        clip_duration_probe=lambda path: extractor.probe_duration(path),
         story_frames_per_clip=frames_per_clip,
         interval=getattr(
             native_settings,
@@ -594,6 +689,13 @@ async def activate_native_runtime(app: FastAPI) -> dict[str, Any]:
             logger.warning("Failed to start native stream manager: %s", exc)
             if detail is None:
                 detail = redact_error(exc)
+        if getattr(native_manager, "rtsp_bound", True) is False:
+            logger.warning(
+                "Embedded go2rtc RTSP listener unavailable on 127.0.0.1:%s (%s). "
+                "Stop the legacy wyze-bridge or set go2rtc.native_rtsp_port to a free port.",
+                getattr(native_manager, "rtsp_port", None),
+                redact_error(getattr(native_manager, "last_bind_error", None)),
+            )
 
     poller = getattr(app.state, "native_event_poller", None)
     if native_enabled:
@@ -650,6 +752,7 @@ def create_app(
 
     is_configured = False
     active_config: LookoutConfig | None = config
+    config_load_error: dict[str, Any] | None = None
 
     if active_config is not None:
         is_configured = True
@@ -658,8 +761,13 @@ def create_app(
             active_config = load_config(resolved_config_path)
             is_configured = True
         except Exception as exc:
-            logger.warning(
-                "Failed to load existing configuration at %s: %s", resolved_config_path, exc
+            config_load_error = describe_load_error(resolved_config_path, exc)
+            fields = ", ".join(config_load_error.get("fields") or []) or "<unknown>"
+            logger.error(
+                "Configuration at %s failed to load (%s); field(s): %s",
+                resolved_config_path,
+                config_load_error.get("cause"),
+                fields,
             )
             is_configured = False
 
@@ -842,6 +950,10 @@ def create_app(
         if native_manager is not None:
             with suppress(Exception):
                 await native_manager.stop()
+        shutdown_notification = getattr(app.state, "notification_runtime", None)
+        if shutdown_notification is not None:
+            with suppress(Exception):
+                shutdown_notification.close()
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             await app.state.storage_service.stop()
         ha_sync_shutdown = getattr(app.state, "ha_sync", None)
@@ -858,7 +970,9 @@ def create_app(
 
     app.add_middleware(IngressSimulationMiddleware)
 
-    notification, notify_threshold, notify_target = _build_notification(active_config)
+    notification = _build_notification_runtime(active_config)
+    notify_threshold = notification.threshold if notification is not None else ThreatLevel.LOW
+    notify_target = notification.target if notification is not None else "default"
 
     active_audio = (
         YamnetAudioClassifierAdapter(config=active_config.audio_classifier)
@@ -1025,6 +1139,72 @@ def create_app(
             return None
         return started, started + timedelta(seconds=duration)
 
+    def _media_file_for(evt: Any) -> Path | None:
+        """Return the stored media file for an event, if one exists."""
+        media_uri = getattr(evt, "media_uri", None)
+        if not media_uri:
+            return None
+        for candidate in media_path_candidates(media_uri, media_dir):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    async def _media_bounds_for_event(evt: Any) -> TimeWindow | None:
+        """Resolve the persisted media span for an event."""
+        bounds, _duration_unavailable = await _media_bounds_state(evt)
+        return bounds
+
+    async def _media_bounds_state(evt: Any) -> tuple[TimeWindow | None, bool]:
+        """Resolve the persisted media span and whether its duration is unknown.
+
+        The returned flag is true when a media file exists but neither metadata
+        nor ffprobe can establish its duration.
+        """
+        media_uri = getattr(evt, "media_uri", None)
+        metadata = getattr(evt, "metadata", None)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        extent = _clip_source_extent(evt)
+        if not media_uri:
+            # No saved media file: an explicit clip window is still a known
+            # bound; otherwise AC2 is not applicable.
+            if extent is not None:
+                return TimeWindow(start=extent[0], end=extent[1]), False
+            return None, False
+        media_file = _media_file_for(evt)
+        if media_file is not None:
+            extractor = _story_clip_extractor()
+            try:
+                probed = await asyncio.to_thread(extractor.probe_duration, media_file)
+            except Exception as probe_err:  # noqa: BLE001 - probing is best effort
+                logger.debug("Media duration probe failed for %s: %s", media_file, probe_err)
+                probed = None
+            if probed is not None and float(probed) > 0:
+                duration = float(probed)
+                if extent is not None:
+                    start = extent[0]
+                    requested_duration = (extent[1] - extent[0]).total_seconds()
+                    if duration < requested_duration - 0.05:
+                        # A shortened file is the tail of the stored window.
+                        start = extent[1] - timedelta(seconds=duration)
+                else:
+                    start = _parse_frame_time(
+                        metadata.get("clip_started_at")
+                        or getattr(evt, "clip_started_at", None)
+                        or getattr(evt, "timestamp", None)
+                    ) or datetime.now(UTC)
+                return TimeWindow(start=start, end=start + timedelta(seconds=duration)), False
+            # Probe failed: fall back to the stored window payload, then to the
+            # metadata extent. The caller marks the story partial.
+            fallback = _window_from_payload(metadata.get("window"))
+            if fallback is not None:
+                return fallback, extent is None
+            if extent is not None:
+                return TimeWindow(start=extent[0], end=extent[1]), False
+            return None, True
+        if extent is not None:
+            return TimeWindow(start=extent[0], end=extent[1]), False
+        return _window_from_payload(metadata.get("window")), False
+
     def _recorder_has_buffer(camera_id: str) -> bool:
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is None:
@@ -1172,50 +1352,69 @@ def create_app(
         *,
         has_buffer: bool,
         source_extent: tuple[datetime, datetime] | None,
-    ) -> bool:
+    ) -> TimeWindow | None:
         """Re-encode a buffer-backed clip when the resolved window needs it.
 
         The extension is not limited to ``frames_source == "buffer"``: a
         provider clip backed by a rolling buffer can still be widened. It is
         skipped only when the stored clip already covers the resolved window
-        and the camera owns no buffer.
+        and the camera owns no buffer. Returns the actual encoded span.
         """
         exceeds = _window_exceeds(window, source_extent)
         if not has_buffer and not exceeds:
-            return False
+            return None
         if source_extent is not None and not exceeds:
-            return False
+            return None
         recorder = getattr(app.state, "continuous_recorder", None)
-        clip_window = getattr(recorder, "clip_window", None) if recorder is not None else None
-        if not callable(clip_window):
-            return False
+        info_fn = getattr(recorder, "clip_window_info", None) if recorder is not None else None
+        legacy_fn = getattr(recorder, "clip_window", None) if recorder is not None else None
+        if not callable(info_fn) and not callable(legacy_fn):
+            return None
         camera_id = str(getattr(evt, "camera_id", "") or "")
         anchor = getattr(evt, "timestamp", None)
         if not camera_id or not isinstance(anchor, datetime):
-            return False
+            return None
+        actual_window: TimeWindow = window
         try:
-            clip = clip_window(
-                camera_id,
-                anchor,
-                duration=window.duration_seconds,
-                activity=activity,
-            )
-            if inspect.isawaitable(clip):
-                clip = await clip
+            if callable(info_fn):
+                info = info_fn(
+                    camera_id,
+                    anchor,
+                    duration=window.duration_seconds,
+                    activity=activity,
+                )
+                if inspect.isawaitable(info):
+                    info = await info
+                if info is None:
+                    return None
+                clip = getattr(info, "path", None)
+                info_window = getattr(info, "window", None)
+                if isinstance(info_window, TimeWindow):
+                    actual_window = info_window
+            else:
+                assert callable(legacy_fn)
+                clip = legacy_fn(
+                    camera_id,
+                    anchor,
+                    duration=window.duration_seconds,
+                    activity=activity,
+                )
+                if inspect.isawaitable(clip):
+                    clip = await clip
         except Exception as clip_err:  # noqa: BLE001 - clip extension is best effort
             logger.debug("Story clip extension failed for %s: %s", camera_id, clip_err)
-            return False
+            return None
         if clip is None:
-            return False
+            return None
         media_uri = getattr(evt, "media_uri", None)
         if not media_uri:
-            return False
+            return None
         target = next(
             (path for path in media_path_candidates(media_uri, media_dir) if path.parent.exists()),
             None,
         )
         if target is None:
-            return False
+            return None
         try:
             if isinstance(clip, (bytes, bytearray)):
                 target.write_bytes(bytes(clip))
@@ -1223,8 +1422,19 @@ def create_app(
                 await asyncio.to_thread(os.replace, Path(clip), target)
         except OSError as clip_err:
             logger.debug("Story clip adoption failed for %s: %s", camera_id, clip_err)
-            return False
-        return True
+            return None
+        return actual_window
+
+    def _mark_story_partial(metadata: dict[str, Any], *, reason: str) -> None:
+        """Mark the serialized story and pass2 audit block as partial."""
+        story_payload = metadata.get("story")
+        if isinstance(story_payload, dict):
+            story_payload["partial"] = True
+            story_payload["partial_reason"] = reason
+        pass2_payload = metadata.get("pass2")
+        if isinstance(pass2_payload, dict):
+            pass2_payload["partial"] = True
+            pass2_payload["partial_reason"] = reason
 
     async def _on_clip_ready(evt: Any) -> None:
         try:
@@ -1253,7 +1463,17 @@ def create_app(
             policy = _story_window_policy()
             camera_id = str(getattr(evt, "camera_id", "") or "")
             has_buffer = _recorder_has_buffer(camera_id)
-            source_extent = _clip_source_extent(evt)
+            media_bounds_window, media_duration_unavailable = await _media_bounds_state(evt)
+            source_extent = (
+                (media_bounds_window.start, media_bounds_window.end)
+                if media_bounds_window is not None
+                else None
+            )
+            media_bounds = (
+                MediaBounds(start=media_bounds_window.start, end=media_bounds_window.end)
+                if media_bounds_window is not None
+                else None
+            )
             capped_by_source = False
 
             persisted_window = _window_from_payload(metadata.get("story_window"))
@@ -1270,7 +1490,7 @@ def create_app(
                 # reuse it so the clip and the analysis share one span.
                 window = persisted_window
                 activity = persisted_activity
-                if source_extent is not None and not has_buffer:
+                if source_extent is not None:
                     capped_by_source = _window_exceeds(window, source_extent)
                     window = _clamp_window(window, source_extent)
                 timed, frames_source = await _gather_timed_frames(
@@ -1288,7 +1508,7 @@ def create_app(
                     if probe_activity
                     else base_window
                 )
-                if source_extent is not None and not has_buffer:
+                if source_extent is not None:
                     probe_window = _clamp_window(probe_window, source_extent)
                 timed, frames_source = await _gather_timed_frames(
                     evt,
@@ -1300,7 +1520,7 @@ def create_app(
                 window = base_window
                 if timed and active_event_service is not None:
                     window, activity = await _resolve_story_window(camera_id, anchor, timed, policy)
-                    if source_extent is not None and not has_buffer:
+                    if source_extent is not None:
                         capped_by_source = _window_exceeds(window, source_extent)
                         window = _clamp_window(window, source_extent)
                     if window != probe_window:
@@ -1325,6 +1545,7 @@ def create_app(
                         timed_frames=timed or None,
                         window=_window_payload(window),
                         frames_source=frames_source,
+                        media_bounds=media_bounds,
                     )
                     if enriched is not None:
                         if enriched.media_uri is None and getattr(evt, "media_uri", None):
@@ -1332,17 +1553,30 @@ def create_app(
                         if isinstance(getattr(enriched, "metadata", None), dict):
                             enriched.metadata.pop("clip_frame_samples", None)
                             enriched.metadata.pop("clip_frame_times", None)
-                        extended_clip = await _extend_stored_buffer_clip(
+                        extended_window = await _extend_stored_buffer_clip(
                             enriched,
                             window,
                             activity,
                             has_buffer=has_buffer,
                             source_extent=source_extent,
                         )
-                        if extended_clip and isinstance(enriched.metadata, dict):
-                            enriched.metadata["clip_started_at"] = window.start.isoformat()
-                            enriched.metadata["clip_duration_seconds"] = window.duration_seconds
+                        if extended_window is not None and isinstance(enriched.metadata, dict):
+                            enriched.metadata["clip_started_at"] = extended_window.start.isoformat()
+                            enriched.metadata["clip_duration_seconds"] = (
+                                extended_window.duration_seconds
+                            )
                             enriched.metadata["clip_source"] = "buffer"
+                            if (
+                                abs(extended_window.duration_seconds - window.duration_seconds)
+                                > 0.5
+                            ):
+                                _mark_story_partial(
+                                    enriched.metadata, reason="analysis_window_subset"
+                                )
+                        if media_duration_unavailable and isinstance(enriched.metadata, dict):
+                            _mark_story_partial(
+                                enriched.metadata, reason="media_duration_unavailable"
+                            )
                         updated = enriched
                         pass2 = enriched.metadata.get("pass2")
                         pass2 = pass2 if isinstance(pass2, dict) else {}
@@ -1350,7 +1584,7 @@ def create_app(
                         story_window = enriched.metadata.get("window")
                         if (
                             capped_by_source
-                            and not extended_clip
+                            and extended_window is None
                             and isinstance(story_window, dict)
                         ):
                             story_window["capped_by_source"] = True
@@ -1385,12 +1619,15 @@ def create_app(
                     # Dispatch in-place notification update via X-Sequence-ID
                     target = active_event_service.notification_target or "default"
                     message = f"[{updated.threat_level.name}] {updated.summary}"
-                    await active_event_service.notification.send_notification(
+                    delivered = await active_event_service.notification.send_notification(
                         event=updated, target=target, message=message
                     )
-                    pass2["notified_digest"] = digest
-                    if active_repo is not None:
-                        await active_repo.save(updated)
+                    if delivered is not False:
+                        pass2["notified_digest"] = digest
+                        if active_repo is not None:
+                            await active_repo.save(updated)
+                    else:
+                        logger.debug("Notification for event %s was not delivered", updated.id)
                 except Exception as notify_err:
                     logger.warning(
                         "Second-pass notification update failed for %s: %s",
@@ -1466,6 +1703,30 @@ def create_app(
             logger.debug("Local candidate snapshot write failed: %s", exc)
             return None
 
+    async def _probe_local_clip_window(
+        dest: Path, clip_window: TimeWindow | None, requested_at: datetime
+    ) -> TimeWindow | None:
+        """Probe a persisted local clip and derive the actual span."""
+        probe = getattr(app.state, "clip_duration_probe", None)
+        if not callable(probe):
+            return clip_window
+        try:
+            probed = await asyncio.to_thread(probe, dest)
+        except Exception as exc:  # noqa: BLE001 - probing is best effort
+            logger.debug("Local clip duration probe failed for %s: %s", dest, exc)
+            probed = None
+        if probed is None or float(probed) <= 0:
+            return clip_window
+        duration = float(probed)
+        if clip_window is not None:
+            if duration < clip_window.duration_seconds - 0.05:
+                start = clip_window.end - timedelta(seconds=duration)
+            else:
+                start = clip_window.start
+        else:
+            start = requested_at
+        return TimeWindow(start=start, end=start + timedelta(seconds=duration))
+
     async def _acquire_local_clip(
         camera_id: str,
         at: datetime,
@@ -1474,40 +1735,59 @@ def create_app(
         *,
         window: TimeWindow | None = None,
         activity: list[datetime] | None = None,
-    ) -> Any:
+    ) -> tuple[Any, TimeWindow | None]:
+        """Acquire a clip and the span the encoder actually claims, when known."""
         seam = getattr(app.state, "local_clip_recorder", None)
         if seam is not None:
             result = seam(camera_id, duration)
             if inspect.isawaitable(result):
                 result = await result
-            return result
+            return result, None
         if _is_ring_camera(cam):
             ring_native = getattr(app.state, "ring_native", None)
             record = getattr(ring_native, "record_clip", None)
             if callable(record):
-                return await record(camera_id, duration)
-            return None
+                return await record(camera_id, duration), None
+            return None, None
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is not None:
+            info_fn = getattr(recorder, "clip_window_info", None)
             try:
                 clip_duration = window.duration_seconds if window is not None else duration
-                clip = recorder.clip_window(
-                    camera_id,
-                    at,
-                    duration=clip_duration,
-                    activity=activity or (),
-                )
-                if inspect.isawaitable(clip):
-                    clip = await clip
-                if clip is not None:
-                    return clip
+                if callable(info_fn):
+                    info = info_fn(
+                        camera_id,
+                        at,
+                        duration=clip_duration,
+                        activity=activity or (),
+                    )
+                    if inspect.isawaitable(info):
+                        info = await info
+                    if info is not None:
+                        info_window = getattr(info, "window", None)
+                        return getattr(info, "path", None), (
+                            info_window if isinstance(info_window, TimeWindow) else None
+                        )
+                else:
+                    clip = recorder.clip_window(
+                        camera_id,
+                        at,
+                        duration=clip_duration,
+                        activity=activity or (),
+                    )
+                    if inspect.isawaitable(clip):
+                        clip = await clip
+                    if clip is not None:
+                        # A legacy buffered double only returns a path: the
+                        # resolved window is the best available span.
+                        return clip, window
             except Exception as clip_err:  # noqa: BLE001 - try the live fallback
                 logger.debug("Buffered local clip unavailable for %s: %s", camera_id, clip_err)
         manager = getattr(app.state, "native_stream_manager", None)
         clip_fn = getattr(manager, "clip", None) if manager is not None else None
         if callable(clip_fn):
-            return await clip_fn(camera_id, duration)
-        return None
+            return await clip_fn(camera_id, duration), None
+        return None, None
 
     async def _record_local_clip(
         camera_id: str,
@@ -1518,10 +1798,15 @@ def create_app(
         *,
         window: TimeWindow | None = None,
         activity: list[datetime] | None = None,
-    ) -> str | None:
-        """Capture and move a local clip under the persistent media root."""
+    ) -> tuple[str | None, TimeWindow | None]:
+        """Capture and move a local clip under the persistent media root.
+
+        Returns the media URI and the actual persisted span when it can be
+        established from the encoder result or a duration probe.
+        """
+        requested_at = datetime.now(UTC)
         try:
-            source = await _acquire_local_clip(
+            source, clip_window = await _acquire_local_clip(
                 camera_id,
                 at,
                 duration,
@@ -1531,9 +1816,9 @@ def create_app(
             )
         except Exception as clip_err:  # noqa: BLE001 - clip is best effort
             logger.warning("Local candidate clip capture failed for %s: %s", camera_id, clip_err)
-            return None
+            return None, None
         if source is None:
-            return None
+            return None, None
         source_path: Path | None = None
         try:
             if isinstance(source, (bytes, bytearray)):
@@ -1558,12 +1843,15 @@ def create_app(
                         await asyncio.to_thread(source_path.unlink)
             else:
                 await asyncio.to_thread(dest.write_bytes, data)
-            return f"/media/events/{dest.name}"
         except OSError as clip_err:
             logger.warning(
                 "Local candidate clip persistence failed for %s: %s", camera_id, clip_err
             )
-            return None
+            return None, None
+        return (
+            f"/media/events/{dest.name}",
+            await _probe_local_clip_window(dest, clip_window, requested_at),
+        )
 
     def _dedupe_window() -> float:
         return float(
@@ -1681,8 +1969,11 @@ def create_app(
                     dropped_media: Any = None
                     with suppress(asyncio.CancelledError, Exception):
                         dropped_media = await ring_clip_task
-                    if isinstance(dropped_media, str):
-                        for path in media_path_candidates(dropped_media, media_dir):
+                    dropped_uri = (
+                        dropped_media[0] if isinstance(dropped_media, tuple) else dropped_media
+                    )
+                    if isinstance(dropped_uri, str):
+                        for path in media_path_candidates(dropped_uri, media_dir):
                             with suppress(OSError):
                                 await asyncio.to_thread(path.unlink)
                 if recorder is not None:
@@ -1717,9 +2008,9 @@ def create_app(
                     logger.debug("Local detection AI counter failed: %s", note_err)
 
             if ring_clip_task is not None:
-                media_uri = await ring_clip_task
+                media_uri, clip_window = await ring_clip_task
             else:
-                media_uri = await _record_local_clip(
+                media_uri, clip_window = await _record_local_clip(
                     camera_id,
                     at,
                     duration,
@@ -1730,11 +2021,42 @@ def create_app(
                 )
             if media_uri is not None:
                 event.media_uri = media_uri
-                if isinstance(event.metadata, dict) and camera_has_buffer:
-                    # The buffered encoder was given this exact resolved window.
-                    event.metadata["clip_started_at"] = story_window.start.isoformat()
-                    event.metadata["clip_duration_seconds"] = story_window.duration_seconds
-                    event.metadata["clip_source"] = "buffer"
+                if isinstance(event.metadata, dict):
+                    if isinstance(clip_window, TimeWindow):
+                        # The persisted clip is the source of truth: replace the
+                        # requested analysis span with the actual media span.
+                        requested_window = story_window
+                        story_window = clip_window
+                        story_activity = [
+                            moment
+                            for moment in story_activity
+                            if story_window.start <= moment <= story_window.end
+                        ]
+                        event.metadata["story_window"] = _window_payload(story_window)
+                        event.metadata["story_activity"] = [
+                            moment.isoformat() for moment in story_activity
+                        ]
+                        event.metadata["clip_started_at"] = story_window.start.isoformat()
+                        event.metadata["clip_duration_seconds"] = story_window.duration_seconds
+                        event.metadata["clip_source"] = "buffer"
+                        underflow = (
+                            story_window.duration_seconds < requested_window.duration_seconds - 0.75
+                        )
+                        pre_roll_missing = story_window.start > requested_window.start + (
+                            timedelta(seconds=0.5)
+                        )
+                        event.metadata["clip_partial"] = underflow or pre_roll_missing
+                        if underflow:
+                            event.metadata["clip_partial_reason"] = "buffer_underflow"
+                        elif pre_roll_missing:
+                            event.metadata["clip_partial_reason"] = "pre_roll_unavailable"
+                        else:
+                            event.metadata["clip_partial_reason"] = None
+                    elif camera_has_buffer:
+                        # No trustworthy span: do not claim a duration the media
+                        # cannot prove. `_on_clip_ready` probes the file instead.
+                        event.metadata["clip_partial"] = True
+                        event.metadata["clip_partial_reason"] = "media_duration_unavailable"
                 if active_repo is not None:
                     await active_repo.save(event)
                 if recorder is not None:
@@ -1785,10 +2107,13 @@ def create_app(
     )
     app.state.config_path = resolved_config_path
     app.state.is_configured = is_configured
+    app.state.config_load_error = config_load_error
+    app.state.notification_runtime = notification
     app.state.repository = active_repo
     app.state.event_service = active_event_service
     app.state.broadcast_event = _broadcast_event
     app.state.media_dir = media_dir
+    app.state.clip_duration_probe = lambda path: _story_clip_extractor().probe_duration(path)
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
     app.state.broadcast_hub = SSEBroadcastHub()

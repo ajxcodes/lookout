@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from lookout import __version__
-from lookout.adapters.native_stream_manager import redact_error
+from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
+from lookout.config.compat import CONFIG_LOAD_FAILED_REASON
 from lookout.config.schema import RuntimeHealthConfig
 from lookout.domain.local_detection import uses_cloud_events
 
@@ -28,6 +29,24 @@ REASON_DATABASE_UNWRITABLE = "database_unwritable"
 REASON_DATABASE_PROBE_TIMEOUT = "database_probe_timeout"
 REASON_NO_EVENTS_INGESTED = "no_events_ingested"
 REASON_AI_CASCADE_DEGRADED = "ai_cascade_degraded"
+REASON_RTSP_PORT_IN_USE = "rtsp_port_in_use"
+REASON_RTSP_PORT_FALLBACK = "rtsp_port_fallback"
+REASON_RECORDING_RTSP_PORT_CONFLICT = "continuous_recording_rtsp_port_conflict"
+_DEGRADED_REASONS = frozenset({REASON_AI_CASCADE_DEGRADED, REASON_RTSP_PORT_FALLBACK})
+_DEGRADED_REASON_PREFIXES = (
+    "notification_target_unsupported:",
+    "notification_dispatch_failed:",
+)
+_DEGRADED_EXACT_REASONS = frozenset({"notifications_unconfigured"})
+
+
+def _is_degraded_reason(reason: str) -> bool:
+    return (
+        reason in _DEGRADED_REASONS
+        or reason in _DEGRADED_EXACT_REASONS
+        or reason.startswith(_DEGRADED_REASON_PREFIXES)
+    )
+
 
 Clock = Callable[[], datetime]
 ProcessReader = Callable[[], Any]
@@ -211,11 +230,67 @@ class RuntimeHealthProbe:
     # Helpers
     # ------------------------------------------------------------------
     def _shallow(self) -> dict[str, Any]:
+        load_error = getattr(self.state, "config_load_error", None)
+        if isinstance(load_error, dict) and load_error:
+            fields = [str(field) for field in (load_error.get("fields") or [])]
+            reasons = (
+                [f"{CONFIG_LOAD_FAILED_REASON}:{field}" for field in fields]
+                if fields
+                else [CONFIG_LOAD_FAILED_REASON]
+            )
+            return {
+                "status": "degraded",
+                "configured": False,
+                "version": __version__,
+                "reasons": reasons,
+                "checks": {
+                    "config": {
+                        "ok": False,
+                        "path": load_error.get("path"),
+                        "fields": fields,
+                        "reason": load_error.get("cause"),
+                        "detail": load_error.get("detail"),
+                    },
+                    "notifications": {
+                        "ok": False,
+                        "configured": False,
+                        "reasons": [CONFIG_LOAD_FAILED_REASON],
+                    },
+                },
+            }
         return {
             "status": "ok",
             "configured": bool(getattr(self.state, "is_configured", False)),
             "version": __version__,
         }
+
+    def _notification_status(self) -> dict[str, Any] | None:
+        """Return the notification runtime snapshot; never raise into ``/health``."""
+        runtime = getattr(self.state, "notification_runtime", None)
+        if runtime is None:
+            return None
+        try:
+            snapshot = runtime.status()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
+
+    def _shallow_with_notifications(self) -> dict[str, Any]:
+        payload = self._shallow()
+        snapshot = self._notification_status()
+        if snapshot is None:
+            return payload
+        checks = payload.setdefault("checks", {})
+        checks["notifications"] = snapshot
+        reasons = list(payload.get("reasons") or [])
+        for reason in snapshot.get("reasons") or []:
+            if reason not in reasons:
+                reasons.append(reason)
+        if reasons:
+            payload["reasons"] = reasons
+            if payload.get("status") == "ok":
+                payload["status"] = "degraded"
+        return payload
 
     def _cameras(self) -> list[Any]:
         config = getattr(self.state, "config", None)
@@ -425,7 +500,9 @@ class RuntimeHealthProbe:
             "buffer_pressure_cameras": [],
             "local_candidates": 0,
             "deduped": 0,
+            "sampling_errors": 0,
             "unhealthy_cameras": [],
+            "failure_reasons": {},
         }
         if recorder is None:
             return block
@@ -442,12 +519,14 @@ class RuntimeHealthProbe:
         cameras: dict[str, Any] = {}
         pressure_cameras: list[str] = []
         unhealthy: list[str] = []
+        failure_reasons: dict[str, str] = {}
         total_bytes = 0
         total_candidates = 0
         total_deduped = 0
         total_ai_runs = 0
         total_ai_classified = 0
         total_recorded = 0
+        total_sampling_errors = 0
         required = False
         for camera_id, entry in status.items():
             if not isinstance(entry, dict):
@@ -466,9 +545,11 @@ class RuntimeHealthProbe:
             ai_runs = int(local.get("ai_runs") or 0)
             ai_classified = int(local.get("ai_classified") or 0)
             recorded = int(local.get("recorded") or 0)
+            sampling_errors = int(local.get("sampling_errors") or 0)
             cameras[cid] = {
                 "state": entry.get("state"),
                 "running": bool(entry.get("running", False)),
+                "failure_reason": entry.get("failure_reason"),
                 "buffer_frames": frames,
                 "buffer_bytes": buffer_bytes,
                 "pressure": bool(buffer.get("pressure", False)),
@@ -481,10 +562,24 @@ class RuntimeHealthProbe:
                 "ai_classified": ai_classified,
                 "ai_skipped": int(local.get("ai_skipped") or 0),
                 "recorded": recorded,
+                "sampling_errors": sampling_errors,
+                "dropped_busy": int(local.get("dropped_busy") or 0),
+                "consecutive_sampling_failures": int(
+                    local.get("consecutive_sampling_failures") or 0
+                ),
+                "sampling_interval_seconds": local.get("sampling_interval_seconds"),
+                "threshold": local.get("threshold"),
+                "min_frames": local.get("min_frames"),
+                "cooldown_seconds": local.get("cooldown_seconds"),
                 "last_motion_at": local.get("last_motion_at"),
                 "last_ai_at": local.get("last_ai_at"),
                 "last_recorded_at": local.get("last_recorded_at"),
                 "last_sampling_error": local.get("last_sampling_error"),
+                "last_sampling_error_at": local.get("last_sampling_error_at"),
+                "last_successful_sample_at": local.get("last_successful_sample_at"),
+                "last_sampling_recovered_at": local.get("last_sampling_recovered_at"),
+                "sampling_status": local.get("sampling_status"),
+                "sampling_status_detail": local.get("sampling_status_detail"),
             }
             total_bytes += buffer_bytes
             total_candidates += candidates
@@ -492,6 +587,7 @@ class RuntimeHealthProbe:
             total_ai_runs += ai_runs
             total_ai_classified += ai_classified
             total_recorded += recorded
+            total_sampling_errors += sampling_errors
             if entry.get("enabled") or local.get("enabled"):
                 required = True
             if buffer.get("pressure"):
@@ -502,6 +598,7 @@ class RuntimeHealthProbe:
                 and entry.get("state") == "unhealthy"
             ):
                 unhealthy.append(cid)
+                failure_reasons[cid] = str(entry.get("failure_reason") or "")
 
         block.update(
             {
@@ -512,10 +609,12 @@ class RuntimeHealthProbe:
                 "buffer_pressure_cameras": sorted(pressure_cameras),
                 "local_candidates": total_candidates,
                 "deduped": total_deduped,
+                "sampling_errors": total_sampling_errors,
                 "ai_runs": total_ai_runs,
                 "ai_classified": total_ai_classified,
                 "recorded": total_recorded,
                 "unhealthy_cameras": sorted(unhealthy),
+                "failure_reasons": failure_reasons,
             }
         )
         return block
@@ -524,7 +623,7 @@ class RuntimeHealthProbe:
         config = getattr(self.state, "config", None)
         cameras = self._cameras()
         if config is None or not self.config.enabled or not cameras:
-            return self._shallow()
+            return self._shallow_with_notifications()
 
         now = _as_utc(self.clock()) or datetime.now(UTC)
         reasons: list[str] = []
@@ -654,9 +753,25 @@ class RuntimeHealthProbe:
                 f"(threshold {self.config.max_event_age_seconds:.0f}s)"
             )
 
+        # Embedded go2rtc RTSP listener state (#240): a failed bind is a hard
+        # reason; a verified fallback port is a degraded (200) reason.
+        manager = self._stream_manager()
+        if manager is not None:
+            if getattr(manager, "rtsp_bound", None) is False:
+                reasons.append(REASON_RTSP_PORT_IN_USE)
+            elif getattr(manager, "running", False) and bool(
+                getattr(manager, "rtsp_port_conflict", False)
+            ):
+                reasons.append(REASON_RTSP_PORT_FALLBACK)
+
         recording = await self._recording_health(getattr(self.state, "continuous_recorder", None))
-        for camera_id in recording.pop("unhealthy_cameras", []):
-            reasons.append(f"continuous_recording_unhealthy:{camera_id}")
+        unhealthy_cameras = recording.pop("unhealthy_cameras", [])
+        recording_failure_reasons = recording.pop("failure_reasons", {}) or {}
+        for camera_id in unhealthy_cameras:
+            if recording_failure_reasons.get(str(camera_id)) == "rtsp_port_conflict":
+                reasons.append(f"{REASON_RECORDING_RTSP_PORT_CONFLICT}:{camera_id}")
+            else:
+                reasons.append(f"continuous_recording_unhealthy:{camera_id}")
         # Merge the detection block into the sibling per-camera payload so the
         # #176 watchdog and the recording summary expose the same evidence.
         recording_cameras = recording.get("cameras")
@@ -669,7 +784,12 @@ class RuntimeHealthProbe:
         ai_health = self._ai_health()
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
-        hard_reasons = [reason for reason in reasons if reason != REASON_AI_CASCADE_DEGRADED]
+        notification_status = self._notification_status()
+        if notification_status is not None:
+            for reason in notification_status.get("reasons") or []:
+                if reason not in reasons:
+                    reasons.append(reason)
+        hard_reasons = [reason for reason in reasons if not _is_degraded_reason(reason)]
         status = "unhealthy" if hard_reasons else ("degraded" if reasons else "ok")
 
         payload: dict[str, Any] = {
@@ -734,6 +854,10 @@ class RuntimeHealthProbe:
             },
             "reasons": reasons,
         }
+        if notification_status is not None:
+            payload["checks"]["notifications"] = notification_status
+        if manager is not None:
+            payload["checks"]["stream_manager"] = rtsp_diagnostics(manager)
         if isinstance(ai_health, dict):
             payload["checks"]["ai"] = ai_health
         return payload

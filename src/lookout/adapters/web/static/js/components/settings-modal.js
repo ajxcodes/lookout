@@ -332,6 +332,20 @@ export class SettingsModal {
         }
       });
     }
+
+    // A rotation can make the 11-tab strip overflow; keep the fade affordance
+    // truthful without touching the sticky/layout contract. Resize fires at
+    // frame rate while dragging, so coalesce the re-measure.
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      let navResizeTimer = null;
+      window.addEventListener("resize", () => {
+        if (navResizeTimer) clearTimeout(navResizeTimer);
+        navResizeTimer = setTimeout(() => {
+          navResizeTimer = null;
+          this._syncNavAffordance();
+        }, 100);
+      });
+    }
   }
 
   _emitFocusViewChange() {
@@ -459,6 +473,24 @@ export class SettingsModal {
     panels.forEach((panel) => {
       panel.hidden = panel.dataset.settingsPanel !== key;
     });
+    const active = Array.from(this._allTabs()).find(
+      (tab) => tab.dataset.settingsTab === key
+    );
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest", inline: "center" });
+    }
+    this._syncNavAffordance();
+  }
+
+  /** Toggle the overflow fade from real layout metrics, never from markup. */
+  _syncNavAffordance() {
+    if (!this.modal) return;
+    const nav = this.modal.querySelector(".settings-nav");
+    if (!nav) return;
+    if (!Number.isFinite(Number(nav.scrollWidth)) || !Number.isFinite(Number(nav.clientWidth))) {
+      return;
+    }
+    nav.dataset.scrollable = nav.scrollWidth > nav.clientWidth + 2 ? "true" : "false";
   }
 
   _setPanelStatus(key, message) {
@@ -541,6 +573,7 @@ export class SettingsModal {
     this._loadedSections = new Set();
     this._loadingSections = new Set();
     await this.activateSection(this._initialSection());
+    this._syncNavAffordance();
   }
 
   close() {

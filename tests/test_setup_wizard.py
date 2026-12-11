@@ -70,32 +70,45 @@ def test_setup_test_camera_stream_validation(unconfigured_app) -> None:
     assert response.status_code == 200 and response.json()["reachable"] is True
 
 
-def test_setup_test_notification_ping(unconfigured_app) -> None:
-    """TR-14: Verify POST /api/setup/test-notification dispatches test ping."""
+def test_setup_test_notification_ping(unconfigured_app, monkeypatch: pytest.MonkeyPatch) -> None:
+    """TR-14: Verify POST /api/setup/test-notification dispatches a real ping."""
     app, _ = unconfigured_app
     client = TestClient(app)
+    posts: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+
+    async def fake_post(self, url, *args, **kwargs):
+        posts.append(str(url))
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     response = client.post(
         "/api/setup/test-notification",
-        json={"target_type": "webhook", "destination": "http://localhost:8080/test-webhook"},
+        json={"target_type": "ntfy", "destination": "http://ntfy.local:8089/cameras"},
     )
-    assert response.status_code == 200 and response.json()["sent"] is True
+    body = response.json()
+    assert response.status_code == 200
+    assert len(posts) == 1
+    assert body["sent"] is True and body["status_code"] == 200
 
 
 def test_setup_notification_probe_reports_invalid_destination_and_delivery_failure(
     unconfigured_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """TR-15: an invalid webhook and a delivery exception both report sent: false."""
+    """TR-15: an unsupported type and a delivery exception both report sent: false."""
     app, _ = unconfigured_app
     client = TestClient(app)
 
-    invalid = client.post(
+    unsupported = client.post(
         "/api/setup/test-notification",
-        json={"target_type": "webhook", "destination": "not-a-url"},
+        json={"target_type": "webhook", "destination": "http://localhost:8080/webhook"},
     )
-    invalid_body = invalid.json()
-    assert invalid.status_code == 200
-    assert invalid_body["sent"] is False
-    assert "success" not in invalid_body["message"].lower()
+    unsupported_body = unsupported.json()
+    assert unsupported.status_code == 200
+    assert unsupported_body["sent"] is False
+    assert "success" not in unsupported_body["message"].lower()
 
     async def failing_post(self, *args, **kwargs):
         raise httpx.ConnectError("connection refused")
@@ -103,7 +116,7 @@ def test_setup_notification_probe_reports_invalid_destination_and_delivery_failu
     monkeypatch.setattr(httpx.AsyncClient, "post", failing_post)
     failed = client.post(
         "/api/setup/test-notification",
-        json={"target_type": "webhook", "destination": "http://localhost:9999/alert"},
+        json={"target_type": "ntfy", "destination": "http://localhost:9999/alert"},
     )
     failed_body = failed.json()
     assert failed.status_code == 200
@@ -212,14 +225,14 @@ def test_setup_finalize_generates_valid_yaml(unconfigured_app) -> None:
             {
                 "id": "alice",
                 "name": "Alice Smith",
-                "notification_targets": ["default-webhook"],
+                "notification_targets": ["ntfy-cameras"],
             }
         ],
         "notification_targets": [
             {
-                "name": "default-webhook",
-                "target_type": "webhook",
-                "destination": "http://localhost:8080/alert",
+                "name": "ntfy-cameras",
+                "target_type": "ntfy",
+                "destination": "http://ntfy.local:8089/cameras",
             }
         ],
     }
@@ -244,8 +257,8 @@ def _wizard_payload() -> dict[str, Any]:
         "notification_targets": [
             {
                 "name": "default-target",
-                "target_type": "webhook",
-                "destination": "http://localhost:8080/webhook",
+                "target_type": "ntfy",
+                "destination": "http://ntfy.local:8089/cameras",
             }
         ],
         "storage": {
@@ -510,3 +523,202 @@ def test_finalize_keeps_explicit_body_credentials(tmp_path: Path) -> None:
     assert app.state.config.wyze.auth_token == "EXPLICIT_A"
     saved = yaml.safe_load(target_path.read_text(encoding="utf-8"))
     assert saved["wyze"]["auth_token"] == "EXPLICIT_A"
+
+
+def test_setup_test_notification_ping_makes_real_ntfy_request(
+    unconfigured_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-15: the ntfy test ping performs one real request and reports 200."""
+    app, _ = unconfigured_app
+    client = TestClient(app)
+    posts: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+
+    async def fake_post(self, url, *args, **kwargs):
+        posts.append(str(url))
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    response = client.post(
+        "/api/setup/test-notification",
+        json={"target_type": "ntfy", "destination": "http://ntfy.local:8089/cameras"},
+    )
+    body = response.json()
+    assert len(posts) == 1
+    assert response.json()["sent"] is True and body["status_code"] == 200
+
+
+def test_setup_test_notification_ping_reports_non_2xx(
+    unconfigured_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-16: a non-2xx ntfy response is reported as a failure."""
+    app, _ = unconfigured_app
+    client = TestClient(app)
+
+    class FakeResponse:
+        status_code = 500
+
+    async def fake_post(self, url, *args, **kwargs):
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    response = client.post(
+        "/api/setup/test-notification",
+        json={"target_type": "ntfy", "destination": "http://ntfy.local:8089/cameras"},
+    )
+    body = response.json()
+    assert body["sent"] is False and body["status_code"] == 500
+
+
+def test_setup_test_notification_rejects_unsupported_target_type(
+    unconfigured_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-17: an unimplemented target type is rejected without a request."""
+    app, _ = unconfigured_app
+    client = TestClient(app)
+    posts: list[str] = []
+
+    async def fake_post(self, url, *args, **kwargs):
+        posts.append(str(url))
+        return None
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    response = client.post(
+        "/api/setup/test-notification",
+        json={"target_type": "webhook", "destination": "http://localhost:8080/webhook"},
+    )
+    body = response.json()
+    assert body["sent"] is False
+    assert "unsupported" in body["message"].lower()
+    assert posts == []
+
+
+def _existing_ntfy_config(tmp_path: Path) -> tuple[TestClient, Any, Path]:
+    target_path = tmp_path / "config.yaml"
+    target_path.write_text(
+        yaml.safe_dump(
+            {
+                "system_name": "Existing Lookout",
+                "cameras": [{"id": "cam1", "name": "Cam", "stream_url": "rtsp://example/cam1"}],
+                "notification_targets": [
+                    {
+                        "name": "ntfy-cameras",
+                        "target_type": "ntfy",
+                        "destination": "http://ntfy.local:8089/cameras",
+                        "min_threat_level": 0,
+                        "enabled": True,
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    app = create_app(
+        config=None,
+        repository=InMemoryEventRepository(),
+        config_path=target_path,
+    )
+    return TestClient(app), app, target_path
+
+
+def test_setup_finalize_preserves_existing_ntfy_target(tmp_path: Path) -> None:
+    """TR-18: an empty submitted list preserves the on-disk ntfy target byte-for-byte."""
+    client, _app, target_path = _existing_ntfy_config(tmp_path)
+    before = target_path.read_bytes()
+
+    response = client.post("/api/setup/finalize", json={"notification_targets": []})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["changed"] is False
+    after = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+    assert after["notification_targets"][0]["destination"] == "http://ntfy.local:8089/cameras"
+    assert after["notification_targets"][0]["target_type"] == "ntfy"
+    assert target_path.read_bytes() == before
+
+
+def test_setup_finalize_rejects_enabled_unsupported_target_with_422(
+    tmp_path: Path,
+) -> None:
+    """TR-19: an enabled webhook target is refused instead of persisted."""
+    client, _app, target_path = _existing_ntfy_config(tmp_path)
+
+    response = client.post(
+        "/api/setup/finalize",
+        json={
+            "notification_targets": [
+                {
+                    "name": "home-assistant-webhook",
+                    "target_type": "webhook",
+                    "destination": "http://localhost:8080/webhook",
+                    "enabled": True,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 422
+    assert "ntfy" in response.json()["detail"]
+    assert (
+        yaml.safe_load(target_path.read_text(encoding="utf-8"))["notification_targets"][0][
+            "target_type"
+        ]
+        == "ntfy"
+    )
+
+
+def test_setup_finalize_refuses_config_written_by_newer_lookout(tmp_path: Path) -> None:
+    """TR-20: an unknown field marks the document as written by a newer build."""
+    target_path = tmp_path / "config.yaml"
+    original = (
+        "system_name: Lookout\n"
+        "future_field: true\n"
+        "notification_targets:\n"
+        "- name: ntfy-cameras\n"
+        "  target_type: ntfy\n"
+        "  destination: http://ntfy.local:8089/cameras\n"
+    )
+    target_path.write_text(original, encoding="utf-8")
+    app = create_app(
+        config=None,
+        repository=InMemoryEventRepository(),
+        config_path=target_path,
+    )
+    client = TestClient(app)
+
+    response = client.post("/api/setup/finalize", json={})
+
+    assert response.status_code == 422
+    assert "newer Lookout" in response.json()["detail"]
+    assert target_path.read_text(encoding="utf-8") == original
+
+
+def test_setup_finalize_rebinds_notification_runtime_without_restart(
+    tmp_path: Path,
+) -> None:
+    """TR-21: finalize swaps the runtime and rebinds the event service."""
+    client, app, _target_path = _existing_ntfy_config(tmp_path)
+    old_runtime = app.state.notification_runtime
+
+    response = client.post(
+        "/api/setup/finalize",
+        json={
+            "notification_targets": [
+                {
+                    "name": "ntfy-cameras",
+                    "target_type": "ntfy",
+                    "destination": "http://ntfy.local:8089/cameras-new",
+                    "min_threat_level": 0,
+                    "enabled": True,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    new_runtime = app.state.notification_runtime
+    assert new_runtime is not old_runtime
+    assert app.state.event_service.notification is app.state.notification_runtime
+    assert new_runtime.dispatcher.topic_url.endswith("/cameras-new")

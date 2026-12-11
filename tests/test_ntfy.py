@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from lookout.adapters.ntfy import NtfyDispatcher
+from lookout.adapters.memory import InMemoryEventRepository
+from lookout.adapters.ntfy import NotificationRuntime, NtfyDispatcher
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
+from lookout.domain.service import EventProcessingService
 
 
 @pytest.mark.asyncio
@@ -57,3 +60,94 @@ async def test_ntfy_multi_object_and_threat_emojis_standalone() -> None:
 
     assert ok is True
     assert captured.get("x-sequence-id") == event.id
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class _FakeClient:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        self.posts: list[str] = []
+
+    async def post(self, url: str, **kwargs: object) -> _FakeResponse:
+        self.posts.append(str(url))
+        return _FakeResponse(self.status_code)
+
+
+def _event() -> CameraEvent:
+    return CameraEvent(
+        id="evt-ntfy-242",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.HIGH,
+        summary="Person detected at cam1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_ntfy_dispatch_non_2xx_logs_redacted_destination(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TR-11: a 5xx logs the redacted destination, never the topic path."""
+    client = _FakeClient(500)
+    dispatcher = NtfyDispatcher(destination="http://ntfy.local:8089/cameras", client=client)
+
+    with caplog.at_level(logging.WARNING):
+        ok = await dispatcher.send_notification(_event())
+
+    assert ok is False
+    assert "http://ntfy.local:8089/<redacted>" in caplog.text
+    assert "/cameras" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ntfy_ping_reports_non_2xx_status() -> None:
+    """TR-12: ping performs a request and reports a non-2xx status."""
+    client = _FakeClient(500)
+    dispatcher = NtfyDispatcher(destination="http://ntfy.local:8089/cameras", client=client)
+
+    result = await dispatcher.ping()
+
+    assert result["sent"] is False and result["status_code"] == 500
+
+
+@pytest.mark.asyncio
+async def test_notification_runtime_records_failure_status() -> None:
+    """TR-13: the runtime exposes the failed status instead of discarding it."""
+    dispatcher = NtfyDispatcher(
+        destination="http://ntfy.local:8089/cameras", client=_FakeClient(500)
+    )
+    runtime = NotificationRuntime(
+        dispatcher=dispatcher,
+        target_name="ntfy-cameras",
+        target_type="ntfy",
+        destination="http://ntfy.local:8089/cameras",
+    )
+
+    await runtime.send_notification(_event(), target="default")
+
+    assert runtime.status()["ok"] is False
+    assert runtime.status()["last_status_code"] == 500
+
+
+@pytest.mark.asyncio
+async def test_process_event_invokes_dispatcher_exactly_once() -> None:
+    """TR-14: a qualifying event dispatches once to the configured ntfy URL."""
+    client = _FakeClient(200)
+    dispatcher = NtfyDispatcher(destination="http://ntfy.local:8089/cameras", client=client)
+    runtime = NotificationRuntime(
+        dispatcher=dispatcher,
+        target_name="ntfy-cameras",
+        target_type="ntfy",
+        destination="http://ntfy.local:8089/cameras",
+    )
+    service = EventProcessingService(repository=InMemoryEventRepository(), notification=runtime)
+
+    await service.process_event(_event())
+
+    assert len(client.posts) == 1
+    assert client.posts[0] == "http://ntfy.local:8089/cameras"

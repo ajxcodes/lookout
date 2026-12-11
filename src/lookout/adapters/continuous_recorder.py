@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import io
+import json
 import logging
 import os
 import subprocess
@@ -13,13 +14,14 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from PIL import Image
 
+from lookout.adapters.native_stream_manager import redact_error
 from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.config.schema import (
     RING_CONTINUOUS_UNSUPPORTED_REASON,
@@ -49,6 +51,52 @@ _MOTION_THUMBNAIL_SIZE = (64, 64)
 _DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
 _DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
 _DEFAULT_CAMERA_SENSITIVITY = 0.5
+
+# Age formatting bounds for the sampling-health wording. Seconds are shown
+# below ``90``, minutes below ``90`` minutes, hours below ``48`` hours, and
+# whole days above that so a stale camera reads at a glance.
+_AGE_MAX_SECONDS = 90.0
+_AGE_MAX_MINUTES = 90.0
+_AGE_MAX_HOURS = 48.0
+_SECONDS_PER_MINUTE = 60.0
+_MINUTES_PER_HOUR = 60.0
+_HOURS_PER_DAY = 24.0
+
+# Sampling status tokens and fallbacks shared by status and health payloads.
+_SAMPLING_STATUS_FAILING = "failing"
+_SAMPLING_STATUS_OK = "ok"
+_SAMPLING_STATUS_UNKNOWN = "unknown"
+_SAMPLING_UNKNOWN_DETAIL = "awaiting first sample"
+_SAMPLING_ERROR_FALLBACK = "capture_error"
+
+# Continuous-recorder failure classification. These reasons let health/status
+# distinguish an RTSP port collision from a missing go2rtc stream.
+FAILURE_RTSP_PORT_CONFLICT = "rtsp_port_conflict"
+FAILURE_STREAM_MISSING = "stream_missing"
+FAILURE_AUTH = "auth_failed"
+FAILURE_UNREACHABLE = "unreachable"
+FAILURE_UNKNOWN = "unknown"
+
+
+def classify_recorder_failure(stderr: str | None, *, rtsp_bound: bool | None = True) -> str:
+    """Classify ffmpeg/failure text into an actionable recording failure reason."""
+    text = (stderr or "").lower()
+    if rtsp_bound is False or "address already in use" in text:
+        return FAILURE_RTSP_PORT_CONFLICT
+    if ("describe" in text and "404" in text) or "404 not found" in text:
+        return FAILURE_STREAM_MISSING
+    if "401" in text or "unauthorized" in text:
+        return FAILURE_AUTH
+    if (
+        "connection refused" in text
+        or "connection reset" in text
+        or "timed out" in text
+        or "timeout" in text
+        or "could not connect" in text
+        or "connection failure" in text
+    ):
+        return FAILURE_UNREACHABLE
+    return FAILURE_UNKNOWN
 
 
 def _awaitable_dict_cls() -> Any:
@@ -96,6 +144,16 @@ class LocalCandidate:
     clip_seconds: float = 0.0
 
 
+@dataclass(frozen=True)
+class ClipWindowInfo:
+    """The actual encoded media span of one buffered clip."""
+
+    path: Path
+    window: TimeWindow
+    partial: bool = False
+    partial_reason: str | None = None
+
+
 @dataclass
 class _LocalDetectionMetrics:
     candidates: int = 0
@@ -112,12 +170,100 @@ class _LocalDetectionMetrics:
     last_ai_at: datetime | None = None
     last_recorded_at: datetime | None = None
     last_sampling_error: str | None = None
+    consecutive_sampling_failures: int = 0
+    last_sampling_error_at: datetime | None = None
+    last_successful_sample_at: datetime | None = None
+    last_sampling_recovered_at: datetime | None = None
 
 
 def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _ffprobe_for(ffmpeg_path: str) -> str:
+    """Derive the ffprobe sibling for a configured ffmpeg binary."""
+    path = Path(str(ffmpeg_path))
+    name = path.name
+    if name.startswith("ffmpeg"):
+        return str(path.with_name(name.replace("ffmpeg", "ffprobe", 1)))
+    return "ffprobe"
+
+
+def _probe_duration(path: Path, *, ffmpeg_path: str = "ffmpeg") -> float | None:
+    """Return the media duration in seconds, or ``None`` when it cannot be read."""
+    try:
+        completed = subprocess.run(
+            [
+                _ffprobe_for(ffmpeg_path),
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    raw = completed.stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    try:
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            duration = float(parsed["format"]["duration"])
+        else:
+            duration = float(raw)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return duration if duration > 0 else None
+
+
+def _format_age_seconds(seconds: float) -> str:
+    """Render a non-negative age as seconds, minutes, hours, or days."""
+    value = max(0.0, float(seconds))
+    if value < _AGE_MAX_SECONDS:
+        return f"{int(value)}s"
+    minutes = value / _SECONDS_PER_MINUTE
+    if minutes < _AGE_MAX_MINUTES:
+        return f"{int(minutes)}m"
+    hours = minutes / _MINUTES_PER_HOUR
+    if hours < _AGE_MAX_HOURS:
+        return f"{hours:.1f}h"
+    return f"{int(hours / _HOURS_PER_DAY)}d"
+
+
+def _sampling_health(metrics: _LocalDetectionMetrics) -> tuple[str, str]:
+    """Derive an actionable sampling status from the recorded metrics."""
+    now = datetime.now(UTC)
+    streak = metrics.consecutive_sampling_failures
+    if streak > 0:
+        token = metrics.last_sampling_error or _SAMPLING_ERROR_FALLBACK
+        error_at = metrics.last_sampling_error_at
+        age = _format_age_seconds((now - error_at).total_seconds() if error_at else 0.0)
+        return (
+            _SAMPLING_STATUS_FAILING,
+            f"{streak} consecutive capture error(s); last {token} {age} ago; retrying with backoff",
+        )
+    last_success = metrics.last_successful_sample_at
+    if last_success is not None:
+        age = _format_age_seconds((now - last_success).total_seconds())
+        if metrics.last_sampling_recovered_at is not None:
+            token = metrics.last_sampling_error or _SAMPLING_ERROR_FALLBACK
+            return (
+                _SAMPLING_STATUS_OK,
+                f"sampling healthy; last frame {age} ago; recovered from {token}",
+            )
+        return _SAMPLING_STATUS_OK, f"sampling healthy; last frame {age} ago"
+    return _SAMPLING_STATUS_UNKNOWN, _SAMPLING_UNKNOWN_DETAIL
 
 
 _PathBase = type(Path())
@@ -192,6 +338,12 @@ class FrameRing:
         lower = _utc(start)
         upper = _utc(end)
         return [sample for sample in self._samples if lower <= sample.at <= upper]
+
+    def bounds(self) -> tuple[datetime, datetime] | None:
+        """Return the earliest and latest buffered sample times."""
+        if not self._samples:
+            return None
+        return self._samples[0].at, self._samples[-1].at
 
     def stats(self) -> dict[str, Any]:
         """Describe occupancy and pressure for status/health reporting."""
@@ -307,6 +459,9 @@ class ContinuousRecorderService:
         if native_rtsp_port is None:
             native_rtsp_port = 8554
         self.native_rtsp_port = int(native_rtsp_port)
+        # Optional manager owning the embedded go2rtc listener. When present its
+        # effective (possibly fallback) port and bind state win at build time.
+        self.native_stream_manager = kwargs.get("native_stream_manager")
 
         # Cameras.
         cameras = kwargs.get("cameras")
@@ -593,6 +748,7 @@ class ContinuousRecorderService:
             "segments_written": 0,
             "bytes_written": 0,
             "last_error": unsupported_reason if (enabled and not supported) else None,
+            "failure_reason": None,
             "restart_count": 0,
             "backoff_seconds": 1,
         }
@@ -809,7 +965,20 @@ class ContinuousRecorderService:
         """Count a failed sample and retain only a safe token/class name."""
         metrics = self._metrics_for(camera_id)
         metrics.sampling_errors += 1
+        metrics.consecutive_sampling_failures += 1
         metrics.last_sampling_error = token
+        metrics.last_sampling_error_at = datetime.now(UTC)
+
+    def _note_sampling_success(self, camera_id: str) -> int:
+        """Record a successful sample and return the failure streak it broke."""
+        metrics = self._metrics_for(camera_id)
+        streak = metrics.consecutive_sampling_failures
+        now = datetime.now(UTC)
+        if streak > 0:
+            metrics.last_sampling_recovered_at = now
+        metrics.consecutive_sampling_failures = 0
+        metrics.last_successful_sample_at = now
+        return streak
 
     async def _sample_loop(self, camera_id: str) -> None:
         """Sample frames from the camera's provider into its ring."""
@@ -849,16 +1018,36 @@ class ContinuousRecorderService:
                 frame = await result if inspect.isawaitable(result) else result
                 if frame:
                     self.ingest_frame(camera_id, bytes(frame))
+                    streak = self._note_sampling_success(camera_id)
+                    if streak:
+                        logger.info(
+                            "Frame sampling recovered for %s after %d consecutive failure(s)",
+                            camera_id,
+                            streak,
+                        )
                     failures = 0
                 else:
                     failures += 1
                     self._note_sampling_error(camera_id, "empty_frame")
+                    if failures == 1:
+                        logger.warning(
+                            "Frame sampling failed for %s: %s; retrying with backoff",
+                            camera_id,
+                            "empty_frame",
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - sampling is best effort
                 failures += 1
-                self._note_sampling_error(camera_id, type(exc).__name__)
-                logger.debug("Frame sampling failed for %s: %s", camera_id, exc)
+                token = type(exc).__name__
+                self._note_sampling_error(camera_id, token)
+                if failures == 1:
+                    logger.warning(
+                        "Frame sampling failed for %s: %s; retrying with backoff",
+                        camera_id,
+                        token,
+                    )
+                logger.debug("Frame sampling failed for %s: %s", camera_id, redact_error(exc))
             if ring_mode:
                 # Start-to-start cadence: the ~5.8 s Ring snapshot latency is
                 # part of the interval rather than added on top of it.
@@ -1037,6 +1226,7 @@ class ContinuousRecorderService:
         min_frames = self._detection_min_frames(cam) if cam is not None else None
         cooldown = self._detection_cooldown_seconds(cam) if cam is not None else None
         interval = self._detection_interval_seconds(cam) if cam is not None else None
+        sampling_status, sampling_status_detail = _sampling_health(metrics)
         return {
             "enabled": enabled,
             "mode": self._detection_mode(cam) if cam is not None else "cloud",
@@ -1049,6 +1239,7 @@ class ContinuousRecorderService:
             "deduped": metrics.deduped,
             "dropped_busy": metrics.dropped_busy,
             "sampling_errors": metrics.sampling_errors,
+            "consecutive_sampling_failures": metrics.consecutive_sampling_failures,
             "ai_runs": metrics.ai_runs,
             "ai_classified": metrics.ai_classified,
             "ai_skipped": metrics.ai_skipped,
@@ -1066,6 +1257,17 @@ class ContinuousRecorderService:
             if metrics.last_recorded_at is not None
             else None,
             "last_sampling_error": metrics.last_sampling_error,
+            "last_sampling_error_at": metrics.last_sampling_error_at.isoformat()
+            if metrics.last_sampling_error_at is not None
+            else None,
+            "last_successful_sample_at": metrics.last_successful_sample_at.isoformat()
+            if metrics.last_successful_sample_at is not None
+            else None,
+            "last_sampling_recovered_at": metrics.last_sampling_recovered_at.isoformat()
+            if metrics.last_sampling_recovered_at is not None
+            else None,
+            "sampling_status": sampling_status,
+            "sampling_status_detail": sampling_status_detail,
             "last_suppressed_reason": metrics.last_suppressed_reason,
         }
 
@@ -1098,7 +1300,7 @@ class ContinuousRecorderService:
             str(output),
         ]
 
-    def clip_window(
+    def clip_window_info(
         self,
         camera_id: str,
         anchor: datetime,
@@ -1107,12 +1309,11 @@ class ContinuousRecorderService:
         activity: Sequence[datetime] = (),
         wait_for_post: bool = True,
     ) -> Any:
-        """Encode the buffered pre/post window into an MP4 (best effort).
+        """Encode the buffered pre/post window and report the actual media span.
 
-        Returns a ``Path`` when the window can be encoded immediately, ``None``
-        when there is not enough buffered media, or an awaitable that waits for
-        the future post window before encoding. Callers reconcile the two with
-        ``inspect.isawaitable``.
+        Returns a :class:`ClipWindowInfo` when the window can be encoded
+        immediately, ``None`` when there is not enough buffered media, or an
+        awaitable that waits for the future post window before encoding.
         """
         cid = str(camera_id)
         ring = self._rings.get(cid)
@@ -1120,10 +1321,36 @@ class ContinuousRecorderService:
             return None
         policy = self.effective_window_policy(duration)
         anchor_utc = _utc(anchor)
-        window = resolve_window(anchor_utc, activity, policy)
-        timeout = max(10.0, 3.0 * max(1.0, float(duration or window.duration_seconds)))
+        requested = resolve_window(anchor_utc, activity, policy)
+        requested_span = requested.duration_seconds
+        partial = False
+        partial_reason: str | None = None
 
-        def _encode() -> Path | None:
+        # The ring cannot provide frames before its earliest sample. Preserve
+        # the requested span by extending the post side instead of silently
+        # shortening the clip.
+        effective_start = requested.start
+        effective_end = requested.end
+        bounds = ring.bounds()
+        if bounds is not None:
+            earliest = bounds[0]
+            if earliest > effective_start:
+                effective_start = earliest
+                effective_end = max(
+                    effective_end, effective_start + timedelta(seconds=requested_span)
+                )
+            if effective_start > requested.start + timedelta(seconds=0.5):
+                partial = True
+                partial_reason = "pre_roll_unavailable"
+        window = TimeWindow(
+            start=effective_start,
+            end=effective_end,
+            extended_before=requested.extended_before,
+            extended_after=requested.extended_after,
+        )
+        timeout = max(10.0, 3.0 * max(1.0, float(duration or requested_span)))
+
+        def _encode() -> ClipWindowInfo | None:
             samples = ring.between(window.start, window.end)
             if len(samples) < 2:
                 return None
@@ -1132,7 +1359,9 @@ class ContinuousRecorderService:
             stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
             output = output_dir / f"{cid}_buffered_{stamp}.mp4"
             span = (samples[-1].at - samples[0].at).total_seconds()
-            fps = min(30.0, max(1.0, (len(samples) - 1) / span)) if span > 0 else self._buffer_fps()
+            # ``fps = frames / span`` makes the encoded duration follow the
+            # sampled media span instead of overshooting by one frame.
+            fps = min(30.0, max(1.0, len(samples) / span)) if span > 0 else self._buffer_fps()
             cmd = self.build_frame_clip_command(fps, output)
             try:
                 completed = subprocess.run(
@@ -1159,29 +1388,112 @@ class ContinuousRecorderService:
                 return None
             if not output.is_file() or output.stat().st_size == 0:
                 return None
-            return output
+            probed = _probe_duration(output, ffmpeg_path=str(self.ffmpeg_path))
+            actual_end = (
+                samples[0].at + timedelta(seconds=probed)
+                if probed is not None and probed > 0
+                else samples[-1].at
+            )
+            actual = TimeWindow(
+                start=samples[0].at,
+                end=actual_end,
+                extended_before=requested.extended_before,
+                extended_after=requested.extended_after,
+            )
+            if actual.duration_seconds < requested_span - 0.75:
+                return ClipWindowInfo(
+                    path=output,
+                    window=actual,
+                    partial=True,
+                    partial_reason="buffer_underflow",
+                )
+            return ClipWindowInfo(
+                path=output,
+                window=actual,
+                partial=partial,
+                partial_reason=partial_reason,
+            )
 
         now = datetime.now(UTC)
         delay = (window.end - now).total_seconds()
         if wait_for_post and delay > 0:
-            wait_seconds = min(delay, max(0.0, policy.max_side_seconds))
+            wait_seconds = min(delay, max(0.0, float(policy.max_side_seconds), requested_span))
 
-            async def _deferred() -> Path | None:
+            async def _deferred() -> ClipWindowInfo | None:
                 await asyncio.sleep(wait_seconds)
                 return _encode()
 
             return _deferred()
         encoded = _encode()
-        if encoded is None:
+        return encoded
+
+    def clip_window(
+        self,
+        camera_id: str,
+        anchor: datetime,
+        *,
+        duration: float | None = None,
+        activity: Sequence[datetime] = (),
+        wait_for_post: bool = True,
+    ) -> Any:
+        """Encode the buffered pre/post window into an MP4 (best effort).
+
+        Returns a ``Path`` when the window can be encoded immediately, ``None``
+        when there is not enough buffered media, or an awaitable that waits for
+        the future post window before encoding. Callers reconcile the two with
+        ``inspect.isawaitable``.
+        """
+        result = self.clip_window_info(
+            camera_id,
+            anchor,
+            duration=duration,
+            activity=activity,
+            wait_for_post=wait_for_post,
+        )
+        if inspect.isawaitable(result):
+
+            async def _deferred_path() -> Path | None:
+                info = await result
+                return info.path if info is not None else None
+
+            return _deferred_path()
+        if result is None:
             return None
-        return _AwaitablePath(encoded)
+        return _AwaitablePath(result.path)
 
     # ------------------------------------------------------------------
     # FFmpeg command
     # ------------------------------------------------------------------
+    def _effective_rtsp_port(self) -> int:
+        """Return the manager's effective listener port, else the config value."""
+        manager = self.native_stream_manager
+        if manager is not None:
+            port = getattr(manager, "rtsp_port", None)
+            if port is not None:
+                try:
+                    return int(port)
+                except (TypeError, ValueError):
+                    pass
+        return int(self.native_rtsp_port)
+
+    def _rtsp_listener_state(self) -> tuple[bool, str | None]:
+        """Return ``(available, redacted_bind_error)`` for the embedded listener.
+
+        A missing manager or an unverified (``None``) bind state is treated as
+        available; only an explicit ``False`` blocks supervision.
+        """
+        manager = self.native_stream_manager
+        if manager is None:
+            return (True, None)
+        if getattr(manager, "rtsp_bound", None) is False:
+            error = getattr(manager, "last_bind_error", None)
+            return (False, redact_error(error) or None)
+        return (True, None)
+
     def build_ffmpeg_command(self, camera_id: Any, **kwargs: Any) -> list[str]:
         cid = str(camera_id)
-        port = int(kwargs.get("native_rtsp_port", self.native_rtsp_port))
+        explicit_port = kwargs.get("native_rtsp_port")
+        port = int(explicit_port) if explicit_port is not None else self._effective_rtsp_port()
         segment_seconds = int(kwargs.get("segment_seconds", self.segment_seconds))
         output = str(self._segment_path(cid))
 
@@ -1275,6 +1587,7 @@ class ContinuousRecorderService:
         *,
         error: str | None,
         terminate_proc: Any = None,
+        failure_reason: str | None = None,
     ) -> None:
         state = self._state.setdefault(
             camera_id,
@@ -1284,6 +1597,7 @@ class ContinuousRecorderService:
         state["running"] = False
         state["healthy"] = False
         state["last_error"] = error
+        state["failure_reason"] = failure_reason
         if state.get("enabled") and state.get("supported"):
             logger.warning("Continuous recording unhealthy for camera %s: %s", camera_id, error)
         self._healthy_ids.discard(camera_id)
@@ -1456,11 +1770,30 @@ class ContinuousRecorderService:
             await self._notify_preload_change()
             return
 
+        # A failed RTSP bind means ffmpeg would connect to whichever foreign
+        # process owns the port (typically the legacy wyze-bridge go2rtc) and
+        # 404. Refuse to spawn and report an actionable reason instead.
+        listener_available, bind_error = self._rtsp_listener_state()
+        if not listener_available:
+            port = self._effective_rtsp_port()
+            detail = bind_error or "the RTSP listener is not bound"
+            message = (
+                f"Embedded go2rtc RTSP listener is unavailable on 127.0.0.1:{port} "
+                f"({detail}). Another process, commonly the legacy wyze-bridge "
+                "(host-network) go2rtc, owns the port. Stop the legacy bridge or set "
+                "go2rtc.native_rtsp_port to a free port."
+            )
+            await self._mark_unhealthy(
+                cid, error=message, failure_reason=FAILURE_RTSP_PORT_CONFLICT
+            )
+            return
+
         state["state"] = "starting"
         state["enabled"] = True
         state["supported"] = True
         state["unsupported_reason"] = None
         state["last_error"] = None
+        state["failure_reason"] = None
         state["running"] = False
 
         proc: Any | None = None
@@ -1520,7 +1853,15 @@ class ContinuousRecorderService:
                     )
                     if stderr_tail:
                         err = f"{err}: {stderr_tail}"
-                await self._mark_unhealthy(cid, error=err, terminate_proc=proc)
+                failure_reason = classify_recorder_failure(
+                    stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
+                )
+                await self._mark_unhealthy(
+                    cid,
+                    error=err,
+                    terminate_proc=proc,
+                    failure_reason=failure_reason,
+                )
                 return
 
             # Healthy: real segment observed.
@@ -1528,6 +1869,7 @@ class ContinuousRecorderService:
             state["running"] = True
             state["healthy"] = True
             state["last_error"] = None
+            state["failure_reason"] = None
             self._set_healthy(cid, True)
             self._refresh_segment_stats(cid)
             self._start_sampler(cid)
@@ -1558,7 +1900,15 @@ class ContinuousRecorderService:
                 err = f"{err}: {stderr_tail}"
             # Refresh stats in case a final segment landed.
             self._refresh_segment_stats(cid)
-            await self._mark_unhealthy(cid, error=err, terminate_proc=proc)
+            failure_reason = classify_recorder_failure(
+                stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
+            )
+            await self._mark_unhealthy(
+                cid,
+                error=err,
+                terminate_proc=proc,
+                failure_reason=failure_reason,
+            )
             return
 
         except asyncio.CancelledError:

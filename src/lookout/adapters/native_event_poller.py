@@ -154,6 +154,7 @@ class NativeEventPoller:
         wyze_max_pages: int | None = None,
         clip_frame_extractor: Callable[[str, int], list[bytes]] | None = None,
         story_frames_per_clip: int = 12,
+        clip_duration_probe: Callable[[str | Path], float | None] | None = None,
     ) -> None:
         self.config = config
         self.wyze = wyze
@@ -163,6 +164,7 @@ class NativeEventPoller:
         self.on_clip_ready = on_clip_ready
         self.clip_frame_extractor = clip_frame_extractor
         self.story_frames_per_clip = max(1, int(story_frames_per_clip))
+        self.clip_duration_probe = clip_duration_probe
         native = getattr(config, "native", None)
         self.interval = float(
             self._resolve_setting(
@@ -830,9 +832,30 @@ class NativeEventPoller:
         suffix: str,
     ) -> None:
         """Attach the recorded clip window (and sampled frames) to the event."""
+        requested_duration = float(duration)
+        effective_duration = requested_duration
+        partial = False
+        partial_reason: str | None = None
+        if suffix == ".mp4" and self.clip_duration_probe is not None:
+            try:
+                probed = self.clip_duration_probe(str(clip_path))
+            except Exception as exc:  # noqa: BLE001 - probing is best effort
+                logger.debug("Native clip duration probe failed for %s: %s", clip_path, exc)
+                probed = None
+            if probed is not None and float(probed) > 0:
+                effective_duration = float(probed)
+            else:
+                partial = True
+                partial_reason = "duration_probe_failed"
+        if effective_duration < requested_duration - 0.75:
+            partial = True
+            partial_reason = "underflow"
         payload: dict[str, Any] = {
             "clip_started_at": started_at.isoformat(),
-            "clip_duration_seconds": float(duration),
+            "clip_duration_seconds": effective_duration,
+            "clip_requested_duration_seconds": requested_duration,
+            "clip_partial": partial,
+            "clip_partial_reason": partial_reason,
             "clip_media_uri": media_uri,
             "clip_source": "provider",
         }
@@ -849,7 +872,7 @@ class NativeEventPoller:
             if frames:
                 times = evenly_spaced_times(
                     started_at,
-                    started_at + timedelta(seconds=float(duration)),
+                    started_at + timedelta(seconds=effective_duration),
                     len(frames),
                 )
                 payload["clip_frame_samples"] = frames

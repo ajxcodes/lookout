@@ -242,9 +242,14 @@ def test_compact_control_bar_breakpoint_covers_fold_inner_and_tablets() -> None:
     assert "flex-wrap: nowrap" in narrow
     assert "overflow-x: auto" in narrow
 
-    # The 44px icon-only bar must not be trapped in a 640px-only block.
+    # The 44px icon-only control bar must not be trapped in a 640px-only block.
+    # Other 44px touch targets (e.g. the focus-reveal button) are allowed here:
+    # only the compact control bar has to live in the tablet-range block.
     phone_blocks = re.findall(r"(?ms)@media \(max-width: 640px\) \{(.*?)(?=\n\})", css)
-    assert not any("height: 44px" in block for block in phone_blocks)
+    assert not any(
+        re.search(r"\.focus-control-overlay[^{]*\{[^}]*height: 44px", block)
+        for block in phone_blocks
+    )
 
 
 def test_focus_stage_has_min_height_for_empty_selection() -> None:

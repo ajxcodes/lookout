@@ -69,6 +69,31 @@ Local candidates are deduped against provider events within
   unique per emitted candidate, including two candidates inside one dedupe
   window.
 
+## Story media alignment
+
+The persisted clip is the source of truth for every story timestamp:
+
+- Manual captures and provider clips probe the saved file (`ffprobe` through
+  `ClipFrameExtractor.probe_duration`) and store the actual payload as
+  `clip_started_at`, `clip_duration_seconds`, `clip_partial`, and
+  `clip_partial_reason`; the requested span is retained separately as
+  `clip_requested_duration_seconds`. A provider clip's timeline starts at the
+  event timestamp because that is the only start time the provider API exposes.
+- The analysis window is clamped to the media span. A story is `partial` with
+  one of `clamped_to_media`, `analysis_window_subset`, `media_bounds_invalid`,
+  or `media_duration_unavailable` when it does not cover the full known media.
+  Serialization drops timeline actions outside the window and clamps track
+  edges, so no story timestamp can lie outside the saved media.
+- A `leaves` action requires observed absence: at least one sampled frame after
+  the track's last observation, reaching the clip end, for a minimum of one
+  second. An entity still visible at the clip end never "leaves".
+- The summary names every salient entity. A track is salient when
+  `frame_count >= 2` or `max_confidence >= 0.5`; if none qualify, all tracks
+  are used. Groups are ordered by frame count, then confidence, then first
+  appearance, so a person is never silently dropped in favour of a pet.
+- If `ffprobe` is unavailable, captures still succeed but the affected story is
+  marked partial instead of claiming a duration the media cannot prove.
+
 ## AI toggle
 
 AI runs inside `EventProcessingService.classify_raw_event`, reusing the light-ML
@@ -92,12 +117,29 @@ exception and still stores its unclassified motion event.
 `/health` and `/api/continuous/status` expose per camera: detection `mode`,
 `running`, `sampling_interval_seconds`, `threshold`, `min_frames`,
 `cooldown_seconds`, `candidates`, `deduped`, `dropped_busy`, `sampling_errors`,
-`ai_runs`, `ai_classified`, `ai_skipped`, `recorded`, `last_motion_at`,
-`last_ai_at`, `last_recorded_at`, and `last_sampling_error` (a safe token/class
-name, never a URL or credential). The recording summary aggregates
-`local_candidates`, `deduped`, `ai_runs`, `ai_classified`, and `recorded`, and
-the same detection block is merged into the sibling per-camera payload for the
-#176 watchdog.
+`consecutive_sampling_failures`, `ai_runs`, `ai_classified`, `ai_skipped`,
+`recorded`, `last_motion_at`, `last_ai_at`, `last_recorded_at`,
+`last_sampling_error`, `last_sampling_error_at`, `last_successful_sample_at`,
+`last_sampling_recovered_at`, `sampling_status`, and `sampling_status_detail`.
+The recording summary aggregates `local_candidates`, `deduped`,
+`sampling_errors`, `ai_runs`, `ai_classified`, and `recorded`, and the same
+detection block is merged into the sibling per-camera payload for the #176
+watchdog.
+
+`sampling_errors` is cumulative and monotonic. `last_sampling_error` is the
+most recent safe token (for example `MediaCaptureError` or `empty_frame`), never
+a URL or credential, and it survives a recovery as history.
+`consecutive_sampling_failures` is the current failure streak (reset to `0` on
+every successful sample). Recovery is proven by
+`last_sampling_recovered_at`/`consecutive_sampling_failures == 0`, while
+`sampling_status`/`sampling_status_detail` distinguish `failing`
+(`"<n> consecutive capture error(s); last <token> <age> ago; retrying with
+backoff"`), `ok` (including `"recovered from <token>"`), and `unknown`
+(`"awaiting first sample"`).
+
+The first failure of a streak logs one `WARNING` with the safe token and
+"retrying with backoff"; recovery logs one `INFO` with the streak length. The
+raw exception, stream URL, and credentials are never logged.
 
 A local-only native camera does not require a native event poller, so a
 subscription-free deployment is not marked unhealthy for a missing poller.

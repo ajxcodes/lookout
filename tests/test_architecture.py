@@ -360,7 +360,7 @@ def test_npu_adapters_and_hwaccel_maintain_hexagonal_boundaries() -> None:
 # ----------------------------------------------------------------------
 
 # Frozen by issue #157. Each key is an imported top-level adapter module and
-# each value is the set of top-level adapters importing it (24 keys / 45
+# each value is the set of top-level adapters importing it (24 keys / 46
 # edges). These are intra-vendor composition, shared utility leaves and thin
 # alias modules; see docs/ARCHITECTURE.md §6 "Tracked exceptions".
 TRACKED_SIBLING_ADAPTER_IMPORTS: dict[str, frozenset[str]] = {
@@ -374,7 +374,13 @@ TRACKED_SIBLING_ADAPTER_IMPORTS: dict[str, frozenset[str]] = {
     "home_assistant": frozenset({"home_assistant_egress"}),
     "ntfy": frozenset({"ntfy_dispatcher"}),
     "native_stream_manager": frozenset(
-        {"native_event_poller", "ring_native", "runtime_health", "wyze_native"}
+        {
+            "continuous_recorder",
+            "native_event_poller",
+            "ring_native",
+            "runtime_health",
+            "wyze_native",
+        }
     ),
     "ring_native": frozenset({"ring_auth"}),
     "ring_api_compat": frozenset({"ring_native"}),

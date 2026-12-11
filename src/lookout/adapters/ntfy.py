@@ -8,6 +8,8 @@ import contextlib
 import inspect
 import logging
 import os
+import threading
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -21,6 +23,28 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 _DEFAULT_DEEP_LINK_BASE = "http://localhost:8000"
+
+SUPPORTED_NOTIFICATION_TARGET_TYPES = frozenset({"ntfy"})
+
+NOTIFICATIONS_UNCONFIGURED_REASON = "notifications_unconfigured"
+NOTIFICATION_TARGET_UNSUPPORTED_PREFIX = "notification_target_unsupported"
+NOTIFICATION_DISPATCH_FAILED_PREFIX = "notification_dispatch_failed"
+
+
+def redact_destination(destination: Any) -> str:
+    """Return ``scheme://host[:port]/<redacted>`` for logs and status payloads."""
+    if not isinstance(destination, str):
+        return "<redacted>"
+    parsed = urlparse(destination.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return "<redacted>"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "<redacted>"
+    netloc = f"{parsed.hostname}:{port}" if port else parsed.hostname
+    return f"{parsed.scheme}://{netloc}/<redacted>"
+
 
 _PRIORITY_MAP: dict[ThreatLevel, str] = {
     ThreatLevel.INFO: "2",
@@ -217,6 +241,8 @@ class NtfyDispatcher(NotificationPort):
         self.topic = topic if topic is not None else (channel or name or target or destination)
         self.server = self.server_url
         self.client = self._client
+        self.last_status_code: int | None = None
+        self.last_error: str | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is not None:
@@ -454,13 +480,232 @@ class NtfyDispatcher(NotificationPort):
             headers["Actions"] = actions
             headers["Click"] = event_url
 
+        redacted = redact_destination(url)
         try:
             client = self._get_client()
             resp = await client.post(url, content=body, headers=headers)
-            return bool(resp.status_code < 400)
+            status = int(resp.status_code)
+            self.last_status_code = status
+            if status >= 400:
+                self.last_error = f"http_{status}"
+                logger.warning("ntfy dispatch failed with HTTP %s to %s", status, redacted)
+                return False
+            self.last_error = None
+            return True
         except Exception as exc:  # pragma: no cover - network failures
-            logger.warning("ntfy dispatch failed: %s", exc)
+            self.last_status_code = None
+            self.last_error = type(exc).__name__
+            logger.warning("ntfy dispatch failed (%s) to %s", type(exc).__name__, redacted)
             return False
+
+    async def ping(self, destination: str | None = None) -> dict[str, Any]:
+        """Perform one real POST and report the HTTP outcome without raising."""
+        url = self.topic_url
+        if destination:
+            candidate = destination.strip()
+            if _is_url(candidate):
+                url = candidate
+            elif candidate not in ("", "default"):
+                url = f"{self.server_url.rstrip('/')}/{candidate}"
+        redacted = redact_destination(url)
+        try:
+            client = self._get_client()
+            resp = await client.post(url, content="Lookout Setup Test Ping")
+            status = int(resp.status_code)
+            self.last_status_code = status
+            if status >= 400:
+                self.last_error = f"http_{status}"
+                logger.warning("ntfy test ping failed with HTTP %s to %s", status, redacted)
+                return {
+                    "sent": False,
+                    "status_code": status,
+                    "destination": redacted,
+                    "message": f"ntfy returned HTTP {status}",
+                }
+            self.last_error = None
+            return {
+                "sent": True,
+                "status_code": status,
+                "destination": redacted,
+                "message": "Notification ping sent successfully",
+            }
+        except Exception as exc:
+            self.last_status_code = None
+            self.last_error = type(exc).__name__
+            logger.warning("ntfy test ping failed (%s) to %s", type(exc).__name__, redacted)
+            return {
+                "sent": False,
+                "status_code": None,
+                "destination": redacted,
+                "message": f"Notification delivery failed: {type(exc).__name__}",
+            }
+
+
+class NotificationRuntime:
+    """Own the selected notification target and record every dispatch attempt.
+
+    Health reads and dispatches share one object (assigned to
+    ``EventProcessingService.notification``) so a failed send is visible in
+    ``/health`` instead of being swallowed by the caller.
+    """
+
+    def __init__(
+        self,
+        *,
+        dispatcher: NtfyDispatcher | None,
+        threshold: ThreatLevel = ThreatLevel.LOW,
+        target: str = "default",
+        target_name: str | None = None,
+        target_type: str | None = None,
+        destination: str | None = None,
+        unsupported: list[dict[str, Any]] | None = None,
+        clock: Any = None,
+    ) -> None:
+        self.dispatcher = dispatcher
+        self.threshold = threshold
+        self.target = target
+        self.target_name = target_name
+        self.target_type = target_type
+        self.destination = destination
+        self.unsupported_targets = [dict(item) for item in (unsupported or [])]
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._lock = threading.RLock()
+        self._last_attempt_at: datetime | None = None
+        self._last_success_at: datetime | None = None
+        self._last_status_code: int | None = None
+        self._last_error: str | None = None
+        self._dispatch_failed = False
+        self._unconfigured_attempted = False
+
+    def _now(self) -> datetime:
+        try:
+            return self._clock()
+        except Exception:  # pragma: no cover - defensive
+            return datetime.now(UTC)
+
+    def _failure_reason(self) -> str | None:
+        if self._dispatch_failed:
+            name = self.target_name or "default"
+            return f"{NOTIFICATION_DISPATCH_FAILED_PREFIX}:{name}"
+        if self.unsupported_targets:
+            name = self.unsupported_targets[0].get("name") or "default"
+            return f"{NOTIFICATION_TARGET_UNSUPPORTED_PREFIX}:{name}"
+        if self._unconfigured_attempted:
+            return NOTIFICATIONS_UNCONFIGURED_REASON
+        return None
+
+    def reasons(self) -> list[str]:
+        """Return every current degraded reason without duplicates."""
+        with self._lock:
+            reasons: list[str] = []
+            failure = self._failure_reason()
+            if failure is not None:
+                reasons.append(failure)
+            for item in self.unsupported_targets:
+                reason = f"{NOTIFICATION_TARGET_UNSUPPORTED_PREFIX}:{item.get('name') or 'default'}"
+                if reason not in reasons:
+                    reasons.append(reason)
+            return reasons
+
+    def _record_failure(self, *, status_code: int | None, error: str | None) -> None:
+        self._dispatch_failed = True
+        self._last_attempt_at = self._now()
+        self._last_status_code = status_code
+        self._last_error = error
+
+    async def send_notification(
+        self, event: CameraEvent, target: str | None = None, message: str | None = None
+    ) -> bool:
+        """Delegate once to the dispatcher and record the outcome."""
+        with self._lock:
+            dispatcher = self.dispatcher
+            target_name = self.target_name
+            destination = redact_destination(self.destination)
+            unsupported = self.unsupported_targets[0] if self.unsupported_targets else None
+
+        if dispatcher is None:
+            with self._lock:
+                if unsupported is not None:
+                    reason = (
+                        f"{NOTIFICATION_TARGET_UNSUPPORTED_PREFIX}:"
+                        f"{unsupported.get('name') or 'default'}"
+                    )
+                else:
+                    self._unconfigured_attempted = True
+                    reason = NOTIFICATIONS_UNCONFIGURED_REASON
+                self._record_failure(status_code=None, error=reason)
+            logger.warning(
+                "Notification dispatch skipped for %s (%s destination %s)",
+                target_name or "default",
+                reason,
+                destination,
+            )
+            return False
+
+        try:
+            delivered = await dispatcher.send_notification(
+                event=event, target=target, message=message
+            )
+        except Exception as exc:
+            with self._lock:
+                self._record_failure(status_code=None, error=type(exc).__name__)
+            logger.warning(
+                "Notification dispatch failed (%s) for %s destination %s",
+                type(exc).__name__,
+                target_name or "default",
+                destination,
+            )
+            return False
+
+        with self._lock:
+            self._last_attempt_at = self._now()
+            self._last_status_code = dispatcher.last_status_code
+            if delivered is False:
+                self._dispatch_failed = True
+                self._last_error = dispatcher.last_error or (
+                    f"http_{dispatcher.last_status_code}"
+                    if dispatcher.last_status_code is not None
+                    else "dispatch_failed"
+                )
+            else:
+                self._dispatch_failed = False
+                self._last_error = None
+                self._last_success_at = self._now()
+        return delivered
+
+    def status(self) -> dict[str, Any]:
+        """Return an immutable, secret-free snapshot for ``/health``."""
+        with self._lock:
+            reasons = self.reasons()
+            return {
+                "configured": self.dispatcher is not None,
+                "ok": not reasons,
+                "target": self.target,
+                "target_name": self.target_name,
+                "target_type": self.target_type,
+                "destination": redact_destination(self.destination)
+                if self.destination is not None
+                else None,
+                "threshold": int(self.threshold),
+                "unsupported_targets": [dict(item) for item in self.unsupported_targets],
+                "last_attempt_at": self._last_attempt_at.isoformat()
+                if self._last_attempt_at is not None
+                else None,
+                "last_success_at": self._last_success_at.isoformat()
+                if self._last_success_at is not None
+                else None,
+                "last_status_code": self._last_status_code,
+                "last_error": self._last_error,
+                "reasons": reasons,
+            }
+
+    def close(self) -> None:
+        """Close the dispatcher's owned HTTP client, if any."""
+        dispatcher = self.dispatcher
+        if dispatcher is None:
+            return
+        with contextlib.suppress(Exception):
+            dispatcher.close()
 
 
 NtfyAdapter = NtfyDispatcher

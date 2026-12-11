@@ -5,6 +5,7 @@ without closing WebRTC, and a global pause can be exempted per camera. These
 tests pin that contract in the viewer assets without needing a live camera.
 """
 
+import re
 from pathlib import Path
 
 APP = Path("src/lookout/adapters/web/static/js/app.js")
@@ -190,3 +191,45 @@ def test_snapshot_only_events_size_stage_to_image() -> None:
     assert "isSnapshotOnly()" in src
     assert 'id="download-snapshot-btn"' in INDEX.read_text(encoding="utf-8")
     assert 'id="inspect-frame-btn"' in INDEX.read_text(encoding="utf-8")
+
+
+def _css_rule(css: str, selector: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    pattern = r"\s+".join(re.escape(part) for part in selector.split())
+    match = re.search(rf"{pattern}\s*\{{([^}}]*)\}}", text)
+    assert match is not None, f"missing CSS rule: {selector}"
+    return match.group(1)
+
+
+def test_snapshot_only_stage_shrink_wraps_on_phone() -> None:
+    css = CSS.read_text(encoding="utf-8")
+
+    fitted = _css_rule(
+        css,
+        ".focus-stage.is-fitted:not(.maximized):not(:fullscreen)"
+        ":has(.video-container.snapshot-only)",
+    )
+    assert "height: auto" in fitted
+    assert "max-height: none" in fitted
+
+    stage = _css_rule(
+        css,
+        ".focus-stage:not(.maximized):not(:fullscreen):has(.video-container.snapshot-only)",
+    )
+    assert "flex: 0 0 auto" in stage
+    assert "min-height: 0" in stage
+
+    container = _css_rule(
+        css,
+        ".focus-stage:not(.maximized):not(:fullscreen) .video-container.snapshot-only",
+    )
+    assert "flex: 0 0 auto" in container
+    assert "height: auto" in container
+    assert "max-height: min(70vh, 480px)" in container
+
+    card = _css_rule(
+        css,
+        ".focus-stage:not(.maximized):not(:fullscreen)"
+        " .video-container.snapshot-only .event-snapshot-card",
+    )
+    assert "min-height: min(50vh, 180px)" in card
