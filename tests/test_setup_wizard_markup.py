@@ -97,3 +97,13 @@ def test_setup_page_is_served_with_no_cache_revalidation(tmp_path: Path) -> None
     body = response.text
     assert f"static/css/setup.css?v={PACKAGE_VERSION}" in body
     assert f"static/js/setup-wizard.js?v={PACKAGE_VERSION}" in body
+
+
+def test_notification_step_defaults_to_supported_ntfy_target() -> None:
+    """TR-22: the wizard seeds no hardcoded webhook and defaults to ntfy."""
+    html = _setup_html()
+    script = SETUP_JS.read_text(encoding="utf-8")
+
+    assert "http://localhost:8080/webhook" not in html
+    assert 'value="ntfy"' in html
+    assert 'target_type: "webhook"' not in script

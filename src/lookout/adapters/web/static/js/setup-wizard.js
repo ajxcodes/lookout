@@ -125,6 +125,8 @@ export class SetupWizard {
     this.pendingSecrets = {};
     this.lastAiProvider = null;
     this.loadedFromExisting = false;
+    this.configCompatible = true;
+    this.configReason = "";
     this.dirty = {
       aiProvider: false,
       aiHost: false,
@@ -597,6 +599,8 @@ export class SetupWizard {
           this.secretStatus =
             data.secrets && typeof data.secrets === "object" ? data.secrets : {};
           this.loadedFromExisting = Boolean(data.configured);
+          this.configCompatible = data.compatible !== false;
+          this.configReason = data.reason || "";
           this.prefillFields();
           this.renderCameraList();
         }
@@ -911,8 +915,16 @@ export class SetupWizard {
     const target = this.configData.notification_targets?.[0];
     if (target) {
       if (this.notifNameInput) this.notifNameInput.value = target.name || "";
-      if (this.notifTypeSelect) this.notifTypeSelect.value = target.target_type || "webhook";
+      const targetType = target.target_type || "ntfy";
+      if (this.notifTypeSelect) this.notifTypeSelect.value = targetType;
       if (this.notifDestInput) this.notifDestInput.value = target.destination || "";
+      if (targetType !== "ntfy" && this.notifStatusPill) {
+        this.setStatus(
+          this.notifStatusPill,
+          "error",
+          `Target type "${targetType}" is unsupported — only ntfy can be dispatched.`
+        );
+      }
     }
   }
 
@@ -1312,9 +1324,10 @@ export class SetupWizard {
       }
     } else if (this.currentStep === 4) {
       if (!this.dirty.notification) return;
-      const targetName = this.notifNameInput.value.trim() || "default-target";
+      const targetName = this.notifNameInput.value.trim();
       const targetType = this.notifTypeSelect.value;
-      const dest = this.notifDestInput.value.trim() || "http://localhost:8080/webhook";
+      const dest = this.notifDestInput.value.trim();
+      if (!targetName || !dest) return;
       if (!Array.isArray(this.configData.notification_targets)) {
         this.configData.notification_targets = [];
       }
@@ -1385,7 +1398,7 @@ export class SetupWizard {
         : targets
             .map(
               (target) =>
-                `${target.target_type || "webhook"} → ${this.notificationDestinationDisplay(
+                `${target.target_type || "ntfy"} → ${this.notificationDestinationDisplay(
                   target.destination
                 )}`
             )
@@ -1493,20 +1506,8 @@ export class SetupWizard {
 
     if (this.currentStep === 5) {
       this.gatherStepData();
-      // No default/mock camera is auto-seeded; cameras must be added explicitly.
-      // A configured system must not gain a target merely by reaching step 5.
-      if (
-        !this.loadedFromExisting &&
-        this.configData.notification_targets.length === 0
-      ) {
-        this.configData.notification_targets.push({
-          name: "default-target",
-          target_type: "webhook",
-          destination: "http://localhost:8080/webhook",
-          min_threat_level: 1,
-          enabled: true,
-        });
-      }
+      // No default/mock camera or notification target is auto-seeded; both
+      // must be added explicitly by the operator.
       this.renderReviewSummary();
     }
 
@@ -1560,6 +1561,14 @@ export class SetupWizard {
     }
 
     this.clearSetupError();
+    if (!this.configCompatible) {
+      this.showSetupError(
+        "This configuration was written by a newer Lookout" +
+          (this.configReason ? ` (${this.configReason})` : "") +
+          "; upgrade Lookout instead of rewriting it."
+      );
+      return;
+    }
     this.gatherStepData();
     const payload = this.buildFinalizePayload();
     const blocked = this.findRedactedStreamUrl(payload);

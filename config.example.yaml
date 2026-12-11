@@ -20,7 +20,7 @@ residents:
   - id: "resident-alice"
     name: "Alice"
     notification_targets:
-      - "primary-webhook"
+      - "ntfy-cameras"
     enrolled_faces:
       - "/data/faces/alice_1.jpg"
       - "/data/faces/alice_2.jpg"
@@ -49,9 +49,9 @@ cameras:
     detection_ai_enabled: true
 
 notification_targets:
-  - name: "primary-webhook"
-    target_type: "webhook"
-    destination: "https://notify.local/webhook/alerts"
+  - name: "ntfy-cameras"
+    target_type: "ntfy"
+    destination: "http://ntfy.local:8089/cameras"
     min_threat_level: "low"
     enabled: true
 

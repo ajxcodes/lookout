@@ -1,5 +1,6 @@
 """Unit and integration tests for Lookout REST API web endpoints."""
 
+import logging
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -616,3 +617,75 @@ def test_setup_test_ai_probes_local_edge_model(client: TestClient) -> None:
 
     mock = client.post("/api/setup/test-ai", json={"provider": "mock"})
     assert mock.json()["status"] == "ok"
+
+
+def _write_incompatible_config(tmp_path: Path) -> Path:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "system_name: Lookout\n"
+        "future_field: true\n"
+        "notification_targets:\n"
+        "- name: ntfy-cameras\n"
+        "  target_type: ntfy\n"
+        "  destination: http://ntfy.local:8089/cameras\n",
+        encoding="utf-8",
+    )
+    return config_path
+
+
+def test_startup_load_error_logs_fields_and_health_is_degraded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """TR-8: an incompatible config yields a degraded, named health payload."""
+    caplog.set_level(logging.ERROR)
+    config_path = _write_incompatible_config(tmp_path)
+    app = create_app(
+        config=None,
+        repository=InMemoryEventRepository(),
+        config_path=config_path,
+    )
+    health = TestClient(app).get("/health")
+
+    assert health.status_code == 200
+    assert health.json()["status"] == "degraded"
+    assert "config_load_failed:future_field" in health.json()["reasons"]
+
+
+def test_startup_load_error_log_contains_path_and_field_without_secret(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """TR-9: the startup ERROR names the file and field without echoing values."""
+    caplog.set_level(logging.ERROR)
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "system_name: Lookout\nfuture_field: SECRET-VALUE\n",
+        encoding="utf-8",
+    )
+    create_app(
+        config=None,
+        repository=InMemoryEventRepository(),
+        config_path=config_path,
+    )
+
+    assert str(config_path) in caplog.text
+    assert "future_field" in caplog.text
+    assert "SECRET-VALUE" not in caplog.text
+
+
+def test_health_marks_unsupported_notification_target_degraded() -> None:
+    """TR-10: an enabled webhook target is visible as a degraded reason."""
+    config = LookoutConfig(
+        cameras=[CameraConfig(id="door", name="Door", stream_url="rtsp://example/door")],
+        notification_targets=[
+            {
+                "name": "home-assistant-webhook",
+                "target_type": "webhook",
+                "destination": "http://localhost:8080/webhook",
+            }
+        ],
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    body = TestClient(app).get("/health").json()
+
+    assert "notification_target_unsupported:home-assistant-webhook" in body["reasons"]
+    assert body["checks"]["notifications"]["ok"] is False

@@ -101,8 +101,8 @@ def _seed_config(tmp_path: Path) -> LookoutConfig:
         notification_targets=[
             NotificationTargetConfig(
                 name="default-target",
-                target_type="webhook",
-                destination="http://localhost:8080/webhook",
+                target_type="ntfy",
+                destination="http://ntfy.local:8089/cameras",
             )
         ],
         storage=StorageConfig(

@@ -39,7 +39,12 @@ from lookout.adapters.native_stream_manager import (
     NativeStreamManager,
     redact_error,
 )
-from lookout.adapters.ntfy import NtfyDispatcher
+from lookout.adapters.ntfy import (
+    SUPPORTED_NOTIFICATION_TARGET_TYPES,
+    NotificationRuntime,
+    NtfyDispatcher,
+    redact_destination,
+)
 from lookout.adapters.ring_native import RingNativeAdapter
 from lookout.adapters.runtime_health import (
     RuntimeHealthConfig,
@@ -76,6 +81,7 @@ from lookout.adapters.wyze_native import WyzeNativeAdapter, build_wyze_ptz_adapt
 from lookout.adapters.wyze_pan_scan import WyzePanScanAdapter
 from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
 from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
+from lookout.config.compat import describe_load_error
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
 from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
@@ -367,6 +373,23 @@ async def _proxy_websocket_to_upstream(websocket: WebSocket, upstream_url: str) 
             await websocket.close()
 
 
+def _target_type(target: Any) -> str:
+    return str(getattr(target, "target_type", "") or "").strip().lower()
+
+
+def _build_dispatcher(cfg: LookoutConfig, target: Any) -> NtfyDispatcher:
+    ha_url = (cfg.home_assistant_url or "").rstrip("/")
+    public_url = (cfg.public_url or "").rstrip("/")
+    # Shared with the HA sync manager so ntfy and discovery links stay in sync.
+    deep_base = get_deep_link_base(cfg)
+    return NtfyDispatcher(
+        destination=target.destination,
+        deep_link_base_url=deep_base,
+        media_base_url=public_url or None,
+        use_companion_app=bool(ha_url),
+    )
+
+
 def _build_notification(
     cfg: LookoutConfig | None,
 ) -> tuple[NtfyDispatcher | None, ThreatLevel, str]:
@@ -374,21 +397,88 @@ def _build_notification(
     if cfg is None:
         return None, ThreatLevel.LOW, "default"
     target = next(
-        (t for t in cfg.notification_targets if t.enabled and t.target_type == "ntfy"), None
+        (
+            t
+            for t in cfg.notification_targets
+            if t.enabled and _target_type(t) in SUPPORTED_NOTIFICATION_TARGET_TYPES
+        ),
+        None,
     )
     if target is None:
         return None, ThreatLevel.LOW, "default"
-    ha_url = (cfg.home_assistant_url or "").rstrip("/")
-    public_url = (cfg.public_url or "").rstrip("/")
-    # Shared with the HA sync manager so ntfy and discovery links stay in sync.
-    deep_base = get_deep_link_base(cfg)
-    dispatcher = NtfyDispatcher(
-        destination=target.destination,
-        deep_link_base_url=deep_base,
-        media_base_url=public_url or None,
-        use_companion_app=bool(ha_url),
+    return _build_dispatcher(cfg, target), target.min_threat_level, "default"
+
+
+def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntime | None:
+    """Build the observable notification runtime; ``None`` only for a missing config."""
+    if cfg is None:
+        return None
+    selected = None
+    unsupported: list[dict[str, Any]] = []
+    for target in cfg.notification_targets:
+        if not getattr(target, "enabled", True):
+            continue
+        target_type = _target_type(target)
+        if target_type in SUPPORTED_NOTIFICATION_TARGET_TYPES:
+            if selected is None:
+                selected = target
+            continue
+        redacted = redact_destination(getattr(target, "destination", None))
+        unsupported.append(
+            {
+                "name": target.name,
+                "target_type": target_type,
+                "destination": redacted,
+            }
+        )
+        logger.error(
+            "Notification target %s has unsupported type %r (destination %s); "
+            "this build only dispatches ntfy",
+            target.name,
+            target_type,
+            redacted,
+        )
+    if selected is None:
+        return NotificationRuntime(
+            dispatcher=None,
+            threshold=ThreatLevel.LOW,
+            target="default",
+            target_name=None,
+            target_type=None,
+            destination=None,
+            unsupported=unsupported,
+        )
+    dispatcher = _build_dispatcher(cfg, selected)
+    return NotificationRuntime(
+        dispatcher=dispatcher,
+        threshold=selected.min_threat_level,
+        target="default",
+        target_name=selected.name,
+        target_type=_target_type(selected),
+        destination=selected.destination,
+        unsupported=unsupported,
     )
-    return dispatcher, target.min_threat_level, "default"
+
+
+def rebind_notification(app: FastAPI) -> None:
+    """Rebuild and swap the notification runtime after a config change.
+
+    The new runtime is installed before the previous one is closed so an
+    in-flight dispatch keeps its client and records a failure instead of
+    crashing.
+    """
+    previous = getattr(app.state, "notification_runtime", None)
+    runtime = _build_notification_runtime(getattr(app.state, "config", None))
+    app.state.notification_runtime = runtime
+    service = getattr(app.state, "event_service", None)
+    if service is not None:
+        service.notification = runtime
+        if runtime is not None:
+            service.notification_threshold = runtime.threshold
+            service.notification_target = runtime.target
+    if previous is not None and previous is not runtime:
+        with suppress(Exception):
+            previous.close()
 
 
 def rebind_native_runtime(app: FastAPI) -> None:
@@ -662,6 +752,7 @@ def create_app(
 
     is_configured = False
     active_config: LookoutConfig | None = config
+    config_load_error: dict[str, Any] | None = None
 
     if active_config is not None:
         is_configured = True
@@ -670,8 +761,13 @@ def create_app(
             active_config = load_config(resolved_config_path)
             is_configured = True
         except Exception as exc:
-            logger.warning(
-                "Failed to load existing configuration at %s: %s", resolved_config_path, exc
+            config_load_error = describe_load_error(resolved_config_path, exc)
+            fields = ", ".join(config_load_error.get("fields") or []) or "<unknown>"
+            logger.error(
+                "Configuration at %s failed to load (%s); field(s): %s",
+                resolved_config_path,
+                config_load_error.get("cause"),
+                fields,
             )
             is_configured = False
 
@@ -854,6 +950,10 @@ def create_app(
         if native_manager is not None:
             with suppress(Exception):
                 await native_manager.stop()
+        shutdown_notification = getattr(app.state, "notification_runtime", None)
+        if shutdown_notification is not None:
+            with suppress(Exception):
+                shutdown_notification.close()
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             await app.state.storage_service.stop()
         ha_sync_shutdown = getattr(app.state, "ha_sync", None)
@@ -870,7 +970,9 @@ def create_app(
 
     app.add_middleware(IngressSimulationMiddleware)
 
-    notification, notify_threshold, notify_target = _build_notification(active_config)
+    notification = _build_notification_runtime(active_config)
+    notify_threshold = notification.threshold if notification is not None else ThreatLevel.LOW
+    notify_target = notification.target if notification is not None else "default"
 
     active_audio = (
         YamnetAudioClassifierAdapter(config=active_config.audio_classifier)
@@ -1517,12 +1619,15 @@ def create_app(
                     # Dispatch in-place notification update via X-Sequence-ID
                     target = active_event_service.notification_target or "default"
                     message = f"[{updated.threat_level.name}] {updated.summary}"
-                    await active_event_service.notification.send_notification(
+                    delivered = await active_event_service.notification.send_notification(
                         event=updated, target=target, message=message
                     )
-                    pass2["notified_digest"] = digest
-                    if active_repo is not None:
-                        await active_repo.save(updated)
+                    if delivered is not False:
+                        pass2["notified_digest"] = digest
+                        if active_repo is not None:
+                            await active_repo.save(updated)
+                    else:
+                        logger.debug("Notification for event %s was not delivered", updated.id)
                 except Exception as notify_err:
                     logger.warning(
                         "Second-pass notification update failed for %s: %s",
@@ -2002,6 +2107,8 @@ def create_app(
     )
     app.state.config_path = resolved_config_path
     app.state.is_configured = is_configured
+    app.state.config_load_error = config_load_error
+    app.state.notification_runtime = notification
     app.state.repository = active_repo
     app.state.event_service = active_event_service
     app.state.broadcast_event = _broadcast_event
