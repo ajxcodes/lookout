@@ -414,6 +414,7 @@ class LookoutApp {
       onSelectEvent: (eventItem) => {
         this.playEvent(eventItem);
       },
+      onPlayStory: (eventItem) => this.playEvent(eventItem, { openStory: true }),
       onDeleteEvent: (evt, meta) => this.deleteEvent(evt, meta),
       onToggleBookmark: (evt, meta) => this.toggleBookmark(evt, meta),
     });
@@ -1997,7 +1998,7 @@ class LookoutApp {
     if (this.scrubber) this.scrubber.setCoverage(null);
   }
 
-  async playEvent(eventItem) {
+  async playEvent(eventItem, { openStory = false } = {}) {
     const cam = this.cameras.find((c) => c.id === eventItem.camera_id) || {
       id: eventItem.camera_id,
       name: eventItem.camera_id,
@@ -2026,6 +2027,9 @@ class LookoutApp {
     this.setupEventAudio();
     this.resumeEventAudio();
     this.eventPlayer.loadEvent(eventItem);
+    if (openStory) {
+      this.eventPlayer.setStoryOpen(true, { focus: true });
+    }
     this.eventPlayer.setMuted(this.eventMuted);
     this._applyAiDetailsVisibility();
     this._syncAiDrawer();
