@@ -334,23 +334,22 @@ def test_build_tracks_splits_on_gap_and_keeps_bbox_path() -> None:
 
 
 def test_timeline_records_enter_approach_pause_and_leave() -> None:
+    start = ANCHOR
+    end = ANCHOR + timedelta(seconds=8)
+    samples = [start + timedelta(seconds=0.5 * index) for index in range(17)]
     observations = [
-        FrameObservation(ANCHOR, "person", "person", 0.9, (0.1, 0.2, 0.2, 0.8)),
-        FrameObservation(
-            ANCHOR + timedelta(seconds=1), "person", "person", 0.9, (0.1, 0.2, 0.3, 0.8)
-        ),
-        FrameObservation(
-            ANCHOR + timedelta(seconds=2), "person", "person", 0.9, (0.1, 0.2, 0.3, 0.8)
-        ),
-        FrameObservation(
-            ANCHOR + timedelta(seconds=3), "person", "person", 0.9, (0.1, 0.2, 0.3, 0.8)
-        ),
-        FrameObservation(
-            ANCHOR + timedelta(seconds=4), "person", "person", 0.9, (0.1, 0.2, 0.3, 0.8)
-        ),
+        FrameObservation(samples[2], "person", "person", 0.9, (0.1, 0.2, 0.2, 0.8)),
+        FrameObservation(samples[3], "person", "person", 0.9, (0.1, 0.2, 0.3, 0.8)),
+        FrameObservation(samples[4], "person", "person", 0.9, (0.1, 0.2, 0.4, 0.8)),
+        *[
+            FrameObservation(samples[index], "person", "person", 0.9, (0.1, 0.2, 0.4, 0.8))
+            for index in range(5, 11)
+        ],
     ]
     tracks = build_tracks(observations)
-    actions = build_timeline(tracks, anchor=ANCHOR, window_end=ANCHOR + timedelta(seconds=5))
+    actions = build_timeline(
+        tracks, anchor=start, window_start=start, window_end=end, sample_times=samples
+    )
     assert [action.action for action in actions] == [
         "enters",
         "approaches",
@@ -653,14 +652,14 @@ def test_evenly_spaced_times_and_candidate_gate() -> None:
 def test_decide_correction_requires_sustained_posture() -> None:
     standing = [
         FrameObservation(
-            ANCHOR + timedelta(seconds=i),
+            ANCHOR + timedelta(seconds=index),
             "Mochi",
             "dog",
             0.8,
-            (0.2, 0.45, 0.45, 0.8),
+            (0.2 + 0.05 * min(index, 2), 0.45, 0.45 + 0.05 * min(index, 2), 0.8),
             posture="standing",
         )
-        for i in range(4)
+        for index in range(4)
     ]
     tracks = build_tracks(standing)
     actions = build_timeline(tracks, anchor=ANCHOR, window_end=ANCHOR + timedelta(seconds=30))

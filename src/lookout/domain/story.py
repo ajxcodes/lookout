@@ -9,20 +9,28 @@ Media-bounds rules
 When a media span is known, observations outside it are ignored
 (:func:`build_tracks`) and :meth:`Story.to_dict` is the final guard: timeline
 actions outside the story window are dropped and track edges are clamped. A
-``leaves`` action is only emitted after observed absence through the clip end,
-with at least one sampled frame after the last observation and a minimum
-absence of one second.
+``leaves`` action requires sustained absence after the last observation: at
+least two consecutive absent samples spanning at least two seconds, and the
+entity must not be detected in the final sampled frame. The action is
+timestamped at the absence onset, not at the last sighting.
+
+A parked object that is present from the first sampled frame is simply present:
+it produces no ``enters``, ``approaches``, ``pauses``/``vehicle_stops`` or
+``leaves`` action and falls back to a neutral presence summary.
 
 Salience rule
 -------------
 A track is salient when ``frame_count >= 2`` or ``max_confidence >= 0.5``; if
 no track qualifies every track is used. :func:`summarize_story` groups salient
-tracks by subject noun and names every group, so a person can never be dropped
-in favour of a pet (or the other way around).
+tracks by subject noun and action signature and names every group, so a person
+can never be dropped in favour of a pet (or the other way around) and one
+object's actions can never be attributed to another.
 """
 
 from __future__ import annotations
 
+import math
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -43,10 +51,27 @@ _MAX_TRACKS = 8
 _DEFAULT_MIN_CONFIDENCE = 0.35
 # A timestamp this close to a window edge is clamped to the edge, not dropped.
 _WINDOW_EDGE_TOLERANCE_SECONDS = 0.001
-# Sampled absence through the clip end must span at least this long.
-_MIN_ABSENCE_SECONDS = 1.0
 # A sampled time this close to the window end counts as reaching the end.
 _SAMPLE_EDGE_TOLERANCE_SECONDS = 0.05
+# Sustained sampled absence after the last sighting must span at least this long.
+_MIN_ABSENCE_SECONDS = 2.0
+# Number of consecutive absent samples needed to confirm a departure.
+_MIN_ABSENT_SAMPLES = 2
+# A centre displacement this large between consecutive samples counts as motion.
+_MOTION_CENTRE_THRESHOLD = 0.01
+# A relative bbox-area change this large between consecutive samples counts as motion.
+_MOTION_AREA_RATIO = 0.10
+# A pause episode needs at least this many observations and this much wall time.
+_MIN_PAUSE_SAMPLES = 2
+_MIN_PAUSE_SECONDS = 1.0
+# Cumulative centre displacement that proves real motion before a pause.
+_PRIOR_MOTION_DISPLACEMENT = 0.04
+# An approach needs this much cumulative area growth over this centre displacement.
+_APPROACH_AREA_RATIO = 1.2
+_APPROACH_MIN_DISPLACEMENT = 0.02
+# Two detections may join one track only when they overlap or stay close.
+_TRACK_ASSOCIATION_IOU = 0.1
+_TRACK_ASSOCIATION_MAX_CENTRE_DISTANCE = 0.2
 
 _ACTION_ORDER = {
     "enters": 0,
@@ -89,6 +114,30 @@ def _bbox_centre(bbox: tuple[float, float, float, float]) -> tuple[float, float]
     return ((x_min + x_max) / 2.0, (y_min + y_max) / 2.0)
 
 
+def _bbox_centre_distance(
+    first: tuple[float, float, float, float], second: tuple[float, float, float, float]
+) -> float:
+    """Return the Euclidean distance between two bbox centres."""
+    first_x, first_y = _bbox_centre(first)
+    second_x, second_y = _bbox_centre(second)
+    return math.hypot(second_x - first_x, second_y - first_y)
+
+
+def _bbox_iou(
+    first: tuple[float, float, float, float], second: tuple[float, float, float, float]
+) -> float:
+    """Return the intersection-over-union of two bboxes."""
+    first_x_min, first_y_min, first_x_max, first_y_max = first
+    second_x_min, second_y_min, second_x_max, second_y_max = second
+    overlap_width = max(0.0, min(first_x_max, second_x_max) - max(first_x_min, second_x_min))
+    overlap_height = max(0.0, min(first_y_max, second_y_max) - max(first_y_min, second_y_min))
+    intersection = overlap_width * overlap_height
+    union = _bbox_area(first) + _bbox_area(second) - intersection
+    if union <= 0:
+        return 0.0
+    return intersection / union
+
+
 def _category_value(category: Any) -> str:
     value = getattr(category, "value", category)
     return str(value)
@@ -129,6 +178,7 @@ class Track:
     first_bbox: tuple[float, float, float, float]
     last_bbox: tuple[float, float, float, float]
     observations: tuple[FrameObservation, ...] = ()
+    track_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -140,6 +190,7 @@ class StoryAction:
     entity: str
     zone_id: str | None = None
     confidence: float = 0.0
+    track_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation."""
@@ -279,37 +330,69 @@ def build_tracks(
     gap_seconds: float = 5.0,
     bounds: MediaBounds | None = None,
 ) -> list[Track]:
-    """Group observations by entity, splitting when the inter-frame gap is large.
+    """Group observations into per-object tracks.
+
+    Observations are associated by bbox overlap and centre proximity so two
+    same-label objects in one clip stay separate tracks. A run is split when the
+    inter-frame gap is large or the new bbox is neither overlapping nor close.
 
     When ``bounds`` is known, observations outside the saved media span are
     ignored so a fabricated sample cannot create a track beyond the clip.
     """
-    ordered = sorted(observations, key=lambda obs: _utc(obs.at))
+    ordered = sorted(observations, key=lambda obs: (_utc(obs.at), str(obs.entity), obs.bbox))
     if bounds is not None:
         ordered = [
             observation
             for observation in ordered
             if bounds.contains(observation.at, tolerance=0.05)
         ]
-    by_entity: dict[str, list[FrameObservation]] = {}
+    gap = max(0.0, float(gap_seconds))
+    runs: list[list[FrameObservation]] = []
+    by_entity: dict[str, list[int]] = {}
     for observation in ordered:
-        by_entity.setdefault(str(observation.entity), []).append(observation)
-
-    tracks: list[Track] = []
-    for entity in sorted(by_entity):
-        run: list[FrameObservation] = []
-        for observation in by_entity[entity]:
-            if run and (_utc(observation.at) - _utc(run[-1].at)).total_seconds() > max(
-                0.0, float(gap_seconds)
+        entity = str(observation.entity)
+        best_index: int | None = None
+        best_key: tuple[float, float] | None = None
+        for index in by_entity.get(entity, []):
+            last = runs[index][-1]
+            if _utc(last.at) == _utc(observation.at):
+                # One detection per track per sampled frame.
+                continue
+            if (_utc(observation.at) - _utc(last.at)).total_seconds() > gap:
+                continue
+            iou = _bbox_iou(last.bbox, observation.bbox)
+            distance = _bbox_centre_distance(last.bbox, observation.bbox)
+            key = (iou, -distance)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_index = index
+        if best_key is not None and best_index is not None:
+            iou, negative_distance = best_key
+            if (
+                iou >= _TRACK_ASSOCIATION_IOU
+                or -negative_distance <= _TRACK_ASSOCIATION_MAX_CENTRE_DISTANCE
             ):
-                tracks.append(_track_from_run(run))
-                run = []
-            run.append(observation)
-        if run:
-            tracks.append(_track_from_run(run))
+                runs[best_index].append(observation)
+                continue
+        runs.append([observation])
+        by_entity.setdefault(entity, []).append(len(runs) - 1)
 
-    tracks.sort(key=lambda track: (_utc(track.first_at), track.entity))
-    return tracks
+    tracks = [_track_from_run(run) for run in runs]
+    tracks.sort(key=lambda track: (_utc(track.first_at), track.entity, track.first_bbox))
+    per_entity: dict[str, int] = {}
+    for track in tracks:
+        per_entity[track.entity] = per_entity.get(track.entity, 0) + 1
+    numbered: dict[str, int] = {}
+    identified: list[Track] = []
+    for track in tracks:
+        if per_entity[track.entity] > 1:
+            numbered[track.entity] = numbered.get(track.entity, 0) + 1
+            track_id = f"{track.entity}#{numbered[track.entity]}"
+        else:
+            track_id = track.entity
+        identified.append(replace(track, track_id=track_id))
+    identified.sort(key=lambda track: (_utc(track.first_at), track.entity, track.track_id))
+    return identified
 
 
 def _track_from_run(run: Sequence[FrameObservation]) -> Track:
@@ -332,63 +415,152 @@ def _track_from_run(run: Sequence[FrameObservation]) -> Track:
     )
 
 
-def _pause_runs(
+def _pause_episodes(
     observations: Sequence[FrameObservation],
-) -> list[tuple[datetime, float]]:
-    """Return (start, sustained_seconds) for runs of near-stationary observations."""
-    runs: list[tuple[datetime, float]] = []
-    index = 0
-    while index < len(observations) - 1:
-        centres = [_bbox_centre(observation.bbox) for observation in observations]
-        pause_start = index
-        last = index
-        while (
-            last + 1 < len(observations)
-            and abs(centres[last + 1][0] - centres[last][0]) < 0.02
-            and abs(centres[last + 1][1] - centres[last][1]) < 0.02
-        ):
-            last += 1
-        if last > pause_start:
-            sustained = (
-                _utc(observations[last].at) - _utc(observations[pause_start].at)
-            ).total_seconds()
-            runs.append((_utc(observations[pause_start].at), sustained))
-            index = last + 1
+) -> list[datetime]:
+    """Return pause onsets for runs of near-stationary observations.
+
+    A run that starts at the first observation is ignored: an object that was
+    stationary from the start is parked/present, not stopping. A run only
+    qualifies when the track shows sustained centre motion beforehand, so a
+    single jitter step cannot manufacture a stop.
+    """
+    if len(observations) < 2:
+        return []
+    centres = [_bbox_centre(observation.bbox) for observation in observations]
+    areas = [_bbox_area(observation.bbox) for observation in observations]
+    moving: list[bool] = []
+    for index in range(len(observations) - 1):
+        distance = math.hypot(
+            centres[index + 1][0] - centres[index][0],
+            centres[index + 1][1] - centres[index][1],
+        )
+        if areas[index] > 0:
+            area_change = abs(areas[index + 1] - areas[index]) / areas[index]
         else:
+            area_change = 0.0 if areas[index + 1] <= 0 else 1.0
+        moving.append(distance >= _MOTION_CENTRE_THRESHOLD or area_change >= _MOTION_AREA_RATIO)
+
+    episodes: list[datetime] = []
+    index = 0
+    while index < len(moving):
+        if moving[index]:
             index += 1
-    return runs
+            continue
+        run_start = index
+        run_end = index
+        while run_end + 1 < len(moving) and not moving[run_end + 1]:
+            run_end += 1
+        if run_start > 0:
+            first_observation = run_start
+            last_observation = run_end + 1
+            observation_count = last_observation - first_observation + 1
+            sustained = (
+                _utc(observations[last_observation].at) - _utc(observations[first_observation].at)
+            ).total_seconds()
+            has_moving_pair = any(
+                moving[step] and moving[step + 1] for step in range(run_start - 1)
+            )
+            prior_displacement = max(
+                math.hypot(
+                    centres[step][0] - centres[first_observation][0],
+                    centres[step][1] - centres[first_observation][1],
+                )
+                for step in range(first_observation)
+            )
+            if (
+                observation_count >= _MIN_PAUSE_SAMPLES
+                and sustained >= _MIN_PAUSE_SECONDS
+                and has_moving_pair
+                and prior_displacement >= _PRIOR_MOTION_DISPLACEMENT
+            ):
+                episodes.append(_utc(observations[first_observation].at))
+        index = run_end + 1
+    return episodes
 
 
 def _normalize_sample_times(
     samples: Sequence[datetime], *, start: datetime, end: datetime
 ) -> list[datetime]:
-    """Normalize sampled times and keep them inside the window, ending at ``end``."""
+    """Normalize sampled times and keep only real samples inside the window.
+
+    The observed grid is authoritative: this never fabricates a final sample at
+    the window edge, because a synthetic sample would prove an absence that was
+    never observed.
+    """
     moments = sorted({_utc(moment) for moment in samples if isinstance(moment, datetime)})
     tolerance = timedelta(seconds=_SAMPLE_EDGE_TOLERANCE_SECONDS)
-    kept = [moment for moment in moments if start - tolerance <= moment <= end + tolerance]
-    if not kept or kept[-1] < end:
-        kept.append(end)
-    return kept
+    return [moment for moment in moments if start - tolerance <= moment <= end + tolerance]
 
 
-def _confirmed_absence(
+def _approach_episodes(
+    observations: Sequence[FrameObservation],
+) -> list[datetime]:
+    """Return at most one approach onset for a persistent bbox-area increase.
+
+    Growth must reach ``_APPROACH_AREA_RATIO`` over ``_APPROACH_MIN_DISPLACEMENT``
+    centre displacement and persist across two consecutive samples, so a
+    single-frame detection jitter never counts as an approach.
+    """
+    if len(observations) < 3:
+        return []
+    centres = [_bbox_centre(observation.bbox) for observation in observations]
+    areas = [_bbox_area(observation.bbox) for observation in observations]
+    for baseline in range(len(observations)):
+        if areas[baseline] <= 0:
+            continue
+        threshold = areas[baseline] * _APPROACH_AREA_RATIO
+        for later in range(baseline + 1, len(observations) - 1):
+            if areas[later] < threshold or areas[later + 1] < threshold:
+                continue
+            displacement = math.hypot(
+                centres[later][0] - centres[baseline][0],
+                centres[later][1] - centres[baseline][1],
+            )
+            if displacement < _APPROACH_MIN_DISPLACEMENT:
+                continue
+            return [_utc(observations[later].at)]
+    return []
+
+
+def _absence_onset(
     last_at: datetime,
     samples: Sequence[datetime],
     *,
     window_end: datetime,
     min_absence_seconds: float,
     min_absent_samples: int,
-) -> bool:
-    """Whether sampled frames prove the entity was absent through the clip end."""
+) -> datetime | None:
+    """Return the first absent sample when a departure is proven, else ``None``.
+
+    Sustained absence requires at least ``min_absent_samples`` consecutive
+    samples after the last sighting, spanning at least ``min_absence_seconds``.
+    An entity detected in the final sample never leaves, and the returned onset
+    is the first absent sample rather than the last sighting.
+    """
     if not samples:
-        return False
+        return None
+    tolerance = timedelta(seconds=_SAMPLE_EDGE_TOLERANCE_SECONDS)
     final_sample = samples[-1]
-    if final_sample < window_end - timedelta(seconds=_SAMPLE_EDGE_TOLERANCE_SECONDS):
-        return False
-    absent = [moment for moment in samples if moment > last_at]
+    last_seen = _utc(last_at)
+    if last_seen >= final_sample - tolerance:
+        return None
+    end_utc = _utc(window_end)
+    if final_sample < end_utc - tolerance:
+        deltas = [
+            (later - earlier).total_seconds()
+            for earlier, later in zip(samples, samples[1:], strict=False)
+        ]
+        median_interval = statistics.median(deltas) if deltas else 0.0
+        median_interval = max(float(median_interval), _SAMPLE_EDGE_TOLERANCE_SECONDS)
+        if (end_utc - final_sample).total_seconds() > median_interval:
+            return None
+    absent = [moment for moment in samples if moment > last_seen + tolerance]
     if len(absent) < max(1, int(min_absent_samples)):
-        return False
-    return (final_sample - last_at).total_seconds() >= max(0.0, float(min_absence_seconds))
+        return None
+    if (final_sample - absent[0]).total_seconds() < max(0.0, float(min_absence_seconds)):
+        return None
+    return absent[0]
 
 
 def build_timeline(
@@ -399,21 +571,25 @@ def build_timeline(
     window_start: datetime | None = None,
     sample_times: Sequence[datetime] = (),
     min_absence_seconds: float = _MIN_ABSENCE_SECONDS,
-    min_absent_samples: int = 1,
+    min_absent_samples: int = _MIN_ABSENT_SAMPLES,
 ) -> tuple[StoryAction, ...]:
-    """Derive a deterministic structured timeline from tracked entities."""
+    """Derive a deterministic structured timeline from tracked entities.
+
+    Actions are derived per track identity. Entry and departure need an
+    observed sample grid; without caller-supplied ``sample_times`` neither is
+    emitted because absence evidence is unavailable.
+    """
     anchor_utc = _utc(anchor)
     end_utc = _utc(window_end)
     if window_start is not None:
         start_utc = _utc(window_start)
     else:
         start_utc = anchor_utc - timedelta(seconds=max(0.0, (end_utc - anchor_utc).total_seconds()))
-    raw_samples: list[datetime]
-    if sample_times:
+    absence_evidence_available = bool(sample_times)
+    if absence_evidence_available:
         raw_samples = [moment for moment in sample_times if isinstance(moment, datetime)]
     else:
         raw_samples = [observation.at for track in tracks for observation in track.observations]
-        raw_samples.append(end_utc)
     samples = _normalize_sample_times(raw_samples, start=start_utc, end=end_utc)
     actions: list[StoryAction] = []
 
@@ -421,97 +597,107 @@ def build_timeline(
         ordered = list(track.observations)
         label = track.label.lower()
         base_confidence = float(track.max_confidence)
+        track_id = track.track_id or track.entity
+        first_zone = track.zones[0] if track.zones else None
+        last_zone = track.zones[-1] if track.zones else None
+        track_actions: list[StoryAction] = []
 
-        if _utc(track.first_at) > start_utc:
-            actions.append(
+        if absence_evidence_available and any(moment < _utc(track.first_at) for moment in samples):
+            track_actions.append(
                 StoryAction(
                     at=_utc(track.first_at),
                     action="enters",
                     entity=track.entity,
-                    zone_id=track.zones[0] if track.zones else None,
+                    zone_id=first_zone,
                     confidence=base_confidence,
+                    track_id=track_id,
                 )
             )
 
-        if len(ordered) >= 2:
-            for previous, current in zip(ordered, ordered[1:], strict=False):
-                previous_area = _bbox_area(previous.bbox)
-                current_area = _bbox_area(current.bbox)
-                if previous_area > 0 and current_area >= previous_area * 1.2:
-                    actions.append(
-                        StoryAction(
-                            at=_utc(current.at),
-                            action="approaches",
-                            entity=track.entity,
-                            zone_id=current.zone_id,
-                            confidence=float(current.confidence),
-                        )
-                    )
+        for approach_at in _approach_episodes(ordered):
+            track_actions.append(
+                StoryAction(
+                    at=approach_at,
+                    action="approaches",
+                    entity=track.entity,
+                    zone_id=first_zone,
+                    confidence=base_confidence,
+                    track_id=track_id,
+                )
+            )
 
-        for pause_at, _sustained in _pause_runs(ordered):
-            if label in VEHICLE_LABELS and track.frame_count >= 3:
-                actions.append(
-                    StoryAction(
-                        at=pause_at,
-                        action="vehicle_stops",
-                        entity=track.entity,
-                        confidence=base_confidence,
-                    )
+        stop_times: list[datetime] = []
+        for pause_at in _pause_episodes(ordered):
+            action_name = "vehicle_stops" if label in VEHICLE_LABELS else "pauses"
+            track_actions.append(
+                StoryAction(
+                    at=pause_at,
+                    action=action_name,
+                    entity=track.entity,
+                    confidence=base_confidence,
+                    track_id=track_id,
                 )
-            else:
-                actions.append(
-                    StoryAction(
-                        at=pause_at,
-                        action="pauses",
-                        entity=track.entity,
-                        confidence=base_confidence,
-                    )
-                )
+            )
+            stop_times.append(pause_at)
 
         if label in PACKAGE_LABELS and ordered:
             sample_gap = 0.0
             if len(ordered) >= 2:
                 sample_gap = (_utc(ordered[-1].at) - _utc(ordered[-2].at)).total_seconds()
             if (end_utc - _utc(track.last_at)).total_seconds() <= max(sample_gap, 0.0):
-                actions.append(
+                track_actions.append(
                     StoryAction(
                         at=_utc(track.last_at),
                         action="package_placed",
                         entity=track.entity,
-                        zone_id=track.zones[-1] if track.zones else None,
+                        zone_id=last_zone,
                         confidence=base_confidence,
+                        track_id=track_id,
                     )
                 )
 
         for observation in ordered:
             if observation.posture == "elimination":
-                actions.append(
+                track_actions.append(
                     StoryAction(
                         at=_utc(observation.at),
                         action="pet_squats",
                         entity=track.entity,
                         zone_id=observation.zone_id,
                         confidence=float(observation.confidence),
+                        track_id=track_id,
                     )
                 )
                 break
 
-        if _confirmed_absence(
-            _utc(track.last_at),
-            samples,
-            window_end=end_utc,
-            min_absence_seconds=min_absence_seconds,
-            min_absent_samples=min_absent_samples,
-        ):
-            actions.append(
-                StoryAction(
-                    at=_utc(track.last_at),
-                    action="leaves",
-                    entity=track.entity,
-                    zone_id=track.zones[-1] if track.zones else None,
-                    confidence=base_confidence,
-                )
+        if absence_evidence_available:
+            onset = _absence_onset(
+                _utc(track.last_at),
+                samples,
+                window_end=end_utc,
+                min_absence_seconds=min_absence_seconds,
+                min_absent_samples=min_absent_samples,
             )
+            if onset is not None:
+                track_actions.append(
+                    StoryAction(
+                        at=onset,
+                        action="leaves",
+                        entity=track.entity,
+                        zone_id=last_zone,
+                        confidence=base_confidence,
+                        track_id=track_id,
+                    )
+                )
+
+        if stop_times:
+            earliest_stop = min(stop_times)
+            track_actions = [
+                action
+                for action in track_actions
+                if not (action.action == "approaches" and _utc(action.at) > earliest_stop)
+            ]
+        actions.extend(track_actions)
 
     actions.sort(key=lambda action: (_utc(action.at), _ACTION_ORDER.get(action.action, 99)))
     bounded: list[StoryAction] = []
@@ -538,23 +724,36 @@ def _subject_for_label(label: str) -> str:
 
 
 def _verbs_for_actions(actions: Sequence[StoryAction]) -> list[str]:
+    """Render verbs chronologically, deduped and free of stop/approach contradictions."""
     action_names = [action.action for action in actions]
+    stop_times = [
+        _utc(action.at) for action in actions if action.action in ("pauses", "vehicle_stops")
+    ]
+    earliest_stop = min(stop_times) if stop_times else None
     verbs: list[str] = []
-    if "enters" in action_names:
-        verbs.append("entered")
-    if "approaches" in action_names:
-        verbs.append("approached")
-    if "pauses" in action_names:
-        pause_count = action_names.count("pauses")
-        verbs.append(f"paused {pause_count} time" + ("" if pause_count == 1 else "s"))
-    if "vehicle_stops" in action_names:
-        verbs.append("stopped")
-    if "package_placed" in action_names:
-        verbs.append("left a package")
-    if "pet_squats" in action_names:
-        verbs.append("squatted")
-    if "leaves" in action_names:
-        verbs.append("left")
+    seen: set[str] = set()
+    for action in sorted(actions, key=lambda item: _utc(item.at)):
+        name = action.action
+        if name in seen:
+            continue
+        if name == "approaches" and earliest_stop is not None and _utc(action.at) > earliest_stop:
+            continue
+        seen.add(name)
+        if name == "enters":
+            verbs.append("entered")
+        elif name == "approaches":
+            verbs.append("approached")
+        elif name == "pauses":
+            pause_count = action_names.count("pauses")
+            verbs.append(f"paused {pause_count} time" + ("" if pause_count == 1 else "s"))
+        elif name == "vehicle_stops":
+            verbs.append("stopped")
+        elif name == "package_placed":
+            verbs.append("left a package")
+        elif name == "pet_squats":
+            verbs.append("squatted")
+        elif name == "leaves":
+            verbs.append("left")
     return verbs
 
 
@@ -575,6 +774,10 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
     A track is salient when it was seen at least twice or reached a confidence
     of ``0.5``; when nothing qualifies every track is used. This is the
     documented dominant-entity rule: no silent ``tracks[0]`` pick.
+
+    Clauses are keyed by track identity, so two objects that share a subject
+    noun but differ in motion get separate clauses and one object's actions are
+    never attributed to another.
     """
     if not tracks and not actions:
         return "No activity detected in the clip."
@@ -585,9 +788,16 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
     if not salient:
         return "No activity detected in the clip."
 
-    groups: dict[str, list[Track]] = {}
+    per_track: dict[str, list[StoryAction]] = {}
+    for action in actions:
+        per_track.setdefault(action.track_id or action.entity, []).append(action)
+
+    groups: dict[tuple[str, frozenset[str]], list[Track]] = {}
     for track in salient:
-        groups.setdefault(_subject_for_label(track.label), []).append(track)
+        identity = track.track_id or track.entity
+        signature = frozenset(action.action for action in per_track.get(identity, []))
+        groups.setdefault((_subject_for_label(track.label), signature), []).append(track)
+
     ordered = sorted(
         groups.items(),
         key=lambda item: (
@@ -598,9 +808,11 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
     )
 
     clauses: list[str] = []
-    for subject, group in ordered:
-        entities = {track.entity for track in group}
-        group_actions = [action for action in actions if action.entity in entities]
+    for (subject, _signature), group in ordered:
+        identities = {track.track_id or track.entity for track in group}
+        group_actions = [
+            action for action in actions if (action.track_id or action.entity) in identities
+        ]
         clauses.append(_describe_subject(subject, group_actions, group))
     return " ".join(clauses)
 

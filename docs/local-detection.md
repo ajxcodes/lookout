@@ -92,9 +92,14 @@ The persisted clip is the source of truth for every story timestamp:
   or `media_duration_unavailable` when it does not cover the full known media.
   Serialization drops timeline actions outside the window and clamps track
   edges, so no story timestamp can lie outside the saved media.
-- A `leaves` action requires observed absence: at least one sampled frame after
-  the track's last observation, reaching the clip end, for a minimum of one
-  second. An entity still visible at the clip end never "leaves".
+- A `leaves` action requires sustained absence: at least two consecutive
+  sampled frames after the track's last observation, spanning at least two
+  seconds from the absence onset. The entity must not be detected in the final
+  sampled frame, and the action is timestamped at the absence onset rather than
+  at the last sighting. An entity still visible at the clip end never "leaves".
+- A parked object that is present from the first sampled frame produces no
+  entry, stop, approach, or departure action; the story falls back to a neutral
+  presence summary such as "A vehicle was tracked for 11 s."
 - The summary names every salient entity. A track is salient when
   `frame_count >= 2` or `max_confidence >= 0.5`; if none qualify, all tracks
   are used. Groups are ordered by frame count, then confidence, then first
