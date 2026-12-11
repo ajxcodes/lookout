@@ -18,13 +18,26 @@ A parked object that is present from the first sampled frame is simply present:
 it produces no ``enters``, ``approaches``, ``pauses``/``vehicle_stops`` or
 ``leaves`` action and falls back to a neutral presence summary.
 
+Instance identity
+-----------------
+:func:`build_tracks` associates detections frame by frame with a one-to-one
+assignment over same-class tracks: each track predicts its next bbox from its
+constant velocity and a detection beyond the spatial gate starts a new track.
+A short occlusion is coasted silently while the time gap is under
+``gap_seconds``, so a few missed frames never fork one instance. A
+matcher-supplied name is a strong key: different names never share a track, an
+unnamed detection may join a named track, and a named detection promotes its
+name onto the track (so matcher dropout cannot fork one object).
+
 Salience rule
 -------------
 A track is salient when ``frame_count >= 2`` or ``max_confidence >= 0.5``; if
 no track qualifies every track is used. :func:`summarize_story` groups salient
 tracks by subject noun and action signature and names every group, so a person
 can never be dropped in favour of a pet (or the other way around) and one
-object's actions can never be attributed to another.
+object's actions can never be attributed to another. Identical unnamed
+instances collapse to an explicit count; differently acting or named instances
+get one clause each.
 """
 
 from __future__ import annotations
@@ -45,6 +58,10 @@ ENTITY_LABELS = frozenset({"person", "vehicle", "pet", "dog", "cat"})
 PET_LABELS = frozenset({"pet", "dog", "cat"})
 VEHICLE_LABELS = frozenset({"vehicle", "car", "truck", "bus", "motorcycle"})
 PACKAGE_LABELS = frozenset({"package", "box", "parcel"})
+# Entity strings that name a class rather than a physical instance.
+_GENERIC_ENTITY_NAMES = frozenset(
+    ENTITY_LABELS | PET_LABELS | VEHICLE_LABELS | PACKAGE_LABELS | {"object", "visitor"}
+)
 
 _MAX_TIMELINE_ACTIONS = 24
 _MAX_TRACKS = 8
@@ -69,9 +86,10 @@ _PRIOR_MOTION_DISPLACEMENT = 0.04
 # An approach needs this much cumulative area growth over this centre displacement.
 _APPROACH_AREA_RATIO = 1.2
 _APPROACH_MIN_DISPLACEMENT = 0.02
-# Two detections may join one track only when they overlap or stay close.
+# Two detections may join one track only when their predicted boxes overlap or
+# their centres stay within this many track scales of each other.
 _TRACK_ASSOCIATION_IOU = 0.1
-_TRACK_ASSOCIATION_MAX_CENTRE_DISTANCE = 0.2
+_TRACK_ASSOCIATION_NORM_DISTANCE = 0.6
 
 _ACTION_ORDER = {
     "enters": 0,
@@ -143,6 +161,49 @@ def _category_value(category: Any) -> str:
     return str(value)
 
 
+def _class_for_label(label: str) -> str:
+    """Map one detection label to its coarse association class."""
+    lowered = str(label).strip().lower()
+    if lowered in PET_LABELS:
+        return "pet"
+    if lowered in VEHICLE_LABELS:
+        return "vehicle"
+    if lowered == "person":
+        return "person"
+    if lowered in PACKAGE_LABELS:
+        return "package"
+    return lowered or "object"
+
+
+def _name_or_none(entity: object, label: object) -> str | None:
+    """Return a semantic name, or ``None`` for a class noun / raw label."""
+    text = str(entity).strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if lowered == str(label).strip().lower():
+        return None
+    if lowered in _GENERIC_ENTITY_NAMES:
+        return None
+    return text
+
+
+def _observation_name(observation: FrameObservation) -> str | None:
+    """Return the matcher-supplied name of one observation, if it has one."""
+    return _name_or_none(observation.entity, observation.label)
+
+
+def _preferred_entity(observations: Sequence[FrameObservation]) -> str:
+    """Return the first named entity, else the first observation's entity."""
+    for observation in observations:
+        name = _observation_name(observation)
+        if name is not None:
+            return name
+    if observations:
+        return str(observations[0].entity)
+    return ""
+
+
 @dataclass(frozen=True)
 class TimedFrame:
     """One sampled frame and the absolute wall-clock time it was captured."""
@@ -162,6 +223,48 @@ class FrameObservation:
     bbox: tuple[float, float, float, float]
     zone_id: str | None = None
     posture: str | None = None
+
+
+@dataclass
+class _TrackState:
+    """Mutable per-instance association state used only inside ``build_tracks``."""
+
+    observations: list[FrameObservation]
+    cls: str
+    name: str | None = None
+
+    @property
+    def last(self) -> FrameObservation:
+        return self.observations[-1]
+
+    @property
+    def velocity(self) -> tuple[float, float]:
+        """Return the last centre displacement per second."""
+        if len(self.observations) < 2:
+            return (0.0, 0.0)
+        last = self.observations[-1]
+        previous = self.observations[-2]
+        dt = (_utc(last.at) - _utc(previous.at)).total_seconds()
+        if dt <= 0:
+            return (0.0, 0.0)
+        last_x, last_y = _bbox_centre(last.bbox)
+        previous_x, previous_y = _bbox_centre(previous.bbox)
+        return ((last_x - previous_x) / dt, (last_y - previous_y) / dt)
+
+    def predict(self, dt: float) -> tuple[float, float, float, float]:
+        """Return the constant-velocity prediction of the last bbox ``dt`` later."""
+        velocity_x, velocity_y = self.velocity
+        shift_x = velocity_x * dt
+        shift_y = velocity_y * dt
+        x_min, y_min, x_max, y_max = self.last.bbox
+        return (x_min + shift_x, y_min + shift_y, x_max + shift_x, y_max + shift_y)
+
+    def add(self, observation: FrameObservation) -> None:
+        """Append one detection and promote a matcher-supplied name."""
+        self.observations.append(observation)
+        name = _observation_name(observation)
+        if name is not None and self.name is None:
+            self.name = name
 
 
 @dataclass(frozen=True)
@@ -200,6 +303,7 @@ class StoryAction:
             "entity": self.entity,
             "zone_id": self.zone_id,
             "confidence": round(float(self.confidence), 3),
+            "track_id": self.track_id,
         }
 
 
@@ -279,6 +383,7 @@ class Story:
                     "zones": list(track.zones),
                     "first_bbox": [round(float(v), 4) for v in track.first_bbox],
                     "last_bbox": [round(float(v), 4) for v in track.last_bbox],
+                    "track_id": track.track_id,
                 }
                 for track in bounded_tracks[:_MAX_TRACKS]
             ],
@@ -329,55 +434,107 @@ def build_tracks(
     *,
     gap_seconds: float = 5.0,
     bounds: MediaBounds | None = None,
+    min_confidence: float = _DEFAULT_MIN_CONFIDENCE,
 ) -> list[Track]:
-    """Group observations into per-object tracks.
+    """Group observations into per-instance tracks.
 
-    Observations are associated by bbox overlap and centre proximity so two
-    same-label objects in one clip stay separate tracks. A run is split when the
-    inter-frame gap is large or the new bbox is neither overlapping nor close.
+    Detections are associated frame by frame with a one-to-one assignment:
+    every open track predicts its next bbox from its constant velocity and pairs
+    with at most one detection of the same coarse class, and every detection
+    joins at most one track. A pair is accepted only when the predicted box
+    overlaps the detection or stays within a scale-relative distance, so a
+    detection beyond that gate starts a new track (the spatial discontinuity
+    split). A short occlusion is coasted silently while the time gap stays under
+    ``gap_seconds``, so a few missed frames never fork one instance.
+
+    A matcher-supplied name is a strong key: two different names never share a
+    track, an unnamed detection may still join a named track spatially, and a
+    named detection promotes its name onto an unnamed track. ``min_confidence``
+    drops weak detections before association.
 
     When ``bounds`` is known, observations outside the saved media span are
-    ignored so a fabricated sample cannot create a track beyond the clip.
+    ignored so a fabricated sample cannot create a track beyond the clip. At
+    most ``_MAX_TRACKS`` tracks survive, kept by salience rather than by
+    serialization order.
     """
-    ordered = sorted(observations, key=lambda obs: (_utc(obs.at), str(obs.entity), obs.bbox))
-    if bounds is not None:
-        ordered = [
-            observation
-            for observation in ordered
-            if bounds.contains(observation.at, tolerance=0.05)
-        ]
     gap = max(0.0, float(gap_seconds))
-    runs: list[list[FrameObservation]] = []
-    by_entity: dict[str, list[int]] = {}
-    for observation in ordered:
-        entity = str(observation.entity)
-        best_index: int | None = None
-        best_key: tuple[float, float] | None = None
-        for index in by_entity.get(entity, []):
-            last = runs[index][-1]
-            if _utc(last.at) == _utc(observation.at):
-                # One detection per track per sampled frame.
-                continue
-            if (_utc(observation.at) - _utc(last.at)).total_seconds() > gap:
-                continue
-            iou = _bbox_iou(last.bbox, observation.bbox)
-            distance = _bbox_centre_distance(last.bbox, observation.bbox)
-            key = (iou, -distance)
-            if best_key is None or key > best_key:
-                best_key = key
-                best_index = index
-        if best_key is not None and best_index is not None:
-            iou, negative_distance = best_key
-            if (
-                iou >= _TRACK_ASSOCIATION_IOU
-                or -negative_distance <= _TRACK_ASSOCIATION_MAX_CENTRE_DISTANCE
-            ):
-                runs[best_index].append(observation)
-                continue
-        runs.append([observation])
-        by_entity.setdefault(entity, []).append(len(runs) - 1)
+    floor = float(min_confidence)
+    filtered = [
+        observation
+        for observation in observations
+        if float(observation.confidence) >= floor
+        and (bounds is None or bounds.contains(observation.at, tolerance=0.05))
+    ]
+    frames: dict[datetime, list[FrameObservation]] = {}
+    for observation in filtered:
+        frames.setdefault(_utc(observation.at), []).append(observation)
 
-    tracks = [_track_from_run(run) for run in runs]
+    states: list[_TrackState] = []
+    for moment in sorted(frames):
+        detections = sorted(
+            frames[moment],
+            key=lambda observation: (
+                tuple(float(value) for value in observation.bbox),
+                str(observation.entity),
+                str(observation.label),
+            ),
+        )
+        candidates: list[tuple[tuple[float, float, float, int, int], int, int]] = []
+        for track_index, state in enumerate(states):
+            dt = (moment - _utc(state.last.at)).total_seconds()
+            if dt < 0 or dt > gap:
+                continue
+            predicted = state.predict(dt)
+            width = max(0.0, state.last.bbox[2] - state.last.bbox[0])
+            height = max(0.0, state.last.bbox[3] - state.last.bbox[1])
+            scale = max(width, height, 0.05)
+            for detection_index, observation in enumerate(detections):
+                if _class_for_label(observation.label) != state.cls:
+                    continue
+                name = _observation_name(observation)
+                if state.name is not None and name is not None and name != state.name:
+                    continue
+                name_match = 1.0 if name is not None and name == state.name else 0.0
+                iou = _bbox_iou(predicted, observation.bbox)
+                distance = _bbox_centre_distance(predicted, observation.bbox) / scale
+                if iou < _TRACK_ASSOCIATION_IOU and distance > _TRACK_ASSOCIATION_NORM_DISTANCE:
+                    continue
+                key = (-name_match, -iou, distance, track_index, detection_index)
+                candidates.append((key, track_index, detection_index))
+
+        candidates.sort(key=lambda candidate: candidate[0])
+        used_tracks: set[int] = set()
+        used_detections: set[int] = set()
+        for _key, track_index, detection_index in candidates:
+            if track_index in used_tracks or detection_index in used_detections:
+                continue
+            used_tracks.add(track_index)
+            used_detections.add(detection_index)
+            states[track_index].add(detections[detection_index])
+
+        for detection_index, observation in enumerate(detections):
+            if detection_index in used_detections:
+                continue
+            states.append(
+                _TrackState(
+                    observations=[observation],
+                    cls=_class_for_label(observation.label),
+                    name=_observation_name(observation),
+                )
+            )
+
+    tracks = [_track_from_run(state.observations) for state in states]
+    if len(tracks) > _MAX_TRACKS:
+        tracks = sorted(
+            tracks,
+            key=lambda track: (
+                track.frame_count,
+                track.max_confidence,
+                _track_name(track) is not None,
+                -_utc(track.first_at).timestamp(),
+            ),
+            reverse=True,
+        )[:_MAX_TRACKS]
     tracks.sort(key=lambda track: (_utc(track.first_at), track.entity, track.first_bbox))
     per_entity: dict[str, int] = {}
     for track in tracks:
@@ -402,7 +559,7 @@ def _track_from_run(run: Sequence[FrameObservation]) -> Track:
         if observation.zone_id and observation.zone_id not in zones:
             zones.append(observation.zone_id)
     return Track(
-        entity=str(ordered[0].entity),
+        entity=_preferred_entity(ordered),
         label=str(ordered[0].label),
         first_at=_utc(ordered[0].at),
         last_at=_utc(ordered[-1].at),
@@ -757,15 +914,72 @@ def _verbs_for_actions(actions: Sequence[StoryAction]) -> list[str]:
     return verbs
 
 
-def _describe_subject(subject: str, actions: Sequence[StoryAction], tracks: Sequence[Track]) -> str:
+def _track_identity(track: Track) -> str:
+    """Return the key that maps a track to its timeline actions."""
+    return track.track_id or track.entity
+
+
+def _track_name(track: Track) -> str | None:
+    """Return the matcher-supplied name of a track, if it has one."""
+    return _name_or_none(track.entity, track.label)
+
+
+def _subject_phrase(track: Track) -> str:
+    """Return ``A vehicle`` for an unknown entity or a ``Name the vehicle`` phrase."""
+    subject = _subject_for_label(track.label)
+    name = _track_name(track)
+    if name is not None:
+        return f"{name} the {subject}"
+    return f"A {subject}"
+
+
+def _plural_subject(subject: str) -> str:
+    """Return the plural subject noun used by a counted clause."""
+    if subject == "person":
+        return "people"
+    return f"{subject}s"
+
+
+def _describe_track(track: Track, actions: Sequence[StoryAction]) -> str:
+    """Render one clause using only this track's actions."""
+    prefix = _subject_phrase(track)
     verbs = _verbs_for_actions(actions)
     zone = next((action.zone_id for action in actions if action.zone_id), None)
     zone_suffix = f" in {zone}" if zone else ""
     if verbs:
-        return f"A {subject} {', '.join(verbs)}{zone_suffix}."
-    track = max(tracks, key=lambda item: (item.frame_count, item.max_confidence))
+        return f"{prefix} {', '.join(verbs)}{zone_suffix}."
     seconds = max(0.0, (_utc(track.last_at) - _utc(track.first_at)).total_seconds())
-    return f"A {subject} was tracked for {round(seconds)} s{zone_suffix}."
+    return f"{prefix} was tracked for {round(seconds)} s{zone_suffix}."
+
+
+def _describe_group(
+    subject: str, group: Sequence[Track], per_track: dict[str, list[StoryAction]]
+) -> str:
+    """Render a group of same-subject tracks without blending their actions."""
+    if len(group) == 1:
+        track = group[0]
+        return _describe_track(track, per_track.get(_track_identity(track), []))
+
+    verb_lists = [_verbs_for_actions(per_track.get(_track_identity(track), [])) for track in group]
+    collapsed = all(_track_name(track) is None for track in group) and all(
+        verbs == verb_lists[0] for verbs in verb_lists
+    )
+    if not collapsed:
+        return " ".join(
+            _describe_track(track, per_track.get(_track_identity(track), [])) for track in group
+        )
+
+    prefix = f"{len(group)} {_plural_subject(subject)}"
+    verbs = verb_lists[0]
+    if verbs:
+        actions = per_track.get(_track_identity(group[0]), [])
+        zone = next((action.zone_id for action in actions if action.zone_id), None)
+        zone_suffix = f" in {zone}" if zone else ""
+        return f"{prefix} {', '.join(verbs)}{zone_suffix}."
+    seconds = max(
+        max(0.0, (_utc(track.last_at) - _utc(track.first_at)).total_seconds()) for track in group
+    )
+    return f"{prefix} were tracked for {round(seconds)} s."
 
 
 def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> str:
@@ -775,9 +989,10 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
     of ``0.5``; when nothing qualifies every track is used. This is the
     documented dominant-entity rule: no silent ``tracks[0]`` pick.
 
-    Clauses are keyed by track identity, so two objects that share a subject
+    Clauses are keyed by track identity, so two instances that share a subject
     noun but differ in motion get separate clauses and one object's actions are
-    never attributed to another.
+    never attributed to another. A group of identical unnamed instances
+    collapses to an explicit count instead of a shared-agent verb.
     """
     if not tracks and not actions:
         return "No activity detected in the clip."
@@ -794,8 +1009,7 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
 
     groups: dict[tuple[str, frozenset[str]], list[Track]] = {}
     for track in salient:
-        identity = track.track_id or track.entity
-        signature = frozenset(action.action for action in per_track.get(identity, []))
+        signature = frozenset(action.action for action in per_track.get(_track_identity(track), []))
         groups.setdefault((_subject_for_label(track.label), signature), []).append(track)
 
     ordered = sorted(
@@ -809,11 +1023,7 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
 
     clauses: list[str] = []
     for (subject, _signature), group in ordered:
-        identities = {track.track_id or track.entity for track in group}
-        group_actions = [
-            action for action in actions if (action.track_id or action.entity) in identities
-        ]
-        clauses.append(_describe_subject(subject, group_actions, group))
+        clauses.append(_describe_group(subject, group, per_track))
     return " ".join(clauses)
 
 
