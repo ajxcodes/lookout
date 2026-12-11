@@ -18,6 +18,10 @@ export class TimelineScrubber {
     this.bucketCount = 48; // 30-minute buckets across 24h
     this.playheadPosition = 0; // 0 to 1
     this.coverage = null; // read-only SD coverage snapshot for the focused camera
+    this.loading = false; // first-page request is in flight
+    this.hasLoaded = false; // at least one settled data response has been applied
+    this.loadError = null; // first-page failure; takes priority over an empty label
+    this.emptyLabel = ""; // explicit empty reason (e.g. no camera selected)
   }
 
   // One-argument callers (e.g. the SSE path) keep working via opts = {}.
@@ -29,26 +33,84 @@ export class TimelineScrubber {
       histogram && Array.isArray(histogram.buckets) && histogram.buckets.length > 0
         ? histogram
         : null;
+    this.hasLoaded = true;
+    this.loadError = null;
+    this.emptyLabel = "";
+    if (opts.loading === false) {
+      this.loading = false;
+    }
     this.render();
   }
 
   setCoverage(coverage) {
-    this.coverage = coverage && coverage.supported ? coverage : null;
+    const next = coverage && coverage.supported ? coverage : null;
+    if (next === this.coverage) return;
+    this.coverage = next;
+    this.render();
+  }
+
+  /** State-only loading exit: the caller renders through setEvents next. */
+  clearLoading() {
+    this.loading = false;
+    this.loadError = null;
+    this.emptyLabel = "";
+  }
+
+  setLoading(value) {
+    const next = Boolean(value);
+    if (next) {
+      this.loadError = null;
+      this.emptyLabel = "";
+    }
+    this.loading = next;
+    this.render();
+  }
+
+  setError(message) {
+    this.loading = false;
+    this.hasLoaded = true;
+    this.loadError = message || "Events unavailable";
+    this.emptyLabel = "";
+    this.render();
+  }
+
+  setEmpty(message) {
+    this.loading = false;
+    this.hasLoaded = true;
+    this.loadError = null;
+    this.emptyLabel = message || "No events";
+    this.events = [];
+    this.total = 0;
+    this.histogram = null;
     this.render();
   }
 
   render() {
     if (!this.container) return;
+    const hadFocus =
+      typeof document !== "undefined" &&
+      Boolean(document.activeElement) &&
+      this.container.contains(document.activeElement);
     this.container.innerHTML = "";
 
     const scrubberWrap = document.createElement("div");
     scrubberWrap.className = "timeline-scrubber";
 
+    const isLoading = this.loading || !this.hasLoaded;
     const loaded = this.events.length;
     const total = Number.isFinite(this.total) ? this.total : loaded;
-    const countLabel = total > loaded
-      ? `${loaded} of ${total.toLocaleString()} events`
-      : `${loaded} events`;
+    let countLabel;
+    if (isLoading) {
+      countLabel = "Loading events…";
+    } else if (this.loadError) {
+      countLabel = this.loadError;
+    } else if (this.emptyLabel) {
+      countLabel = this.emptyLabel;
+    } else {
+      countLabel = total > loaded
+        ? `${loaded} of ${total.toLocaleString()} events`
+        : `${loaded} events`;
+    }
 
     // Density window: the server histogram owns its own start/end, so the
     // density and the hover-time mapping describe the filtered range rather
@@ -71,6 +133,35 @@ export class TimelineScrubber {
       <span>${countLabel}</span>
     `;
     scrubberWrap.appendChild(header);
+
+    // Pending and error states render a non-interactive skeleton track. It is
+    // an indeterminate progressbar, not a slider: without a settled data range
+    // there is no valid aria-valuenow/min/max, so the slider role, tooltip and
+    // key handlers are only installed once a real response has settled.
+    if (isLoading || this.loadError) {
+      const pendingTrack = document.createElement("div");
+      pendingTrack.className = "scrubber-track-container";
+      pendingTrack.setAttribute("role", "progressbar");
+      pendingTrack.setAttribute("aria-disabled", "true");
+      pendingTrack.tabIndex = 0;
+      if (isLoading) {
+        pendingTrack.setAttribute("aria-busy", "true");
+        pendingTrack.setAttribute("aria-label", "Loading event timeline");
+      } else {
+        pendingTrack.setAttribute("aria-label", "Event timeline unavailable");
+      }
+      for (let i = 0; i < this.bucketCount; i++) {
+        const segment = document.createElement("div");
+        segment.className = "heat-segment";
+        pendingTrack.appendChild(segment);
+      }
+      scrubberWrap.appendChild(pendingTrack);
+      this.container.appendChild(scrubberWrap);
+      if (hadFocus && typeof pendingTrack.focus === "function") {
+        pendingTrack.focus();
+      }
+      return;
+    }
 
     const trackContainer = document.createElement("div");
     trackContainer.className = "scrubber-track-container";
@@ -267,5 +358,8 @@ export class TimelineScrubber {
     }
 
     this.container.appendChild(scrubberWrap);
+    if (hadFocus && typeof trackContainer.focus === "function") {
+      trackContainer.focus();
+    }
   }
 }
