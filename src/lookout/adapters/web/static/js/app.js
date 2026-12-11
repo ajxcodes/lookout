@@ -67,6 +67,9 @@ class LookoutApp {
     this.nextCursor = null; // keyset cursor advertising the next older page
     this.hasMore = false; // server says another page exists
     this._loadingEvents = false;
+    this._eventsInFlight = null; // { key, promise } for an identical first-page load
+    this._eventsLoadSettled = false; // first-page rows applied before aggregates
+    this._eventsLoadFailed = false; // sticky first-page failure until the next load
     this.scrubberHistogram = null; // server-side 24h density for the filtered window
     this.sseScopeKey = null; // scope+chip key so reconnects are idempotent
     this._sseLoadBuffer = null; // stream rows captured during a first-page load
@@ -2845,10 +2848,29 @@ class LookoutApp {
   }
 
   async fetchEvents() {
+    // The same first-page predicate may be requested twice during startup
+    // (cameras refresh plus the start() safety net); share one request.
+    const scopeKey = `${this._eventScopeParams().toString()}|${this.activeCategory || "all"}`;
+    if (this._eventsInFlight && this._eventsInFlight.key === scopeKey) {
+      return this._eventsInFlight.promise;
+    }
     this.nextCursor = null;
     this.hasMore = false;
     this.timeline.setOnRequestMore(() => this.loadNextEventsPage());
-    await this._loadEventsPage({ append: false });
+    this._eventsLoadSettled = false;
+    this._eventsLoadFailed = false;
+    if (!this._gridSelectionEmpty()) {
+      this.scrubber?.setLoading(true);
+    }
+    const promise = this._loadEventsPage({ append: false });
+    this._eventsInFlight = { key: scopeKey, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this._eventsInFlight && this._eventsInFlight.promise === promise) {
+        this._eventsInFlight = null;
+      }
+    }
   }
 
   /**
@@ -2902,6 +2924,10 @@ class LookoutApp {
       const res = await apiFetch(`api/events?${params.toString()}`);
       if (!res.ok) {
         this._setSurfaceLoadError("events", await readErrorDetail(res));
+        if (!append) {
+          this._eventsLoadFailed = true;
+          this.scrubber?.setError("Events unavailable");
+        }
         return;
       }
       const data = await res.json();
@@ -2931,14 +2957,24 @@ class LookoutApp {
       if (this.currentEventItem) {
         this.timeline.setSelectedEvent(this.currentEventItem.id);
       }
+      this._eventsLoadSettled = true;
 
       // Badges, chip counts and scrubber density are server aggregates for the
-      // active predicate, never counts of the rows currently in memory.
-      await this.fetchCameraCounts();
-      await this.fetchScrubberHistogram();
-      await this.fetchFilterCounts();
+      // active predicate, never counts of the rows currently in memory. They
+      // are independent, so one round trip starts them all; the closing sync
+      // re-renders after camera counts may refine the server total.
+      await Promise.all([
+        this.fetchCameraCounts(),
+        this.fetchScrubberHistogram(),
+        this.fetchFilterCounts(),
+      ]);
+      this._syncScrubber();
     } catch (err) {
       this._setSurfaceLoadError("events", err && err.message);
+      if (!append) {
+        this._eventsLoadFailed = true;
+        this.scrubber?.setError("Events unavailable");
+      }
     } finally {
       if (this._sseLoadBuffer === sseLoadBuffer) this._sseLoadBuffer = null;
     }
@@ -3070,6 +3106,18 @@ class LookoutApp {
 
   _syncScrubber() {
     if (!this.scrubber) return;
+    if (this._gridSelectionEmpty()) {
+      this.scrubber.setEmpty("No cameras selected");
+      return;
+    }
+    // A streamed insert may call this mid first-page load; rendering a partial
+    // array then would show a false count, so wait for the rows to settle.
+    if (this._eventsInFlight && !this._eventsLoadSettled) return;
+    // A failed first page stays failed: a later SSE insert or camera-count sync
+    // must not clear the error label and paint an empty/zero count. Only the
+    // next fetchEvents() resets the flag.
+    if (this._eventsLoadFailed) return;
+    this.scrubber.clearLoading();
     if (this.scrubberHistogram) {
       this.scrubber.setEvents(this.events, {
         total: this.eventsTotal,

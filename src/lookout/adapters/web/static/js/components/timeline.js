@@ -511,7 +511,7 @@ export class TimelineList {
             ${latencyChips}
           </div>
         </div>
-        <div style="display:flex;flex-direction:column;gap:4px;align-self:center;">
+        <div class="event-card-actions">
           <button class="btn-icon-bookmark ${isBookmarked ? "bookmarked" : ""}" title="${isBookmarked ? "Unbookmark" : "Bookmark (Protect from eviction)"}" type="button">${isBookmarked ? "★" : "☆"}</button>
           <button class="btn-icon-delete" title="Delete event" type="button">✕</button>
         </div>
