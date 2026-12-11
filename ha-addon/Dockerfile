@@ -3,7 +3,7 @@ FROM ${BUILD_FROM}
 
 ARG RELEASE_VERSION=""
 # BEGIN LOOKOUT VERSION FALLBACK (managed by scripts/sync_version.py)
-ENV RELEASE_VERSION="${RELEASE_VERSION:-0.10.0}"
+ENV RELEASE_VERSION="${RELEASE_VERSION:-0.10.1}"
 # END LOOKOUT VERSION FALLBACK
 LABEL org.opencontainers.image.source="https://github.com/ajxcodes/lookout"
 LABEL org.opencontainers.image.version="${RELEASE_VERSION}"
