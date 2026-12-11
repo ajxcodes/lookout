@@ -870,6 +870,77 @@ async def test_health_reports_local_detection_counters() -> None:
     assert payload["checks"]["poller"]["required"] is False
 
 
+class _SamplingRecorder:
+    def __init__(self, stamp: datetime) -> None:
+        self.stamp = stamp
+
+    def status(self) -> dict[str, Any]:
+        stamp = self.stamp.isoformat()
+        detail = "sampling healthy; last frame 1s ago; recovered from MediaCaptureError"
+        return {
+            "door": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+                "buffer": {"frames": 4, "bytes": 512, "pressure": False},
+                "local_detection": {
+                    "enabled": True,
+                    "mode": "local",
+                    "running": True,
+                    "candidates": 1,
+                    "deduped": 0,
+                    "dropped_busy": 0,
+                    "sampling_errors": 3,
+                    "consecutive_sampling_failures": 0,
+                    "sampling_interval_seconds": 6.0,
+                    "threshold": 0.015,
+                    "min_frames": 1,
+                    "cooldown_seconds": 30.0,
+                    "ai_runs": 0,
+                    "ai_classified": 0,
+                    "ai_skipped": 0,
+                    "recorded": 1,
+                    "last_motion_at": stamp,
+                    "last_ai_at": stamp,
+                    "last_recorded_at": stamp,
+                    "last_sampling_error": "MediaCaptureError",
+                    "last_sampling_error_at": stamp,
+                    "last_successful_sample_at": stamp,
+                    "last_sampling_recovered_at": stamp,
+                    "sampling_status": "ok",
+                    "sampling_status_detail": detail,
+                },
+            }
+        }
+
+
+async def test_health_reports_sampling_errors_and_recovery() -> None:
+    now = datetime.now(UTC)
+    state = _state(now=now)
+    state.continuous_recorder = _SamplingRecorder(now)
+
+    payload = await _collect(state, now=now)
+
+    stamp = now.isoformat()
+    recording = payload["checks"]["recording"]
+    camera_block = recording["cameras"]["door"]
+    assert camera_block["sampling_errors"] == 3
+    assert camera_block["consecutive_sampling_failures"] == 0
+    assert camera_block["last_sampling_recovered_at"] == stamp
+    assert camera_block["sampling_status"] == "ok"
+    assert "recovered" in camera_block["sampling_status_detail"].lower()
+
+    sibling = payload["cameras"]["door"]["local_detection"]
+    assert sibling["sampling_errors"] == 3
+    assert sibling["consecutive_sampling_failures"] == 0
+    assert sibling["last_sampling_recovered_at"] == stamp
+    assert sibling["sampling_status"] == "ok"
+    assert "recovered" in sibling["sampling_status_detail"].lower()
+
+    assert recording["sampling_errors"] == 3
+
+
 class _DegradedVisionAdapter:
     def health(self) -> dict[str, Any]:
         return {

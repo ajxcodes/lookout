@@ -12,6 +12,7 @@ from PIL import Image
 
 from lookout.adapters.continuous_recorder import ContinuousRecorderService, LocalCandidate
 from lookout.adapters.memory import InMemoryEventRepository
+from lookout.adapters.native_stream_manager import MediaCaptureError
 from lookout.adapters.web.app import create_app
 from lookout.config.schema import CameraConfig, LookoutConfig, StorageConfig
 from lookout.domain.models import (
@@ -119,6 +120,72 @@ def _build(
 
 def _media_exists(uri: str, tmp_path: Path) -> bool:
     return any(path.is_file() for path in media_path_candidates(uri, tmp_path / "media"))
+
+
+def _motion_jpeg(shift: int) -> bytes:
+    buf = io.BytesIO()
+    image = Image.new("RGB", (320, 180), (30, 30, 30))
+    for x in range(40 + shift, 90 + shift):
+        for y in range(60, 120):
+            image.putpixel((x % 320, y), (220, 220, 220))
+    image.save(buf, format="JPEG", quality=70)
+    return buf.getvalue()
+
+
+def _build_sampler(
+    tmp_path: Path,
+    frame_provider: Any,
+    *,
+    clip: Any = b"fake-mp4",
+) -> tuple[Any, InMemoryEventRepository, ContinuousRecorderService, list[int]]:
+    """Build a detection-only recorder whose sampler is driven by a fake provider."""
+    cfg = LookoutConfig(
+        storage=StorageConfig(base_path=str(tmp_path / "media")),
+        continuous_recording={
+            "enabled": False,
+            "local_detection_enabled": False,
+            "motion_min_frames": 1,
+            "candidate_cooldown_seconds": 60.0,
+            "buffer_fps": 10.0,
+        },
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://example/cam1",
+                provider="wyze",
+                native_provider="wyze",
+                detection_mode="local",  # type: ignore[arg-type]
+                detection_ai_enabled=True,
+                detection_interval_seconds=0.02,
+                continuous_recording=False,
+            )
+        ],
+    )
+    repo = InMemoryEventRepository()
+    service = EventProcessingService(repository=repo, vision_inference=_FakeVision())
+    app = create_app(config=cfg, repository=repo, event_service=service)
+    spawned: list[int] = []
+
+    async def factory(*_args: Any, **_kwargs: Any) -> Any:
+        spawned.append(1)
+        raise RuntimeError("detection-only camera must not spawn a segment recorder")
+
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path / "media"),
+        frame_provider=frame_provider,
+        on_local_candidate=app.state.on_local_candidate,
+        process_factory=factory,
+    )
+    app.state.continuous_recorder = recorder
+
+    async def _clip_recorder(_camera_id: str, _duration: float) -> Any:
+        return clip
+
+    app.state.local_clip_recorder = _clip_recorder
+    return app, repo, recorder, spawned
 
 
 async def test_local_candidate_persists_snapshot_clip_and_ai_event(tmp_path: Path) -> None:
@@ -270,6 +337,115 @@ async def test_two_local_candidates_in_one_window_do_not_overwrite(tmp_path: Pat
         candidates[0].candidate_id,
         candidates[1].candidate_id,
     }
+
+
+async def test_transient_media_capture_error_recovers_and_emits_candidate_with_media(
+    tmp_path: Path,
+) -> None:
+    calls = {"n": 0}
+
+    async def provider(_camera_id: str) -> bytes:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise MediaCaptureError("Snapshot failed (HTTP 500)")
+        await asyncio.sleep(0.005)
+        return _motion_jpeg((calls["n"] * 25) % 180)
+
+    _app, repo, recorder, spawned = _build_sampler(tmp_path, provider)
+    try:
+        await recorder.start()
+        events: list[Any] = []
+        for _ in range(300):
+            events = await repo.find(camera_id="cam1")
+            if events and events[0].snapshot_uri and events[0].media_uri:
+                break
+            await asyncio.sleep(0.02)
+
+        assert events, "the sampler must recover and emit a candidate"
+        event = events[0]
+        assert event.snapshot_uri and event.media_uri, event
+
+        detection = recorder.status()["cam1"]["local_detection"]
+        assert detection["running"] is True, detection
+        assert detection["sampling_errors"] == 2, detection
+        assert detection["consecutive_sampling_failures"] == 0, detection
+        assert detection["last_sampling_error"] == "MediaCaptureError", detection
+        assert detection["last_sampling_recovered_at"] is not None, detection
+        assert detection["sampling_status"] == "ok", detection
+        assert detection["candidates"] >= 1, detection
+
+        for uri in (event.snapshot_uri, event.media_uri):
+            assert _media_exists(uri, tmp_path), uri
+        assert spawned == []
+    finally:
+        await recorder.stop()
+
+
+async def test_quiet_scene_with_fake_frame_provider_emits_no_candidate(tmp_path: Path) -> None:
+    frame = _jpeg()
+
+    async def provider(_camera_id: str) -> bytes:
+        await asyncio.sleep(0.005)
+        return frame
+
+    _app, repo, recorder, spawned = _build_sampler(tmp_path, provider)
+    try:
+        await recorder.start()
+        for _ in range(100):
+            if recorder.buffer_stats("cam1")["frames"] >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+        assert recorder.buffer_stats("cam1")["frames"] >= 2
+        detection = recorder.status()["cam1"]["local_detection"]
+        assert detection["candidates"] == 0, detection
+        assert detection["sampling_errors"] == 0, detection
+        assert detection["last_motion_at"] is None, detection
+        assert detection["sampling_status"] == "ok", detection
+        assert await repo.find(camera_id="cam1") == []
+
+        snapshots = tmp_path / "media" / "snapshots" / "events"
+        clips = tmp_path / "media" / "events"
+        assert not snapshots.exists() or not list(snapshots.iterdir())
+        assert not clips.exists() or not list(clips.iterdir())
+        assert spawned == []
+    finally:
+        await recorder.stop()
+
+
+async def test_two_local_candidates_in_one_window_produce_unique_media_files(
+    tmp_path: Path,
+) -> None:
+    app, repo, recorder, _vision = _build(tmp_path)
+    candidates: list[LocalCandidate] = []
+
+    async def on_candidate(candidate: LocalCandidate) -> None:
+        candidates.append(candidate)
+        await app.state.on_local_candidate(candidate)
+
+    recorder.on_local_candidate = on_candidate
+    for seed in (10, 200, 200, 10):
+        recorder.ingest_frame("cam1", _jpeg(seed), at=datetime.now(UTC))
+
+    events: list[Any] = []
+    for _ in range(200):
+        events = await repo.find(camera_id="cam1")
+        if len(events) >= 2 and all(event.snapshot_uri and event.media_uri for event in events[:2]):
+            break
+        await asyncio.sleep(0.02)
+
+    assert len(events) >= 2
+    assert events[0].snapshot_uri != events[1].snapshot_uri
+    assert events[0].media_uri != events[1].media_uri
+    for uri in (
+        events[0].snapshot_uri,
+        events[0].media_uri,
+        events[1].snapshot_uri,
+        events[1].media_uri,
+    ):
+        assert uri is not None
+        assert _media_exists(uri, tmp_path), uri
+    assert len(candidates) >= 2
 
 
 class _BroadcastCapture:
