@@ -446,6 +446,7 @@ def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntim
             target_name=None,
             target_type=None,
             destination=None,
+            deep_link_base=get_deep_link_base(cfg),
             unsupported=unsupported,
         )
     dispatcher = _build_dispatcher(cfg, selected)
@@ -456,6 +457,7 @@ def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntim
         target_name=selected.name,
         target_type=_target_type(selected),
         destination=selected.destination,
+        deep_link_base=dispatcher.deep_link_base_url,
         unsupported=unsupported,
     )
 

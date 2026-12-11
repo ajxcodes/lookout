@@ -115,7 +115,7 @@ Both ntfy notifications and MQTT discovery entities share **one** deep-link base
 1. `home_assistant.ingress_url` — the HA ingress URL for the Lookout panel;
 2. `<home_assistant_url>/lookout/viewer` — when only the top-level HA URL is set;
 3. `public_url` — when no HA is configured (a plain Lookout browser link);
-4. otherwise a relative `/lookout/viewer` fallback so links are never empty.
+4. otherwise there is no base: Home Assistant entities keep the relative `/lookout/viewer` fallback, while ntfy notifications omit their `Click`/`Actions` links (the notification still delivers).
 
 The base always points at the Lookout **viewer panel**. Links are formed with viewer query parameters only — no path segments such as `/cameras/...` or `/events/...`:
 
@@ -123,6 +123,8 @@ The base always points at the Lookout **viewer panel**. Links are formed with vi
 - Event entity `configuration_url` / `link` / `url` and its state payload: `<base>?camera_id=<id>`
 
 This keeps existing ntfy notification links working when the same base is reused for HA entities. Set `home_assistant.ingress_url` (or `home_assistant_url`) to the HA ingress base URL so the links open inside the HA chrome.
+
+`public_url` is editable in Settings → Home Assistant (Notification link base) and in the setup wizard's Alerts step. It must be an absolute `http://` or `https://` URL; Lookout never falls back to `localhost` for notification links.
 
 ### HA panel_iframe
 

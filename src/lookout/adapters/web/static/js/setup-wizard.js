@@ -135,6 +135,7 @@ export class SetupWizard {
       resident: false,
       pet: false,
       notification: false,
+      publicUrl: false,
     };
 
     this.initElements();
@@ -156,6 +157,7 @@ export class SetupWizard {
   defaultConfig() {
     return {
       system_name: "Lookout",
+      public_url: null,
       residents: [],
       pets: [],
       cameras: [],
@@ -349,6 +351,8 @@ export class SetupWizard {
     this.notifTypeSelect = document.getElementById("notif-type");
     this.notifDestInput = document.getElementById("notif-dest");
     this.notifDestError = document.getElementById("notif-dest-error");
+    this.notifPublicUrlInput = document.getElementById("notif-public-url");
+    this.notifPublicUrlError = document.getElementById("notif-public-url-error");
     this.btnTestNotif = document.getElementById("btn-test-notif");
     this.notifStatusPill = document.getElementById("notif-status-pill");
 
@@ -385,6 +389,12 @@ export class SetupWizard {
     markDirty("notification", this.notifNameInput);
     markDirty("notification", this.notifTypeSelect, "change");
     markDirty("notification", this.notifDestInput);
+    markDirty("publicUrl", this.notifPublicUrlInput);
+    if (this.notifPublicUrlInput) {
+      this.notifPublicUrlInput.addEventListener("input", () =>
+        this.clearFieldError(this.notifPublicUrlError, this.notifPublicUrlInput)
+      );
+    }
 
     if (this.aiProviderSelect) {
       this.aiProviderSelect.addEventListener("change", () => {
@@ -564,7 +574,13 @@ export class SetupWizard {
         const res = await fetch(resolveUrl("/api/setup/test-notification"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ target_type: targetType, destination }),
+          body: JSON.stringify({
+            target_type: targetType,
+            destination,
+            public_url: this.notifPublicUrlInput
+              ? this.notifPublicUrlInput.value.trim() || null
+              : null,
+          }),
         });
         if (!res.ok) {
           const detail = (await readErrorDetail(res)) || "Notification test failed";
@@ -753,6 +769,7 @@ export class SetupWizard {
       notifName: this.notifNameInput ? this.notifNameInput.value : "",
       notifType: this.notifTypeSelect ? this.notifTypeSelect.value : "",
       notifDest: this.notifDestInput ? this.notifDestInput.value : "",
+      notifPublicUrl: this.notifPublicUrlInput ? this.notifPublicUrlInput.value : "",
     };
   }
 
@@ -779,6 +796,7 @@ export class SetupWizard {
     setValue(this.notifNameInput, values.notifName);
     setValue(this.notifTypeSelect, values.notifType);
     setValue(this.notifDestInput, values.notifDest);
+    setValue(this.notifPublicUrlInput, values.notifPublicUrl);
     this.applyProviderFields(
       this.aiProviderSelect ? this.aiProviderSelect.value : this.currentAiProvider()
     );
@@ -926,6 +944,10 @@ export class SetupWizard {
         );
       }
     }
+
+    if (this.notifPublicUrlInput) {
+      this.notifPublicUrlInput.value = this.configData.public_url || "";
+    }
   }
 
   prefillAiFields(provider) {
@@ -1034,6 +1056,26 @@ export class SetupWizard {
       errorEl.hidden = true;
     }
     if (input) input.removeAttribute("aria-invalid");
+  }
+
+  validatePublicUrl() {
+    const value = this.notifPublicUrlInput
+      ? this.notifPublicUrlInput.value.trim()
+      : "";
+    if (!value) {
+      this.clearFieldError(this.notifPublicUrlError, this.notifPublicUrlInput);
+      return true;
+    }
+    if (!/^https?:\/\/[^\s]+$/i.test(value)) {
+      this.setFieldError(
+        this.notifPublicUrlError,
+        this.notifPublicUrlInput,
+        "Enter an absolute http:// or https:// URL, or leave this blank."
+      );
+      return false;
+    }
+    this.clearFieldError(this.notifPublicUrlError, this.notifPublicUrlInput);
+    return true;
   }
 
   async uploadFace(file) {
@@ -1323,6 +1365,12 @@ export class SetupWizard {
         }
       }
     } else if (this.currentStep === 4) {
+      const publicUrl = this.notifPublicUrlInput
+        ? this.notifPublicUrlInput.value.trim()
+        : "";
+      if (this.dirty.publicUrl && this.validatePublicUrl()) {
+        this.configData.public_url = publicUrl || null;
+      }
       if (!this.dirty.notification) return;
       const targetName = this.notifNameInput.value.trim();
       const targetType = this.notifTypeSelect.value;
@@ -1403,6 +1451,10 @@ export class SetupWizard {
                 )}`
             )
             .join(", ")
+    );
+    this.appendReviewRow(
+      "Notification links",
+      this.configData.public_url || "not set (links omitted)"
     );
 
     this.appendReviewRow("Storage", this.configData.storage?.base_path || "None");
@@ -1570,6 +1622,12 @@ export class SetupWizard {
       return;
     }
     this.gatherStepData();
+    if (!this.validatePublicUrl()) {
+      this.showSetupError(
+        "Enter an absolute http:// or https:// public Lookout URL, or leave it blank."
+      );
+      return;
+    }
     const payload = this.buildFinalizePayload();
     const blocked = this.findRedactedStreamUrl(payload);
     if (blocked) {

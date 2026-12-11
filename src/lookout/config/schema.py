@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from lookout.config.deep_links import normalize_public_url
 from lookout.domain.acoustic import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_SOUND_LABEL_CATEGORIES,
@@ -1153,8 +1154,18 @@ class LookoutConfig(BaseModel):
         default_factory=NativeConfig, description="Native event polling controls"
     )
     public_url: str | None = Field(
-        default=None, description="Public base URL of Lookout (used for notification links/media)"
+        default=None,
+        description=(
+            "Absolute http(s) public base URL of Lookout, used for notification links "
+            "and attached media"
+        ),
     )
+
+    @field_validator("public_url", mode="after")
+    @classmethod
+    def _validate_public_url(cls, value: str | None) -> str | None:
+        return normalize_public_url(value)
+
     home_assistant_url: str | None = Field(
         default=None,
         description="Home Assistant base URL; when set, notification links open its Lookout panel",

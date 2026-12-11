@@ -16,6 +16,11 @@ display_timezone: ""
 # The LOOKOUT_API_KEY environment variable overrides this value.
 # api_key: "change-me"
 
+# Public base URL of this Lookout instance (absolute http/https), used for
+# notification links and attached media when Home Assistant ingress is not set.
+# Leave unset to omit links from notifications (Lookout never links to localhost).
+# public_url: "https://lookout.example.com"
+
 residents:
   - id: "resident-alice"
     name: "Alice"
