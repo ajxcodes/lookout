@@ -7,7 +7,7 @@ import secrets
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -19,7 +19,13 @@ from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsNotFoundError,
 )
 from lookout.adapters.web.errors import http_exception_from
-from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
+from lookout.adapters.web.helpers import (
+    build_camera_card_data,
+    continuous_recording_support,
+    infer_camera_icon,
+)
+from lookout.adapters.web.manual_capture import CaptureResult, ManualCaptureService
+from lookout.adapters.web.serialization import serialize_event
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
@@ -32,6 +38,19 @@ __all__ = ["TINY_JPEG", "build_camera_card_data", "infer_camera_icon", "router"]
 router = APIRouter(tags=["cameras"])
 
 logger = logging.getLogger(__name__)
+
+# Only non-secret, presentation-ready fields are copied from the monitor's
+# per-camera snapshot into the camera card. Error text, stream URLs, and token
+# counters never leave the health payload through this route.
+_CAMERA_HEALTH_FIELDS = (
+    "last_event_at",
+    "last_event_age_seconds",
+    "consecutive_failures",
+    "retry_after_seconds",
+    "backoff_active",
+    "silent",
+    "status",
+)
 
 # Valid 1x1 pixel baseline JPEG binary (633 bytes) for placeholder/idle snapshot delivery
 TINY_JPEG = (
@@ -79,13 +98,29 @@ async def list_cameras(request: Request) -> dict[str, Any]:
         section = getattr(config, section_name, None)
         if section is not None and getattr(section, "logged_out", False):
             auth_required_cameras.append(section_name)
+    recorder = getattr(request.app.state, "continuous_recorder", None)
+    snapshot = getattr(request.app.state, "runtime_health_snapshot", None)
+    snapshot_cameras = snapshot.get("cameras") if isinstance(snapshot, dict) else None
     cameras = []
     for cam in config.cameras:
+        buffer_frames: int | None = None
+        if recorder is not None:
+            try:
+                buffer_frames = int((recorder.buffer_stats(cam.id) or {}).get("frames", 0))
+            except Exception:  # noqa: BLE001 - buffer status is best effort
+                buffer_frames = None
         card = build_camera_card_data(
             cam,
             auth_required=str(getattr(cam, "native_provider", "") or "").lower()
             in auth_required_cameras,
+            buffer_frames=buffer_frames,
         )
+        if isinstance(snapshot_cameras, dict):
+            cam_health = snapshot_cameras.get(cam.id)
+            if isinstance(cam_health, dict):
+                card["health"] = {
+                    key: cam_health.get(key) for key in _CAMERA_HEALTH_FIELDS if key in cam_health
+                }
         if card.get("stream_url"):
             card["stream_url"] = _redact_source(card["stream_url"])
         cameras.append(card)
@@ -318,6 +353,20 @@ async def get_camera_snapshot(camera_id: str, request: Request) -> Response:
         native_provider = str(getattr(cam_obj, "native_provider", "") or "").lower()
         is_native = native_provider in ("wyze", "ring")
 
+        # Buffered snapshot first: the rolling frame buffer is fresher than disk.
+        recorder = getattr(request.app.state, "continuous_recorder", None)
+        if recorder is not None:
+            try:
+                buffered = recorder.latest_frame(camera_id)
+            except Exception:  # noqa: BLE001 - buffer is best effort
+                buffered = None
+            if isinstance(buffered, (bytes, bytearray)) and bytes(buffered).startswith(b"\xff\xd8"):
+                return Response(
+                    content=bytes(buffered),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"},
+                )
+
         base_path = Path(config.storage.base_path)
         snapshot_file = base_path / "snapshots" / f"{camera_id}.jpg"
 
@@ -465,6 +514,11 @@ class CameraSettingsRequest(BaseModel):
     ha_event_types: list[str] | None = None
     continuous_recording: bool | None = None
     icon: str | None = Field(default=None, max_length=16)
+    detection_mode: Literal["cloud", "local", "both"] | None = None
+    detection_interval_seconds: float | None = Field(default=None, ge=0.0, le=300.0)
+    detection_cooldown_seconds: float | None = Field(default=None, ge=0.0)
+    detection_clip_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
+    detection_ai_enabled: bool | None = None
 
 
 class MotionTagRequest(BaseModel):
@@ -519,10 +573,47 @@ def _get_camera(config: Any, camera_id: str) -> Any:
     return None
 
 
+def _manual_capture_service(request: Request) -> ManualCaptureService:
+    """Build the per-request manual capture orchestrator from app state."""
+    state = request.app.state
+    return ManualCaptureService(
+        config=getattr(state, "config", None),
+        repository=state.repository,
+        broadcast_hub=state.broadcast_hub,
+        media_dir=Path(state.media_dir),
+        recorder=getattr(state, "continuous_recorder", None),
+        ptz_service=getattr(state, "ptz_service", None),
+    )
+
+
+def _capture_envelope(result: CaptureResult) -> dict[str, Any]:
+    """Return the stable manual-capture response envelope."""
+    event = result.event
+    try:
+        byte_count = result.media_path.stat().st_size
+    except OSError:
+        byte_count = 0
+    media_url = event.media_uri or event.snapshot_uri
+    return {
+        "status": "ok",
+        "capture_type": result.capture_type,
+        "source": result.source,
+        "window": result.window,
+        "media_url": media_url,
+        "event": serialize_event(event),
+        "result": {
+            "path": str(result.media_path),
+            "source": result.source,
+            "bytes": byte_count,
+            "window": result.window,
+        },
+    }
+
+
 @router.post("/cameras/{camera_id}/ptz")
 @router.post("/v1/cameras/{camera_id}/ptz")
 async def camera_ptz(camera_id: str, payload: PtzActionRequest, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
@@ -576,45 +667,21 @@ async def camera_ptz(camera_id: str, payload: PtzActionRequest, request: Request
 @router.post("/cameras/{camera_id}/snapshot")
 @router.post("/v1/cameras/{camera_id}/snapshot")
 async def camera_snapshot(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
-    service: Any = getattr(request.app.state, "ptz_service", None)
     try:
-        res = await service.capture_snapshot(camera_id)
+        result = await _manual_capture_service(request).capture_snapshot(camera_id)
     except Exception as exc:
         raise http_exception_from(exc) from None
-    if config is not None and getattr(config, "storage", None) is not None:
-        try:
-            snap_src: Path | None = None
-            if isinstance(res, (str, Path)):
-                cand = Path(res)
-                if cand.is_file():
-                    snap_src = cand
-            elif isinstance(res, dict):
-                raw_path = res.get("path") or res.get("snapshot_uri")
-                if isinstance(raw_path, str):
-                    cand = Path(raw_path)
-                    if cand.is_file():
-                        snap_src = cand
-            if snap_src is not None:
-                data = snap_src.read_bytes()
-                if data:
-                    dest_dir = Path(config.storage.base_path) / "snapshots"
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    dest_file = dest_dir / f"{camera_id}.jpg"
-                    if snap_src.resolve() != dest_file.resolve():
-                        dest_file.write_bytes(data)
-        except Exception:  # noqa: BLE001 - best-effort cache update
-            pass
-    return {"status": "ok", "result": res}
+    return _capture_envelope(result)
 
 
 @router.post("/cameras/{camera_id}/record")
 @router.post("/v1/cameras/{camera_id}/record")
 async def camera_record(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
@@ -624,12 +691,15 @@ async def camera_record(camera_id: str, request: Request) -> dict[str, Any]:
     except Exception:
         body = {}
     duration = body.get("duration") if isinstance(body, dict) else None
-    service: Any = getattr(request.app.state, "ptz_service", None)
     try:
-        res = await service.record_clip(camera_id, duration=duration)
+        requested = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        requested = None
+    try:
+        result = await _manual_capture_service(request).capture_clip(camera_id, requested)
     except Exception as exc:
         raise http_exception_from(exc) from None
-    return {"status": "ok", "result": res}
+    return _capture_envelope(result)
 
 
 @router.patch("/cameras/{camera_id}/settings")
@@ -641,16 +711,60 @@ async def camera_settings(
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    camera_before = _get_camera(config, camera_id)
+    if payload.continuous_recording is True:
+        supported, reason = continuous_recording_support(camera_before)
+        if not supported:
+            raise HTTPException(
+                status_code=400,
+                detail=reason or "Continuous recording is unsupported for this camera",
+            ) from None
     service: Any = getattr(request.app.state, "ptz_service", None)
     settings = payload.model_dump(exclude_none=True)
     # `exclude_none` drops an explicit null, so re-add the icon tri-state: omitted
     # leaves it unchanged, blank/null clears it, non-blank sets it after trimming.
     if "icon" in payload.model_fields_set:
         settings["icon"] = (payload.icon or "").strip() or None
+    # Re-add the detection inherit/auto tri-states: an omitted key leaves the
+    # value unchanged, an explicit null clears it back to inherit/auto.
+    for field in ("detection_mode", "detection_cooldown_seconds", "detection_clip_seconds"):
+        if field in payload.model_fields_set:
+            settings[field] = getattr(payload, field)
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:
         raise http_exception_from(exc) from None
+
+    recorder = getattr(request.app.state, "continuous_recorder", None)
+    recorder_fields = {
+        "continuous_recording",
+        "enabled",
+        "detection_mode",
+        "detection_interval_seconds",
+        "detection_cooldown_seconds",
+        "detection_clip_seconds",
+        "detection_ai_enabled",
+    }
+    if recorder is not None and recorder_fields & set(settings):
+        if hasattr(recorder, "reconcile_camera"):
+            try:
+                await recorder.reconcile_camera(camera_id)
+            except Exception as rec_err:  # noqa: BLE001 - settings still persist
+                logger.warning("Continuous recorder update failed for %s: %s", camera_id, rec_err)
+        else:
+            supported, _reason = continuous_recording_support(cam)
+            wants_recording = (
+                bool(getattr(cam, "enabled", True))
+                and supported
+                and getattr(cam, "continuous_recording", None) is not False
+            )
+            try:
+                if wants_recording:
+                    await recorder.start_camera(camera_id)
+                else:
+                    await recorder.stop_camera(camera_id)
+            except Exception as rec_err:  # noqa: BLE001 - settings still persist
+                logger.warning("Continuous recorder update failed for %s: %s", camera_id, rec_err)
 
     # Apply HA-specific fields (not handled by ptz_service)
     ha_fields = (
@@ -1114,7 +1228,7 @@ async def camera_ring_settings_patch(
 @router.post("/cameras/{camera_id}/stream/restart")
 @router.post("/v1/cameras/{camera_id}/stream/restart")
 async def camera_stream_restart(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
@@ -1124,7 +1238,7 @@ async def camera_stream_restart(camera_id: str, request: Request) -> dict[str, A
 @router.post("/cameras/{camera_id}/stream/toggle")
 @router.post("/v1/cameras/{camera_id}/stream/toggle")
 async def camera_stream_toggle(camera_id: str, request: Request) -> dict[str, Any]:
-    _require_api_key(request)
+    _require_optional_api_key(request)
     config = request.app.state.config
     if not _camera_exists(config, camera_id):
         raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None

@@ -9,7 +9,13 @@ from lookout.domain.acoustic import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_SOUND_LABEL_CATEGORIES,
 )
+from lookout.domain.local_detection import DetectionMode
 from lookout.domain.models import EventCategory, ThreatLevel
+
+RING_CONTINUOUS_UNSUPPORTED_REASON = (
+    "Ring continuous recording is unsupported: Ring live bridge sessions "
+    "are on-demand and cannot be continuously segmented safely."
+)
 
 
 class ResidentConfig(BaseModel):
@@ -48,9 +54,9 @@ class VehicleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(..., description="Unique vehicle identifier")
-    name: str = Field(..., description="Vehicle name or label (e.g. Silver Honda Civic)")
-    make: str | None = Field(default=None, description="Vehicle make (e.g. Honda)")
-    model: str | None = Field(default=None, description="Vehicle model (e.g. Civic)")
+    name: str = Field(..., description="Vehicle name or label (e.g. Blue Sedan)")
+    make: str | None = Field(default=None, description="Vehicle make (e.g. Toyota)")
+    model: str | None = Field(default=None, description="Vehicle model (e.g. Corolla)")
     color: str | None = Field(default=None, description="Vehicle color (e.g. silver)")
     license_plate: str | None = Field(default=None, description="License plate number")
     enrolled_photos: list[str] = Field(
@@ -96,6 +102,12 @@ class LightMLConfig(BaseModel):
     )
     posture_detection: bool = Field(
         default=True, description="Enable pet elimination posture detection"
+    )
+    elimination_min_frames: int = Field(
+        default=3,
+        ge=2,
+        le=10,
+        description="Consecutive confirmed elimination frames required to promote a pet event",
     )
     max_entities: int = Field(
         default=20, ge=1, description="Maximum concurrent bounding box detections"
@@ -143,6 +155,93 @@ class ContinuousRecordingConfig(BaseModel):
     max_storage_gb: float = Field(
         default=50.0, gt=0.0, description="Shared storage cap in gigabytes"
     )
+    buffer_enabled: bool = Field(
+        default=True,
+        description="Whether the in-memory rolling frame buffer is maintained per camera",
+    )
+    buffer_seconds: int = Field(
+        default=45,
+        ge=35,
+        le=600,
+        description="In-memory frame retention window in seconds",
+    )
+    buffer_fps: float = Field(
+        default=2.0,
+        ge=0.5,
+        le=10.0,
+        description="Frames sampled per second into the rolling buffer",
+    )
+    buffer_max_bytes: int = Field(
+        default=48 * 1024 * 1024,
+        ge=1024 * 1024,
+        description="Hard in-memory byte cap for one camera's frame buffer",
+    )
+    buffer_max_staleness_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description="Newest buffered frame older than this is not served as a snapshot",
+    )
+    window_pre_seconds: float = Field(
+        default=5.0, gt=0.0, description="Base pre-trigger window in seconds"
+    )
+    window_post_seconds: float = Field(
+        default=5.0, gt=0.0, description="Base post-trigger window in seconds"
+    )
+    window_max_side_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Maximum extension of either side of the window in seconds",
+    )
+    window_step_seconds: float = Field(
+        default=5.0, gt=0.0, description="Extension increment while activity continues"
+    )
+    window_quiet_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description="Quiet time at the window edge before extension stops",
+    )
+    window_max_samples: int = Field(
+        default=12,
+        ge=2,
+        le=60,
+        description="Maximum number of frames sampled from a buffered window",
+    )
+    local_detection_enabled: bool = Field(
+        default=False,
+        description="Whether buffered frames are scored locally to create candidates",
+    )
+    motion_threshold: float = Field(
+        default=0.015,
+        ge=0.0,
+        le=1.0,
+        description="Normalized frame-difference score that counts as motion",
+    )
+    motion_min_frames: int = Field(
+        default=2,
+        ge=1,
+        le=30,
+        description="Consecutive motion frames required before a candidate is emitted",
+    )
+    candidate_cooldown_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        description="Minimum seconds between local candidate emissions per camera",
+    )
+    dedupe_window_seconds: float = Field(
+        default=60.0,
+        ge=0.0,
+        description="Proximity window for cross-source local/provider event dedupe",
+    )
+
+    @model_validator(mode="after")
+    def _validate_buffer_coverage(self) -> Self:
+        if self.buffer_enabled and self.buffer_seconds < (
+            self.window_pre_seconds + self.window_max_side_seconds
+        ):
+            raise ValueError(
+                "buffer_seconds must cover window_pre_seconds + window_max_side_seconds"
+            )
+        return self
 
 
 class CameraConfig(BaseModel):
@@ -255,6 +354,41 @@ class CameraConfig(BaseModel):
             "continuous_recording.enabled setting; Ring cameras are not continuously "
             "recorded by default and are unsupported when requested)"
         ),
+    )
+    detection_mode: DetectionMode | None = Field(
+        default=None,
+        description=(
+            "Local detector ownership: cloud, local, or both. None inherits "
+            "continuous_recording.local_detection_enabled (true resolves to both, "
+            "false to cloud)."
+        ),
+    )
+    detection_interval_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=300.0,
+        description=(
+            "Seconds between local detection samples. 0 uses the provider default: "
+            "6.0 s for Ring snapshots, the buffer cadence for stream cameras."
+        ),
+    )
+    detection_cooldown_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        description=(
+            "Minimum seconds between local candidates (None inherits "
+            "continuous_recording.candidate_cooldown_seconds)"
+        ),
+    )
+    detection_clip_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=30.0,
+        description=("Local clip duration after a detection trigger (None uses record_duration)"),
+    )
+    detection_ai_enabled: bool = Field(
+        default=True,
+        description="Whether local candidates run AI classification or are stored unclassified",
     )
     motion_tag_enabled: bool | None = Field(
         default=None,
@@ -729,6 +863,16 @@ class CascadeConfig(BaseModel):
         description="Minimum confidence required to accept tier result before cascading",
     )
 
+    @field_validator("fallback_category")
+    @classmethod
+    def _validate_fallback_category(cls, value: EventCategory) -> EventCategory:
+        if value not in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR):
+            raise ValueError(
+                "fallback_category must be 'abstained' or 'unknown_visitor': "
+                "a neutral fallback must never claim a false positive"
+            )
+        return value
+
 
 class FaceRecognitionConfig(BaseModel):
     """Configuration for local biometric face recognition."""
@@ -867,6 +1011,11 @@ class RuntimeHealthConfig(BaseModel):
     alert_interval_seconds: float = Field(
         default=3600.0, gt=0.0, description="Minimum interval between watchdog alert log lines"
     )
+    ai_failure_threshold: int = Field(
+        default=1,
+        ge=1,
+        description="Consecutive AI tier failures before the cascade reports degraded",
+    )
 
 
 class NativeConfig(BaseModel):
@@ -905,6 +1054,39 @@ class NativeConfig(BaseModel):
     )
 
 
+class StoryConfig(BaseModel):
+    """Pass 2 temporal story controls (ONNX + rule-based only)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether the Pass 2 story pass runs")
+    frames_per_clip: int = Field(
+        default=12, ge=8, le=16, description="Evenly spaced frames sampled for a story"
+    )
+    candidate_min_detections: int = Field(
+        default=1, ge=0, description="Minimum detections across the window to keep a story"
+    )
+    min_track_confidence: float = Field(
+        default=0.35, ge=0.0, le=1.0, description="Minimum confidence for window extension"
+    )
+    scene_merge_seconds: float = Field(
+        default=120.0, gt=0.0, description="Adjacent-event scene merge bucket in seconds"
+    )
+    require_onnx: bool = Field(
+        default=True, description="Refuse to fabricate stories without a real backend"
+    )
+    notification_requires_change: bool = Field(
+        default=True, description="Send a Pass 2 notification only when something changed"
+    )
+    review_ignored_events: bool = Field(
+        default=True,
+        description=(
+            "Whether Pass 2 temporal evidence may review an ignored (false positive) event "
+            "and correct it additively; the row is never deleted"
+        ),
+    )
+
+
 class LookoutConfig(BaseModel):
     """Top-level configuration schema for Lookout."""
 
@@ -921,6 +1103,12 @@ class LookoutConfig(BaseModel):
     hardware_profile: str | None = Field(
         default=None,
         description="Declarative edge hardware sizing profile name (e.g. intel-n100-mini-pc)",
+    )
+    api_key: str | None = Field(
+        default=None,
+        description=(
+            "Optional shared API key for local-control REST routes; also read from LOOKOUT_API_KEY"
+        ),
     )
     residents: list[ResidentConfig] = Field(default_factory=list)
     pets: list[PetConfig] = Field(default_factory=list)
@@ -946,6 +1134,10 @@ class LookoutConfig(BaseModel):
         default_factory=ContinuousRecordingConfig,
         description="Always-on continuous recording policy",
     )
+    story: StoryConfig = Field(
+        default_factory=StoryConfig,
+        description="Pass 2 ONNX temporal story pass configuration",
+    )
     runtime_health: RuntimeHealthConfig = Field(
         default_factory=RuntimeHealthConfig,
         description="Runtime health probe and watchdog thresholds",
@@ -962,6 +1154,12 @@ class LookoutConfig(BaseModel):
     )
     home_assistant: HomeAssistantConfig = Field(
         default_factory=HomeAssistantConfig, description="Home Assistant integration settings"
+    )
+    pet_elimination_notifications: bool = Field(
+        default=False,
+        description=(
+            "Opt in to pet-elimination push/HA notifications; also requires the camera event type"
+        ),
     )
 
     @model_validator(mode="after")

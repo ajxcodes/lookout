@@ -2,10 +2,12 @@
 
 from typing import Any
 
+from lookout.domain.copy import describe_event, matched_entity_types
 from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
     DetectionMetrics,
+    EventCategory,
     InferenceProvenance,
 )
 
@@ -62,7 +64,7 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "timestamp": event.timestamp.isoformat(),
         "category": event.category.value,
         "threat_level": int(event.threat_level),
-        "summary": event.summary,
+        "summary": describe_event(event),
         "metrics": serialize_metrics(event.metrics),
         "provenance": [serialize_provenance(p) for p in event.provenance],
         "resident_id": event.resident_id,
@@ -72,9 +74,15 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "snapshot_uri": snapshot_uri,
         "snapshot_url": snapshot_uri,
         "metadata": event.metadata,
+        "duration": float(event.metrics.duration_seconds or 0.0),
+        "is_manual_capture": bool(
+            event.category == EventCategory.MANUAL_CAPTURE
+            or (isinstance(event.metadata, dict) and event.metadata.get("kind") == "manual_capture")
+        ),
         "zone_id": event.zone_id,
         "vehicle_id": event.vehicle_id,
         "matched_entities": event.matched_entities,
+        "matched_entity_types": matched_entity_types(event),
         "is_threat": event.is_threat(),
         "has_resident": event.has_resident(),
         "has_pet": event.has_pet(),
@@ -82,4 +90,8 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "is_pet_elimination": event.is_pet_elimination(),
         "bookmarked": bool(event.bookmarked or event.metadata.get("bookmarked", False)),
         "storage_tier": event.metadata.get("storage_tier", "local"),
+        "story": event.metadata.get("story"),
+        "pass2": event.metadata.get("pass2"),
+        "scene_id": event.metadata.get("scene_id"),
+        "corrected": bool(event.metadata.get("corrected", False)),
     }

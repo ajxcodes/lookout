@@ -2,10 +2,16 @@
  * Admin settings modal and face gallery management component.
  */
 import { resolveUrl } from "../utils/url.js";
+import { apiFetch } from "../utils/api.js";
+import { runMutation } from "../utils/mutation.js";
+import { confirmDestructive } from "./confirm-dialog.js";
 import { ProviderAuthPanel } from "./provider-auth-card.js";
 import { NativeDiscoveryPanel } from "./native-discovery.js";
 import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
+import { slugifyEntityId } from "../utils/entity-form.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
+import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
+import { readThemePreference, setThemePreference } from "../utils/theme.js";
 
 export class SettingsModal {
   constructor({
@@ -14,21 +20,53 @@ export class SettingsModal {
     onAiModeChanged,
     onFocusViewChanged,
     onCamerasChanged,
+    onEntitiesChanged = null,
+    toastCenter = null,
+    confirmFn = confirmDestructive,
+    fetchImpl = apiFetch,
   }) {
     this.modal = modalBackdrop;
     this.onClose = onClose;
     this.onAiModeChanged = onAiModeChanged;
     this.onFocusViewChanged = onFocusViewChanged;
     this.onCamerasChanged = onCamerasChanged;
+    this.onEntitiesChanged = onEntitiesChanged;
+    this.toastCenter = toastCenter;
+    this.confirmFn = confirmFn;
+    this.fetchImpl = fetchImpl;
 
     this.focusControlsToggle = this.modal ? this.modal.querySelector("#setting-focus-controls-overlay") : null;
     this.acousticModeSelect = this.modal ? this.modal.querySelector("#setting-acoustic-mode") : null;
     this.eventsCollapsedToggle = this.modal ? this.modal.querySelector("#setting-events-collapsed") : null;
 
     this.aiSelect = this.modal ? this.modal.querySelector("#setting-ai-mode") : null;
+    this.aiFeedback = this.modal ? this.modal.querySelector("#ai-mode-feedback") : null;
+    this.themeSelect = this.modal ? this.modal.querySelector("#setting-theme-mode") : null;
+    this._aiMode = "auto";
     this.dropzone = this.modal ? this.modal.querySelector("#face-dropzone") : null;
     this.facesContainer = this.modal ? (this.modal.querySelector("#face-gallery-list") || this.modal.querySelector("#faces-grid")) : null;
     this.entitiesContainer = this.modal ? this.modal.querySelector("#entity-catalog-list") : null;
+    this.entityList = [];
+    this.entityCreateForm = this.modal ? this.modal.querySelector("#entity-create-form") : null;
+    this.entityCreateType = this.modal ? this.modal.querySelector("#entity-create-type") : null;
+    this.entityCreateName = this.modal ? this.modal.querySelector("#entity-create-name") : null;
+    this.entityCreateEmoji = this.modal ? this.modal.querySelector("#entity-create-emoji") : null;
+    this.entityCreateSpecies = this.modal ? this.modal.querySelector("#entity-create-species") : null;
+    this.entityCreateBreed = this.modal ? this.modal.querySelector("#entity-create-breed") : null;
+    this.entityCreateMake = this.modal ? this.modal.querySelector("#entity-create-make") : null;
+    this.entityCreateModel = this.modal ? this.modal.querySelector("#entity-create-model") : null;
+    this.entityCreateColor = this.modal ? this.modal.querySelector("#entity-create-color") : null;
+    this.entityCreateLicensePlate = this.modal
+      ? this.modal.querySelector("#entity-create-license-plate")
+      : null;
+    this.entityCreateDescription = this.modal
+      ? this.modal.querySelector("#entity-create-description")
+      : null;
+    this.entityCreateSubmit = this.modal ? this.modal.querySelector("#entity-create-submit") : null;
+    this.entityCreateError = this.modal ? this.modal.querySelector("#entity-create-error") : null;
+    this.entityCreateRows = this.modal
+      ? Array.from(this.modal.querySelectorAll("[data-entity-field]"))
+      : [];
     this.integrationsContainer = this.modal ? this.modal.querySelector("#sidecar-integrations-list") : null;
     this.nativeDiscoveryContainer = this.modal ? this.modal.querySelector("#native-discovery-panel") : null;
     this.providerAuthPanel = null;
@@ -38,6 +76,23 @@ export class SettingsModal {
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
     this.currentResetScope = null;
     this._lastFocused = null;
+    this.activeSection = "appearance";
+    this._loadedSections = new Set();
+    this._loadingSections = new Set();
+    this._pendingSection = null;
+    this.sectionLoaders = {
+      appearance: async () => {},
+      "ai-runtime": () => this.loadSettings(),
+      "focus-view": async () => {},
+      "entity-catalog": () => this.loadEntities(),
+      "face-gallery": () => this.loadFaces(),
+      "home-assistant": () => this.loadHomeAssistant(),
+      "camera-management": () => this.loadCameraManagement(),
+      integrations: () => this.loadIntegrations(),
+      storage: () => this.loadStorage(),
+      hardware: async () => {},
+      reset: async () => {},
+    };
 
     this.archiveToggle = this.modal ? this.modal.querySelector("#setting-archive-enabled") : null;
     this.archiveFields = this.modal ? this.modal.querySelector("#archive-settings-fields") : null;
@@ -68,6 +123,25 @@ export class SettingsModal {
     const closeBtn = this.modal.querySelector("#modal-close-btn");
     if (closeBtn) {
       closeBtn.addEventListener("click", () => this.close());
+    }
+
+    const tabs = this.modal.querySelectorAll("[data-settings-tab]");
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", (event) => {
+        if (event.preventDefault) event.preventDefault();
+        void this.activateSection(tab.dataset.settingsTab);
+      });
+    });
+    const tablist = this.modal.querySelector(".settings-nav");
+    if (tablist) {
+      tablist.addEventListener("keydown", (event) => this._handleTabKeydown(event));
+    }
+
+    if (this.themeSelect) {
+      this.themeSelect.value = readThemePreference();
+      this.themeSelect.addEventListener("change", (event) => {
+        setThemePreference(event.target.value);
+      });
     }
 
     // Focus view preferences apply immediately and are persisted by the app.
@@ -102,24 +176,26 @@ export class SettingsModal {
     if (applyProfileBtn && profileSelect) {
       applyProfileBtn.addEventListener("click", async () => {
         const profile = profileSelect.value;
-        try {
-          const res = await fetch(resolveUrl("/api/system/profile"), {
+        const result = await runMutation({
+          label: "Apply hardware preset",
+          path: "api/system/profile",
+          options: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ profile }),
-          });
-          if (benchFeedback) {
+          },
+          fetchImpl: this.fetchImpl,
+          toastCenter: this.toastCenter,
+          control: applyProfileBtn,
+          showProgress: false,
+        });
+        if (benchFeedback) {
+          benchFeedback.style.display = "block";
+          if (result.ok) {
+            benchFeedback.innerHTML = `<span style="color:#34d399;">✓ Preset <strong>${profile}</strong> applied successfully.</span>`;
+          } else {
             benchFeedback.style.display = "block";
-            if (res.ok) {
-              benchFeedback.innerHTML = `<span style="color:#34d399;">✓ Preset <strong>${profile}</strong> applied successfully.</span>`;
-            } else {
-              benchFeedback.innerHTML = `<span style="color:#ef4444;">Failed to apply preset.</span>`;
-            }
-          }
-        } catch (e) {
-          if (benchFeedback) {
-            benchFeedback.style.display = "block";
-            benchFeedback.innerHTML = `<span style="color:#ef4444;">Network error: ${e.message}</span>`;
+            benchFeedback.innerHTML = `<span style="color:#ef4444;">Failed to apply preset.</span>`;
           }
         }
       });
@@ -131,22 +207,24 @@ export class SettingsModal {
           benchFeedback.style.display = "block";
           benchFeedback.textContent = "Running empirical hardware diagnostics...";
         }
-        try {
-          const res = await fetch(resolveUrl("/api/system/benchmark"));
-          if (res.ok) {
-            const data = await res.json();
-            if (benchFeedback) {
-              benchFeedback.innerHTML = `
+        const result = await runMutation({
+          label: "Run benchmark",
+          path: "api/system/benchmark",
+          options: { method: "GET" },
+          fetchImpl: this.fetchImpl,
+          toastCenter: this.toastCenter,
+          control: runBenchBtn,
+          showProgress: false,
+        });
+        const data = result.data || {};
+        if (result.ok && benchFeedback) {
+          benchFeedback.innerHTML = `
                 <div><strong>Transcode FPS:</strong> ${data.transcode_fps} fps | <strong>Edge ML Latency:</strong> ${data.inference_latency_ms} ms | <strong>IOPS:</strong> ${data.sqlite_iops}</div>
                 <div style="margin-top:4px;"><strong>Recommended Max Cameras:</strong> ${data.recommended_max_cameras} continuous feeds</div>
                 <ul style="margin:4px 0 0 16px;padding:0;">${(data.sizing_recommendations || []).map((r) => `<li>${r}</li>`).join("")}</ul>
               `;
-            }
-          }
-        } catch (e) {
-          if (benchFeedback) {
-            benchFeedback.innerHTML = `<span style="color:#ef4444;">Benchmark error: ${e.message}</span>`;
-          }
+        } else if (benchFeedback && result.error) {
+          benchFeedback.innerHTML = `<span style="color:#ef4444;">Benchmark error: ${result.error.message}</span>`;
         }
       });
     }
@@ -179,23 +257,51 @@ export class SettingsModal {
       }
     });
 
+    // Entity-catalog create flow: type-driven conditional rows plus one
+    // submit path that runs through the shared mutation runner.
+    if (this.entityCreateForm) {
+      this.entityCreateForm.addEventListener("submit", (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        void this.createEntity();
+      });
+    }
+    if (this.entityCreateType) {
+      this.entityCreateType.addEventListener("change", () => this._syncEntityCreateFields());
+      this._syncEntityCreateFields();
+    }
+
     // Keyboard focus lifecycle: Escape closes, Tab is trapped inside the dialog.
     document.addEventListener("keydown", (event) => this._handleKeydown(event));
 
     if (this.aiSelect) {
       this.aiSelect.addEventListener("change", async (e) => {
         const newMode = e.target.value;
-        try {
-          const res = await fetch(resolveUrl("/api/settings/ai-mode"), {
+        const previousMode = this._aiMode;
+        const result = await runMutation({
+          label: "Update AI mode",
+          path: "api/settings/ai-mode",
+          options: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode: newMode }),
-          });
-          if (res.ok && this.onAiModeChanged) {
+          },
+          fetchImpl: this.fetchImpl,
+          toastCenter: this.toastCenter,
+          control: this.aiSelect,
+          successMessage: "AI mode updated",
+          showProgress: false,
+        });
+        if (result.ok) {
+          this._aiMode = newMode;
+          this._setAiFeedback("AI mode updated.", "success");
+          if (this.onAiModeChanged) {
             this.onAiModeChanged(newMode);
           }
-        } catch (err) {
-          console.error("Failed to update AI mode:", err);
+        } else {
+          // Never leave the optimistic value selected after a failed save.
+          this.aiSelect.value = previousMode;
+          const detail = result.error && result.error.message ? ` ${result.error.message}` : "";
+          this._setAiFeedback(`Couldn't update AI mode.${detail}`, "error");
         }
       });
     }
@@ -263,13 +369,7 @@ export class SettingsModal {
 
   _getFocusableElements() {
     if (!this.modal) return [];
-    const selector = 'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
-    return Array.from(this.modal.querySelectorAll(selector)).filter((el) => {
-      if (el.disabled) return false;
-      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-      if (style && (style.display === "none" || style.visibility === "hidden")) return false;
-      return el.getClientRects().length > 0;
-    });
+    return dialogFocusableElements(this.modal);
   }
 
   _focusFirst() {
@@ -287,16 +387,12 @@ export class SettingsModal {
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    } else if (!this.modal.contains(document.activeElement)) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapTabKey(event, this.modal, {
+      first,
+      last,
+      focusables,
+      shiftKey: event.shiftKey,
+    });
   }
 
   _handleKeydown(event) {
@@ -309,18 +405,142 @@ export class SettingsModal {
     }
   }
 
+  _setAiFeedback(message, tone) {
+    const el = this.aiFeedback;
+    if (!el) return;
+    el.textContent = message || "";
+    el.hidden = !message;
+    el.classList.remove("is-success", "is-error");
+    if (tone === "success") {
+      el.classList.add("is-success");
+    } else if (tone === "error") {
+      el.classList.add("is-error");
+    }
+  }
+
+  _sectionAliases() {
+    return {
+      ai: "ai-runtime",
+      focus: "focus-view",
+      catalog: "entity-catalog",
+      faces: "face-gallery",
+      ha: "home-assistant",
+      cameras: "camera-management",
+    };
+  }
+
+  _normalizeSection(name) {
+    const key = typeof name === "string" ? name.trim().toLowerCase() : "";
+    const aliases = this._sectionAliases();
+    return aliases[key] || key;
+  }
+
+  _allTabs() {
+    return this.modal ? this.modal.querySelectorAll("[data-settings-tab]") : [];
+  }
+
+  _panelFor(key) {
+    return this.modal ? this.modal.querySelector(`[data-settings-panel="${key}"]`) : null;
+  }
+
+  _initialSection() {
+    const requested = this._normalizeSection(this._pendingSection || "");
+    this._pendingSection = null;
+    return requested && this._panelFor(requested) ? requested : "appearance";
+  }
+
+  _showPanel(key) {
+    this._allTabs().forEach((tab) => {
+      const isActive = tab.dataset.settingsTab === key;
+      tab.setAttribute("aria-selected", isActive ? "true" : "false");
+      tab.setAttribute("tabindex", isActive ? "0" : "-1");
+    });
+    const panels = this.modal ? this.modal.querySelectorAll("[data-settings-panel]") : [];
+    panels.forEach((panel) => {
+      panel.hidden = panel.dataset.settingsPanel !== key;
+    });
+  }
+
+  _setPanelStatus(key, message) {
+    const panel = this._panelFor(key);
+    if (!panel) return;
+    let status = panel.querySelector(".settings-panel-status");
+    if (!status) {
+      status = document.createElement("p");
+      status.className = "settings-panel-status";
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      panel.appendChild(status);
+    }
+    status.textContent = message || "";
+    status.hidden = !message;
+  }
+
+  async _ensureSectionLoaded(key) {
+    const loader = this.sectionLoaders[key];
+    if (!loader) return;
+    if (this._loadedSections.has(key) || this._loadingSections.has(key)) return;
+    this._loadingSections.add(key);
+    this._setPanelStatus(key, "Loading…");
+    try {
+      await loader();
+      this._loadedSections.add(key);
+      this._setPanelStatus(key, "");
+    } catch (_err) {
+      this._setPanelStatus(key, "Couldn't load this section.");
+    } finally {
+      this._loadingSections.delete(key);
+    }
+  }
+
+  async activateSection(name) {
+    const key = this._normalizeSection(name);
+    if (!this._panelFor(key)) return this.activeSection;
+    this.activeSection = key;
+    this._showPanel(key);
+    await this._ensureSectionLoaded(key);
+    return key;
+  }
+
+  _handleTabKeydown(event) {
+    if (!event) return;
+    const handled = ["ArrowLeft", "ArrowRight", "Home", "End"];
+    if (!handled.includes(event.key)) return;
+    const tabs = this._allTabs();
+    if (!tabs.length) return;
+    let index = tabs.findIndex((tab) => tab.dataset.settingsTab === this.activeSection);
+    if (index < 0) index = 0;
+    if (event.key === "ArrowRight") {
+      index = (index + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft") {
+      index = (index - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      index = 0;
+    } else if (event.key === "End") {
+      index = tabs.length - 1;
+    }
+    if (event.preventDefault) event.preventDefault();
+    const tab = tabs[index];
+    if (tab && typeof tab.focus === "function") tab.focus();
+    if (tab) void this.activateSection(tab.dataset.settingsTab);
+  }
+
+  openSection(section) {
+    this._pendingSection = section;
+    return this.open();
+  }
+
   async open() {
     if (!this.modal) return;
     this._lastFocused = document.activeElement;
     this.modal.classList.add("open");
+    this.modal.hidden = false;
+    this.modal.inert = false;
+    this.modal.removeAttribute("inert");
     this._focusFirst();
-    await this.loadSettings();
-    await this.loadFaces();
-    await this.loadEntities();
-    await this.loadIntegrations();
-    await this.loadCameraNotifications();
-    await this.loadHomeAssistant();
-    await this.loadStorage();
+    this._loadedSections = new Set();
+    this._loadingSections = new Set();
+    await this.activateSection(this._initialSection());
   }
 
   close() {
@@ -329,6 +549,9 @@ export class SettingsModal {
       this.providerAuthPanel.closeModals();
     }
     this.modal.classList.remove("open");
+    this.modal.hidden = true;
+    this.modal.inert = true;
+    this.modal.setAttribute("inert", "");
     if (this.onClose) {
       this.onClose();
     }
@@ -340,19 +563,34 @@ export class SettingsModal {
   async startReset(scope) {
     this.currentResetScope = scope;
     const summaryEl = this.modal ? this.modal.querySelector("#reset-impact-summary") : null;
-    try {
-      const res = await fetch(resolveUrl("/api/system/reset/preview"), {
+    const confirmBtn = this.modal ? this.modal.querySelector("#reset-confirm-btn") : null;
+    if (confirmBtn) confirmBtn.disabled = true;
+    const result = await runMutation({
+      label: "Reset preview",
+      path: "api/system/reset/preview",
+      options: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scope }),
-      });
-      const data = await res.json().catch(() => ({}));
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: null,
+      showProgress: false,
+    });
+    if (result.ok) {
+      const data = result.data || {};
       if (summaryEl) {
         summaryEl.textContent =
-          data.summary || data.impact_summary || data.impact || JSON.stringify(data);
+          data.summary ||
+          data.impact_summary ||
+          data.impact ||
+          "Preview available. Confirm below to continue.";
       }
-    } catch (err) {
-      if (summaryEl) summaryEl.textContent = "Preview failed.";
+      if (confirmBtn) confirmBtn.disabled = false;
+    } else if (summaryEl) {
+      summaryEl.textContent = `Preview failed: ${
+        (result.error && result.error.message) || "request failed"
+      }`;
     }
     const wrap = this.modal ? this.modal.querySelector("#reset-confirm-wrap") : null;
     if (wrap) wrap.style.display = "block";
@@ -377,17 +615,23 @@ export class SettingsModal {
       return;
     }
     const scope = this.currentResetScope;
-    try {
-      const res = await fetch(resolveUrl("/api/system/reset/execute"), {
+    const confirmBtn = this.modal ? this.modal.querySelector("#reset-confirm-btn") : null;
+    const result = await runMutation({
+      label: "Reset",
+      path: "api/system/reset/execute",
+      options: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ confirm: "RESET", scope }),
-      });
-      if (res.ok) {
-        await this.open();
-      }
-    } catch (err) {
-      console.error("Reset failed:", err);
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: confirmBtn,
+      successMessage: "Reset complete",
+      progressMessage: "Resetting…",
+    });
+    if (result.ok) {
+      await this.open();
     }
     const wrap = this.modal ? this.modal.querySelector("#reset-confirm-wrap") : null;
     if (wrap) wrap.style.display = "none";
@@ -402,6 +646,10 @@ export class SettingsModal {
       this.entitiesContainer.innerHTML = "";
 
       const entities = data.entities || [];
+      this.entityList = entities;
+      if (typeof this.onEntitiesChanged === "function") {
+        this.onEntitiesChanged(entities);
+      }
       if (entities.length === 0) {
         this.entitiesContainer.innerHTML =
           '<span class="text-muted" style="font-size:0.75rem;">No catalog entities enrolled yet</span>';
@@ -436,11 +684,57 @@ export class SettingsModal {
           `;
 
           row.querySelector(".entity-edit").addEventListener("click", renderEdit);
-          row.querySelector(".entity-delete").addEventListener("click", async () => {
-            await fetch(resolveUrl(`/api/entities/${encodeURIComponent(ent.id)}`), {
-              method: "DELETE",
+          row.querySelector(".entity-delete").addEventListener("click", async (ev) => {
+            const confirmOptions = {
+              title: "Delete this entity?",
+              body: `Delete “${ent.name}” from the entity catalog? This removes the catalog record.`,
+              confirmLabel: "Delete entity",
+              cancelLabel: "Cancel",
+            };
+            const confirmed = await (this.confirmFn === confirmDestructive
+              ? confirmDestructive(confirmOptions)
+              : this.confirmFn(confirmOptions));
+            if (!confirmed) return;
+            const snapshot = {
+              id: ent.id,
+              name: ent.name,
+              emoji: ent.emoji,
+              entity_type: ent.entity_type,
+              species: ent.species,
+              attributes: ent.attributes || {},
+              enrolled_photos: ent.enrolled_photos || [],
+              enrolled_faces: ent.enrolled_faces || [],
+            };
+            const result = await runMutation({
+              label: `Delete ${ent.name}`,
+              path: `api/entities/${encodeURIComponent(ent.id)}`,
+              options: { method: "DELETE" },
+              fetchImpl: this.fetchImpl,
+              toastCenter: this.toastCenter,
+              control: ev.currentTarget || ev.target || null,
+              showProgress: false,
+              successMessage: `Deleted ${ent.name}`,
+              undo: {
+                label: "Undo",
+                onClick: async () => {
+                  await runMutation({
+                    label: "Restore entity",
+                    path: "api/entities",
+                    options: {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(snapshot),
+                    },
+                    fetchImpl: this.fetchImpl,
+                    toastCenter: this.toastCenter,
+                    showProgress: false,
+                    successMessage: `Restored ${ent.name}`,
+                  });
+                  await this.loadEntities();
+                },
+              },
             });
-            await this.loadEntities();
+            if (result.ok) await this.loadEntities();
           });
         };
 
@@ -461,15 +755,23 @@ export class SettingsModal {
                 <button class="btn entity-cancel">Cancel</button>
               </div>
             </div>
+            <div class="entity-edit-error" role="alert" hidden></div>
           `;
 
           row.querySelector(".entity-cancel").addEventListener("click", renderView);
-          row.querySelector(".entity-save").addEventListener("click", async () => {
+          row.querySelector(".entity-save").addEventListener("click", async (ev) => {
             const name = row.querySelector(".entity-name-input").value.trim() || ent.name;
             const emoji =
               normalizeEmoji(row.querySelector(".entity-emoji-input").value) || currentEmoji;
-            try {
-              const saveRes = await fetch(resolveUrl("/api/entities"), {
+            const errorEl = row.querySelector(".entity-edit-error");
+            if (errorEl) {
+              errorEl.hidden = true;
+              errorEl.textContent = "";
+            }
+            const result = await runMutation({
+              label: `Save ${ent.name}`,
+              path: "api/entities",
+              options: {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -482,12 +784,18 @@ export class SettingsModal {
                   enrolled_photos: ent.enrolled_photos || [],
                   enrolled_faces: ent.enrolled_faces || [],
                 }),
-              });
-              if (saveRes.ok) {
-                await this.loadEntities();
-              }
-            } catch (err) {
-              console.warn("Failed to save entity:", err);
+              },
+              fetchImpl: this.fetchImpl,
+              toastCenter: this.toastCenter,
+              control: ev.currentTarget || ev.target || null,
+              showProgress: false,
+            });
+            if (result.ok) {
+              await this.loadEntities();
+            } else if (errorEl) {
+              errorEl.textContent =
+                (result.error && result.error.message) || "Couldn't save entity.";
+              errorEl.hidden = false;
             }
           });
         };
@@ -500,6 +808,131 @@ export class SettingsModal {
     }
   }
 
+  _entityFieldValue(element) {
+    if (!element) return "";
+    return String(element.value ?? "").trim();
+  }
+
+  /** Show only the conditional create rows belonging to the selected type. */
+  _syncEntityCreateFields() {
+    const type = (this.entityCreateType && this.entityCreateType.value) || "resident";
+    this.entityCreateRows.forEach((row) => {
+      if (!row) return;
+      const field =
+        (row.dataset && row.dataset.entityField) ||
+        (typeof row.getAttribute === "function" ? row.getAttribute("data-entity-field") : null);
+      row.hidden = field !== type;
+    });
+  }
+
+  /**
+   * Build the create payload, or `null` when the display name is blank.
+   *
+   * The id is derived client-side so re-submitting the same name edits the
+   * existing row instead of duplicating it; the server keeps upsert semantics.
+   */
+  _entityCreatePayload() {
+    const name = this._entityFieldValue(this.entityCreateName);
+    if (!name) return null;
+    const type = (this.entityCreateType && this.entityCreateType.value) || "resident";
+    const attributes = {};
+    if (type === "pet") {
+      const breed = this._entityFieldValue(this.entityCreateBreed);
+      if (breed) attributes.breed = breed;
+    } else if (type === "vehicle") {
+      const make = this._entityFieldValue(this.entityCreateMake);
+      const model = this._entityFieldValue(this.entityCreateModel);
+      const color = this._entityFieldValue(this.entityCreateColor);
+      const plate = this._entityFieldValue(this.entityCreateLicensePlate);
+      if (make) attributes.make = make;
+      if (model) attributes.model = model;
+      if (color) attributes.color = color;
+      if (plate) attributes.license_plate = plate;
+    } else if (type === "thing") {
+      const description = this._entityFieldValue(this.entityCreateDescription);
+      if (description) attributes.description = description;
+    }
+    const species = type === "pet" ? this._entityFieldValue(this.entityCreateSpecies) : "";
+    const existingIds = Array.isArray(this.entityList)
+      ? this.entityList.map((entity) => entity && entity.id).filter(Boolean)
+      : [];
+    return {
+      id: slugifyEntityId(name, type, existingIds),
+      name: name,
+      entity_type: type,
+      species: species || null,
+      attributes: attributes,
+      emoji:
+        normalizeEmoji(this.entityCreateEmoji ? this.entityCreateEmoji.value : "") ||
+        this._defaultEntityEmoji(type),
+    };
+  }
+
+  _defaultEntityEmoji(type) {
+    const defaults = { resident: "👤", pet: "🐶", vehicle: "🚗", thing: "📦" };
+    return defaults[type] || "👤";
+  }
+
+  /** Validate client-side, then POST through `runMutation` and refresh the list. */
+  async createEntity() {
+    if (this.entityCreateError) {
+      this.entityCreateError.hidden = true;
+      this.entityCreateError.textContent = "";
+    }
+    const payload = this._entityCreatePayload();
+    if (!payload) {
+      if (this.entityCreateError) {
+        this.entityCreateError.textContent = "Enter a name for the entity.";
+        this.entityCreateError.hidden = false;
+      }
+      return;
+    }
+    const result = await runMutation({
+      label: `Add ${payload.name}`,
+      path: "api/entities",
+      options: {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.entityCreateSubmit,
+      showProgress: false,
+      successMessage: `Added ${payload.name}`,
+    });
+    if (result.ok) {
+      this.resetEntityCreateForm();
+      await this.loadEntities();
+    } else if (this.entityCreateError) {
+      this.entityCreateError.textContent =
+        (result.error && result.error.message) || "Couldn't add entity.";
+      this.entityCreateError.hidden = false;
+    }
+  }
+
+  /** Clear the create inputs while keeping the selected type for quick repeats. */
+  resetEntityCreateForm() {
+    [
+      this.entityCreateName,
+      this.entityCreateEmoji,
+      this.entityCreateSpecies,
+      this.entityCreateBreed,
+      this.entityCreateMake,
+      this.entityCreateModel,
+      this.entityCreateColor,
+      this.entityCreateLicensePlate,
+      this.entityCreateDescription,
+    ].forEach((element) => {
+      if (element) element.value = "";
+    });
+    if (this.entityCreateError) {
+      this.entityCreateError.hidden = true;
+      this.entityCreateError.textContent = "";
+    }
+    this._syncEntityCreateFields();
+  }
+
   async loadSettings() {
     try {
       const res = await fetch(resolveUrl("/api/settings/ai-mode"));
@@ -507,6 +940,7 @@ export class SettingsModal {
         const data = await res.json();
         if (this.aiSelect && data.active_mode) {
           this.aiSelect.value = data.active_mode;
+          this._aiMode = data.active_mode;
         }
       }
     } catch (err) {
@@ -539,11 +973,27 @@ export class SettingsModal {
         `;
 
         const delBtn = card.querySelector(".face-card-del");
-        delBtn.addEventListener("click", async () => {
-          await fetch(resolveUrl(`/api/settings/faces/${encodeURIComponent(f.resident_id)}/${encodeURIComponent(f.filename)}`), {
-            method: "DELETE",
+        delBtn.addEventListener("click", async (ev) => {
+          const confirmed = await this.confirmFn({
+            title: "Delete this face?",
+            body: `Delete “${f.filename}” from the face gallery? The image cannot be restored.`,
+            confirmLabel: "Delete face",
+            cancelLabel: "Cancel",
           });
-          await this.loadFaces();
+          if (!confirmed) return;
+          const result = await runMutation({
+            label: "Delete face",
+            path: `api/settings/faces/${encodeURIComponent(
+              f.resident_id
+            )}/${encodeURIComponent(f.filename)}`,
+            options: { method: "DELETE" },
+            fetchImpl: this.fetchImpl,
+            toastCenter: this.toastCenter,
+            control: ev.currentTarget || ev.target || null,
+            showProgress: false,
+            successMessage: "Face deleted",
+          });
+          if (result.ok) await this.loadFaces();
         });
 
         this.facesContainer.appendChild(card);
@@ -558,30 +1008,30 @@ export class SettingsModal {
     formData.append("file", file);
     formData.append("resident_id", "default");
 
-    try {
-      const res = await fetch(resolveUrl("/api/settings/faces/upload"), {
-        method: "POST",
-        body: formData,
-      });
-      if (res.ok) {
-        await this.loadFaces();
-      }
-    } catch (err) {
-      console.error("Face upload error:", err);
-    }
+    const result = await runMutation({
+      label: "Upload face",
+      path: "api/settings/faces/upload",
+      options: { method: "POST", body: formData },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+      successMessage: "Face uploaded",
+    });
+    if (result.ok) await this.loadFaces();
   }
 
-  async loadIntegrations() {
+  async loadNativeDiscovery() {
     if (this.nativeDiscoveryContainer && !this.nativeDiscoveryPanel) {
       this.nativeDiscoveryPanel = new NativeDiscoveryPanel({
         container: this.nativeDiscoveryContainer,
         onAdopted: () => this.onCamerasChanged?.(),
       });
     }
-    if (!this.integrationsContainer) {
-      if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
-      return;
-    }
+    if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
+  }
+
+  async loadProviderAccounts() {
+    if (!this.integrationsContainer) return;
     if (!this.providerAuthPanel) {
       this.providerAuthPanel = new ProviderAuthPanel({
         container: this.integrationsContainer,
@@ -590,7 +1040,16 @@ export class SettingsModal {
       });
     }
     await this.providerAuthPanel.refresh();
-    if (this.nativeDiscoveryPanel) await this.nativeDiscoveryPanel.refresh();
+  }
+
+  async loadIntegrations() {
+    await this.loadNativeDiscovery();
+    await this.loadProviderAccounts();
+  }
+
+  async loadCameraManagement() {
+    await this.loadNativeDiscovery();
+    await this.loadCameraNotifications();
   }
 
   async loadStorage() {
@@ -717,29 +1176,40 @@ export class SettingsModal {
       const archiveMaxGb = rawArchGb ? parseFloat(rawArchGb) : null;
       const archiveMaxPct = parseFloat(this.modal.querySelector("#setting-archive-max-pct")?.value || "90");
 
-      const res = await fetch(resolveUrl("/api/storage/config"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          max_storage_gb: maxGb,
-          max_storage_percent: maxPct,
-          retention_mode: retentionMode,
-          preserve_bookmarked: preserveBm,
-          archive_enabled: archiveEnabled,
-          archive_path: archivePath,
-          archive_max_storage_gb: archiveMaxGb,
-          archive_max_storage_percent: archiveMaxPct,
-        }),
+      const result = await runMutation({
+        label: "Save storage settings",
+        path: "api/storage/config",
+        options: {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            max_storage_gb: maxGb,
+            max_storage_percent: maxPct,
+            retention_mode: retentionMode,
+            preserve_bookmarked: preserveBm,
+            archive_enabled: archiveEnabled,
+            archive_path: archivePath,
+            archive_max_storage_gb: archiveMaxGb,
+            archive_max_storage_percent: archiveMaxPct,
+          }),
+        },
+        fetchImpl: this.fetchImpl,
+        toastCenter: this.toastCenter,
+        control: this.saveStorageBtn,
+        showProgress: false,
+        successMessage: "Storage settings saved",
       });
 
       if (this.feedbackEl) {
         this.feedbackEl.style.display = "block";
-        if (res.ok) {
+        if (result.ok) {
           this.feedbackEl.textContent = "✓ Storage settings saved successfully.";
           this.feedbackEl.style.color = "#10b981";
           await this.loadStorage();
         } else {
-          this.feedbackEl.textContent = "✕ Failed to save storage settings.";
+          this.feedbackEl.textContent =
+            (result.error && result.error.message) ||
+            "✕ Failed to save storage settings.";
           this.feedbackEl.style.color = "#ef4444";
         }
       }
@@ -760,14 +1230,28 @@ export class SettingsModal {
     this.triggerEvictionBtn.disabled = true;
     this.triggerEvictionBtn.textContent = "Running...";
     try {
-      const res = await fetch(resolveUrl("/api/storage/clean"), { method: "POST" });
-      const data = await res.json();
+      const result = await runMutation({
+        label: "Run eviction",
+        path: "api/storage/clean",
+        options: { method: "POST" },
+        fetchImpl: this.fetchImpl,
+        toastCenter: this.toastCenter,
+        control: this.triggerEvictionBtn,
+        showProgress: false,
+        successMessage: "Eviction complete",
+      });
       if (this.feedbackEl) {
         this.feedbackEl.style.display = "block";
-        this.feedbackEl.style.color = "#10b981";
-        this.feedbackEl.textContent = `✓ Eviction complete: ${data.files_migrated || 0} migrated, ${data.files_deleted || 0} pruned.`;
+        if (result.ok) {
+          const data = result.data || {};
+          this.feedbackEl.style.color = "#10b981";
+          this.feedbackEl.textContent = `✓ Eviction complete: ${data.files_migrated || 0} migrated, ${data.files_deleted || 0} pruned.`;
+        } else {
+          this.feedbackEl.style.color = "#ef4444";
+          this.feedbackEl.textContent = "Failed to run eviction.";
+        }
       }
-      await this.loadStorage();
+      if (result.ok) await this.loadStorage();
     } catch (err) {
       if (this.feedbackEl) {
         this.feedbackEl.style.display = "block";
@@ -784,7 +1268,7 @@ export class SettingsModal {
     if (!this.cameraNotificationsContainer) return;
     this.cameraNotificationsContainer.innerHTML = '<div style="font-size:0.8rem;color:var(--text-muted);">Loading cameras...</div>';
     try {
-      const res = await fetch("/api/cameras");
+      const res = await fetch(resolveUrl("/api/cameras"));
       if (!res.ok) throw new Error("Failed to load cameras");
       const data = await res.json();
       const cameras = data.cameras || [];
@@ -814,6 +1298,13 @@ export class SettingsModal {
         const pass1 = cam.notify_pass1 !== false;
         const pass2 = cam.notify_pass2 !== false;
         const continuousRecording = cam.continuous_recording === true;
+        const continuousSupported = cam.continuous_recording_supported !== false;
+        const continuousReason = cam.continuous_recording_reason || "";
+        const detectionMode = cam.detection_mode || "";
+        const detectionIntervalSeconds = cam.detection_interval_seconds ?? 0;
+        const detectionCooldownSeconds = cam.detection_cooldown_seconds;
+        const detectionClipSeconds = cam.detection_clip_seconds;
+        const detectionAiEnabled = cam.detection_ai_enabled !== false;
 
         card.innerHTML = `
           <div class="cam-notif-header">
@@ -832,6 +1323,7 @@ export class SettingsModal {
               <span>Alerts</span>
             </label>
           </div>
+          <div class="cam-notif-status" role="status" aria-live="polite"></div>
           <div class="cam-notif-controls">
             <label>
               <span>Min Threat:</span>
@@ -853,8 +1345,36 @@ export class SettingsModal {
               <span>Pass 2 (Enriched Clip)</span>
             </label>
             <label>
-              <input type="checkbox" class="cam-continuous-recording" ${continuousRecording ? "checked" : ""}>
+              <input type="checkbox" class="cam-continuous-recording" ${continuousRecording ? "checked" : ""}${continuousSupported ? "" : " disabled"}>
               <span>Record continuously</span>
+            </label>
+          </div>
+          ${continuousSupported ? "" : `<span class="cam-continuous-recording-reason">${continuousReason}</span>`}
+          <div class="cam-notif-flags">
+            <label>
+              <span>Local detection:</span>
+              <select class="input-control" data-detection-field="mode">
+                <option value="" ${detectionMode === "" ? "selected" : ""}>Inherit</option>
+                <option value="cloud" ${detectionMode === "cloud" ? "selected" : ""}>Cloud only</option>
+                <option value="local" ${detectionMode === "local" ? "selected" : ""}>Local only</option>
+                <option value="both" ${detectionMode === "both" ? "selected" : ""}>Both</option>
+              </select>
+            </label>
+            <label>
+              <span>Interval (s)</span>
+              <input class="input-control" type="number" min="0" max="300" step="0.1" data-detection-field="interval" value="${detectionIntervalSeconds}">
+            </label>
+            <label>
+              <span>Cooldown (s)</span>
+              <input class="input-control" type="number" min="0" step="1" data-detection-field="cooldown" placeholder="Inherit" value="${detectionCooldownSeconds ?? ""}">
+            </label>
+            <label>
+              <span>Clip (s)</span>
+              <input class="input-control" type="number" min="0.1" max="30" step="0.1" data-detection-field="clip" placeholder="Auto" value="${detectionClipSeconds ?? ""}">
+            </label>
+            <label>
+              <input type="checkbox" data-detection-field="ai" ${detectionAiEnabled ? "checked" : ""}>
+              <span>AI classification</span>
             </label>
           </div>
           <div class="camera-ha-section">
@@ -876,7 +1396,17 @@ export class SettingsModal {
           </div>
         `;
 
+        const statusEl = card.querySelector(".cam-notif-status");
+        const setCardStatus = (text, ok) => {
+          if (!statusEl) return;
+          statusEl.textContent = text;
+          statusEl.classList.toggle("is-error", !ok);
+        };
+
         const saveChanges = async () => {
+          const detectionIntervalValue = card.querySelector(
+            '[data-detection-field="interval"]'
+          ).value;
           const payload = buildCameraSettingsPayload({
             notificationsEnabled: card.querySelector(".cam-notif-enabled").checked,
             minThreat: card.querySelector(".cam-notif-threat").value || null,
@@ -885,27 +1415,41 @@ export class SettingsModal {
             ),
             notifyPass1: card.querySelector(".cam-notif-pass1").checked,
             notifyPass2: card.querySelector(".cam-notif-pass2").checked,
-            continuousRecording: card.querySelector(".cam-continuous-recording").checked,
+            continuousRecording: continuousSupported
+              ? card.querySelector(".cam-continuous-recording").checked
+              : undefined,
             icon: card.querySelector(".cam-notif-icon")?.value,
+            detectionMode: card.querySelector('[data-detection-field="mode"]').value || null,
+            detectionIntervalSeconds:
+              detectionIntervalValue === "" ? 0 : Number(detectionIntervalValue),
+            detectionCooldownSeconds: card.querySelector(
+              '[data-detection-field="cooldown"]'
+            ).value,
+            detectionClipSeconds: card.querySelector('[data-detection-field="clip"]').value,
+            detectionAiEnabled: card.querySelector('[data-detection-field="ai"]').checked,
           });
-          try {
-            const patchRes = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}/settings`, {
+          setCardStatus("Saving…", true);
+          const result = await runMutation({
+            label: `Save notifications for ${cam.name || cam.id}`,
+            path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
+            options: {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(payload),
-            });
-            if (!patchRes.ok) throw new Error("Save failed");
-            if (this.feedbackEl) {
-              this.feedbackEl.style.color = "#10b981";
-              this.feedbackEl.textContent = `Saved notification settings for ${cam.name || cam.id}`;
-            }
+            },
+            fetchImpl: this.fetchImpl,
+            toastCenter: this.toastCenter,
+            showProgress: false,
+          });
+          if (result.ok) {
+            setCardStatus("Saved", true);
             // Refresh the grid/switcher/timeline so a changed emoji appears.
             this.onCamerasChanged?.();
-          } catch (err) {
-            if (this.feedbackEl) {
-              this.feedbackEl.style.color = "#ef4444";
-              this.feedbackEl.textContent = `Failed to save settings for ${cam.name || cam.id}`;
-            }
+          } else {
+            setCardStatus(
+              `Couldn't save: ${(result.error && result.error.message) || "failed"}`,
+              false
+            );
           }
         };
 
@@ -918,23 +1462,26 @@ export class SettingsModal {
             ha_icon: card.querySelector(".cam-ha-icon").value.trim() || null,
             ha_event_types: Array.from(card.querySelectorAll(".cam-ha-type:checked")).map((el) => el.value),
           };
-          try {
-            const patchRes = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}/settings`, {
+          setCardStatus("Saving…", true);
+          const result = await runMutation({
+            label: `Save Home Assistant settings for ${cam.name || cam.id}`,
+            path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
+            options: {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(payload),
-            });
-            if (patchRes.ok) {
-              if (this.feedbackEl) {
-                this.feedbackEl.style.color = "#10b981";
-                this.feedbackEl.textContent = `Saved HA settings for ${cam.name || cam.id}`;
-              }
-            }
-          } catch (err) {
-            if (this.feedbackEl) {
-              this.feedbackEl.style.color = "#ef4444";
-              this.feedbackEl.textContent = `Failed to save HA settings for ${cam.name || cam.id}`;
-            }
+            },
+            fetchImpl: this.fetchImpl,
+            toastCenter: this.toastCenter,
+            showProgress: false,
+          });
+          if (result.ok) {
+            setCardStatus("Saved", true);
+          } else {
+            setCardStatus(
+              `Couldn't save: ${(result.error && result.error.message) || "failed"}`,
+              false
+            );
           }
         };
 
@@ -1083,21 +1630,26 @@ export class SettingsModal {
           if (tokenVal) payload.access_token = tokenVal;
           const mqttPw = this.homeAssistantContainer.querySelector("#ha-mqtt-password").value.trim();
           if (mqttPw) payload.mqtt_password = mqttPw;
-          try {
-            const res = await fetch(resolveUrl("/api/home-assistant/config"), {
+          const result = await runMutation({
+            label: "Save Home Assistant config",
+            path: "api/home-assistant/config",
+            options: {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(payload),
-            });
-            const resultEl = this.homeAssistantContainer.querySelector("#ha-test-result");
-            if (resultEl) {
-              resultEl.textContent = res.ok ? "Saved" : "Save failed";
-              resultEl.style.color = res.ok ? "#10b981" : "#ef4444";
-            }
-            if (res.ok) await this.loadHomeAssistant();
-          } catch (e) {
-            console.error("HA save failed:", e);
+            },
+            fetchImpl: this.fetchImpl,
+            toastCenter: this.toastCenter,
+            control: saveBtn,
+            showProgress: false,
+            successMessage: "Home Assistant config saved",
+          });
+          const resultEl = this.homeAssistantContainer.querySelector("#ha-test-result");
+          if (resultEl) {
+            resultEl.textContent = result.ok ? "Saved" : "Save failed";
+            resultEl.style.color = result.ok ? "#10b981" : "#ef4444";
           }
+          if (result.ok) await this.loadHomeAssistant();
         });
       }
 
@@ -1106,23 +1658,27 @@ export class SettingsModal {
         testBtn.addEventListener("click", async () => {
           const resultEl = this.homeAssistantContainer.querySelector("#ha-test-result");
           if (resultEl) resultEl.textContent = "Testing...";
-          try {
-            const res = await fetch(resolveUrl("/api/home-assistant/test"), { method: "POST" });
-            const data = await res.json();
-            if (resultEl) {
-              const effectiveMode = data.mode || mode;
-              if (effectiveMode === "mqtt-only") {
-                resultEl.textContent = data.message || MQTT_ONLY_MSG;
-                resultEl.style.color = "#10b981";
-              } else {
-                resultEl.textContent = data.ok ? `OK (${data.status || "connected"})` : `Failed: ${data.error || ""}`;
-                resultEl.style.color = data.ok ? "#10b981" : "#ef4444";
-              }
-            }
-          } catch (e) {
-            // A thrown fetch/JSON error is always a failure - never show the
-            // green MQTT-only placeholder success message here.
-            if (resultEl) {
+          const result = await runMutation({
+            label: "Test Home Assistant connection",
+            path: "api/home-assistant/test",
+            options: { method: "POST" },
+            fetchImpl: this.fetchImpl,
+            toastCenter: this.toastCenter,
+            control: testBtn,
+            showProgress: false,
+          });
+          const data = result.data || {};
+          if (resultEl) {
+            const effectiveMode = data.mode || mode;
+            if (result.ok && effectiveMode === "mqtt-only") {
+              resultEl.textContent = data.message || MQTT_ONLY_MSG;
+              resultEl.style.color = "#10b981";
+            } else if (result.ok) {
+              resultEl.textContent = data.ok
+                ? `OK (${data.status || "connected"})`
+                : `Failed: ${data.error || ""}`;
+              resultEl.style.color = data.ok ? "#10b981" : "#ef4444";
+            } else {
               resultEl.textContent = "Error";
               resultEl.style.color = "#ef4444";
             }
@@ -1133,12 +1689,18 @@ export class SettingsModal {
       const syncBtn = this.homeAssistantContainer.querySelector("#ha-sync-btn");
       if (syncBtn) {
         syncBtn.addEventListener("click", async () => {
-          try {
-            await fetch(resolveUrl("/api/home-assistant/sync"), { method: "POST" });
-            await this.loadHomeAssistant();
-          } catch (e) {
-            console.error("HA sync failed:", e);
-          }
+          const result = await runMutation({
+            label: "Sync Home Assistant",
+            path: "api/home-assistant/sync",
+            options: { method: "POST" },
+            fetchImpl: this.fetchImpl,
+            toastCenter: this.toastCenter,
+            control: syncBtn,
+            showProgress: true,
+            progressMessage: "Syncing Home Assistant…",
+            successMessage: "Home Assistant synced",
+          });
+          if (result.ok) await this.loadHomeAssistant();
         });
       }
     } catch (err) {

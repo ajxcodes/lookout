@@ -14,6 +14,7 @@ export class TimelineScrubber {
     this.onTimeSelect = onTimeSelect;
     this.events = [];
     this.total = 0; // server total when known; falls back to the loaded count
+    this.histogram = null; // server-side density for the whole filtered window
     this.bucketCount = 48; // 30-minute buckets across 24h
     this.playheadPosition = 0; // 0 to 1
     this.coverage = null; // read-only SD coverage snapshot for the focused camera
@@ -23,6 +24,11 @@ export class TimelineScrubber {
   setEvents(events, opts = {}) {
     this.events = events || [];
     this.total = Number.isFinite(opts.total) ? opts.total : this.events.length;
+    const histogram = opts.histogram;
+    this.histogram =
+      histogram && Array.isArray(histogram.buckets) && histogram.buckets.length > 0
+        ? histogram
+        : null;
     this.render();
   }
 
@@ -44,31 +50,49 @@ export class TimelineScrubber {
       ? `${loaded} of ${total.toLocaleString()} events`
       : `${loaded} events`;
 
+    // Density window: the server histogram owns its own start/end, so the
+    // density and the hover-time mapping describe the filtered range rather
+    // than the last 24h of whatever rows happen to be loaded.
+    const histogram = this.histogram;
+    const now = new Date();
+    const windowStart = histogram
+      ? new Date(histogram.start)
+      : new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const windowEnd = histogram ? new Date(histogram.end) : now;
+    const windowMs = Math.max(1, windowEnd.getTime() - windowStart.getTime());
+    const windowHours = windowMs / (60 * 60 * 1000);
+    const windowLabel =
+      windowHours >= 23.5 ? "24-Hour Continuous Scrubber" : "Event Density Scrubber";
+
     const header = document.createElement("div");
     header.className = "scrubber-header";
     header.innerHTML = `
-      <span>24-Hour Continuous Scrubber</span>
+      <span>${windowLabel}</span>
       <span>${countLabel}</span>
     `;
     scrubberWrap.appendChild(header);
 
     const trackContainer = document.createElement("div");
     trackContainer.className = "scrubber-track-container";
+    trackContainer.setAttribute("role", "slider");
+    trackContainer.tabIndex = 0;
+    trackContainer.setAttribute("aria-label", "Event timeline scrubber");
+    trackContainer.setAttribute("aria-valuemin", "0");
+    trackContainer.setAttribute("aria-valuemax", "100");
 
-    // Calculate 24-hour event density
-    const now = new Date();
-    const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-    const buckets = new Array(this.bucketCount).fill(0);
-
-    this.events.forEach((evt) => {
-      const evtTime = new Date(evt.timestamp);
-      const diff = evtTime.getTime() - dayAgo.getTime();
-      const frac = diff / (24 * 60 * 60 * 1000);
-      if (frac >= 0 && frac <= 1) {
-        const idx = Math.min(this.bucketCount - 1, Math.floor(frac * this.bucketCount));
-        buckets[idx]++;
-      }
-    });
+    let buckets;
+    if (histogram) {
+      buckets = histogram.buckets.map((bucket) => Number(bucket.count) || 0);
+    } else {
+      buckets = new Array(this.bucketCount).fill(0);
+      this.events.forEach((evt) => {
+        const frac = (new Date(evt.timestamp).getTime() - windowStart.getTime()) / windowMs;
+        if (frac >= 0 && frac <= 1) {
+          const idx = Math.min(this.bucketCount - 1, Math.floor(frac * this.bucketCount));
+          buckets[idx]++;
+        }
+      });
+    }
 
     const maxCount = Math.max(1, ...buckets);
 
@@ -97,7 +121,39 @@ export class TimelineScrubber {
     tooltip.className = "scrubber-preview-tooltip";
     scrubberWrap.appendChild(tooltip);
 
-    // Track interactions
+    // Track interactions. Mouse and keyboard share one selection path so the
+    // playhead, ARIA value and onTimeSelect callback can never disagree.
+    const timeAtFraction = (fraction) =>
+      new Date(windowStart.getTime() + fraction * windowMs);
+    const timeLabel = (targetTime) => {
+      const label = targetTime.toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return label || targetTime.toISOString();
+    };
+    const syncValue = (fraction) => {
+      const targetTime = timeAtFraction(fraction);
+      trackContainer.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+      trackContainer.setAttribute("aria-valuetext", timeLabel(targetTime));
+      return targetTime;
+    };
+    const selectFraction = (fraction, { focus = false } = {}) => {
+      const numeric = Number.isFinite(fraction) ? fraction : 0;
+      const clamped = Math.max(0, Math.min(1, numeric));
+      this.playheadPosition = clamped;
+      playhead.style.left = `${clamped * 100}%`;
+      const targetTime = syncValue(clamped);
+      if (focus && typeof trackContainer.focus === "function") {
+        trackContainer.focus();
+      }
+      if (this.onTimeSelect) {
+        this.onTimeSelect(targetTime);
+      }
+    };
+
+    syncValue(this.playheadPosition);
+
     trackContainer.addEventListener("mousemove", (e) => {
       const rect = trackContainer.getBoundingClientRect();
       const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
@@ -106,7 +162,7 @@ export class TimelineScrubber {
       tooltip.style.display = "flex";
       tooltip.style.left = `${x + rect.left - scrubberWrap.getBoundingClientRect().left}px`;
 
-      const targetTime = new Date(dayAgo.getTime() + frac * 24 * 60 * 60 * 1000);
+      const targetTime = new Date(windowStart.getTime() + frac * windowMs);
       const timeStr = targetTime.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
       // Find closest event
@@ -138,15 +194,31 @@ export class TimelineScrubber {
 
     trackContainer.addEventListener("click", (e) => {
       const rect = trackContainer.getBoundingClientRect();
-      const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-      const frac = x / rect.width;
-      this.playheadPosition = frac;
-      playhead.style.left = `${frac * 100}%`;
+      const width = rect.width || 1;
+      const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+      selectFraction(x / width);
+    });
 
-      const targetTime = new Date(dayAgo.getTime() + frac * 24 * 60 * 60 * 1000);
-      if (this.onTimeSelect) {
-        this.onTimeSelect(targetTime);
+    trackContainer.addEventListener("keydown", (e) => {
+      const step = 1 / this.bucketCount;
+      let next = null;
+      if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+        next = this.playheadPosition + step;
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+        next = this.playheadPosition - step;
+      } else if (e.key === "PageUp") {
+        next = this.playheadPosition + step * (this.bucketCount / 8);
+      } else if (e.key === "PageDown") {
+        next = this.playheadPosition - step * (this.bucketCount / 8);
+      } else if (e.key === "Home") {
+        next = 0;
+      } else if (e.key === "End") {
+        next = 1;
+      } else {
+        return;
       }
+      e.preventDefault();
+      selectFraction(next);
     });
 
     scrubberWrap.appendChild(trackContainer);

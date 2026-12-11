@@ -8,6 +8,10 @@
   max-width: 760px;
   width: 92%;
   margin: var(--space-xl) auto;
+  /* Bounded flex shell: the body owns the only scrollbar and the footer stays
+     pinned. The 100vh pair is the fallback for browsers without dvh. */
+  max-height: calc(100vh - 2 * var(--space-xl));
+  max-height: calc(100dvh - 2 * var(--space-xl));
   background-color: var(--bg-surface);
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-subtle);
@@ -21,6 +25,7 @@
   padding: var(--space-lg);
   border-bottom: 1px solid var(--border-subtle);
   text-align: center;
+  flex: 0 0 auto;
 }
 
 .setup-title {
@@ -32,7 +37,23 @@
 
 .setup-subtitle {
   font-size: 0.875rem;
-  color: var(--text-muted);
+  color: var(--text-muted-aa);
+}
+
+/* The single scroll owner. Everything else in the shell is fixed height. */
+.setup-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.setup-body:focus {
+  outline: none;
+}
+
+.setup-body:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
 }
 
 /* Stepper Progress Bar */
@@ -40,23 +61,37 @@
   display: flex;
   background-color: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
-  overflow-x: auto;
+  flex: 0 0 auto;
 }
 
 .step-indicator {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
   padding: var(--space-sm) var(--space-xs);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
+  border: none;
   border-bottom: 2px solid transparent;
-  color: var(--text-muted);
+  background: none;
+  color: var(--text-muted-aa);
+  font-family: inherit;
   font-size: 0.75rem;
   font-weight: 600;
   text-align: center;
-  min-width: 100px;
+  cursor: pointer;
   transition: all var(--transition-fast);
+}
+
+.step-indicator:hover {
+  background-color: var(--bg-surface);
+  color: var(--accent-primary);
+}
+
+.step-indicator:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
 }
 
 .step-indicator.active {
@@ -66,8 +101,8 @@
 }
 
 .step-indicator.completed {
-  color: var(--color-pet);
-  border-bottom-color: var(--color-pet);
+  color: var(--status-success-fg);
+  border-bottom-color: var(--status-success-fg);
 }
 
 .step-num {
@@ -75,7 +110,7 @@
   height: 22px;
   border-radius: var(--radius-full);
   background-color: var(--border-subtle);
-  color: var(--text-muted);
+  color: var(--text-muted-aa);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -88,8 +123,8 @@
 }
 
 .step-indicator.completed .step-num {
-  background-color: var(--color-pet);
-  color: #ffffff;
+  background-color: var(--status-success-bg);
+  color: var(--status-success-fg);
 }
 
 /* Step Panels */
@@ -112,7 +147,7 @@
 
 .panel-desc {
   font-size: 0.8125rem;
-  color: var(--text-muted);
+  color: var(--text-muted-aa);
   margin-bottom: var(--space-md);
 }
 
@@ -134,51 +169,225 @@
   padding-top: var(--space-md);
 }
 
+/* Shared layout classes that replace the wizard's former inline styles. */
+.setup-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm);
+}
+
+.setup-provider-grid > .provider-placeholder {
+  grid-column: 1 / -1;
+}
+
+.setup-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  background-color: var(--bg-subtle);
+  padding: var(--space-md);
+  border-radius: var(--radius-md);
+}
+
+.setup-section-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.setup-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted-aa);
+}
+
+.setup-camera-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-xs);
+}
+
+.setup-camera-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.setup-divider {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: var(--space-sm) 0;
+}
+
+.setup-footer-spacer {
+  flex: 1 1 auto;
+}
+
+/* Finalize only appears on the last step; updateStepView() toggles it. */
+#btn-finalize {
+  display: none;
+}
+
+/* Form groups are flex by default, so the hidden attribute needs an explicit
+   display override for the provider-driven groups. */
+.form-group[hidden] {
+  display: none;
+}
+
+/* Inline validation and async status text. */
+.field-error {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--status-error-fg);
+}
+
+.field-error[hidden] {
+  display: none;
+}
+
+.field-status {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted-aa);
+}
+
+.field-status.is-success {
+  color: var(--status-success-fg);
+}
+
+.field-status.is-error {
+  color: var(--status-error-fg);
+}
+
+.field-status.is-loading {
+  color: var(--status-loading-fg);
+}
+
 /* Action Rows & Testing Status */
 .test-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-sm);
   margin-top: var(--space-xs);
 }
 
 /* Status pills and the face dropzone are shared primitives (primitives.css). */
 
-/* YAML Preview Box */
-.yaml-preview {
+/* Finalize Review Summary */
+.setup-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
   background-color: var(--bg-app);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: var(--space-md);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  white-space: pre;
-  overflow-x: auto;
   max-height: 280px;
+  overflow-y: auto;
+}
+
+.setup-review-row {
+  display: grid;
+  grid-template-columns: minmax(9rem, max-content) 1fr;
+  gap: var(--space-sm);
+  align-items: baseline;
+  font-size: 0.8125rem;
+}
+
+.setup-review-term {
+  color: var(--text-muted-aa);
+  font-weight: 600;
+}
+
+.setup-review-value {
+  color: var(--text-main);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* Finalize error region: the `hidden` attribute supplies its own display. */
+.setup-error {
+  margin: 0 var(--space-xl) var(--space-lg);
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--status-error-fg);
+  border-radius: var(--radius-md);
+  background-color: var(--status-error-bg);
+  color: var(--status-error-fg);
+  font-size: 0.8125rem;
 }
 
 /* Setup Footer Nav Buttons */
 .setup-footer {
+  flex: 0 0 auto;
   padding: var(--space-md) var(--space-xl);
   border-top: 1px solid var(--border-subtle);
   background-color: var(--bg-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
 }
 
 /* Configured camera rows (rendered by setup-wizard.js) */
+.setup-camera-list:empty {
+  display: none;
+}
+
 .setup-camera-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
   padding: var(--space-xs) var(--space-sm);
   background: var(--bg-subtle);
   border-radius: var(--radius-md);
   font-size: 0.8125rem;
 }
 
+.setup-camera-name {
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.setup-camera-url {
+  font-family: var(--font-mono);
+  color: var(--text-muted-aa);
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
 .setup-camera-remove {
   padding: var(--space-0-5) var(--space-2);
   font-size: 0.75rem;
+}
+
+/* Small screens: one column everywhere, five flexible stepper columns. */
+@media (max-width: 640px) {
+  .setup-provider-grid,
+  .setup-camera-form {
+    grid-template-columns: 1fr;
+  }
+
+  .setup-header {
+    padding: var(--space-md);
+  }
+
+  .step-panel,
+  .auth-only-panel {
+    padding: var(--space-md);
+  }
+
+  .setup-footer {
+    padding: var(--space-sm) var(--space-md);
+  }
+
+  .setup-review-row {
+    grid-template-columns: 1fr;
+    gap: var(--space-2xs);
+  }
+
+  .setup-error {
+    margin: 0 var(--space-md) var(--space-md);
+  }
 }

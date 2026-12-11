@@ -1,0 +1,118 @@
+# Subscription-free local detection
+
+Lookout can detect, classify, and record camera motion locally, without Ring
+Protect or Wyze Cam Plus. The local path never reads provider cloud history: it
+uses only local snapshot/stream access, the rolling frame buffer, the existing
+vision cascade, and the normal `CameraEvent` store.
+
+## Detection mode matrix
+
+Per-camera `detection_mode` controls who owns the trigger:
+
+| Mode | Local sampler | Provider cloud polling |
+|---|---|---|
+| `cloud` | no | yes |
+| `local` | yes | no |
+| `both` | yes | yes (`both` is the default when local detection is enabled globally) |
+
+`null`/omitted inherits `continuous_recording.local_detection_enabled`: `true`
+resolves to `both`, `false` resolves to `cloud`. `cloud` preserves the historical
+behaviour exactly.
+
+Other per-camera controls:
+
+- `detection_interval_seconds` — seconds between samples. `0` uses the provider
+  default (6.0 s for Ring snapshots, the buffer cadence for stream cameras).
+- `sensitivity` — `0.5` keeps the global `motion_threshold`; higher values lower
+  the effective threshold, lower values raise it.
+- `detection_cooldown_seconds` — minimum seconds between candidates. `null`
+  inherits `continuous_recording.candidate_cooldown_seconds`.
+- `detection_clip_seconds` — clip length after a trigger. `null` uses
+  `record_duration`.
+- `detection_ai_enabled` — when `false`, candidates are stored as unclassified
+  motion events and the vision cascade is skipped.
+
+## Ring: snapshot sampling and on-demand clips
+
+Ring cameras are not segmented. The local sampler calls the Ring snapshot lane
+(REST when `ring.snapshot_rest` is enabled, otherwise the go2rtc bridge frame)
+on a start-to-start cadence. The ~5.8 s snapshot latency is part of the
+interval, not added to it, and pressure backoff does not shorten it. A single
+snapshot can be enough to trigger (`min_frames` is 1 for Ring) because a 6 s
+cadence cannot satisfy a multi-frame streak during a walk-through; AI is the
+false-positive filter for that single-frame path.
+
+After a candidate, the clip is an on-demand `record_clip` session. It starts
+before AI ingestion and is awaited afterwards, so a slow vision tier does not
+delay the post-trigger session. E2EE or stream failures surface as sampling
+errors and are counted/backed off; nothing is claimed as a ding.
+
+## Wyze/generic: buffered stream sampling
+
+Stream cameras feed the existing rolling `FrameRing` at `buffer_fps` through the
+go2rtc `NativeStreamManager.frame()` path. Each buffered frame is scored, and a
+candidate keeps the trigger frame plus the pre/post `clip_window` already in
+memory, so the clip includes the approach. Detection does not require
+continuous recording: `continuous_recording: false` only removes the FFmpeg
+segment supervisor, not the sampler.
+
+## Dedupe
+
+Local candidates are deduped against provider events within
+`continuous_recording.dedupe_window_seconds`:
+
+- A local candidate inside the window of an existing provider event is
+  suppressed (`deduped` counter).
+- A provider event that arrives after a local event adopts the local event id,
+  so the repository keeps one row.
+- Synthetic local ids are deterministic per camera/timestamp/sequence and
+  unique per emitted candidate, including two candidates inside one dedupe
+  window.
+
+## AI toggle
+
+AI runs inside `EventProcessingService.classify_raw_event`, reusing the light-ML
+detector, vision cascade, face recognition, and audio path. `detection_ai_enabled:
+false` sets a payload-level `skip_ai` only for local candidates; provider
+payloads are never affected. The event is still persisted and broadcast as
+pass 1, with `metadata["abstain_reason"] == "ai_disabled_for_camera"`, and the
+pass-2 enrichment/notification is skipped.
+
+An AI-enabled candidate whose cascade abstains with `no_detections` or
+`unmapped_detections` is a no-detection result, not a false positive: it is
+dropped before a row, snapshot, clip or SSE broadcast is written, and the
+`ai_runs` counter records the pass without a classification. A no-detection
+vision result never overrides a meaningful provider tag (`Pet`, `Person`,
+`Vehicle`): the result is demoted to an abstention so tag promotion still
+resolves the event. `detection_ai_enabled: false` remains the explicit
+exception and still stores its unclassified motion event.
+
+## Observability
+
+`/health` and `/api/continuous/status` expose per camera: detection `mode`,
+`running`, `sampling_interval_seconds`, `threshold`, `min_frames`,
+`cooldown_seconds`, `candidates`, `deduped`, `dropped_busy`, `sampling_errors`,
+`ai_runs`, `ai_classified`, `ai_skipped`, `recorded`, `last_motion_at`,
+`last_ai_at`, `last_recorded_at`, and `last_sampling_error` (a safe token/class
+name, never a URL or credential). The recording summary aggregates
+`local_candidates`, `deduped`, `ai_runs`, `ai_classified`, and `recorded`, and
+the same detection block is merged into the sibling per-camera payload for the
+#176 watchdog.
+
+A local-only native camera does not require a native event poller, so a
+subscription-free deployment is not marked unhealthy for a missing poller.
+
+## Storage and retention
+
+Local snapshots are written to `snapshots/events/` and clips to `events/` under
+the configured persistent media root, using the standard
+`/media/snapshots/events/...` and `/media/events/...` URI forms. They are served
+by the existing media route and resolved by `media_path_candidates`, so the
+existing retention sweep includes them.
+
+## Doorbell fallback
+
+The Ring `push_event`/FCM transport remains out of scope. A doorbell camera
+covered by local detection produces a normal local motion event
+(`metadata["kind"] == "local_motion"`); no ding event is synthesized or
+claimed.

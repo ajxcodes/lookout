@@ -41,6 +41,7 @@ def test_storage_status_endpoint_and_settings_surface(
 
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
+    page.locator('[data-settings-tab="storage"]').click()
     expect(page.locator("#setting-max-storage-gb")).to_be_visible()
     expect(page.locator("#save-storage-config-btn")).to_be_visible()
 
@@ -103,9 +104,11 @@ def test_storage_warning_banner_renders_when_status_warns(
     page.goto(base_url)
     expect(page.locator(".brand-logo")).to_be_visible()
 
-    # Opening settings triggers loadStorage(), which renders the warning banner.
+    # Opening settings loads the default Appearance panel; the storage tab
+    # triggers loadStorage(), which renders the warning banner.
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
+    page.locator('[data-settings-tab="storage"]').click()
 
     banner = page.locator("#storage-warning-banner")
     expect(banner).to_be_visible(timeout=8000)

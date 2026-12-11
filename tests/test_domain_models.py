@@ -59,6 +59,7 @@ def test_event_category_members() -> None:
     assert EventCategory.SECURITY_INTRUSION.value == "security_intrusion"
     assert EventCategory.ACOUSTIC_ANOMALY.value == "acoustic_anomaly"
     assert EventCategory.FALSE_POSITIVE.value == "false_positive"
+    assert EventCategory.MANUAL_CAPTURE.value == "manual_capture"
 
 
 def test_camera_event_threat_predicate() -> None:
@@ -196,6 +197,33 @@ def test_pet_elimination_category_and_vehicle_predicates() -> None:
         vehicle_id="civic-1",
     )
     assert event.is_pet_elimination() is True and event.has_vehicle() is True
+
+
+def test_has_vehicle_ignores_vehicle_brand_names() -> None:
+    """TR-7: vehicle identity comes from typed evidence, never a brand substring."""
+    now = datetime.now(UTC)
+    without_id = CameraEvent(
+        id=str(uuid4()),
+        camera_id="driveway",
+        timestamp=now,
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.INFO,
+        summary="Motion detected",
+        matched_entities=["Blue Car"],
+    )
+    assert without_id.has_vehicle() is False
+
+    with_id = CameraEvent(
+        id=str(uuid4()),
+        camera_id="driveway",
+        timestamp=now,
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.INFO,
+        summary="Motion detected",
+        matched_entities=["Blue Car"],
+        vehicle_id="vehicle-1",
+    )
+    assert with_id.has_vehicle() is True
 
 
 def test_abstained_category_value_and_neutral_threat() -> None:

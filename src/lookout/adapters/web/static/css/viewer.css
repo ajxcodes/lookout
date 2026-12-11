@@ -121,6 +121,22 @@
   display: none;
 }
 
+/* Grid/Focus is one mutually exclusive toggle: the pressed button carries
+   the accent fill (visible) and aria-pressed (announced). */
+.view-mode-toggles .btn[aria-pressed="true"],
+.view-mode-toggles .btn.active {
+  background-color: var(--accent-primary);
+  color: var(--text-inverse);
+  border-color: var(--accent-primary);
+}
+
+.view-mode-toggles .btn[aria-pressed="true"]:hover,
+.view-mode-toggles .btn.active:hover {
+  background-color: var(--accent-primary-hover);
+  border-color: var(--accent-primary-hover);
+  color: var(--text-inverse);
+}
+
 /* Base buttons, form controls and shared primitives live in primitives.css. */
 
 /* Camera Switcher Toolbar */
@@ -166,12 +182,30 @@
   font-weight: 500;
   cursor: pointer;
   transition: all var(--transition-fast);
+  max-width: 176px;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+/* Compact name: truncate instead of widening the chip. */
+.cam-tab .cam-name {
+  min-width: 0;
+  max-width: 104px;
 }
 
 .cam-tab.active {
   background-color: var(--accent-primary);
   color: var(--text-inverse);
   border-color: var(--accent-primary);
+}
+
+/* Grid multi-select membership: outlined/raised, deliberately distinct from
+   the accent-filled Focus (.active) state. */
+.cam-tab.is-selected {
+  border-color: var(--accent-primary);
+  color: var(--text-main);
+  box-shadow: inset 0 0 0 1px var(--accent-primary);
 }
 
 .badge-count {
@@ -195,9 +229,15 @@
 .viewer-main {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 6px var(--events-panel-width, clamp(320px, 22vw, 720px));
+  grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
-  max-height: calc(100vh - 60px);
+  /* Reserve the chrome above the viewer row so the grid section's measured
+     height matches what is actually on screen: the sticky app header (~60px)
+     plus the camera switcher bar (~60px) = 120px. Without the switcher term the
+     fitted row is calculated ~60px too tall and its last row sits below the
+     fold. */
+  max-height: calc(100vh - 120px);
   overflow: auto;
 }
 
@@ -260,6 +300,9 @@
   padding: var(--space-md);
   gap: var(--space-md);
   background-color: var(--bg-app);
+  /* Let the grid section own its scrolling: without this the scroll-mode
+     content grows the stage past the viewer row and the page scrolls. */
+  min-height: 0;
 }
 
 .video-container {
@@ -328,6 +371,20 @@
   gap: var(--space-sm);
   flex: 1 1 auto;
   min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.control-bar-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.control-bar-scroll[data-scrollable="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
 }
 
 .focus-stage-actions,
@@ -431,6 +488,10 @@
   gap: 10px;
 }
 
+.display-menu-row[hidden] {
+  display: none;
+}
+
 .display-menu-label {
   font-size: 0.75rem;
   color: var(--text-muted);
@@ -457,6 +518,189 @@
   opacity: 0.5;
   cursor: not-allowed;
   filter: grayscale(0.6);
+}
+
+/* Searchable Cameras menu. Like the Display popover it is header-anchored, so
+   the switcher strip's overflow clip can never cut it off. */
+.cameras-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(360px, calc(100vw - 32px));
+  max-height: min(70vh, 520px);
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in srgb, var(--bg-surface) 96%, transparent);
+  box-shadow: var(--shadow-md, var(--shadow-sm));
+  color: var(--text-main);
+}
+
+.cameras-menu[hidden] {
+  display: none;
+}
+
+.cameras-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cameras-menu-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.cameras-menu-mode {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-muted);
+}
+
+.cameras-menu-count {
+  padding: 0 4px;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-subtle);
+  font-size: 0.6875rem;
+  font-weight: 700;
+}
+
+.cameras-menu-search {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 0.8125rem;
+}
+
+.cameras-menu-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.cameras-menu-actions[hidden] {
+  display: none;
+}
+
+.cameras-menu-action {
+  flex: 1 1 auto;
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cameras-menu-summary {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+}
+
+.cameras-menu-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cameras-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cameras-menu-item:hover,
+.cameras-menu-item:focus-visible {
+  background-color: var(--bg-subtle);
+}
+
+.cameras-menu-item[aria-checked="true"] {
+  border-color: var(--accent-primary);
+  background-color: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+}
+
+.cameras-menu-check {
+  flex: 0 0 1em;
+  width: 1em;
+  text-align: center;
+  color: var(--accent-primary);
+  font-weight: 700;
+}
+
+.cameras-menu-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cameras-menu-meta {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
+.cameras-menu-empty {
+  padding: 8px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.cameras-menu-empty[hidden] {
+  display: none;
+}
+
+/* Phones keep the trigger icon-only and let the panel span the viewport width.
+   This block follows the base rules on purpose: same specificity, so the
+   narrower override must win by source order. */
+@media (max-width: 480px) {
+  .cameras-menu {
+    right: 0;
+    width: calc(100vw - 32px);
+  }
+  .cameras-menu-btn .cameras-menu-count {
+    display: none;
+  }
 }
 
 /* Compact, pinnable wall-clock / event-time readout inside the bar.
@@ -627,10 +871,13 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background-size: cover;
+  background-size: contain;
   background-position: center;
   background-repeat: no-repeat;
   background-color: #0f172a;
+  /* Decorative layer: never intercept the focus control bar or the
+     video-surface tap target. Its own affordances opt back in below. */
+  pointer-events: none;
 }
 
 .snapshot-overlay::after {
@@ -638,6 +885,16 @@
   position: absolute;
   inset: 0;
   background: rgba(0, 0, 0, 0.4);
+}
+
+/* The snapshot layer is decorative: it must never intercept the focus control
+   bar or the video-surface tap target. Its own affordances opt back in. */
+.snapshot-overlay .start-live-btn {
+  pointer-events: auto;
+}
+
+.snapshot-overlay .live-unavailable-status {
+  pointer-events: auto;
 }
 
 .start-live-btn {
@@ -759,6 +1016,13 @@
   display: none;
 }
 
+/* Silent-by-default: with no analyser signal above the audibility floor the
+   panel takes zero layout height. It composes with acoustic-<mode>, so the
+   Display segmented control and every persisted mode keep their meaning. */
+.video-container.acoustic-silent .acoustic-panel {
+  display: none;
+}
+
 .acoustic-header {
   display: flex;
   align-items: center;
@@ -832,6 +1096,145 @@
   gap: var(--space-2xs);
 }
 
+/* Advanced event search (#209). */
+.event-search-bar {
+  padding: var(--space-xs) var(--space-md);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.event-search-bar[hidden] {
+  display: none;
+}
+
+.event-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.event-search-row[hidden] {
+  display: none;
+}
+
+.event-search-input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: var(--space-1-5) var(--space-2);
+  font-size: 0.8125rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.event-search-input:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+.event-search-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+}
+
+.event-search-dates[hidden] {
+  display: none;
+}
+
+.event-date-btn {
+  padding: var(--space-0-5) var(--space-xs);
+  font-size: 0.75rem;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.event-date-btn.active {
+  background-color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--text-inverse);
+}
+
+.event-search-selects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2xs);
+}
+
+.event-search-selects[hidden] {
+  display: none;
+}
+
+.event-filter-select {
+  padding: var(--space-0-5) var(--space-xs);
+  font-size: 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.event-search-custom {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.event-search-custom[hidden] {
+  display: none;
+}
+
+.event-search-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.event-search-field[hidden] {
+  display: none;
+}
+
+.event-filter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+.event-filter-summary[hidden] {
+  display: none;
+}
+
+.event-filter-summary-chip {
+  padding: var(--space-0-5) var(--space-xs);
+  font-size: 0.6875rem;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-subtle);
+  color: var(--text-muted);
+}
+
+.event-filter-reset {
+  margin-left: auto;
+}
+
+.event-filter-error {
+  font-size: 0.75rem;
+  color: var(--status-error-fg);
+}
+
+.event-filter-error[hidden] {
+  display: none;
+}
+
 .filter-chip {
   padding: 0.25rem 0.6rem;
   font-size: 0.75rem;
@@ -842,6 +1245,29 @@
   color: var(--text-muted);
   cursor: pointer;
   transition: all var(--transition-fast);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.filter-label {
+  white-space: nowrap;
+}
+
+.filter-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1;
+  padding: 0.1rem 0.3rem;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.filter-chip.active .filter-count {
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
 }
 
 .filter-chip.active {
@@ -870,7 +1296,8 @@
 }
 
 .timeline-section.collapsed .timeline-list,
-.timeline-section.collapsed .filter-bar {
+.timeline-section.collapsed .filter-bar,
+.timeline-section.collapsed .event-search-bar {
   display: none;
 }
 
@@ -890,7 +1317,7 @@
 
 .event-card {
   display: grid;
-  grid-template-columns: 80px 1fr auto;
+  grid-template-columns: 80px minmax(0, 1fr) auto;
   gap: var(--space-sm);
   padding: var(--space-sm);
   background-color: var(--bg-subtle);
@@ -936,6 +1363,7 @@
   gap: var(--space-xs);
   row-gap: 4px;
   margin-bottom: 2px;
+  min-width: 0;
 }
 
 .entity-badges-wrap {
@@ -973,6 +1401,12 @@
   border: 1px solid #a7f3d0;
 }
 
+.entity-badge.courier {
+  background-color: var(--color-courier-bg);
+  color: var(--color-courier);
+  border: 1px solid transparent;
+}
+
 .entity-badge.elimination {
   background-color: #fee2e2;
   color: #b91c1c;
@@ -994,6 +1428,7 @@
 .cat-pill.threat { background-color: var(--color-threat-bg); color: var(--color-threat); }
 .cat-pill.audio { background-color: var(--color-audio-bg); color: var(--color-audio); }
 .cat-pill.unknown { background-color: var(--color-neutral-bg); color: var(--color-neutral); }
+.cat-pill.manual_capture { background-color: var(--color-pet-bg); color: var(--color-pet); }
 .cat-pill.pet_elimination { background-color: #fee2e2; color: #b91c1c; }
 
 .event-time {
@@ -1069,6 +1504,11 @@
 .modal-backdrop.open {
   opacity: 1;
   pointer-events: auto;
+}
+
+/* Closed dialogs leave the tab order and the accessibility tree entirely. */
+.modal-backdrop[hidden] {
+  display: none;
 }
 
 .modal-box {
@@ -1183,6 +1623,11 @@
   cursor: pointer;
   overflow: hidden;
   display: flex;
+}
+
+.scrubber-track-container:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
 }
 
 .heat-segment {
@@ -1300,7 +1745,8 @@
 }
 
 /* Storage Warning Banner */
-.storage-warning-banner {
+.storage-warning-banner,
+.ai-degraded-banner {
   background-color: var(--color-threat-bg, rgba(239, 68, 68, 0.15));
   border-bottom: 1px solid var(--color-threat, #ef4444);
   color: var(--color-threat, #ef4444);
@@ -1316,6 +1762,53 @@
 
 .storage-warning-banner .warning-icon {
   font-size: 1rem;
+}
+
+.ai-degraded-banner {
+  background-color: var(--color-warning-bg, rgba(245, 158, 11, 0.18));
+  border-bottom-color: var(--color-warning, #f59e0b);
+  color: var(--color-warning, #f59e0b);
+}
+
+.ai-degraded-banner[hidden] {
+  display: none;
+}
+
+.ai-degraded-banner .warning-icon {
+  font-size: 1rem;
+}
+
+.ai-degraded-settings-link {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.cam-health {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--color-text-muted, #94a3b8);
+}
+
+.cam-health[data-health="ok"] {
+  color: #10b981;
+}
+
+.cam-health[data-health="degraded"] {
+  color: var(--color-warning, #f59e0b);
+}
+
+.cam-health[data-health="backoff"] {
+  color: var(--color-threat, #ef4444);
+}
+
+.cam-health[data-health="silent"] {
+  color: var(--color-text-muted, #94a3b8);
 }
 
 /* Tier Badges on Timeline Cards */
@@ -1460,15 +1953,65 @@
 }
 
 .badge-stream.live_rtc {
-  background-color: var(--badge-live-bg);
-  color: var(--badge-live-fg);
-  border: 1px solid var(--badge-live-border);
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--badge-generic-border);
 }
 
 .badge-stream.on_demand {
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--badge-generic-border);
+}
+
+/* Truthful tile status. The stream-mode badge above is only mode metadata;
+   this badge is the single carrier of the live state (Connecting/Live/
+   Snapshot/Offline), including its colour. */
+.badge-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--badge-generic-border);
+}
+
+.badge-status[data-state="connecting"] {
   background-color: var(--badge-ondemand-bg);
   color: var(--badge-ondemand-fg);
-  border: 1px solid var(--badge-ondemand-border);
+  border-color: var(--badge-ondemand-border);
+}
+
+.badge-status[data-state="live"] {
+  background-color: var(--badge-live-bg);
+  color: var(--badge-live-fg);
+  border-color: var(--badge-live-border);
+}
+
+.badge-status[data-state="snapshotFallback"] {
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border-color: var(--badge-generic-border);
+}
+
+.badge-status[data-state="unavailable"] {
+  background-color: var(--badge-generic-bg);
+  color: var(--badge-generic-fg);
+  border: 1px solid var(--color-danger);
+}
+
+/* Focus-stage state badge. It sits on the video surface (not the auto-hiding
+   control bar) so the truthful state stays readable in every layout mode. */
+.focus-status-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 26;
+  pointer-events: none;
 }
 
 /* Media Badges in Timeline */
@@ -1493,6 +2036,12 @@
   background: rgba(15, 23, 42, 0.85);
   color: #4ade80;
   border: 1px solid rgba(74, 222, 128, 0.4);
+}
+
+.media-badge-manual {
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--color-audio);
+  border: 1px solid var(--color-audio);
 }
 
 /* Dedicated Event Snapshot Card Stage Presentation */
@@ -1607,6 +2156,8 @@
   flex: 1 1 auto;
   min-height: 240px;
   overflow: hidden;
+  /* Anchor for the out-of-flow AI drawer and the clean-view exit control. */
+  position: relative;
 }
 
 /* JS measures the space actually available below the header/switcher/scrubber
@@ -1641,11 +2192,17 @@
   flex: 0 0 auto;
 }
 
+/* AI details are an out-of-flow drawer on desktop: opening or closing it can
+   never change the video's flex box. A bottom sheet takes over at <=640px. */
 .focus-stage > .focus-ai-details-card {
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: 96px;
+  position: absolute;
+  top: calc(44px + var(--space-sm));
+  right: var(--space-sm);
+  width: min(360px, calc(100% - 2 * var(--space-md)));
+  max-height: min(40%, 320px);
   overflow-y: auto;
+  z-index: 25;
+  box-shadow: var(--shadow-lg);
 }
 
 /* Maximized and native fullscreen share one consistent full-width column:
@@ -1676,7 +2233,116 @@
 
 .focus-stage.maximized > .focus-ai-details-card,
 .focus-stage:fullscreen > .focus-ai-details-card {
-  max-height: 120px;
+  max-height: min(45%, 360px);
+}
+
+/* Phone drawer: a fixed bottom sheet above a blocking scrim. `[hidden]` is the
+   only hide mechanism here; no inline layout writes are involved. */
+.ai-drawer-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: rgba(2, 6, 23, 0.55);
+  display: none;
+}
+
+.ai-details-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 0.875rem;
+  line-height: 1;
+  border-radius: var(--radius-full);
+}
+
+.ai-details-close[hidden],
+.clean-view-exit[hidden] {
+  display: none;
+}
+
+/* Explicit clean view: every overlay disappears, the stage box and the
+   scrubber keep their geometry, and the exit control stays reachable. */
+.clean-view-exit {
+  position: absolute;
+  top: var(--space-sm);
+  right: var(--space-sm);
+  z-index: 40;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
+  opacity: 0.35;
+  transition: opacity var(--transition-fast);
+}
+
+.clean-view-exit:hover,
+.clean-view-exit:focus-visible {
+  opacity: 1;
+}
+
+/* On-demand reveal for a hidden control bar. The button is outside the bar
+   (so it is never inert) and anchored to the bottom edge, which keeps the
+   frame's top border clear while still giving pointer and keyboard users a
+   real way back to Settings and the rest of the controls. */
+.focus-reveal-controls {
+  position: absolute;
+  left: var(--space-sm);
+  bottom: var(--space-sm);
+  z-index: 40;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
+  line-height: 1;
+  border-radius: var(--radius-full);
+  opacity: 0.6;
+  transition: opacity var(--transition-fast);
+}
+
+.focus-reveal-controls:hover,
+.focus-reveal-controls:focus-visible {
+  opacity: 1;
+}
+
+.focus-reveal-controls[hidden] {
+  display: none;
+}
+
+.focus-stage.clean-view .focus-control-overlay,
+.focus-stage.clean-view .acoustic-panel,
+.focus-stage.clean-view > .focus-ai-details-card,
+.focus-stage.clean-view .ai-drawer-scrim,
+.focus-stage.clean-view .focus-reveal-controls {
+  display: none !important;
+}
+
+@media (max-width: 640px) {
+  .focus-stage > .focus-ai-details-card {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: auto;
+    max-height: 45dvh;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    padding-bottom: calc(var(--space-md) + env(safe-area-inset-bottom, 0px));
+    z-index: 1200;
+  }
+  .ai-drawer-scrim:not([hidden]) {
+    display: block;
+  }
+}
+
+.ai-drawer-scrim[hidden] {
+  display: none;
 }
 
 /* Compact the secondary panels on phones, fold-inner and tablets (<=960px).
@@ -1687,6 +2353,10 @@
   .focus-stage {
     gap: 4px;
     min-height: 200px;
+  }
+  .focus-stage.is-fitted {
+    height: var(--focus-available-height, 240px);
+    max-height: var(--focus-available-height, 240px);
   }
   .focus-control-overlay {
     flex-wrap: nowrap;
@@ -1783,7 +2453,6 @@
     height: 32px;
   }
   .focus-stage > .focus-ai-details-card {
-    max-height: 56px;
     padding: 4px 8px;
   }
   /* Global header pause control stays icon-only on narrow screens. */
@@ -1801,7 +2470,9 @@
 
 @media (min-width: 641px) and (max-width: 960px) {
   .focus-stage > .focus-ai-details-card {
-    max-height: 72px;
+    /* The drawer keeps its desktop geometry on tablets; it is no longer an
+       in-flow card clamped to 72px of video space. */
+    max-height: min(40%, 320px);
   }
 }
 
@@ -1809,32 +2480,52 @@
   display: grid;
   gap: var(--space-md);
   width: 100%;
+  grid-template-rows: repeat(var(--grid-rows, 2), minmax(0, 1fr));
+  height: 100%;
+  min-height: 0;
+  --grid-cols: 2;
+  --grid-rows: 2;
+  --grid-min-stage-width: 280px; /* mirrored by GRID_MIN_STAGE_WIDTH in utils/grid-fit.js */
+  --grid-min-stage-height: 158px; /* mirrored by GRID_MIN_STAGE_HEIGHT */
+  --grid-tile-chrome: 78px;
 }
 
-/* Auto-Fit is capped at 3 columns so wide stages are filled instead of
-   leaving most of the viewport empty below a single short row. */
+/* Auto-Fit columns are chosen by the container-fit controller from the
+   measured section box; the stylesheet only consumes its variables. */
 .live-grid-container.density-auto {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-auto-rows: minmax(200px, 1fr);
+  grid-template-columns: repeat(var(--grid-cols), minmax(0, 1fr));
 }
 
-@media (max-width: 640px) {
+.live-grid-container[data-grid-fit="scroll"] {
+  grid-template-rows: none;
+  grid-auto-rows: calc(var(--grid-min-stage-height) + var(--grid-tile-chrome));
+  height: auto;
+}
+
+.live-grid-container[data-grid-fit="empty"] {
+  grid-template-columns: 1fr;
+  grid-template-rows: none;
+  grid-auto-rows: auto;
+  height: auto;
+}
+
+.live-grid-container .tile-stage {
+  flex: 1 1 0;
+  min-height: 0;
+  aspect-ratio: auto;
+}
+
+@media (max-width: 959px) {
   .live-grid-container.density-auto {
     grid-template-columns: 1fr;
+    grid-template-rows: none;
+    grid-auto-rows: auto;
+    height: auto;
   }
-}
 
-@media (min-width: 1440px) {
-  .live-grid-container.density-auto {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-/* Let tiles grow vertically on roomy layouts so the stage is not left blank. */
-@media (min-width: 961px) {
-  .density-auto .tile-stage {
-    flex: 1;
-    aspect-ratio: auto;
+  .live-grid-container.density-auto .tile-stage {
+    flex: none;
+    aspect-ratio: 16 / 9;
   }
 }
 
@@ -1843,15 +2534,15 @@
 }
 
 .live-grid-container.density-2-col {
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .live-grid-container.density-3-col {
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .live-grid-container.density-4-col {
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .camera-grid-tile {
@@ -1892,7 +2583,10 @@
 .tile-badges {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .tile-stage {
@@ -1904,9 +2598,12 @@
 }
 
 .tile-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background-color: #000;
   display: block;
 }
 
@@ -1970,9 +2667,12 @@
 .tile-overlay {
   position: absolute;
   inset: 0;
-  background-size: cover;
+  background-size: contain;
+  background-repeat: no-repeat;
   background-position: center;
   display: flex;
+  flex-direction: column;
+  gap: 6px;
   align-items: center;
   justify-content: center;
 }
@@ -2012,7 +2712,23 @@
   pointer-events: none;
 }
 
+/* The state machine toggles the `hidden` property; these element-specific
+   display rules would otherwise beat the UA [hidden] rule. */
+.tile-video[hidden],
+.tile-overlay[hidden],
+.live-duration-badge[hidden],
 .tile-live-status[hidden] {
+  display: none;
+}
+
+/* CSS backstop for the same surface invariant the JS applier owns: only the
+   live state may show the video, and only the live state may hide the
+   snapshot overlay. */
+.camera-grid-tile[data-state="live"] .tile-overlay {
+  display: none;
+}
+
+.camera-grid-tile:not([data-state="live"]) .tile-video {
   display: none;
 }
 
@@ -2104,6 +2820,13 @@
   font-size: 0.75rem;
   color: var(--text-muted);
   font-family: var(--font-mono);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ai-metrics-row .metric-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ai-details-chips {
@@ -2137,6 +2860,9 @@
   align-items: center;
   gap: 3px;
   white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   font-size: 0.6875rem;
   font-weight: 600;
   padding: 1px 6px;
@@ -2144,5 +2870,25 @@
   background-color: var(--bg-surface);
   color: var(--text-main);
   border: 1px solid var(--border-subtle);
+}
+
+.event-camera-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Respect the operating system's reduced-motion preference: animation,
+   transitions and smooth scrolling are non-essential in this viewer. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 

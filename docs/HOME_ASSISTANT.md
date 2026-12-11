@@ -58,6 +58,52 @@ The access token and MQTT password live in a collapsed **Advanced (access token)
 
 When Lookout is embedded in HA (ingress) behind a reverse proxy such as Traefik, HA authenticates the browser session and forwards the identity as `Remote-User` / `Remote-*` headers. In that topology the browser-facing side is already authenticated by HA, so no per-user Lookout credential is needed for deep links. If the deployment also supplies a trusted proxy credential to the sync manager (e.g. `remote_user` / `use_proxy_auth`), the manager runs in `rest` mode and can call the HA REST API without embedding a long-lived token in `config.yaml`. Otherwise the safe `mqtt-only` fallback applies.
 
+## Manual captures
+
+Manual snapshots and clips create a `manual_capture` timeline event and are
+broadcast to connected viewers over SSE as a `camera_event` frame. By default
+they are **viewer/SSE-only**:
+
+- No notification target is called (no ntfy/HA push), and the clip-ready
+  notification hook is never invoked.
+- No HA event API/logbook entry is posted.
+- The MQTT event entity state topic is **not** published or changed; HA sync
+  only initializes that topic at discovery time.
+- Manual media is cleaned up under the normal INFO/routine retention policy.
+
+Making manual captures visible to HA (push or event-state publishing) would be
+an explicit future opt-in; it is not enabled by default.
+
+## Pet elimination alerts
+
+Pet-elimination detection is evidence-based: a pet bounding box alone is never
+enough. Without structured pose keypoints, a detected or catalog-matched pet is
+classified as `known_pet`, and the classifier records provenance
+(`model_name: pet-posture`) with the source and reason for the decision. A real
+elimination requires sustained, consecutive confirmed evidence across sampled
+clip frames.
+
+- Copy is neutral and shared by ntfy, the Home Assistant payload, the API
+  serializer, and the timeline badge: `Pet elimination detected`, optionally
+  suffixed with the matched pet name and configured zone display name.
+- Notifications are explicit opt-in. Set `pet_elimination_notifications: true`
+  **and** add `pet_elimination` to the camera's `notification_event_types`;
+  either missing piece keeps the event silent on both passes.
+- The HA adapter refuses pet-elimination sends unless constructed with
+  `allow_pet_elimination=True`. There is no independent HA/MQTT alert path for
+  elimination; MQTT publishes only benign discovery state, so the shared
+  notification gate is authoritative.
+- Historical rows keep their stored text in SQLite, but the serializer and
+  adapters normalize them to the neutral copy when they are displayed.
+
+## Local-control API key
+
+The local-control routes (snapshot, clip, PTZ, stream restart/toggle) allow
+requests without a key by default. Set the optional top-level `api_key` in
+`config.yaml` or export `LOOKOUT_API_KEY` to require one; the viewer stores the
+entered key in `sessionStorage` and sends it as `X-API-Key`. `GET
+/api/config/public` reports only `api_key_required` and never leaks the key.
+
 ## MQTT broker
 
 Lookout publishes retained discovery topics under `homeassistant/<component>/<unique_id>/config` for `camera`, `binary_sensor` (motion), `sensor` (threat level, latency) and `event` entities, grouped under one HA device per camera. Removing or disabling a camera clears those retained topics (and, in `rest` mode, cleans up via the REST API). Put the broker settings in the existing `mqtt:` block and Lookout will reuse them automatically.

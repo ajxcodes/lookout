@@ -762,3 +762,179 @@ def test_api_health_alias_matches_health_status_and_payload() -> None:
     assert health.status_code == 200
     assert alias.status_code == 200
     assert alias.json() == health.json()
+
+
+class _RecordingRecorder:
+    def status(self) -> dict[str, Any]:
+        return {
+            "cam1": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+                "buffer": {
+                    "frames": 12,
+                    "bytes": 1234,
+                    "pressure": True,
+                    "latest_frame_age_seconds": 0.4,
+                },
+                "local_detection": {"candidates": 2, "deduped": 1},
+            }
+        }
+
+
+async def test_health_reports_recording_and_buffer_pressure() -> None:
+    now = datetime.now(UTC)
+    state = _state(now=now)
+    state.continuous_recorder = _RecordingRecorder()
+    payload = await _collect(state, now=now)
+
+    recording = payload["checks"]["recording"]
+    assert payload["checks"]["recording"]["buffer_bytes"] == 1234
+    assert recording["buffer_pressure_cameras"] == ["cam1"]
+    assert recording["local_candidates"] == 2
+    assert recording["deduped"] == 1
+    assert recording["cameras"]["cam1"]["buffer_frames"] == 12
+
+
+class _DetectionRecorder:
+    def __init__(self, last_motion: datetime) -> None:
+        self.last_motion = last_motion
+
+    def status(self) -> dict[str, Any]:
+        stamp = self.last_motion.isoformat()
+        return {
+            "door": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+                "buffer": {"frames": 4, "bytes": 512, "pressure": False},
+                "local_detection": {
+                    "enabled": True,
+                    "mode": "both",
+                    "running": True,
+                    "candidates": 3,
+                    "deduped": 1,
+                    "ai_runs": 2,
+                    "ai_classified": 1,
+                    "ai_skipped": 0,
+                    "recorded": 2,
+                    "last_motion_at": stamp,
+                    "last_ai_at": stamp,
+                    "last_recorded_at": stamp,
+                    "last_sampling_error": None,
+                },
+            }
+        }
+
+
+async def test_health_reports_local_detection_counters() -> None:
+    now = datetime.now(UTC)
+    camera = SimpleNamespace(
+        id="door", enabled=True, native_provider="ring", detection_mode="local"
+    )
+    config = SimpleNamespace(
+        cameras=[camera],
+        wyze=SimpleNamespace(native_ingestion=False),
+        ring=SimpleNamespace(native_ingestion=True),
+        runtime_health=RuntimeHealthConfig(),
+    )
+    state = _state(now=now, config=config)
+    state.continuous_recorder = _DetectionRecorder(now)
+
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    recording = payload["checks"]["recording"]
+    camera_block = recording["cameras"]["door"]
+    assert recording["required"] is True
+    assert camera_block["mode"] == "both"
+    assert camera_block["detection_running"] is True
+    assert camera_block["ai_runs"] == 2
+    assert camera_block["ai_classified"] == 1
+    assert camera_block["recorded"] == 2
+    assert camera_block["last_motion_at"] == now.isoformat()
+    assert camera_block["last_ai_at"] == now.isoformat()
+    assert camera_block["last_recorded_at"] == now.isoformat()
+
+    sibling = payload["cameras"]["door"]["local_detection"]
+    assert sibling["mode"] == "both"
+    assert sibling["ai_runs"] == 2
+    assert sibling["recorded"] == 2
+
+    # A local-only native camera must not require a poller.
+    assert payload["checks"]["poller"]["required"] is False
+
+
+class _DegradedVisionAdapter:
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "degraded": True,
+            "degraded_tiers": ["ollama"],
+            "serving_tier": "offline",
+            "last_success_tier": None,
+            "tiers": {"ollama": {"enabled": True, "ok": False}},
+        }
+
+
+async def test_health_reports_degraded_ai_cascade() -> None:
+    """TR-9: an AI-only failure maps to a degraded, not unhealthy, payload."""
+    now = datetime.now(UTC)
+    config = _config(cameras=[SimpleNamespace(id="door", enabled=True, native_provider="")])
+    state = _state(now=now, config=config)
+    state.vision_adapter = _DegradedVisionAdapter()
+
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert payload["status"] == "degraded"
+    assert payload["checks"]["ai"]["degraded"] is True
+    assert "ai_cascade_degraded" in payload["reasons"]
+
+
+async def test_health_omits_ai_block_without_vision_adapter() -> None:
+    """TR-10: deployments without an AI adapter keep the legacy checks."""
+    now = datetime.now(UTC)
+    config = _config(cameras=[SimpleNamespace(id="door", enabled=True, native_provider="")])
+    state = _state(now=now, config=config)
+
+    payload = await _collect(
+        state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        now=now,
+    )
+
+    assert "ai" not in payload["checks"]
+    assert payload["status"] == "ok"
+
+
+def test_health_route_stays_200_when_only_ai_is_degraded() -> None:
+    """TR-11: AI-only degradation must never turn the container healthcheck red."""
+    config = LookoutConfig(
+        cameras=[CameraConfig(id="door", name="Door", stream_url="rtsp://example/door")]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+
+    class _ExplodingProbe:
+        async def collect(self) -> dict[str, Any]:
+            raise AssertionError("the live probe must not run when a snapshot is cached")
+
+    app.state.runtime_health_probe = _ExplodingProbe()
+    app.state.runtime_health_snapshot = {
+        "status": "degraded",
+        "configured": True,
+        "reasons": ["ai_cascade_degraded"],
+        "checks": {"ai": {"degraded": True}},
+    }
+    response = TestClient(app).get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "degraded"

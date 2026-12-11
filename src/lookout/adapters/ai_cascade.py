@@ -6,6 +6,9 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any, Protocol, runtime_checkable
 
@@ -507,6 +510,13 @@ class GeminiVisionProvider:
 
 LOCAL_EDGE_ABSTAIN_CONFIDENCE = 0.5
 
+# Abstention reasons that describe an unavailable local tier rather than a
+# genuine no-signal frame. These cascade on to the offline fallback; the
+# remaining reasons (``no_detections``/``unmapped_detections``) stay terminal.
+LOCAL_EDGE_UNAVAILABLE_REASONS = frozenset(
+    {"model_not_found", "onnxruntime_unavailable", "inference_failed", "detector_disabled"}
+)
+
 LOCAL_EDGE_LABEL_CATEGORIES: dict[str, EventCategory] = {
     "person": EventCategory.UNKNOWN_VISITOR,
     "human": EventCategory.UNKNOWN_VISITOR,
@@ -646,6 +656,166 @@ class OfflineVisionFallbackProvider:
         return self.fallback_category, metrics, provenance
 
 
+_KEY_VALUE_PATTERN = re.compile(r"(?i)\b(key|token|api_key|apikey|password|secret)=([^\s&'\"]+)")
+
+_REDACT_TIER_PATTERNS = (
+    (_KEY_VALUE_PATTERN, r"\1=[redacted]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [redacted]"),
+    (re.compile(r"(?i)(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[redacted]\2"),
+)
+
+
+def _redact_tier_error(text: str) -> str:
+    """Mask credentials in tier exception text before it reaches health/logs.
+
+    ``redact_error`` from ``native_stream_manager`` is intentionally not
+    imported: that would add a frozen cross-adapter edge. This local helper
+    covers the credential shapes the cascade surfaces (query parameters,
+    Bearer tokens, and URL userinfo).
+    """
+    redacted = str(text)
+    for pattern, replacement in _REDACT_TIER_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+@dataclass
+class _TierHealth:
+    """Mutable per-tier cascade observations."""
+
+    attempts: int = 0
+    successes: int = 0
+    failures: int = 0
+    consecutive_failures: int = 0
+    low_confidence: int = 0
+    last_error: str | None = None
+    last_failure_at: datetime | None = None
+    last_success_at: datetime | None = None
+    last_low_confidence_at: datetime | None = None
+
+
+class CascadeHealth:
+    """Durable cascade availability state shared by the adapter and health probe.
+
+    Degradation is data-driven: a tier is degraded while its consecutive
+    failure count is at or above ``failure_threshold``; the next accepted
+    result from that tier clears it. Repeated tier warnings are rate-limited
+    per tier with an injected monotonic clock.
+    """
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 1,
+        alert_interval_seconds: float = 3600.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.alert_interval_seconds = max(0.0, float(alert_interval_seconds))
+        self.clock: Callable[[], float] = clock or time.monotonic
+        self.tiers: dict[str, _TierHealth] = {}
+        self.last_cycle_at: datetime | None = None
+        self.last_success_at: datetime | None = None
+        self.last_success_tier: str | None = None
+        self.serving_tier: str | None = None
+        self._last_alert_at: dict[str, float] = {}
+
+    def _tier(self, tier: str) -> _TierHealth:
+        entry = self.tiers.get(tier)
+        if entry is None:
+            entry = _TierHealth()
+            self.tiers[tier] = entry
+        return entry
+
+    def record_cycle(self) -> None:
+        self.last_cycle_at = datetime.now(UTC)
+
+    def record_success(self, tier: str) -> None:
+        entry = self._tier(tier)
+        entry.attempts += 1
+        entry.successes += 1
+        recovered = entry.consecutive_failures > 0
+        entry.consecutive_failures = 0
+        entry.last_success_at = datetime.now(UTC)
+        self.last_success_at = entry.last_success_at
+        if tier != "offline":
+            self.last_success_tier = tier
+        self._last_alert_at.pop(tier, None)
+        if recovered and tier != "offline":
+            logger.info("Cascade tier '%s' recovered", tier)
+
+    def record_low_confidence(self, tier: str, confidence: float) -> None:
+        entry = self._tier(tier)
+        entry.attempts += 1
+        entry.low_confidence += 1
+        entry.last_low_confidence_at = datetime.now(UTC)
+        logger.info("Cascade tier '%s' produced low confidence %.2f, cascading", tier, confidence)
+
+    def record_failure(self, tier: str, error: Any, elapsed_ms: float = 0.0) -> None:
+        entry = self._tier(tier)
+        entry.attempts += 1
+        entry.failures += 1
+        entry.consecutive_failures += 1
+        entry.last_error = _redact_tier_error(str(error))
+        entry.last_failure_at = datetime.now(UTC)
+        now = self.clock()
+        last_alert = self._last_alert_at.get(tier)
+        if last_alert is None or (now - last_alert) >= self.alert_interval_seconds:
+            logger.warning(
+                "Cascade tier '%s' unavailable after %.1fms: %s",
+                tier,
+                elapsed_ms,
+                entry.last_error,
+            )
+            self._last_alert_at[tier] = now
+
+    def record_disabled(self, tier: str) -> None:
+        self._tier(tier)
+
+    def record_serving(self, tier: str) -> None:
+        self.serving_tier = tier
+
+    def snapshot(self, active_tiers: Sequence[tuple[str, bool]], mode: str) -> dict[str, Any]:
+        tiers: dict[str, dict[str, Any]] = {}
+        degraded_tiers: list[str] = []
+        for tier, enabled in active_tiers:
+            entry = self.tiers.get(tier) or _TierHealth()
+            degraded = enabled and entry.consecutive_failures >= self.failure_threshold
+            if degraded:
+                degraded_tiers.append(tier)
+            tiers[tier] = {
+                "enabled": enabled,
+                "ok": not degraded,
+                "attempts": entry.attempts,
+                "successes": entry.successes,
+                "failures": entry.failures,
+                "consecutive_failures": entry.consecutive_failures,
+                "low_confidence": entry.low_confidence,
+                "last_error": entry.last_error,
+                "last_failure_at": (
+                    entry.last_failure_at.isoformat() if entry.last_failure_at else None
+                ),
+                "last_success_at": (
+                    entry.last_success_at.isoformat() if entry.last_success_at else None
+                ),
+            }
+
+        degraded = bool(degraded_tiers)
+        return {
+            "ok": not degraded,
+            "degraded": degraded,
+            "mode": mode,
+            "failure_threshold": self.failure_threshold,
+            "serving_tier": self.serving_tier,
+            "last_success_tier": self.last_success_tier,
+            "last_success_at": (self.last_success_at.isoformat() if self.last_success_at else None),
+            "last_cycle_at": self.last_cycle_at.isoformat() if self.last_cycle_at else None,
+            "degraded_tiers": degraded_tiers,
+            "message": "AI degraded — using offline heuristics" if degraded else None,
+            "tiers": tiers,
+        }
+
+
 class CascadeVisionAdapter(VisionInferencePort):
     """Egress adapter orchestrating a resilient 4-tier vision inference cascade."""
 
@@ -657,6 +827,9 @@ class CascadeVisionAdapter(VisionInferencePort):
         gemini_config: GeminiConfig | None = None,
         providers: dict[str, TierVisionProvider] | None = None,
         light_ml_config: LightMLConfig | None = None,
+        alert_interval_seconds: float = 3600.0,
+        failure_threshold: int = 1,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.cascade_config = cascade_config or CascadeConfig()
         self.ollama_config = ollama_config or OllamaConfig()
@@ -679,10 +852,37 @@ class CascadeVisionAdapter(VisionInferencePort):
                 "offline": OfflineVisionFallbackProvider(self.cascade_config.fallback_category),
             }
         self._runtime_mode: str = "auto"
+        self._health = CascadeHealth(
+            failure_threshold=failure_threshold,
+            alert_interval_seconds=alert_interval_seconds,
+            clock=clock,
+        )
 
     def get_runtime_mode(self) -> str:
         """Return the current runtime AI cascade mode."""
         return self._runtime_mode
+
+    def _active_tiers(self) -> list[tuple[str, bool]]:
+        """Return the currently active tiers and their configured enabled state."""
+        active: list[tuple[str, bool]] = []
+        for tier_name in self.cascade_config.tiers:
+            provider = self._providers.get(tier_name)
+            if provider is None:
+                continue
+            if tier_name == "local_edge":
+                enabled = bool(self.light_ml_config.enabled)
+            elif tier_name == "offline":
+                enabled = True
+            elif hasattr(provider, "config") and hasattr(provider.config, "enabled"):
+                enabled = bool(provider.config.enabled)
+            else:
+                enabled = True
+            active.append((tier_name, enabled))
+        return active
+
+    def health(self) -> dict[str, Any]:
+        """Return a JSON-ready snapshot of cascade availability."""
+        return self._health.snapshot(self._active_tiers(), self._runtime_mode)
 
     def set_runtime_mode(self, mode: str) -> None:
         """Set the runtime AI cascade mode and dynamically configure active tiers."""
@@ -711,6 +911,7 @@ class CascadeVisionAdapter(VisionInferencePort):
     ) -> tuple[EventCategory, DetectionMetrics, InferenceProvenance]:
         """Execute inference cascade sequentially until success or offline fallback."""
         cumulative_latency_ms = 0.0
+        self._health.record_cycle()
 
         for tier_name in self.cascade_config.tiers:
             provider = self._providers.get(tier_name)
@@ -723,6 +924,7 @@ class CascadeVisionAdapter(VisionInferencePort):
                 and hasattr(provider.config, "enabled")
                 and not provider.config.enabled
             ):
+                self._health.record_disabled(tier_name)
                 continue
 
             tier_start = time.perf_counter()
@@ -743,29 +945,32 @@ class CascadeVisionAdapter(VisionInferencePort):
                 elapsed_ms = (time.perf_counter() - tier_start) * 1000.0
                 cumulative_latency_ms += elapsed_ms
 
+                # An unavailable local detector must cascade even when its
+                # abstention confidence sits exactly at min_confidence, so this
+                # branch runs before the confidence gate.
+                abstain_reason = getattr(prov, "abstain_reason", None)
+                if abstain_reason in LOCAL_EDGE_UNAVAILABLE_REASONS:
+                    self._health.record_failure(tier_name, abstain_reason, elapsed_ms)
+                    continue
+
                 min_conf = getattr(self.cascade_config, "min_confidence", 0.0)
                 if (
                     prov.confidence is not None
                     and prov.confidence < min_conf
                     and tier_name != "offline"
                 ):
-                    logger.info(
-                        "Cascade tier '%s' produced low confidence %.2f (< %.2f), cascading",
-                        tier_name,
-                        prov.confidence,
-                        min_conf,
-                    )
+                    self._health.record_low_confidence(tier_name, prov.confidence)
                     continue
 
                 metrics.total_latency_ms = cumulative_latency_ms
+                self._health.record_success(tier_name)
+                self._health.record_serving(tier_name)
                 return cat, metrics, prov
 
             except Exception as exc:
                 elapsed_ms = (time.perf_counter() - tier_start) * 1000.0
                 cumulative_latency_ms += elapsed_ms
-                logger.warning(
-                    "Cascade tier '%s' failed after %.1fms: %s", tier_name, elapsed_ms, exc
-                )
+                self._health.record_failure(tier_name, exc, elapsed_ms)
                 continue
 
         # Ultimate fallback
@@ -774,4 +979,5 @@ class CascadeVisionAdapter(VisionInferencePort):
         )
         cat, metrics, prov = await offline_provider.analyze(image_bytes, prompt)
         metrics.total_latency_ms = cumulative_latency_ms
+        self._health.record_serving("offline")
         return cat, metrics, prov

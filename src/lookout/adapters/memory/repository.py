@@ -1,11 +1,24 @@
 """In-memory event repository implementation."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from lookout.domain.event_filters import EventCountSummary
+from lookout.domain.histogram import EventHistogram, build_histogram
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
+from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
 from lookout.ports.egress import EventRepositoryPort
+
+
+def _metadata_matches(event: CameraEvent, metadata_kinds: Sequence[str]) -> bool:
+    """Return True when metadata.kind or metadata.trigger is one of the kinds."""
+    kinds = {str(kind).lower() for kind in metadata_kinds}
+    metadata = event.metadata if isinstance(event.metadata, dict) else {}
+    kind = str(metadata.get("kind", "")).lower()
+    trigger = str(metadata.get("trigger", "")).lower()
+    return kind in kinds or trigger in kinds
 
 
 class InMemoryEventRepository(EventRepositoryPort):
@@ -36,6 +49,72 @@ class InMemoryEventRepository(EventRepositoryPort):
         """Retrieve event by ID if present."""
         return self._events.get(event_id)
 
+    def _matches(
+        self,
+        event: CameraEvent,
+        *,
+        camera_id: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        category: EventCategory | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> bool:
+        """Shared matcher so ``find`` and ``count`` cannot drift."""
+        if camera_id is not None and event.camera_id != camera_id:
+            return False
+        if camera_ids and event.camera_id not in camera_ids:
+            return False
+        if category is not None and event.category != category:
+            return False
+        if categories and event.category not in categories:
+            return False
+        if exclude_categories and event.category in exclude_categories:
+            return False
+        if min_threat is not None and event.threat_level < min_threat:
+            return False
+        if metadata_kinds and not _metadata_matches(event, metadata_kinds):
+            return False
+        if start_time is not None and event.timestamp < start_time:
+            return False
+        if end_time is not None and event.timestamp > end_time:
+            return False
+        if zone_id is not None and event.zone_id != zone_id:
+            return False
+        if entity is not None:
+            e_lower = entity.lower()
+            matched = [m.lower() for m in event.matched_entities]
+            if (
+                e_lower not in matched
+                and (event.resident_id or "").lower() != e_lower
+                and (event.pet_id or "").lower() != e_lower
+                and (event.vehicle_id or "").lower() != e_lower
+            ):
+                return False
+        if query is not None:
+            q = query.lower()
+            tags_str = ""
+            raw_tags = event.metadata.get("tags")
+            if isinstance(raw_tags, list):
+                tags_str = " ".join(str(t) for t in raw_tags).lower()
+            elif isinstance(raw_tags, str):
+                tags_str = raw_tags.lower()
+            matched_str = " ".join(m.lower() for m in event.matched_entities)
+            if (
+                q not in event.summary.lower()
+                and q not in event.category.value.lower()
+                and q not in tags_str
+                and q not in matched_str
+            ):
+                return False
+        return True
+
     async def find(
         self,
         camera_id: str | None = None,
@@ -48,57 +127,200 @@ class InMemoryEventRepository(EventRepositoryPort):
         offset: int = 0,
         zone_id: str | None = None,
         entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+        cursor: EventCursor | None = None,
     ) -> list[CameraEvent]:
         """Find matching events with filtering and pagination."""
-        results: list[CameraEvent] = []
-        for event in self._events.values():
-            if camera_id is not None and event.camera_id != camera_id:
-                continue
-            if category is not None and event.category != category:
-                continue
-            if min_threat is not None and event.threat_level < min_threat:
-                continue
-            if start_time is not None and event.timestamp < start_time:
-                continue
-            if end_time is not None and event.timestamp > end_time:
-                continue
-            if zone_id is not None and event.zone_id != zone_id:
-                continue
-            if entity is not None:
-                e_lower = entity.lower()
-                matched = [m.lower() for m in event.matched_entities]
-                if (
-                    e_lower not in matched
-                    and (event.resident_id or "").lower() != e_lower
-                    and (event.pet_id or "").lower() != e_lower
-                    and (event.vehicle_id or "").lower() != e_lower
-                ):
-                    continue
-            if query is not None:
-                q = query.lower()
-                tags_str = ""
-                raw_tags = event.metadata.get("tags")
-                if isinstance(raw_tags, list):
-                    tags_str = " ".join(str(t) for t in raw_tags).lower()
-                elif isinstance(raw_tags, str):
-                    tags_str = raw_tags.lower()
-                matched_str = " ".join(m.lower() for m in event.matched_entities)
-                if (
-                    q not in event.summary.lower()
-                    and q not in event.category.value.lower()
-                    and q not in tags_str
-                    and q not in matched_str
-                ):
-                    continue
-            results.append(event)
+        results = [
+            event
+            for event in self._events.values()
+            if self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                category=category,
+                categories=categories,
+                exclude_categories=exclude_categories,
+                min_threat=min_threat,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                metadata_kinds=metadata_kinds,
+            )
+        ]
 
-        # Sort newest first
-        results.sort(key=lambda e: e.timestamp, reverse=True)
+        # Total order: newest first, id descending to break timestamp ties, so
+        # equal timestamps can neither shift page membership nor duplicate a row.
+        results.sort(key=lambda e: (e.timestamp, e.id), reverse=True)
+        if cursor is not None:
+            results = [
+                event
+                for event in results
+                if event.timestamp < cursor.timestamp
+                or (event.timestamp == cursor.timestamp and event.id < cursor.event_id)
+            ]
         return results[offset : offset + limit]
 
-    async def count(self) -> int:
-        """Return count of stored events."""
-        return len(self._events)
+    async def count(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> int:
+        """Return the number of stored events matching the supplied filters."""
+        return sum(
+            1
+            for event in self._events.values()
+            if self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                category=category,
+                categories=categories,
+                exclude_categories=exclude_categories,
+                min_threat=min_threat,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                metadata_kinds=metadata_kinds,
+            )
+        )
+
+    async def count_by_camera(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> dict[str, int]:
+        """Return ``camera_id -> count`` for the same predicate as ``find``/``count``."""
+        counts: dict[str, int] = {}
+        for event in self._events.values():
+            if not self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                category=category,
+                categories=categories,
+                exclude_categories=exclude_categories,
+                min_threat=min_threat,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                metadata_kinds=metadata_kinds,
+            ):
+                continue
+            counts[event.camera_id] = counts.get(event.camera_id, 0) + 1
+        return counts
+
+    async def histogram(
+        self,
+        *,
+        start_time: datetime,
+        end_time: datetime,
+        bucket_count: int = 48,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> EventHistogram:
+        """Bucket the matched window's timestamps through the shared helper."""
+        timestamps = [
+            event.timestamp
+            for event in self._events.values()
+            if self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                category=category,
+                categories=categories,
+                exclude_categories=exclude_categories,
+                min_threat=min_threat,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                metadata_kinds=metadata_kinds,
+            )
+        ]
+        return build_histogram(timestamps, start_time, end_time, bucket_count)
+
+    async def count_summary(
+        self,
+        camera_id: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        min_threat: ThreatLevel | None = None,
+    ) -> EventCountSummary:
+        """Tally the same scope matcher into the per-chip counts contract."""
+        by_category: dict[EventCategory, int] = {}
+        total = 0
+        doorbell = 0
+        threat_medium_or_higher = 0
+        for event in self._events.values():
+            if not self._matches(
+                event,
+                camera_id=camera_id,
+                camera_ids=camera_ids,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                zone_id=zone_id,
+                entity=entity,
+                min_threat=min_threat,
+            ):
+                continue
+            total += 1
+            by_category[event.category] = by_category.get(event.category, 0) + 1
+            if event.category == EventCategory.FALSE_POSITIVE:
+                continue
+            if event.threat_level >= ThreatLevel.MEDIUM:
+                threat_medium_or_higher += 1
+            if _metadata_matches(event, ("ding",)):
+                doorbell += 1
+        return EventCountSummary(
+            total=total,
+            by_category=by_category,
+            doorbell=doorbell,
+            threat_medium_or_higher=threat_medium_or_higher,
+        )
 
     async def delete(self, event_id: str) -> bool:
         """Delete event by ID; returns True if deleted, False if not found."""

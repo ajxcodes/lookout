@@ -2,9 +2,9 @@
 """Keep generated version tokens in sync with ``package.json``.
 
 ``package.json`` is the single source of truth for the Lookout version.  Every
-other version declaration (HA add-on config, HACS manifest, viewer cache
-busters and the Dockerfile OCI-version fallbacks) is a generated token owned by
-this script.
+other version declaration (HA add-on config, HACS manifest, viewer and setup
+cache busters and the Dockerfile OCI-version fallbacks) is a generated token
+owned by this script.
 
 Usage::
 
@@ -56,7 +56,8 @@ def managed_targets() -> list[ManagedTarget]:
     manifest_token = (
         r"(?P<prefix>" + re.escape('"version": "') + r")(?P<value>[^\"]*)(?P<suffix>\")"
     )
-    # Viewer asset cache-busters: exactly three ``?v=...`` URL tokens.
+    # Viewer and setup asset cache-busters: exactly three ``?v=...`` URL tokens
+    # in index.html and exactly two in setup.html.
     cache_buster = r"(?P<prefix>[?&]v=)(?P<value>[^\"'<>\s]+)(?P<suffix>)"
     # Dockerfile fallback: the ENV line inside the generated marker block.
     docker_block = (
@@ -75,6 +76,7 @@ def managed_targets() -> list[ManagedTarget]:
         _target("ha-addon/config.yaml", yaml_line, 1, re.MULTILINE),
         _target("custom_components/lookout/manifest.json", manifest_token, 1),
         _target("src/lookout/adapters/web/static/index.html", cache_buster, 3),
+        _target("src/lookout/adapters/web/static/setup.html", cache_buster, 2),
         _target("Dockerfile", docker_block, 1),
         _target("ha-addon/Dockerfile", docker_block, 1),
     ]

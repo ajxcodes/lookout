@@ -251,14 +251,14 @@ async def test_cascade_failover_to_local_edge_tier3() -> None:
             "opencode_go": failing_opencode,
             "gemini": failing_gemini,
             "opencode_free": failing_opencode,
-            "local_edge": LocalEdgeVisionProvider(),
+            "local_edge": LocalEdgeVisionProvider(detector=_StubDetector(_outcome(_person_box()))),
             "offline": OfflineVisionFallbackProvider(),
         },
     )
 
     category, metrics, provenance = await adapter.analyze_scene(b"image bytes")
     assert provenance.provider == "local_edge"
-    assert category == EventCategory.ABSTAINED
+    assert category == EventCategory.UNKNOWN_VISITOR
 
 
 class _StubDetector:
@@ -414,16 +414,16 @@ async def test_local_edge_provider_drops_boxes_below_confidence_threshold() -> N
 
 @pytest.mark.asyncio
 async def test_cascade_forwards_light_ml_config_to_local_edge(tmp_path) -> None:
-    """TR-9: the cascade forwards light_ml config and preserves the local reason."""
+    """TR-9: an unavailable local tier cascades on and reports its own reason."""
     adapter = CascadeVisionAdapter(
         cascade_config=CascadeConfig(tiers=["local_edge", "offline"]),
         light_ml_config=LightMLConfig(model_path=str(tmp_path / "absent.onnx")),
     )
     category, _, provenance = await adapter.analyze_scene(b"image bytes")
 
-    assert provenance.provider == "local_edge"
+    assert provenance.provider == "offline_fallback"
     assert category == EventCategory.ABSTAINED
-    assert provenance.abstain_reason == "model_not_found"
+    assert "local_edge" in adapter.health()["degraded_tiers"]
 
 
 @pytest.mark.asyncio
@@ -796,3 +796,79 @@ async def test_no_signal_vision_tiers_do_not_report_unknown_visitor() -> None:
     )
     category, _, _ = await timeout_adapter.analyze_scene(b"camera image bytes")
     assert category == EventCategory.ABSTAINED
+
+
+class _BoxFalsePositiveVision:
+    """A confident false-positive result that does carry a bounding box."""
+
+    async def analyze_scene(
+        self, image_bytes: bytes, prompt: str | None = None
+    ) -> tuple[EventCategory, DetectionMetrics, InferenceProvenance]:
+        return (
+            EventCategory.FALSE_POSITIVE,
+            DetectionMetrics(
+                confidence=0.95,
+                bounding_boxes=[
+                    BoundingBox(
+                        label="shadow",
+                        confidence=0.95,
+                        x_min=0.1,
+                        y_min=0.1,
+                        x_max=0.4,
+                        y_max=0.6,
+                    )
+                ],
+            ),
+            InferenceProvenance(
+                provider="gemini",
+                model_name="gemini-3.5-flash-lite",
+                latency_ms=1.0,
+                confidence=0.95,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_no_box_false_positive_does_not_override_pet_tag() -> None:
+    """TR-1 (AC1): a no-evidence false positive cannot beat a meaningful provider tag."""
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        vision_inference=_StubVision(EventCategory.FALSE_POSITIVE, 0.5),
+    )
+    event = await service.ingest_raw_event(
+        "cam",
+        {"image": b"frame", "metadata": {"kind": "motion", "ai_tags": ["Pet"]}},
+    )
+    assert event.category == EventCategory.KNOWN_PET
+    assert event.category is not EventCategory.FALSE_POSITIVE
+
+
+@pytest.mark.asyncio
+async def test_no_evidence_false_positive_without_tags_becomes_abstained() -> None:
+    """TR-2 (AC1): the same no-evidence result abstains and pages nobody."""
+    notifier = MockNotificationAdapter()
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        vision_inference=_StubVision(EventCategory.FALSE_POSITIVE, 0.5),
+        notification=notifier,
+        notification_threshold=ThreatLevel.INFO,
+    )
+    event = await service.ingest_raw_event(
+        "cam", {"image": b"frame", "metadata": {"kind": "motion"}}
+    )
+    assert event.category == EventCategory.ABSTAINED
+    assert event.metadata["abstain_reason"] == "no_detections"
+    assert notifier.sent_notifications == []
+
+
+@pytest.mark.asyncio
+async def test_confident_false_positive_with_boxes_is_preserved() -> None:
+    """TR-3 (AC1): a confident, box-bearing false positive is real evidence."""
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        vision_inference=_BoxFalsePositiveVision(),
+    )
+    event = await service.ingest_raw_event(
+        "cam", {"image": b"frame", "metadata": {"kind": "motion"}}
+    )
+    assert event.category == EventCategory.FALSE_POSITIVE

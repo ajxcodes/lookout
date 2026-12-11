@@ -12,23 +12,86 @@ import {
   zonedDayKey,
   zonedHour,
 } from "../utils/timezone.js";
+import { storyFromEvent, storyTimelineRows } from "./story.js";
+import { humanizeCategory } from "./categories.js";
+import { resolveEmptyState } from "./empty-state.js";
+
+function escapeStoryText(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
 
 export class TimelineList {
-  constructor({ container, onSelectEvent, onDeleteEvent }) {
+  constructor({ container, onSelectEvent, onDeleteEvent, onToggleBookmark }) {
     this.container = container;
     this.onSelectEvent = onSelectEvent;
     this.onDeleteEvent = onDeleteEvent;
+    this.onToggleBookmark = onToggleBookmark;
     this.events = [];
     this.selectedEventId = null;
     this.cameras = [];
     this.camerasMap = {};
     this.pageSize = 25;
     this.visibleCount = this.pageSize;
+    this.hasMore = false;
+    this.onRequestMore = null;
     this._observer = null;
+    this.filterLabel = null;
+    this.camerasLoaded = false;
+    this.cameraCount = 0;
+    this.enabledCameraCount = 0;
+    this.selectedCameraCount = null;
+    this.loadError = null;
+    this._onRetry = null;
+    this.activeFilters = [];
+    this.onResetFilters = null;
+  }
+
+  /**
+   * Tell the timeline which chip is active and how the camera scope is shaped,
+   * so the empty state explains the real blocker instead of a generic filter miss.
+   */
+  setFilterContext({
+    label = null,
+    cameraCount = 0,
+    enabledCameraCount = 0,
+    selectedCameraCount = null,
+    activeFilters = [],
+    onResetFilters = null,
+  } = {}) {
+    this.filterLabel = label;
+    this.cameraCount = Number(cameraCount) || 0;
+    this.enabledCameraCount = Number(enabledCameraCount) || 0;
+    this.selectedCameraCount =
+      selectedCameraCount === null || selectedCameraCount === undefined
+        ? null
+        : Number(selectedCameraCount) || 0;
+    this.activeFilters = Array.isArray(activeFilters) ? [...activeFilters] : [];
+    this.onResetFilters = typeof onResetFilters === "function" ? onResetFilters : null;
+    this.render();
+  }
+
+  emptyMessage() {
+    const resolved = resolveEmptyState({
+      surface: "timeline",
+      camerasLoaded: this.camerasLoaded,
+      cameraCount: this.cameraCount,
+      enabledCameraCount: this.enabledCameraCount,
+      selectedCameraCount: this.selectedCameraCount,
+      eventCount: this.events.length,
+      filterLabel: this.filterLabel,
+      hasActiveFilters: this.activeFilters.length > 0,
+    });
+    return resolved ? resolved.message : "";
   }
 
   setCameras(cameras) {
     this.cameras = cameras;
+    this.camerasLoaded = true;
     this.camerasMap = {};
     if (cameras && Array.isArray(cameras)) {
       cameras.forEach((c) => {
@@ -44,6 +107,98 @@ export class TimelineList {
       : [];
     this.visibleCount = this.pageSize;
     this.render();
+  }
+
+  /**
+   * Merge another server page by id, so a retry or an SSE-overlapped row
+   * cannot duplicate a card. Newest-first order is kept across pages.
+   */
+  appendEvents(events) {
+    if (!Array.isArray(events) || events.length === 0) return;
+    const merged = new Map(this.events.map((event) => [event.id, event]));
+    events.forEach((event) => merged.set(event.id, event));
+    this.events = [...merged.values()].sort(
+      (a, b) => new Date(b.timestamp) - new Date(a.timestamp)
+    );
+    this.render();
+  }
+
+  setHasMore(hasMore) {
+    this.hasMore = Boolean(hasMore);
+    this.render();
+  }
+
+  setOnRequestMore(fn) {
+    this.onRequestMore = typeof fn === "function" ? fn : null;
+  }
+
+  /** Render a load failure instead of an empty/loading page. */
+  setLoadError(message) {
+    this.loadError = message || null;
+    this.render();
+  }
+
+  setOnRetry(fn) {
+    this._onRetry = typeof fn === "function" ? fn : null;
+  }
+
+  /**
+   * Render the active advanced filters plus a one-click reset under the empty
+   * message, so an advanced-filter miss explains itself.
+   */
+  _renderEmptyFilters() {
+    if (!this.activeFilters.length) return;
+    const wrap = document.createElement("div");
+    wrap.className = "timeline-empty-filters";
+    this.activeFilters.forEach((label) => {
+      const chip = document.createElement("span");
+      chip.className = "timeline-empty-filter-chip";
+      chip.textContent = label;
+      wrap.appendChild(chip);
+    });
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "btn btn-sm timeline-empty-reset";
+    reset.textContent = "Reset filters";
+    reset.addEventListener("click", () => {
+      if (this.onResetFilters) this.onResetFilters();
+    });
+    wrap.appendChild(reset);
+    this.container.appendChild(wrap);
+  }
+
+  _renderLoadError() {
+    const wrapper = document.createElement("div");
+    wrapper.className = "timeline-load-error";
+    wrapper.setAttribute("role", "alert");
+    const text = document.createElement("span");
+    text.className = "timeline-load-error-text";
+    text.textContent = this.loadError || "Couldn't load events.";
+    wrapper.appendChild(text);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn btn-sm list-error-retry";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => {
+      if (this._onRetry) this._onRetry();
+    });
+    wrapper.appendChild(retry);
+    this.container.appendChild(wrapper);
+  }
+
+  /** Forward the event object and the clicked control to the app action. */
+  async _handleBookmarkClick(evt, bookmarkBtn) {
+    if (typeof this.onToggleBookmark === "function") {
+      return this.onToggleBookmark(evt, { control: bookmarkBtn });
+    }
+    return null;
+  }
+
+  async _handleDeleteClick(evt, delBtn) {
+    if (typeof this.onDeleteEvent === "function") {
+      return this.onDeleteEvent(evt, { control: delBtn });
+    }
+    return null;
   }
 
   addEvent(eventItem) {
@@ -63,8 +218,14 @@ export class TimelineList {
   }
 
   loadMore() {
-    this.visibleCount = Math.min(this.events.length, this.visibleCount + this.pageSize);
-    this.render();
+    if (this.visibleCount < this.events.length) {
+      this.visibleCount = Math.min(this.events.length, this.visibleCount + this.pageSize);
+      this.render();
+      return;
+    }
+    if (this.hasMore && this.onRequestMore) {
+      this.onRequestMore();
+    }
   }
 
   setSelectedEvent(eventId) {
@@ -91,7 +252,8 @@ export class TimelineList {
     const cat = (category || "").toLowerCase();
     let pillClass = "unknown";
 
-    if (cat.includes("resident")) pillClass = "resident";
+    if (cat === "manual_capture") pillClass = "manual_capture";
+    else if (cat.includes("resident")) pillClass = "resident";
     else if (cat.includes("courier")) pillClass = "courier";
     else if (cat.includes("food")) pillClass = "food";
     else if (cat.includes("pet_elimination")) pillClass = "pet_elimination";
@@ -99,37 +261,73 @@ export class TimelineList {
     else if (cat.includes("intrusion") || cat.includes("threat")) pillClass = "threat";
     else if (cat.includes("acoustic") || cat.includes("audio")) pillClass = "audio";
 
-    const display = cat.replace(/_/g, " ");
-    return `<span class="cat-pill ${pillClass}">${display}</span>`;
+    const display = humanizeCategory(category);
+    return `<span class="cat-pill ${pillClass}">${escapeStoryText(display)}</span>`;
+  }
+
+  /**
+   * Pick the elimination pet from catalog-typed evidence. A vehicle listed
+   * first in `matched_entities` is never presented as the pet.
+   *
+   * Mirrors the backend `pet_name_for_event()` guard: a pet-typed entity wins,
+   * then stored `metadata.pet_name` unless its evidence is typed non-pet, then
+   * a sole legacy matched entity only when it carries no type evidence at all.
+   */
+  getEliminationPet(evt) {
+    const types = evt.matched_entity_types || {};
+    const pet = Object.keys(types).find((name) => types[name] === "pet");
+    if (pet) return pet;
+    const metaName =
+      evt.metadata && typeof evt.metadata.pet_name === "string"
+        ? evt.metadata.pet_name
+        : null;
+    if (metaName) {
+      const metaType = types[metaName];
+      if (metaType === undefined || metaType === "pet") {
+        return metaName;
+      }
+    }
+    const entities = Array.isArray(evt.matched_entities) ? evt.matched_entities : [];
+    if (entities.length === 1) {
+      const sole = entities[0];
+      if (types[sole] === "pet") return sole;
+      if (!Object.prototype.hasOwnProperty.call(types, sole)) return sole;
+    }
+    return null;
+  }
+
+  getEntityBadge(entityName, entityType) {
+    const name = escapeStoryText(entityName);
+    if (entityType === "pet") {
+      return `<span class="entity-badge pet">🐶 ${name}</span>`;
+    }
+    if (entityType === "vehicle") {
+      return `<span class="entity-badge vehicle">🚗 ${name}</span>`;
+    }
+    if (entityType === "resident") {
+      return `<span class="entity-badge resident">👤 ${name}</span>`;
+    }
+    if (entityType === "courier") {
+      return `<span class="entity-badge courier">📦 ${name}</span>`;
+    }
+    return `<span class="entity-badge">🏷️ ${name}</span>`;
   }
 
   getEntityBadges(evt) {
     const badges = [];
-    if (evt.is_pet_elimination || evt.category === "pet_elimination") {
-      const petName =
-        (evt.matched_entities &&
-          evt.matched_entities.find((e) => !e.toLowerCase().includes("civic"))) ||
-        "Mochi";
-      badges.push(`<span class="entity-badge elimination">🐶 ${petName}: Pooping</span>`);
+    const types = evt.matched_entity_types || {};
+    const isElimination = Boolean(evt.is_pet_elimination || evt.category === "pet_elimination");
+    const eliminationPet = isElimination ? this.getEliminationPet(evt) : null;
+    if (isElimination) {
+      let label = "🐾 Pet elimination detected";
+      if (eliminationPet) label += ` — ${escapeStoryText(eliminationPet)}`;
+      badges.push(`<span class="entity-badge elimination">${label}</span>`);
     }
 
-    if (evt.matched_entities && Array.isArray(evt.matched_entities)) {
-      evt.matched_entities.forEach((m) => {
-        const lower = m.toLowerCase();
-        if (
-          lower.includes("civic") ||
-          lower.includes("honda") ||
-          lower.includes("car") ||
-          lower.includes("vehicle")
-        ) {
-          badges.push(`<span class="entity-badge vehicle">🚗 ${m}</span>`);
-        } else if (lower.includes("mochi") || lower.includes("dog") || lower.includes("cat")) {
-          if (!evt.is_pet_elimination && evt.category !== "pet_elimination") {
-            badges.push(`<span class="entity-badge pet">🐶 ${m}</span>`);
-          }
-        } else {
-          badges.push(`<span class="entity-badge resident">👤 ${m}</span>`);
-        }
+    if (Array.isArray(evt.matched_entities)) {
+      evt.matched_entities.forEach((entity) => {
+        if (!entity) return;
+        badges.push(this.getEntityBadge(entity, types[entity]));
       });
     }
 
@@ -165,11 +363,17 @@ export class TimelineList {
     if (!this.container) return;
     this.container.innerHTML = "";
 
+    if (this.loadError) {
+      this._renderLoadError();
+      if (this.events.length === 0) return;
+    }
+
     if (this.events.length === 0) {
       const emptyCard = document.createElement("div");
       emptyCard.className = "text-muted timeline-empty-message";
-      emptyCard.textContent = "No events match current filter";
+      emptyCard.textContent = this.emptyMessage();
       this.container.appendChild(emptyCard);
+      this._renderEmptyFilters();
       return;
     }
 
@@ -218,9 +422,18 @@ export class TimelineList {
 
       const isBookmarked = Boolean(evt.bookmarked || (evt.metadata && evt.metadata.bookmarked));
       const isSnapshotOnly = !evt.media_uri || (evt.metadata && evt.metadata.media_purged);
+      const clipSeconds = evt.duration || 10;
       const mediaTypeBadge = isSnapshotOnly
-        ? '<span class="media-badge media-badge-snapshot">📸 Snapshot</span>'
-        : `<span class="media-badge media-badge-video">▶ ${evt.duration || 10}s</span>`;
+        ? '<span class="media-badge media-badge-snapshot"><span aria-hidden="true">📸</span> Snapshot</span>'
+        : `<span class="media-badge media-badge-video"><span aria-hidden="true">▶</span> ${clipSeconds}s</span>`;
+      const isManualCapture =
+        evt.category === "manual_capture" ||
+        (evt.metadata && evt.metadata.kind === "manual_capture");
+      const manualKind =
+        evt.metadata && evt.metadata.capture_type === "clip" ? "clip" : "snapshot";
+      const manualBadge = isManualCapture
+        ? `<span class="media-badge media-badge-manual"><span aria-hidden="true">✍</span> Manual ${manualKind}</span>`
+        : "";
 
       let tierBadge = '<span class="tier-badge local">Local</span>';
       if (evt.metadata && evt.metadata.media_purged) {
@@ -230,13 +443,14 @@ export class TimelineList {
         evt.storage_tier === "archive" ||
         (evt.media_uri && evt.media_uri.includes("archive"))
       ) {
-        tierBadge = '<span class="tier-badge archive">Archive (ms)</span>';
+        tierBadge = '<span class="tier-badge archive">Archive</span>';
       }
 
       const cam = this.camerasMap ? this.camerasMap[evt.camera_id] : null;
       const camName = cam ? (cam.name || cam.id) : (evt.camera_name || evt.camera_id || "Camera");
       const camIcon = (cam && cam.icon) ? cam.icon : infer_camera_icon(camName);
-      const camBadge = `<span class="event-camera-tag">${camIcon} ${camName}</span>`;
+      const escapedCamName = escapeStoryText(camName);
+      const camBadge = `<span class="event-camera-tag" title="${escapedCamName}"><span aria-hidden="true">${camIcon}</span> <span class="event-camera-name">${escapedCamName}</span></span>`;
 
       // Primary timestamp uses the configured display zone; when one is set the
       // browser-local value is also available as a tooltip ("show both").
@@ -244,11 +458,34 @@ export class TimelineList {
       const timeTitleAttr = eventTime.localTitle
         ? ` title="${eventTime.localTitle.replaceAll('"', "&quot;")}"`
         : "";
+      const relativeTime = this.formatRelativeTime(evt.timestamp);
+      const altText = `${humanizeCategory(evt.category)} on ${camName} at ${relativeTime}`;
+
+      const story = storyFromEvent(evt);
+      const storyRows = storyTimelineRows(story);
+      const storySection = story
+        ? `<details class="event-story">
+            <summary class="event-story-summary">${escapeStoryText(story.summary || "What happened")}</summary>
+            <ul class="event-story-list">
+              ${storyRows
+                .map(
+                  (row) =>
+                    `<li class="event-story-row">${escapeStoryText(
+                      [row.time, row.action, row.entity, row.zone ? `(${row.zone})` : ""]
+                        .filter(Boolean)
+                        .join(" · ")
+                    )}</li>`
+                )
+                .join("")}
+            </ul>
+          </details>`
+        : "";
 
       card.innerHTML = `
         <div class="thumb-wrap">
-          <img class="event-thumb" src="${thumbUrl}" alt="Event poster" onerror="this.src='${placeholderUrl}'" />
+          <img class="event-thumb" src="${thumbUrl}" alt="${escapeStoryText(altText)}" onerror="this.src='${placeholderUrl}'" />
           ${mediaTypeBadge}
+          ${manualBadge}
         </div>
         <div class="event-info">
           <div class="event-header-row">
@@ -257,7 +494,8 @@ export class TimelineList {
             ${tierBadge}
             <span class="event-time"${timeTitleAttr}>${this.formatRelativeTime(evt.timestamp)}</span>
           </div>
-          <div class="event-summary" title="${evt.summary || ""}">${evt.summary || "Motion detected"}</div>
+          <div class="event-summary">${escapeStoryText(evt.summary || "Motion detected")}</div>
+          ${storySection}
           ${entityBadges}
           <div class="telemetry-row">
             ${provBadge}
@@ -281,23 +519,9 @@ export class TimelineList {
 
       const bookmarkBtn = card.querySelector(".btn-icon-bookmark");
       if (bookmarkBtn) {
-        bookmarkBtn.addEventListener("click", async (e) => {
+        bookmarkBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          const targetBm = !isBookmarked;
-          try {
-            const res = await fetch(resolveUrl(`/api/events/${evt.id}/bookmark`), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ bookmarked: targetBm }),
-            });
-            if (res.ok) {
-              evt.bookmarked = targetBm;
-              if (evt.metadata) evt.metadata.bookmarked = targetBm;
-              this.render();
-            }
-          } catch (err) {
-            console.error("Failed to toggle bookmark:", err);
-          }
+          this._handleBookmarkClick(evt, bookmarkBtn);
         });
       }
 
@@ -305,9 +529,7 @@ export class TimelineList {
       if (delBtn) {
         delBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (this.onDeleteEvent) {
-            this.onDeleteEvent(evt.id);
-          }
+          this._handleDeleteClick(evt, delBtn);
         });
       }
 
@@ -315,7 +537,7 @@ export class TimelineList {
     });
 
     // Infinite scroll sentinel
-    if (this.visibleCount < this.events.length) {
+    if (this.visibleCount < this.events.length || this.hasMore) {
       const sentinel = document.createElement("div");
       sentinel.className = "timeline-load-more-sentinel";
       sentinel.textContent = "Loading more...";

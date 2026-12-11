@@ -22,6 +22,7 @@ class EventCategory(StrEnum):
     FALSE_POSITIVE = "false_positive"
     PET_ELIMINATION = "pet_elimination"
     ABSTAINED = "abstained"
+    MANUAL_CAPTURE = "manual_capture"
 
 
 class ThreatLevel(IntEnum):
@@ -117,10 +118,7 @@ class CameraEvent:
         return (
             self.vehicle_id is not None
             or self.category == EventCategory.VEHICLE
-            or any(
-                any(c in e.lower() for c in ("vehicle", "car", "civic"))
-                for e in self.matched_entities
-            )
+            or any("vehicle" in e.lower() for e in self.matched_entities)
         )
 
     def is_pet_elimination(self) -> bool:

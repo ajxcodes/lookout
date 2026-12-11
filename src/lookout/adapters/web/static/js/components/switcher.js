@@ -1,13 +1,20 @@
 /**
- * Rich Camera Switcher component featuring provider and stream badges.
+ * Compact Camera Switcher chips with a searchable Cameras menu.
  */
+
+import {
+  cameraHealthState,
+  cameraHealthTitle,
+  formatCameraAge,
+} from "./camera-health.js";
+import { CamerasMenu, cameraDetailTitle } from "./cameras-menu.js";
 
 export function infer_camera_icon(nameOrLocation) {
   if (!nameOrLocation) return "📹";
   const s = nameOrLocation.toLowerCase();
   if (s.includes("door") || s.includes("front") || s.includes("entry")) return "🚪";
   if (s.includes("backyard") || s.includes("yard") || s.includes("garden")) return "🌲";
-  if (s.includes("crate") || s.includes("kennel") || s.includes("mochi crate")) return "🐾";
+  if (s.includes("crate") || s.includes("kennel")) return "🐾";
   if (s.includes("pan") || s.includes("dog") || s.includes("cat")) return "🐶";
   if (s.includes("office") || s.includes("desk") || s.includes("work")) return "💼";
   if (s.includes("driveway") || s.includes("garage") || s.includes("car")) return "🚗";
@@ -17,7 +24,7 @@ export function infer_camera_icon(nameOrLocation) {
 }
 
 export class CameraSwitcher {
-  constructor({ container, onSelectCamera, onSelectionChange }) {
+  constructor({ container, onSelectCamera, onSelectionChange, menuTrigger, menuPanel }) {
     this.container = container;
     this.onSelectCamera = onSelectCamera;
     this.onSelectionChange = onSelectionChange;
@@ -27,9 +34,32 @@ export class CameraSwitcher {
     this.mode = "grid";
     this.eventCounts = {};
     this._resizeTimer = null;
+    this._selectionInitialized = false;
+    this.menu = this._createMenu(menuTrigger, menuPanel);
     window.addEventListener("resize", () => {
       if (this._resizeTimer) clearTimeout(this._resizeTimer);
       this._resizeTimer = setTimeout(() => this._updateScrollable(), 100);
+    });
+  }
+
+  _createMenu(menuTrigger, menuPanel) {
+    const doc = document;
+    const byId = (id) => doc.getElementById(id);
+    return new CamerasMenu({
+      trigger: menuTrigger || byId("cameras-menu-btn"),
+      panel: menuPanel || byId("cameras-menu"),
+      countEl: byId("cameras-menu-count"),
+      searchInput: byId("cameras-menu-search"),
+      list: byId("cameras-menu-list"),
+      empty: byId("cameras-menu-empty"),
+      summary: byId("cameras-menu-summary"),
+      modeLabel: byId("cameras-menu-mode"),
+      selectAllBtn: byId("cameras-menu-select-all"),
+      selectNoneBtn: byId("cameras-menu-select-none"),
+      onToggleSelection: (cameraId) => this._toggleSelection(cameraId),
+      onFocusCamera: (camera) => this._focusCamera(camera),
+      onSelectAll: () => this.selectAllCameras(),
+      onSelectNone: () => this.selectNoCameras(),
     });
   }
 
@@ -46,18 +76,26 @@ export class CameraSwitcher {
   }
 
   setCameras(cameras) {
-    this.cameras = cameras;
-    if (cameras.length > 0 && !this.activeCameraId) {
-      this.activeCameraId = cameras[0].id;
+    this.cameras = Array.isArray(cameras) ? cameras : [];
+    if (this.cameras.length > 0 && !this.activeCameraId) {
+      this.activeCameraId = this.cameras[0].id;
     }
-    if (this.selectedCameraIds.size === 0) {
-      this.cameras.forEach((c) => this.selectedCameraIds.add(c.id));
+    const known = new Set(this.cameras.map((cam) => cam.id));
+    this.selectedCameraIds = new Set(
+      Array.from(this.selectedCameraIds).filter((id) => known.has(id))
+    );
+    // Seed the full catalog once. An intentional empty selection must survive a
+    // camera refresh, so a later setCameras never repopulates it.
+    if (!this._selectionInitialized) {
+      this.cameras.forEach((cam) => this.selectedCameraIds.add(cam.id));
+      this._selectionInitialized = true;
     }
     this.render();
   }
 
   setSelectedCameraIds(ids) {
-    this.selectedCameraIds = new Set(ids);
+    this.selectedCameraIds = new Set(ids || []);
+    this._selectionInitialized = true;
     this.render();
   }
 
@@ -66,13 +104,75 @@ export class CameraSwitcher {
   }
 
   setEventCounts(counts) {
-    this.eventCounts = counts;
+    this.eventCounts = counts || {};
     this.render();
   }
 
   setActiveCamera(cameraId) {
     this.activeCameraId = cameraId;
     this.render();
+  }
+
+  _toggleSelection(cameraId) {
+    if (this.selectedCameraIds.has(cameraId)) {
+      this.selectedCameraIds.delete(cameraId);
+    } else {
+      this.selectedCameraIds.add(cameraId);
+    }
+    this._selectionInitialized = true;
+    this.render();
+    if (this.onSelectionChange) {
+      this.onSelectionChange(Array.from(this.selectedCameraIds));
+    }
+  }
+
+  _focusCamera(cam) {
+    this.activeCameraId = cam.id;
+    this.render();
+    if (this.onSelectCamera) {
+      this.onSelectCamera(cam);
+    }
+  }
+
+  selectAllCameras() {
+    this.selectedCameraIds = new Set(this.cameras.map((cam) => cam.id));
+    this._selectionInitialized = true;
+    this.render();
+    if (this.onSelectionChange) {
+      this.onSelectionChange(Array.from(this.selectedCameraIds));
+    }
+  }
+
+  selectNoCameras() {
+    this.selectedCameraIds = new Set();
+    this._selectionInitialized = true;
+    this.render();
+    if (this.onSelectionChange) {
+      this.onSelectionChange([]);
+    }
+  }
+
+  openMenu() {
+    if (this.menu) this.menu.open();
+  }
+
+  closeMenu() {
+    if (this.menu) this.menu.close({ returnFocus: false });
+  }
+
+  toggleMenu() {
+    if (this.menu) this.menu.toggle();
+  }
+
+  _syncMenu() {
+    if (!this.menu) return;
+    this.menu.setState({
+      cameras: this.cameras,
+      mode: this.mode,
+      selectedIds: this.selectedCameraIds,
+      activeId: this.activeCameraId,
+      eventCounts: this.eventCounts,
+    });
   }
 
   render() {
@@ -85,26 +185,30 @@ export class CameraSwitcher {
       emptySpan.style.fontSize = "0.75rem";
       emptySpan.textContent = "No cameras discovered";
       this.container.appendChild(emptySpan);
+      this._syncMenu();
       this._updateScrollable();
       return;
     }
 
     this.cameras.forEach((cam) => {
-      const isActive =
-        this.mode === "grid"
-          ? this.selectedCameraIds.has(cam.id)
-          : cam.id === this.activeCameraId;
+      const isGrid = this.mode === "grid";
+      const isSelected = this.selectedCameraIds.has(cam.id);
+      const isActive = cam.id === this.activeCameraId;
 
       const tab = document.createElement("button");
-      tab.className = `cam-tab camera-chip ${isActive ? "active" : ""}`;
+      tab.type = "button";
+      tab.className = isGrid
+        ? `cam-tab camera-chip ${isSelected ? "is-selected" : ""}`
+        : `cam-tab camera-chip ${isActive ? "active" : ""}`;
       tab.dataset.cameraId = cam.id;
 
       const icon = cam.icon || infer_camera_icon(cam.name || cam.location);
-      const provider = (cam.provider_badge || (cam.camera_type === "ring" ? "ring" : (cam.camera_type === "wyze" ? "wyze" : "generic"))).toLowerCase();
-      const streamMode = cam.stream_mode || (provider === "ring" ? "on_demand" : "live_rtc");
+      const count = this.eventCounts[cam.id] || 0;
+      const detail = cameraDetailTitle(cam, count);
 
       const iconSpan = document.createElement("span");
       iconSpan.className = "cam-icon";
+      iconSpan.setAttribute("aria-hidden", "true");
       iconSpan.textContent = icon;
       tab.appendChild(iconSpan);
 
@@ -113,19 +217,6 @@ export class CameraSwitcher {
       nameSpan.textContent = cam.name || cam.id;
       tab.appendChild(nameSpan);
 
-      // Provider badge (Ring cyan, Wyze emerald, Generic slate)
-      const provBadge = document.createElement("span");
-      provBadge.className = `badge-provider ${provider}`;
-      provBadge.textContent = provider.charAt(0).toUpperCase() + provider.slice(1);
-      tab.appendChild(provBadge);
-
-      // Stream delivery mode badge (On-Demand amber dot vs Live RTC green dot)
-      const streamBadge = document.createElement("span");
-      streamBadge.className = `badge-stream ${streamMode}`;
-      streamBadge.textContent = streamMode === "live_rtc" ? "● Live RTC" : "● On-Demand";
-      tab.appendChild(streamBadge);
-
-      const count = this.eventCounts[cam.id] || 0;
       if (count > 0) {
         const countBadge = document.createElement("span");
         countBadge.className = "badge-count";
@@ -133,35 +224,42 @@ export class CameraSwitcher {
         tab.appendChild(countBadge);
       }
 
-      if (!cam.enabled) {
-        const pausedBadge = document.createElement("span");
-        pausedBadge.className = "badge-paused";
-        pausedBadge.textContent = "paused";
-        tab.appendChild(pausedBadge);
+      if (cam.health && typeof cam.health === "object") {
+        const healthSpan = document.createElement("span");
+        healthSpan.className = "cam-health";
+        healthSpan.dataset.health = cameraHealthState(cam);
+        healthSpan.textContent = "●";
+        healthSpan.title = `${formatCameraAge(
+          cam.health.last_event_age_seconds
+        )} · ${cameraHealthTitle(cam.health)}`;
+        tab.appendChild(healthSpan);
+      }
+
+      tab.title = detail;
+      if (isGrid) {
+        tab.setAttribute(
+          "aria-label",
+          `${detail} · ${isSelected ? "selected" : "not selected"}`
+        );
+        tab.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        tab.removeAttribute("aria-current");
+      } else {
+        tab.setAttribute("aria-label", `${detail} · ${isActive ? "focused" : "not focused"}`);
+        tab.setAttribute("aria-current", isActive ? "true" : "false");
+        tab.removeAttribute("aria-pressed");
       }
 
       tab.addEventListener("click", () => {
         if (this.mode === "grid") {
-          if (this.selectedCameraIds.has(cam.id)) {
-            this.selectedCameraIds.delete(cam.id);
-          } else {
-            this.selectedCameraIds.add(cam.id);
-          }
-          this.render();
-          if (this.onSelectionChange) {
-            this.onSelectionChange(Array.from(this.selectedCameraIds));
-          }
+          this._toggleSelection(cam.id);
         } else {
-          this.activeCameraId = cam.id;
-          this.render();
-          if (this.onSelectCamera) {
-            this.onSelectCamera(cam);
-          }
+          this._focusCamera(cam);
         }
       });
 
       this.container.appendChild(tab);
     });
+    this._syncMenu();
     this._updateScrollable();
   }
 }

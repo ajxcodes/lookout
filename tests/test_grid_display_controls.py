@@ -1,7 +1,7 @@
 """TR-10…TR-14: the one Display popover is header-anchored and phone-reachable.
 
 Source-level guards keep the Grid/mobile contracts explicit: a single
-header-anchored trigger/panel pair, the four view-state controls hosted once,
+header-anchored trigger/panel pair, the five view-state controls hosted once,
 no inline font override on the view-mode buttons, a reachable density picker at
 <=640px, non-shrinking camera chips with an intact scroll affordance, and the
 shared preference mirror applied on Grid entry.
@@ -23,6 +23,7 @@ VIEW_STATE_IDS = (
     "events-panel-toggle",
     "display-ai-details-toggle",
     "display-clock-pin-toggle",
+    "display-clean-view-toggle",
 )
 DENSITY_VALUES = ("auto", "1-col", "2-col", "3-col", "4-col")
 
@@ -104,7 +105,7 @@ def test_view_state_controls_are_hosted_once_in_the_shared_popover() -> None:
         assert html.count(needle) == 1, f"{control_id} must not be duplicated"
         assert needle in panel, f"{control_id} missing from the shared popover"
 
-    assert panel.count('class="display-menu-row"') == 4
+    assert panel.count('class="display-menu-row"') == 5
 
 
 def test_phone_header_has_no_inline_font_override_and_popover_is_reset() -> None:

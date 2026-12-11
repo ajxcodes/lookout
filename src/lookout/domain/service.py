@@ -2,18 +2,45 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
+from lookout.domain.copy import (
+    describe_pet_elimination,
+    pet_name_for_event,
+    resolve_zone_name,
+)
+from lookout.domain.event_filters import is_ignored_event
+from lookout.domain.evidence import (
+    is_no_evidence_classification,
+    is_no_evidence_vision_result,
+)
+from lookout.domain.frame_window import TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.models import (
     CameraEvent,
     DetectionMetrics,
     EventCategory,
     InferenceProvenance,
     ThreatLevel,
+)
+from lookout.domain.story import (
+    STORY_VERSION,
+    FrameObservation,
+    Story,
+    TimedFrame,
+    build_timeline,
+    build_tracks,
+    decide_correction,
+    evenly_spaced_times,
+    fingerprint,
+    scene_id_for,
+    story_is_candidate,
+    summarize_story,
 )
 from lookout.ports.egress import (
     AudioClassifierPort,
@@ -26,6 +53,39 @@ from lookout.ports.egress import (
 from lookout.ports.ingress import EventIngressPort
 
 logger = logging.getLogger(__name__)
+
+
+def parse_event_timestamp(raw_ts: Any) -> datetime:
+    """Normalize an optional ISO string, epoch number, or datetime to UTC datetime."""
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return datetime.now(UTC)
+    if isinstance(raw_ts, datetime):
+        return raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
+    if isinstance(raw_ts, (int, float)):
+        try:
+            num = float(raw_ts)
+            if abs(num) >= 1e12:
+                num /= 1000.0
+            return datetime.fromtimestamp(num, tz=UTC)
+        except (ValueError, OSError, OverflowError):
+            return datetime.now(UTC)
+    if isinstance(raw_ts, str):
+        stripped = raw_ts.strip()
+        if not stripped:
+            return datetime.now(UTC)
+        try:
+            dt = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        except ValueError:
+            pass
+        try:
+            num = float(stripped)
+            if abs(num) >= 1e12:
+                num /= 1000.0
+            return datetime.fromtimestamp(num, tz=UTC)
+        except (ValueError, OSError, OverflowError):
+            return datetime.now(UTC)
+    return datetime.now(UTC)
 
 
 try:
@@ -86,6 +146,68 @@ class EventProcessingService(EventIngressPort):
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
 
     @staticmethod
+    def _event_pet_name(event: CameraEvent) -> str | None:
+        """Return the best available pet display name, never a synthesized one."""
+        return pet_name_for_event(event)
+
+    def _posture_min_frames(self) -> int:
+        """Resolve the configured consecutive-evidence requirement."""
+        detector_value = getattr(self.light_ml_detector, "posture_min_frames", None)
+        if isinstance(detector_value, int) and detector_value > 0:
+            return detector_value
+        light_ml = getattr(self.config, "light_ml", None)
+        configured = getattr(light_ml, "elimination_min_frames", None)
+        if isinstance(configured, int) and configured > 0:
+            return configured
+        return 3
+
+    def _evidence_confidence_threshold(self) -> float:
+        """Resolve the cascade confidence floor used by the no-evidence gate."""
+        cascade = getattr(self.config, "cascade", None)
+        configured = getattr(cascade, "min_confidence", 0.5)
+        try:
+            return float(configured)
+        except (TypeError, ValueError):
+            return 0.5
+
+    def _story_settings(self) -> Any:
+        return getattr(self.config, "story", None)
+
+    def _resolve_story_window(
+        self,
+        payload: dict[str, Any] | None,
+        frames: list[TimedFrame],
+        anchor: datetime,
+    ) -> TimeWindow:
+        if isinstance(payload, dict):
+            try:
+                start = datetime.fromisoformat(str(payload["start"]).replace("Z", "+00:00"))
+                end = datetime.fromisoformat(str(payload["end"]).replace("Z", "+00:00"))
+            except (KeyError, TypeError, ValueError):
+                start = end = None  # type: ignore[assignment]
+            if start is not None and end is not None and end > start:
+                return TimeWindow(
+                    start=start.astimezone(UTC),
+                    end=end.astimezone(UTC),
+                    extended_before=float(payload.get("extended_before", 0.0) or 0.0),
+                    extended_after=float(payload.get("extended_after", 0.0) or 0.0),
+                )
+        if frames:
+            start = min(frame.at for frame in frames)
+            end = max(frame.at for frame in frames)
+            if end > start:
+                return TimeWindow(start=start.astimezone(UTC), end=end.astimezone(UTC))
+        continuous = getattr(self.config, "continuous_recording", None)
+        policy = WindowPolicy(
+            pre_seconds=float(getattr(continuous, "window_pre_seconds", 5.0) or 5.0),
+            post_seconds=float(getattr(continuous, "window_post_seconds", 5.0) or 5.0),
+            max_side_seconds=float(getattr(continuous, "window_max_side_seconds", 30.0) or 30.0),
+            step_seconds=float(getattr(continuous, "window_step_seconds", 5.0) or 5.0),
+            quiet_seconds=float(getattr(continuous, "window_quiet_seconds", 5.0) or 5.0),
+        )
+        return resolve_window(anchor, [frame.at for frame in frames], policy)
+
+    @staticmethod
     def _evaluate_threat_level(category: EventCategory) -> ThreatLevel:
         """Map event category to domain default threat level."""
         match category:
@@ -95,6 +217,7 @@ class EventProcessingService(EventIngressPort):
                 | EventCategory.FALSE_POSITIVE
                 | EventCategory.PET_ELIMINATION
                 | EventCategory.ABSTAINED
+                | EventCategory.MANUAL_CAPTURE
             ):
                 return ThreatLevel.INFO
             case (
@@ -155,7 +278,18 @@ class EventProcessingService(EventIngressPort):
     async def ingest_raw_event(
         self, camera_id: str, payload: bytes | dict[str, Any]
     ) -> CameraEvent:
-        """Process incoming raw trigger into fully evaluated and persisted CameraEvent."""
+        """Classify an incoming raw trigger, then persist and dispatch it."""
+        return await self.process_event(await self.classify_raw_event(camera_id, payload))
+
+    async def classify_raw_event(
+        self, camera_id: str, payload: bytes | dict[str, Any]
+    ) -> CameraEvent:
+        """Classify an incoming raw trigger into a fully evaluated CameraEvent.
+
+        Persistence is deliberately separate: the local-candidate pre-filter
+        decides whether a classified candidate deserves a row, so this method
+        never saves or notifies.
+        """
         image_bytes = b""
         audio_bytes: bytes | None = None
         metadata: dict[str, Any] = {}
@@ -195,12 +329,23 @@ class EventProcessingService(EventIngressPort):
         resident_id: str | None = None
         pet_id: str | None = None
         zone_id: str | None = None
+        zone_name: str | None = None
         vehicle_id: str | None = None
         matched_entities: list[str] = []
+        summary = ""
+
+        # Local candidates may explicitly bypass AI (camera detection_ai_enabled
+        # false). Only a local payload can carry the flag; provider payloads are
+        # never affected.
+        skip_ai = bool(
+            isinstance(payload, dict)
+            and metadata.get("local_candidate") is True
+            and payload.get("skip_ai") is True
+        )
 
         # Stage 1: Illumination pre-filter
         is_glare = False
-        if self.illumination_filter is not None and image_bytes:
+        if not skip_ai and self.illumination_filter is not None and image_bytes:
             glare_res = self.illumination_filter.evaluate_frame(image_bytes)
             if getattr(glare_res, "is_glare", False):
                 is_glare = True
@@ -208,26 +353,65 @@ class EventProcessingService(EventIngressPort):
                 reason = getattr(glare_res, "rejection_reason", "excessive glare")
                 summary = f"False trigger rejected: {reason}"
 
-        if not is_glare:
+        if skip_ai:
+            # No illumination filter, detector, vision cascade, face, or audio:
+            # persist the motion event unresolved so the timeline still works.
+            abstain_reason = "ai_disabled_for_camera"
+            summary = f"Unclassified activity on camera {camera_id}"
+            threat_level = self._evaluate_threat_level(category)
+        elif not is_glare:
             # Stage 1: Light ML Object Detector
             if self.light_ml_detector is not None and image_bytes:
                 boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
                 metrics.bounding_boxes = boxes
                 metrics.total_latency_ms = latency_ms
 
-                # Pet elimination posture classifier
-                has_pet_box = any(b.label in ("dog", "cat", "pet") for b in boxes)
-                if self.pet_classifier is not None:
-                    for b in boxes:
-                        if b.label in ("dog", "cat", "pet"):
-                            posture_res = self.pet_classifier.classify_posture(b, image_bytes)
-                            if getattr(posture_res, "is_elimination", False):
-                                category = EventCategory.PET_ELIMINATION
-                                metrics.posture_telemetry = getattr(posture_res, "telemetry", None)
-                                break
-                            elif self._is_unresolved(category):
-                                category = EventCategory.KNOWN_PET
-                elif has_pet_box and self._is_unresolved(category):
+                # Pet elimination posture classifier. Only validated structured
+                # keypoint evidence may promote a pet to PET_ELIMINATION; a box
+                # alone defaults the event to KNOWN_PET.
+                pet_boxes = [b for b in boxes if b.label in ("dog", "cat", "pet")]
+                if self.pet_classifier is not None and pet_boxes:
+                    posture_res = self.pet_classifier.classify_posture(pet_boxes[0])
+                    posture_telemetry = getattr(posture_res, "telemetry", None) or {}
+                    metrics.posture_telemetry = posture_telemetry
+                    is_confirmed = bool(
+                        getattr(posture_res, "is_elimination", False)
+                        and getattr(posture_res, "confirmed", False)
+                    )
+                    if is_confirmed:
+                        candidate_category = EventCategory.PET_ELIMINATION
+                    else:
+                        if getattr(posture_res, "is_elimination", False):
+                            metadata["posture_candidate"] = posture_telemetry
+                        candidate_category = EventCategory.KNOWN_PET
+                    if self._is_unresolved(category):
+                        category = candidate_category
+                    source = getattr(posture_res, "source", "none")
+                    reason = getattr(posture_res, "reason", "")
+                    aspect_ratio = (
+                        posture_telemetry.get("aspect_ratio")
+                        if isinstance(posture_telemetry, dict)
+                        else None
+                    )
+                    aspect_text = (
+                        f"{float(aspect_ratio):.4f}"
+                        if isinstance(aspect_ratio, (int, float))
+                        else "na"
+                    )
+                    provenance.append(
+                        InferenceProvenance(
+                            provider="local_edge",
+                            model_name="pet-posture",
+                            latency_ms=0.0,
+                            confidence=float(getattr(posture_res, "confidence", 0.0)),
+                            raw_output=(
+                                f"posture={candidate_category.value}:source={source}:"
+                                f"confirmed={is_confirmed}:reason={reason}:"
+                                f"aspect_ratio={aspect_text}"
+                            ),
+                        )
+                    )
+                elif pet_boxes and self._is_unresolved(category):
                     category = EventCategory.KNOWN_PET
 
                 # Spatial zone evaluator
@@ -237,6 +421,9 @@ class EventProcessingService(EventIngressPort):
                     if resolved_zone is not None:
                         zone_id = getattr(resolved_zone, "id", None)
                         metrics.zone_id = zone_id
+                zone_name = resolve_zone_name(self.config, zone_id)
+                if zone_name is not None:
+                    metadata["zone_name"] = zone_name
 
                 # Entity catalog matcher
                 if self.entity_matcher is not None and boxes:
@@ -278,6 +465,14 @@ class EventProcessingService(EventIngressPort):
                 if not metrics.bounding_boxes:
                     metrics = vis_metrics
                 provenance.append(vis_prov)
+
+                # A false positive with no object evidence is an abstention, not
+                # a resolved rejection. Demoting it lets a meaningful provider
+                # tag (Pet/Person/Vehicle) resolve the event below.
+                evidence_threshold = self._evidence_confidence_threshold()
+                if is_no_evidence_vision_result(category, metrics, vis_prov, evidence_threshold):
+                    category = EventCategory.ABSTAINED
+                    abstain_reason = getattr(vis_prov, "abstain_reason", None) or "no_detections"
 
             if self.face_recognition is not None and image_bytes and not resident_id:
                 faces = await self.face_recognition.identify_faces(image_bytes)
@@ -340,11 +535,19 @@ class EventProcessingService(EventIngressPort):
             elif category == EventCategory.ACOUSTIC_ANOMALY:
                 summary = f"Sound alarm detected on camera {camera_id}"
             elif category == EventCategory.PET_ELIMINATION:
-                pet_name = next(
-                    (b.entity_name for b in metrics.bounding_boxes if b.entity_name), None
-                ) or (pet_id or "Pet")
-                zone_label = "Backyard (Lawn)" if zone_id == "lawn" else (zone_id or "yard")
-                summary = f"{pet_name} pooped in {zone_label}"
+                pet_display_name = pet_name_for_event(
+                    SimpleNamespace(
+                        metrics=metrics,
+                        matched_entities=matched_entities,
+                        pet_id=pet_id,
+                        vehicle_id=vehicle_id,
+                        resident_id=resident_id,
+                        metadata=metadata,
+                    )
+                )
+                if pet_display_name:
+                    metadata["pet_name"] = pet_display_name
+                summary = describe_pet_elimination(pet_display_name, zone_name)
             elif category == EventCategory.ABSTAINED:
                 summary = f"Unclassified activity on camera {camera_id}"
             elif matched_entities:
@@ -364,8 +567,15 @@ class EventProcessingService(EventIngressPort):
             metadata["abstain_reason"] = reason
             logger.info("Abstained event on camera %s: %s", camera_id, reason)
 
+        explicit_event_id = payload.get("event_id") if isinstance(payload, dict) else None
+        event_id = (
+            explicit_event_id.strip()
+            if isinstance(explicit_event_id, str) and explicit_event_id.strip()
+            else str(uuid4())
+        )
+
         event = CameraEvent(
-            id=str(uuid4()),
+            id=event_id,
             camera_id=camera_id,
             timestamp=event_ts,
             category=category,
@@ -385,40 +595,12 @@ class EventProcessingService(EventIngressPort):
             native_event_id=native_event_id,
         )
 
-        return await self.process_event(event)
+        return event
 
     @staticmethod
     def _parse_event_timestamp(raw_ts: Any) -> datetime:
         """Normalize an optional ISO string, epoch number, or datetime to UTC datetime."""
-        if raw_ts is None or isinstance(raw_ts, bool):
-            return datetime.now(UTC)
-        if isinstance(raw_ts, datetime):
-            return raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
-        if isinstance(raw_ts, (int, float)):
-            try:
-                num = float(raw_ts)
-                if abs(num) >= 1e12:
-                    num /= 1000.0
-                return datetime.fromtimestamp(num, tz=UTC)
-            except (ValueError, OSError, OverflowError):
-                return datetime.now(UTC)
-        if isinstance(raw_ts, str):
-            stripped = raw_ts.strip()
-            if not stripped:
-                return datetime.now(UTC)
-            try:
-                dt = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
-                return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-            except ValueError:
-                pass
-            try:
-                num = float(stripped)
-                if abs(num) >= 1e12:
-                    num /= 1000.0
-                return datetime.fromtimestamp(num, tz=UTC)
-            except (ValueError, OSError, OverflowError):
-                pass
-        return datetime.now(UTC)
+        return parse_event_timestamp(raw_ts)
 
     def get_camera(self, camera_id: str) -> Any | None:
         """Look up a configured camera by its ID."""
@@ -431,6 +613,8 @@ class EventProcessingService(EventIngressPort):
 
     def classify_event_types(self, event: CameraEvent) -> set[str]:
         """Classify an event into granular notification filter types."""
+        if event.category == EventCategory.PET_ELIMINATION:
+            return {"pet_elimination"}
         types: set[str] = set()
         meta = event.metadata or {}
         kind = str(meta.get("kind", "")).lower()
@@ -475,6 +659,33 @@ class EventProcessingService(EventIngressPort):
 
     def should_notify(self, event: CameraEvent, pass_num: int = 1) -> bool:
         """Evaluate per-camera notification granularity rules for Pass 1 or Pass 2."""
+        # An ignored row never pages anyone, on either pass.
+        if is_ignored_event(event):
+            return False
+        # No-detection motion is not an alert; the AI-disabled marker is exempt.
+        if is_no_evidence_classification(event):
+            return False
+        # A row whose Pass 1 state was ignored stays silent even after a Pass 2
+        # correction moves it into the visible feed.
+        metadata = event.metadata if isinstance(event.metadata, dict) else {}
+        pass1_state = metadata.get("pass1_state")
+        if (
+            pass_num == 2
+            and isinstance(pass1_state, dict)
+            and pass1_state.get("category") == EventCategory.FALSE_POSITIVE.value
+        ):
+            return False
+        # Manual captures are viewer/SSE-only by default; never push them.
+        if event.category == EventCategory.MANUAL_CAPTURE or (
+            isinstance(event.metadata, dict) and event.metadata.get("kind") == "manual_capture"
+        ):
+            return False
+        # Pet-elimination notifications are explicit opt-in. Even when enabled,
+        # the per-camera checks below still require the event type and threat.
+        if event.category == EventCategory.PET_ELIMINATION and not getattr(
+            self.config, "pet_elimination_notifications", False
+        ):
+            return False
         cam = self.get_camera(event.camera_id)
         if cam is None:
             return event.threat_level >= self.notification_threshold
@@ -521,11 +732,35 @@ class EventProcessingService(EventIngressPort):
         event_id: str,
         frame_samples: list[bytes],
         audio_bytes: bytes | None = None,
+        *,
+        timed_frames: list[TimedFrame] | None = None,
+        window: dict[str, Any] | None = None,
+        frames_source: str = "event",
     ) -> CameraEvent | None:
         """Enrich existing event with asynchronous multi-frame video clip and audio analysis."""
         event = await self.repository.get_by_id(event_id)
         if event is None:
             return None
+        if event.metadata is None:
+            event.metadata = {}
+        pass1_state: dict[str, Any] = {
+            "category": event.category.value,
+            "threat": int(event.threat_level),
+            "summary": event.summary,
+        }
+        if "pass1_state" not in event.metadata:
+            event.metadata["pass1_state"] = dict(pass1_state)
+        previous_pass2 = event.metadata.get("pass2")
+        previous_pass2 = dict(previous_pass2) if isinstance(previous_pass2, dict) else {}
+        existing_story = event.metadata.get("story")
+        existing_story_summary = (
+            str(existing_story.get("summary") or "") if isinstance(existing_story, dict) else ""
+        )
+        stored_pass1 = event.metadata.get("pass1_state")
+        if not isinstance(stored_pass1, dict):
+            stored_pass1 = dict(pass1_state)
+        story_cfg = self._story_settings()
+        require_onnx = bool(getattr(story_cfg, "require_onnx", True))
 
         abstain_reason: str | None = event.metadata.get("abstain_reason")
 
@@ -546,14 +781,18 @@ class EventProcessingService(EventIngressPort):
                 abstain_reason = audio_reason
 
         detector = self.light_ml_detector
-        if detector is not None and frame_samples:
-            analysis = detector.analyze_clip_frames(
+        analysis: Any = None
+        analyze_clip = getattr(detector, "analyze_clip_frames", None)
+        if callable(analyze_clip) and frame_samples:
+            analysis = analyze_clip(
                 frame_samples,
                 camera_id=event.camera_id,
                 pet_classifier=self.pet_classifier,
                 zone_evaluator=self.zone_evaluator,
                 entity_matcher=self.entity_matcher,
             )
+            if inspect.isawaitable(analysis):
+                analysis = await analysis
 
             # Update matched entities
             if analysis.tracked_entities:
@@ -569,12 +808,18 @@ class EventProcessingService(EventIngressPort):
                 if event.metrics is not None:
                     event.metrics.zone_id = event.zone_id
 
-            # Update metadata
+            # Update metadata only when the legacy analyzer actually examined
+            # frames through a real backend; a zero-frame/byte-cue pass must not
+            # look like a successful ONNX pass. ``require_onnx=False`` restores
+            # the legacy best-effort behaviour explicitly.
             if event.metadata is None:
                 event.metadata = {}
-            event.metadata["trajectory"] = list(analysis.traversed_zones)
-            event.metadata["sustained_elimination"] = analysis.sustained_elimination
-            event.metadata["clip_enrichment"] = analysis.telemetry
+            legacy_backend = str(getattr(analysis, "backend", "unknown") or "unknown")
+            legacy_ran = legacy_backend in ("onnx", "npu") or not require_onnx
+            if analysis.frames_analyzed > 0 and legacy_ran:
+                event.metadata["trajectory"] = list(analysis.traversed_zones)
+                event.metadata["sustained_elimination"] = analysis.sustained_elimination
+                event.metadata["clip_enrichment"] = analysis.telemetry
             if analysis.best_confidence > 0.0:
                 event.metadata["best_confidence"] = analysis.best_confidence
                 if (
@@ -583,44 +828,232 @@ class EventProcessingService(EventIngressPort):
                 ):
                     event.metrics.confidence = analysis.best_confidence
 
-            # If sustained_elimination is confirmed and category is PET_ELIMINATION or KNOWN_PET,
-            # confirms EventCategory.PET_ELIMINATION.
-            # If pet posture was only brief/transient (<2 frames) and not sustained,
-            # downgrades category to EventCategory.KNOWN_PET.
-            if event.category in (EventCategory.PET_ELIMINATION, EventCategory.KNOWN_PET):
-                if analysis.sustained_elimination:
+            # Promote a pet to PET_ELIMINATION only on sustained, consecutive,
+            # confirmed multi-frame evidence. Otherwise a prior elimination is
+            # downgraded; a known pet stays a known pet. Abstained events are
+            # promoted only when a pet identity is already present.
+            has_pet_identity = bool(
+                event.pet_id
+                or event.matched_entities
+                or (
+                    event.metrics
+                    and any(b.label in ("dog", "cat", "pet") for b in event.metrics.bounding_boxes)
+                )
+            )
+            participates = event.category in (
+                EventCategory.PET_ELIMINATION,
+                EventCategory.KNOWN_PET,
+            ) or (event.category == EventCategory.ABSTAINED and has_pet_identity)
+
+            if participates:
+                promoted = analysis.sustained_elimination and (
+                    has_pet_identity
+                    or event.category in (EventCategory.PET_ELIMINATION, EventCategory.KNOWN_PET)
+                )
+                if promoted:
                     event.category = EventCategory.PET_ELIMINATION
-                    event.threat_level = self._evaluate_threat_level(event.category)
-                    pet_name = (
-                        next(
-                            (b.entity_name for b in event.metrics.bounding_boxes if b.entity_name),
-                            None,
-                        )
-                        if event.metrics
-                        else None
-                    ) or (
-                        event.pet_id
-                        or (event.matched_entities[0] if event.matched_entities else "Pet")
-                    )
-                    zone_label = (
-                        "Backyard (Lawn)" if event.zone_id == "lawn" else (event.zone_id or "yard")
-                    )
-                    event.summary = f"{pet_name} pooped in {zone_label}"
-                else:
+                elif event.category == EventCategory.PET_ELIMINATION:
                     event.category = EventCategory.KNOWN_PET
+
+                if event.category == EventCategory.PET_ELIMINATION:
                     event.threat_level = self._evaluate_threat_level(event.category)
-                    pet_name = (
-                        next(
-                            (b.entity_name for b in event.metrics.bounding_boxes if b.entity_name),
-                            None,
-                        )
-                        if event.metrics
-                        else None
-                    ) or (
-                        event.pet_id
-                        or (event.matched_entities[0] if event.matched_entities else "Pet")
+                    pet_name = self._event_pet_name(event)
+                    event_zone_name = resolve_zone_name(self.config, event.zone_id)
+                    if event_zone_name is not None:
+                        event.metadata["zone_name"] = event_zone_name
+                    if pet_name:
+                        event.metadata["pet_name"] = pet_name
+                    event.summary = describe_pet_elimination(pet_name, event_zone_name)
+                elif event.category == EventCategory.KNOWN_PET:
+                    event.threat_level = self._evaluate_threat_level(event.category)
+                    pet_name = self._event_pet_name(event)
+                    if pet_name:
+                        event.summary = f"Detected {pet_name} on camera {event.camera_id}"
+                    else:
+                        event.summary = f"Detected known pet on camera {event.camera_id}"
+
+                max_consecutive = int(
+                    analysis.telemetry.get("max_consecutive_elimination_frames", 0)
+                )
+                min_frames = int(
+                    analysis.telemetry.get("min_consecutive_frames", self._posture_min_frames())
+                )
+                confirmed = event.category == EventCategory.PET_ELIMINATION
+                decision_reason = "confirmed" if confirmed else "insufficient_consecutive_frames"
+                event.metadata["sustained_elimination"] = bool(analysis.sustained_elimination)
+                if event.metrics is not None:
+                    event.metrics.posture_telemetry = {
+                        "source": analysis.telemetry.get("evidence_source", "none"),
+                        "reason": decision_reason,
+                        "confirmed": confirmed,
+                        "frames_analyzed": analysis.frames_analyzed,
+                        "max_consecutive_elimination_frames": max_consecutive,
+                        "min_consecutive_frames": min_frames,
+                    }
+                event.provenance.append(
+                    InferenceProvenance(
+                        provider="local_edge",
+                        model_name="pet-posture",
+                        latency_ms=0.0,
+                        confidence=1.0 if confirmed else 0.0,
+                        raw_output=(
+                            f"posture={event.category.value}:source=multiframe:"
+                            f"frames={analysis.frames_analyzed}:consecutive={max_consecutive}:"
+                            f"min_consecutive={min_frames}:reason={decision_reason}"
+                        ),
                     )
-                    event.summary = f"Detected {pet_name} on camera {event.camera_id}"
+                )
+
+        # Pass 2 temporal story: analyze timestamped frames with the real
+        # backend, derive tracks/timeline/summary, reconcile with Pass 1 and
+        # always record an auditable pass2 block (success or skip).
+        story_enabled = bool(getattr(story_cfg, "enabled", True))
+        effective_timed: list[TimedFrame] = list(timed_frames or [])
+        if not effective_timed and frame_samples:
+            base_window = self._resolve_story_window(window, [], event.timestamp)
+            synthetic_times = evenly_spaced_times(
+                base_window.start, base_window.end, len(frame_samples)
+            )
+            effective_timed = [
+                TimedFrame(at=at, data=data)
+                for at, data in zip(synthetic_times, frame_samples, strict=False)
+            ]
+
+        timed_result: Any = None
+        if effective_timed and story_enabled:
+            timed_fn = getattr(detector, "analyze_timed_frames", None)
+            if callable(timed_fn):
+                try:
+                    timed_result = timed_fn(
+                        effective_timed,
+                        camera_id=event.camera_id,
+                        pet_classifier=self.pet_classifier,
+                        zone_evaluator=self.zone_evaluator,
+                        entity_matcher=self.entity_matcher,
+                    )
+                    if inspect.isawaitable(timed_result):
+                        timed_result = await timed_result
+                except Exception as timed_err:  # noqa: BLE001 - story pass is best effort
+                    logger.warning("Timed story analysis failed for %s: %s", event.id, timed_err)
+                    timed_result = None
+
+        observations: list[FrameObservation] = []
+        if timed_result is not None:
+            observations = list(getattr(timed_result, "observations", []) or [])
+        backend = str(getattr(timed_result, "backend", "unknown") or "unknown")
+        frames_analyzed = int(getattr(timed_result, "frames_analyzed", 0) or 0)
+        skip_reason: str | None = None
+        if not story_enabled:
+            skip_reason = "story_disabled"
+        elif not effective_timed:
+            skip_reason = "no_frames"
+        elif timed_result is None:
+            skip_reason = "onnx_unavailable"
+        elif frames_analyzed <= 0 or backend not in ("onnx", "npu"):
+            unavailable_reason = getattr(timed_result, "unavailable_reason", None)
+            if unavailable_reason == "detector_disabled":
+                skip_reason = "detector_disabled"
+            elif unavailable_reason == "no_frames":
+                skip_reason = "no_frames"
+            else:
+                skip_reason = "onnx_unavailable"
+        else:
+            candidate, candidate_reason = story_is_candidate(
+                observations,
+                category=event.category,
+                min_detections=int(getattr(story_cfg, "candidate_min_detections", 1) or 0),
+                min_confidence=float(getattr(story_cfg, "min_track_confidence", 0.35) or 0.0),
+                review_ignored=bool(getattr(story_cfg, "review_ignored_events", True)),
+            )
+            if not candidate:
+                skip_reason = candidate_reason
+
+        story_window = self._resolve_story_window(window, effective_timed, event.timestamp)
+        story: Story | None = None
+        tracks: list[Any] = []
+        actions: tuple[Any, ...] = ()
+        scene_id: str | None = None
+        if skip_reason is None and timed_result is not None:
+            tracks = build_tracks(observations)
+            actions = build_timeline(tracks, anchor=event.timestamp, window_end=story_window.end)
+            summary = summarize_story(actions, tracks)
+            merge_seconds = float(getattr(story_cfg, "scene_merge_seconds", 120.0) or 120.0)
+            scene_id = scene_id_for(event.camera_id, event.timestamp, window_seconds=merge_seconds)
+            story = Story(
+                summary=summary,
+                timeline=actions,
+                tracks=tuple(tracks),
+                window=story_window,
+                backend=backend,
+                frames_analyzed=frames_analyzed,
+                scene_id=scene_id,
+            )
+            story_payload = story.to_dict()
+            event.metadata["story"] = story_payload
+            event.metadata["window"] = story_payload.get("window")
+            event.metadata["scene_id"] = scene_id
+            member_ids: list[str] = []
+            try:
+                merge_delta = timedelta(seconds=merge_seconds)
+                nearby = await self.repository.find(
+                    camera_id=event.camera_id,
+                    start_time=event.timestamp - merge_delta,
+                    end_time=event.timestamp + merge_delta,
+                    limit=50,
+                )
+                member_ids = [
+                    member.id
+                    for member in nearby
+                    if member.id != event.id
+                    and isinstance(member.metadata, dict)
+                    and isinstance(member.metadata.get("story"), dict)
+                ]
+            except Exception as merge_err:  # noqa: BLE001 - merge is best effort
+                logger.debug("Story scene merge lookup failed for %s: %s", event.id, merge_err)
+            event.metadata["scene"] = {
+                "id": scene_id,
+                "member_event_ids": member_ids,
+            }
+
+        corrected = bool(event.metadata.get("corrected", False))
+        if skip_reason is None and timed_result is not None and story is not None:
+            correction = decide_correction(
+                stored_pass1.get("category", pass1_state["category"]),
+                observations,
+                tracks,
+                actions,
+                posture_min_frames=self._posture_min_frames(),
+                sustained_elimination=bool(
+                    getattr(timed_result, "sustained_elimination", False)
+                    or (getattr(analysis, "sustained_elimination", False) if analysis else False)
+                ),
+                backend=backend,
+            )
+            if correction is not None:
+                correction_payload = correction.to_dict()
+                # The audit "original" is always the immutable Pass 1 snapshot,
+                # never the in-flight (possibly already mutated) event state.
+                correction_payload["original"] = {
+                    "category": stored_pass1.get("category"),
+                    "threat": stored_pass1.get("threat"),
+                    "summary": stored_pass1.get("summary"),
+                }
+                correction_payload["at"] = datetime.now(UTC).isoformat()
+                history = event.metadata.get("pass2_corrections")
+                history = list(history) if isinstance(history, list) else []
+                history.append(correction_payload)
+                event.metadata["pass2_corrections"] = history
+                event.metadata["pass2_correction"] = correction_payload
+                event.metadata["corrected"] = True
+                corrected = True
+                try:
+                    corrected_category = EventCategory(correction.category)
+                except ValueError:
+                    corrected_category = event.category
+                if corrected_category != event.category:
+                    event.category = corrected_category
+                    event.threat_level = self._evaluate_threat_level(event.category)
+                    event.summary = correction.summary
 
         # The enrolled catalog is authoritative in Pass 2 as well: annotate the event
         # from sampled frames and resolve its category before any VLM re-classification.
@@ -696,6 +1129,62 @@ class EventProcessingService(EventIngressPort):
                             f"Detected {event.category.value.replace('_', ' ')} "
                             f"on camera {event.camera_id}"
                         )
+
+        # An ignored row gets an additive review record: corrected when the
+        # story supplied sustained evidence, retained (still hidden) otherwise.
+        # The row itself is never deleted or rewritten.
+        if stored_pass1.get("category") == EventCategory.FALSE_POSITIVE.value:
+            review_reason: str | None = None
+            if corrected:
+                last_correction = event.metadata.get("pass2_correction")
+                if isinstance(last_correction, dict):
+                    raw_reason = last_correction.get("reason")
+                    review_reason = raw_reason if isinstance(raw_reason, str) else None
+            if review_reason is None:
+                review_reason = skip_reason or "no_sustained_evidence"
+            event.metadata["ignored_review"] = {
+                "reviewed_at": datetime.now(UTC).isoformat(),
+                "source": "pass2_story",
+                "backend": backend,
+                "frames_analyzed": frames_analyzed,
+                "outcome": "corrected" if corrected else "retained",
+                "reason": review_reason,
+            }
+
+        # Build the audit block last so category/threat/summary mutations from
+        # the entity matcher and VLM cascade are reflected in the digest that
+        # gates notifications and replay idempotence.
+        effective_story_summary = story.summary if story is not None else existing_story_summary
+        changes: list[str] = []
+        if pass1_state["category"] != event.category.value:
+            changes.append("category")
+        if int(pass1_state["threat"]) != int(event.threat_level):
+            changes.append("threat")
+        if pass1_state["summary"] != event.summary:
+            changes.append("summary")
+        if story is not None and story.summary != existing_story_summary:
+            changes.append("story")
+        changed = bool(changes)
+        digest = fingerprint(
+            event.category,
+            event.threat_level,
+            event.summary,
+            effective_story_summary,
+        )
+        event.metadata["pass2"] = {
+            "version": STORY_VERSION,
+            "analyzed": skip_reason is None,
+            "skip_reason": skip_reason,
+            "frames": len(effective_timed),
+            "backend": backend,
+            "frames_source": frames_source,
+            "changed": changed,
+            "changes": changes,
+            "digest": digest,
+            "notified_digest": previous_pass2.get("notified_digest"),
+            "scene_id": scene_id or event.metadata.get("scene_id"),
+            "corrected": corrected,
+        }
 
         if event.category == EventCategory.ABSTAINED:
             reason = abstain_reason or "no_classification_signal"

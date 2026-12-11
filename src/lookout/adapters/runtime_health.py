@@ -15,6 +15,7 @@ from typing import Any
 from lookout import __version__
 from lookout.adapters.native_stream_manager import redact_error
 from lookout.config.schema import RuntimeHealthConfig
+from lookout.domain.local_detection import uses_cloud_events
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ REASON_ZOMBIE_LIMIT = "zombie_limit"
 REASON_DATABASE_UNWRITABLE = "database_unwritable"
 REASON_DATABASE_PROBE_TIMEOUT = "database_probe_timeout"
 REASON_NO_EVENTS_INGESTED = "no_events_ingested"
+REASON_AI_CASCADE_DEGRADED = "ai_cascade_degraded"
 
 Clock = Callable[[], datetime]
 ProcessReader = Callable[[], Any]
@@ -220,17 +222,39 @@ class RuntimeHealthProbe:
         cameras = getattr(config, "cameras", None) or []
         return [camera for camera in cameras if getattr(camera, "enabled", True)]
 
+    def _ai_health(self) -> dict[str, Any] | None:
+        """Return the cascade adapter's health snapshot when it exposes one.
+
+        Duck-typed on purpose: a deployment with no AI adapter, or one whose
+        probe raises, must never break ``/health``.
+        """
+        adapter = getattr(self.state, "vision_adapter", None)
+        health = getattr(adapter, "health", None)
+        if not callable(health):
+            return None
+        try:
+            snapshot = health()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
+
     def _native_required(self, cameras: list[Any]) -> bool:
-        if any(
-            str(getattr(camera, "native_provider", "") or "").lower() in ("wyze", "ring")
-            for camera in cameras
-        ):
-            return True
         config = getattr(self.state, "config", None)
-        for section in ("wyze", "ring"):
-            if bool(getattr(getattr(config, section, None), "native_ingestion", False)):
-                return True
-        return False
+        global_local = bool(
+            getattr(
+                getattr(config, "continuous_recording", None),
+                "local_detection_enabled",
+                False,
+            )
+        )
+        return any(
+            str(getattr(camera, "native_provider", "") or "").lower() in ("wyze", "ring")
+            and uses_cloud_events(
+                getattr(camera, "detection_mode", None),
+                global_local_enabled=global_local,
+            )
+            for camera in cameras
+        )
 
     def _poller_health(self, poller: Any) -> dict[str, Any]:
         health = getattr(poller, "health", None)
@@ -391,6 +415,111 @@ class RuntimeHealthProbe:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    async def _recording_health(self, recorder: Any) -> dict[str, Any]:
+        """Summarize per-camera recorder buffer pressure and local detection."""
+        block: dict[str, Any] = {
+            "ok": True,
+            "required": False,
+            "cameras": {},
+            "buffer_bytes": 0,
+            "buffer_pressure_cameras": [],
+            "local_candidates": 0,
+            "deduped": 0,
+            "unhealthy_cameras": [],
+        }
+        if recorder is None:
+            return block
+        try:
+            status = recorder.status()
+            if inspect.isawaitable(status):
+                status = await status
+        except Exception as exc:  # noqa: BLE001 - health must never fail
+            logger.debug("Recorder status collection failed: %s", exc)
+            return block
+        if not isinstance(status, dict) or not status:
+            return block
+
+        cameras: dict[str, Any] = {}
+        pressure_cameras: list[str] = []
+        unhealthy: list[str] = []
+        total_bytes = 0
+        total_candidates = 0
+        total_deduped = 0
+        total_ai_runs = 0
+        total_ai_classified = 0
+        total_recorded = 0
+        required = False
+        for camera_id, entry in status.items():
+            if not isinstance(entry, dict):
+                continue
+            cid = str(camera_id)
+            buffer: dict[str, Any] = (
+                entry["buffer"] if isinstance(entry.get("buffer"), dict) else {}
+            )
+            local: dict[str, Any] = (
+                entry["local_detection"] if isinstance(entry.get("local_detection"), dict) else {}
+            )
+            frames = int(buffer.get("frames") or 0)
+            buffer_bytes = int(buffer.get("bytes") or 0)
+            candidates = int(local.get("candidates") or 0)
+            deduped = int(local.get("deduped") or 0)
+            ai_runs = int(local.get("ai_runs") or 0)
+            ai_classified = int(local.get("ai_classified") or 0)
+            recorded = int(local.get("recorded") or 0)
+            cameras[cid] = {
+                "state": entry.get("state"),
+                "running": bool(entry.get("running", False)),
+                "buffer_frames": frames,
+                "buffer_bytes": buffer_bytes,
+                "pressure": bool(buffer.get("pressure", False)),
+                "latest_frame_age_seconds": buffer.get("latest_frame_age_seconds"),
+                "local_candidates": candidates,
+                "deduped": deduped,
+                "mode": local.get("mode"),
+                "detection_running": bool(local.get("running", False)),
+                "ai_runs": ai_runs,
+                "ai_classified": ai_classified,
+                "ai_skipped": int(local.get("ai_skipped") or 0),
+                "recorded": recorded,
+                "last_motion_at": local.get("last_motion_at"),
+                "last_ai_at": local.get("last_ai_at"),
+                "last_recorded_at": local.get("last_recorded_at"),
+                "last_sampling_error": local.get("last_sampling_error"),
+            }
+            total_bytes += buffer_bytes
+            total_candidates += candidates
+            total_deduped += deduped
+            total_ai_runs += ai_runs
+            total_ai_classified += ai_classified
+            total_recorded += recorded
+            if entry.get("enabled") or local.get("enabled"):
+                required = True
+            if buffer.get("pressure"):
+                pressure_cameras.append(cid)
+            if (
+                entry.get("enabled")
+                and entry.get("supported", True)
+                and entry.get("state") == "unhealthy"
+            ):
+                unhealthy.append(cid)
+
+        block.update(
+            {
+                "ok": not unhealthy,
+                "required": required,
+                "cameras": cameras,
+                "buffer_bytes": total_bytes,
+                "buffer_pressure_cameras": sorted(pressure_cameras),
+                "local_candidates": total_candidates,
+                "deduped": total_deduped,
+                "ai_runs": total_ai_runs,
+                "ai_classified": total_ai_classified,
+                "recorded": total_recorded,
+                "unhealthy_cameras": sorted(unhealthy),
+            }
+        )
+        return block
+
     async def collect(self) -> dict[str, Any]:
         config = getattr(self.state, "config", None)
         cameras = self._cameras()
@@ -525,8 +654,26 @@ class RuntimeHealthProbe:
                 f"(threshold {self.config.max_event_age_seconds:.0f}s)"
             )
 
+        recording = await self._recording_health(getattr(self.state, "continuous_recorder", None))
+        for camera_id in recording.pop("unhealthy_cameras", []):
+            reasons.append(f"continuous_recording_unhealthy:{camera_id}")
+        # Merge the detection block into the sibling per-camera payload so the
+        # #176 watchdog and the recording summary expose the same evidence.
+        recording_cameras = recording.get("cameras")
+        if isinstance(recording_cameras, dict):
+            for camera_id, detection in recording_cameras.items():
+                camera_entry = camera_payload.get(str(camera_id))
+                if isinstance(camera_entry, dict) and isinstance(detection, dict):
+                    camera_entry["local_detection"] = dict(detection)
+
+        ai_health = self._ai_health()
+        if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
+            reasons.append(REASON_AI_CASCADE_DEGRADED)
+        hard_reasons = [reason for reason in reasons if reason != REASON_AI_CASCADE_DEGRADED]
+        status = "unhealthy" if hard_reasons else ("degraded" if reasons else "ok")
+
         payload: dict[str, Any] = {
-            "status": "unhealthy" if reasons else "ok",
+            "status": status,
             "configured": bool(getattr(self.state, "is_configured", False)),
             "version": __version__,
             "checks": {
@@ -574,6 +721,7 @@ class RuntimeHealthProbe:
                     "threshold_seconds": self.config.max_event_age_seconds,
                     "silent_cameras": silent_cameras,
                 },
+                "recording": recording,
             },
             "cameras": camera_payload,
             "watchdog": {
@@ -586,6 +734,8 @@ class RuntimeHealthProbe:
             },
             "reasons": reasons,
         }
+        if isinstance(ai_health, dict):
+            payload["checks"]["ai"] = ai_health
         return payload
 
 
@@ -652,8 +802,10 @@ class RuntimeHealthMonitor:
                 self.state.runtime_health_snapshot = payload
 
         status = str(payload.get("status") or "ok")
-        if status == "unhealthy" and self._last_status != "unhealthy":
+        if status in ("unhealthy", "degraded") and status != self._last_status:
             logger.warning("Lookout runtime health degraded: %s", payload.get("reasons"))
+        elif status == "ok" and self._last_status in ("unhealthy", "degraded"):
+            logger.info("Lookout runtime health recovered")
         self._last_status = status
 
         watchdog = payload.get("watchdog")

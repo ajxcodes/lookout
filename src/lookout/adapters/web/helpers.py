@@ -4,8 +4,57 @@ from __future__ import annotations
 
 from typing import Any
 
-from lookout.config.schema import CameraConfig
+from lookout.config.schema import RING_CONTINUOUS_UNSUPPORTED_REASON, CameraConfig
+from lookout.domain.frame_window import WindowPolicy
 from lookout.domain.models import ThreatLevel
+
+
+def window_policy_from(recorder: Any, duration: float | None = None) -> WindowPolicy:
+    """Coerce a recorder's window policy (or a test double) into ``WindowPolicy``.
+
+    Falls back to the documented 5 s-before/5 s-after defaults when the object
+    does not expose a policy at all.
+    """
+    provider = getattr(recorder, "effective_window_policy", None)
+    if not callable(provider):
+        provider = getattr(recorder, "window_policy", None)
+    if callable(provider):
+        try:
+            policy = provider(duration) if duration is not None else provider()
+        except TypeError:
+            try:
+                policy = provider()
+            except Exception:  # noqa: BLE001 - best-effort coercion
+                policy = None
+        except Exception:  # noqa: BLE001 - best-effort coercion
+            policy = None
+        if isinstance(policy, WindowPolicy):
+            return policy
+        if policy is not None:
+            try:
+                return WindowPolicy(
+                    pre_seconds=float(getattr(policy, "pre_seconds", 5.0)),
+                    post_seconds=float(getattr(policy, "post_seconds", 5.0)),
+                    max_side_seconds=float(getattr(policy, "max_side_seconds", 30.0)),
+                    step_seconds=float(getattr(policy, "step_seconds", 5.0)),
+                    quiet_seconds=float(getattr(policy, "quiet_seconds", 5.0)),
+                )
+            except (TypeError, ValueError):
+                pass
+    return WindowPolicy()
+
+
+def continuous_recording_support(cam: CameraConfig) -> tuple[bool, str | None]:
+    """Return whether continuous recording is supported and an explanatory reason."""
+    provider = ""
+    for attr in ("native_provider", "provider", "camera_type"):
+        value = getattr(cam, attr, None)
+        if isinstance(value, str) and value.strip():
+            provider = value.strip().lower()
+            break
+    if provider == "ring":
+        return (False, RING_CONTINUOUS_UNSUPPORTED_REASON)
+    return (True, None)
 
 
 def infer_camera_icon(name_or_location: str | None) -> str:
@@ -17,7 +66,7 @@ def infer_camera_icon(name_or_location: str | None) -> str:
         return "🚪"
     if "backyard" in s or "yard" in s or "garden" in s or "tree" in s:
         return "🌲"
-    if "crate" in s or "kennel" in s or "mochi crate" in s:
+    if "crate" in s or "kennel" in s:
         return "🐾"
     if "pan" in s or "dog" in s or "cat" in s or "pup" in s:
         return "🐶"
@@ -33,10 +82,14 @@ def infer_camera_icon(name_or_location: str | None) -> str:
 
 
 def build_camera_card_data(
-    cam: CameraConfig, event_count: int = 0, *, auth_required: bool = False
+    cam: CameraConfig,
+    event_count: int = 0,
+    *,
+    auth_required: bool = False,
+    buffer_frames: int | None = None,
 ) -> dict[str, Any]:
     """Generate structured camera card metadata with provider and stream badges."""
-    provider_candidate = cam.provider or cam.camera_type
+    provider_candidate = cam.provider or cam.native_provider or cam.camera_type
     s_raw = f"{cam.id or ''} {cam.name or ''} {cam.stream_url or ''}".lower()
     s = s_raw.replace("-", "_")
 
@@ -56,14 +109,7 @@ def build_camera_card_data(
         if "front_door" in s or "backyard" in s or "ring" in s:
             provider_badge = "ring"
             inferred_stream_mode = "on_demand"
-        elif (
-            "mochi_crate_cam" in s
-            or "mochi_pan_cam" in s
-            or "office_cam" in s
-            or "wyze" in s
-            or "pan" in s
-            or "crate" in s
-        ):
+        elif "office_cam" in s or "wyze" in s or "pan" in s or "crate" in s:
             provider_badge = "wyze"
             inferred_stream_mode = "live_rtc"
         else:
@@ -88,6 +134,10 @@ def build_camera_card_data(
     elif isinstance(min_threat, str):
         threat_name = min_threat
 
+    continuous_supported, continuous_reason = continuous_recording_support(cam)
+    record_duration = float(getattr(cam, "record_duration", 10.0) or 10.0)
+    buffer_available = bool(buffer_frames)
+
     card: dict[str, Any] = {
         "id": cam.id,
         "name": cam.name,
@@ -100,6 +150,17 @@ def build_camera_card_data(
         "icon_custom": custom_icon,
         "provider_badge": provider_badge,
         "stream_mode": stream_mode,
+        "continuous_recording": getattr(cam, "continuous_recording", None),
+        "continuous_recording_supported": continuous_supported,
+        "continuous_recording_reason": continuous_reason,
+        "detection_mode": getattr(cam, "detection_mode", None),
+        "detection_interval_seconds": getattr(cam, "detection_interval_seconds", 0.0),
+        "detection_cooldown_seconds": getattr(cam, "detection_cooldown_seconds", None),
+        "detection_clip_seconds": getattr(cam, "detection_clip_seconds", None),
+        "detection_ai_enabled": getattr(cam, "detection_ai_enabled", True),
+        "record_duration": record_duration,
+        "buffer_available": buffer_available,
+        "capture_mode": "instant" if buffer_available else "on_demand",
         "event_count": event_count,
         "timestamp_overlay": timestamp_overlay,
         "ptz_enabled": getattr(cam, "ptz_enabled", False),

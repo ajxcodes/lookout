@@ -277,3 +277,61 @@ The boundary is enforced by `tests/test_presentation_boundary.py`:
 
 `tests/test_css_class_coverage.py` remains the rendered-class coverage guard from
 issue #173, and `tests/test_architecture.py` remains the hexagon guard.
+
+## 8. Viewer Event Filter Contract (Issue #195)
+
+`lookout.domain.event_filters` owns the viewer filter vocabulary. Every chip id
+is a canonical token resolved server-side by `resolve_event_filter()`; the list
+route, the counts route and the SSE stream consume the same predicate, so the
+list, the counts and live additions cannot disagree. `filter` and `category`
+together are rejected with HTTP 400, a blank token counts as absent, and an
+unknown token (or an out-of-range `min_threat`) returns HTTP 400 instead of an
+unfiltered page.
+
+| Chip token | Predicate |
+|---|---|
+| `all` | any category except `false_positive` (default) |
+| `all_events` | any category, including `false_positive` |
+| `doorbell` | not `false_positive`, and `metadata.kind` or `metadata.trigger` is `ding` |
+| `person` | `unknown_visitor` |
+| `resident` | `verified_resident` |
+| `vehicle` | `vehicle` |
+| `courier` | `courier_delivery` |
+| `food` | `food_delivery` |
+| `package` | `package_event` |
+| `pet` | `known_pet` or `pet_elimination` (an overlap, not a partition) |
+| `known_pet` | `known_pet` |
+| `pet_elimination` | `pet_elimination` |
+| `wildlife` | `animal_wildlife` |
+| `threat` | not `false_positive`, and `threat_level >= MEDIUM` (no fake category) |
+| `audio` | `acoustic_anomaly` |
+| `manual_capture` | `manual_capture` |
+| `ignored` | `false_positive` (the audit path) |
+
+Exact `EventCategory` values and the legacy aliases `false_positive` -> `ignored`
+and `manual` -> `manual_capture` stay accepted at the resolver boundary, so a
+cached pre-fix viewer keeps filtering. Only the 17 rows above are rendered.
+
+`GET /api/events` returns events matching the active token together with `total`,
+the filtered count for the same predicate (the page size caps the returned rows,
+not the reported total). It also returns `has_more` and an opaque `next_cursor`;
+following that cursor yields rows strictly older than the page's last
+`(timestamp, id)`, so an insert at the head or a retention delete cannot shift a
+page. `offset` is still accepted for legacy clients, but `cursor` wins. Row order
+is the total `(timestamp DESC, id DESC)`, so equal timestamps cannot duplicate or
+skip a row across pages. `GET /api/events/camera-counts` takes the same predicate
+parameters (camera scope, chip, time window, query, zone, entity) and returns
+`{"counts": {<camera_id>: <int>, ...}, "total": <int>}`: the switcher badges are
+server-side scope totals, not counts of the loaded page. `GET /api/events/histogram`
+requires `start_time`, `end_time` and an optional `buckets` (1-288, default 48)
+and returns `{"start", "end", "bucket_seconds", "total", "buckets": [...]}`; the
+buckets are half-open `[start, end)` except the last, which includes `end`, so
+their sum equals the filtered window total the scrubber draws. `GET /api/events/counts`
+returns `{"counts": {<chip>: <int>, ...}, "scope_total": <int>}` for the current camera
+(`camera_id` / repeated `camera_ids`), time, query, zone and entity scope. The
+active chip is deliberately not a counts parameter: counts are membership counts,
+so `doorbell` and `threat` can overlap other chips and `all` is not the sum of
+the remaining rows. The stream (`/api/events/stream?filter=<token>`) reconnects
+per filter and drops events that do not match the active predicate, including
+false positives on the default stream; it also accepts `camera_id` and repeated
+`camera_ids` and drops events outside that camera scope.

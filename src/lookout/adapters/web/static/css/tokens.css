@@ -63,6 +63,14 @@
   --badge-ondemand-bg: #fef3c7;
   --badge-ondemand-border: #fde68a;
 
+  /* Status pairs (WCAG AA >= 4.5:1 on their own background, both themes) */
+  --status-success-fg: #047857;
+  --status-success-bg: #d1fae5;
+  --status-error-fg: #b91c1c;
+  --status-error-bg: #fee2e2;
+  --status-loading-fg: #475569;
+  --status-loading-bg: #f1f5f9;
+
   /* Category Taxonomy Colors */
   --color-resident: #4f46e5;
   --color-resident-bg: #e0e7ff;
@@ -103,6 +111,11 @@
   --space-4: 1rem;         /* 16px */
   --space-6: 1.5rem;       /* 24px */
   --space-px: 1px;
+
+  /* Issue #192: runtime clamp for the per-tile capture menu. JS measures the
+     space left inside the tile and overrides this; 100vh is the fallback for
+     an unmeasured menu (e.g. the headless DOM harness). */
+  --tile-menu-max-height: 100vh;
 
   --radius-xs: 0.25rem;    /* 4px */
 
@@ -164,6 +177,14 @@
     --badge-ondemand-bg: #78350f;
     --badge-ondemand-border: #92400e;
 
+    /* Status pairs (Dark Mode, WCAG AA >= 4.5:1) */
+    --status-success-fg: #6ee7b7;
+    --status-success-bg: #064e3b;
+    --status-error-fg: #fca5a5;
+    --status-error-bg: #450a0a;
+    --status-loading-fg: #cbd5e1;
+    --status-loading-bg: #334155;
+
     /* Category Taxonomy Colors (Dark Mode) */
     --color-resident: #818cf8;
     --color-resident-bg: rgba(99, 102, 241, 0.15);
@@ -185,5 +206,133 @@
     --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.4), 0 2px 4px -2px rgb(0 0 0 / 0.4);
     --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.5), 0 4px 6px -4px rgb(0 0 0 / 0.5);
   }
+}
+
+/* Explicit theme overrides (System/Light/Dark toggle). The media block above
+   stays authoritative when the root carries no data-theme attribute. */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-app: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #ffffff;
+  --bg-subtle: #f1f5f9;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+
+  --text-main: #0f172a;
+  --text-muted: #64748b;
+  --text-muted-aa: #475569;
+  --text-inverse: #ffffff;
+
+  --accent-primary: #2563eb;
+  --accent-primary-hover: #1d4ed8;
+
+  --link-on-dark: #38bdf8;
+
+  --badge-ring-fg: #0369a1;
+  --badge-ring-bg: #e0f2fe;
+  --badge-ring-border: #bae6fd;
+  --badge-wyze-fg: #047857;
+  --badge-wyze-bg: #d1fae5;
+  --badge-wyze-border: #a7f3d0;
+  --badge-generic-fg: #475569;
+  --badge-generic-bg: #e2e8f0;
+  --badge-generic-border: #cbd5e1;
+  --badge-live-fg: #047857;
+  --badge-live-bg: #d1fae5;
+  --badge-live-border: #a7f3d0;
+  --badge-ondemand-fg: #92400e;
+  --badge-ondemand-bg: #fef3c7;
+  --badge-ondemand-border: #fde68a;
+
+  --status-success-fg: #047857;
+  --status-success-bg: #d1fae5;
+  --status-error-fg: #b91c1c;
+  --status-error-bg: #fee2e2;
+  --status-loading-fg: #475569;
+  --status-loading-bg: #f1f5f9;
+
+  --color-resident: #4f46e5;
+  --color-resident-bg: #e0e7ff;
+  --color-courier: #0891b2;
+  --color-courier-bg: #cffafe;
+  --color-food: #d97706;
+  --color-food-bg: #fef3c7;
+  --color-pet: #059669;
+  --color-pet-bg: #d1fae5;
+  --color-threat: #dc2626;
+  --color-threat-bg: #fee2e2;
+  --color-audio: #7c3aed;
+  --color-audio-bg: #ede9fe;
+  --color-neutral: #64748b;
+  --color-neutral-bg: #f1f5f9;
+
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-app: #0b0f19;
+  --bg-surface: #111827;
+  --bg-surface-elevated: #1f2937;
+  --bg-subtle: #1e293b;
+  --border-subtle: #334155;
+  --border-strong: #475569;
+
+  --text-main: #f8fafc;
+  --text-muted: #94a3b8;
+  --text-muted-aa: #cbd5e1;
+  --text-inverse: #0f172a;
+
+  --accent-primary: #3b82f6;
+  --accent-primary-hover: #60a5fa;
+
+  --link-on-dark: #38bdf8;
+
+  --badge-ring-fg: #7dd3fc;
+  --badge-ring-bg: #0c4a6e;
+  --badge-ring-border: #0369a1;
+  --badge-wyze-fg: #6ee7b7;
+  --badge-wyze-bg: #064e3b;
+  --badge-wyze-border: #047857;
+  --badge-generic-fg: #cbd5e1;
+  --badge-generic-bg: #334155;
+  --badge-generic-border: #475569;
+  --badge-live-fg: #6ee7b7;
+  --badge-live-bg: #064e3b;
+  --badge-live-border: #047857;
+  --badge-ondemand-fg: #fcd34d;
+  --badge-ondemand-bg: #78350f;
+  --badge-ondemand-border: #92400e;
+
+  --status-success-fg: #6ee7b7;
+  --status-success-bg: #064e3b;
+  --status-error-fg: #fca5a5;
+  --status-error-bg: #450a0a;
+  --status-loading-fg: #cbd5e1;
+  --status-loading-bg: #334155;
+
+  --color-resident: #818cf8;
+  --color-resident-bg: rgba(99, 102, 241, 0.15);
+  --color-courier: #22d3ee;
+  --color-courier-bg: rgba(6, 182, 212, 0.15);
+  --color-food: #fbbf24;
+  --color-food-bg: rgba(245, 158, 11, 0.15);
+  --color-pet: #34d399;
+  --color-pet-bg: rgba(16, 185, 129, 0.15);
+  --color-threat: #f87171;
+  --color-threat-bg: rgba(239, 68, 68, 0.2);
+  --color-audio: #a78bfa;
+  --color-audio-bg: rgba(139, 92, 246, 0.15);
+  --color-neutral: #94a3b8;
+  --color-neutral-bg: rgba(148, 163, 184, 0.15);
+
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.5);
+  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.4), 0 2px 4px -2px rgb(0 0 0 / 0.4);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.5), 0 4px 6px -4px rgb(0 0 0 / 0.5);
 }
 }

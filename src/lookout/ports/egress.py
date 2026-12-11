@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from lookout.domain.event_filters import EventCountSummary
+    from lookout.domain.histogram import EventHistogram
     from lookout.domain.models import (
         CameraEvent,
         DetectionMetrics,
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
         StorageStatus,
         ThreatLevel,
     )
+    from lookout.domain.pagination import EventCursor
 
 
 @runtime_checkable
@@ -96,12 +100,116 @@ class EventRepositoryPort(Protocol):
         offset: int = 0,
         zone_id: str | None = None,
         entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+        cursor: EventCursor | None = None,
     ) -> list[CameraEvent]:
-        """Find events matching search criteria."""
+        """Find events matching search criteria.
+
+        The additive keywords compose as AND constraints: ``camera_id`` and
+        ``camera_ids``, ``category`` and ``categories``, ``categories`` and
+        ``exclude_categories``, and ``metadata_kinds`` (which matches either
+        ``metadata.kind`` or ``metadata.trigger`` case-insensitively).
+
+        ``cursor`` selects rows strictly older than that position in the total
+        ``(timestamp DESC, id DESC)`` order, so a concurrent insert at the head
+        cannot shift the page.
+        """
         ...
 
-    async def count(self) -> int:
-        """Return total number of saved events."""
+    async def count(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> int:
+        """Return the number of events matching the supplied filters.
+
+        A zero-argument call still returns the global event total, including
+        false positives; callers that want the viewer's default view pass the
+        resolved predicate keywords.
+        """
+        ...
+
+    async def count_by_camera(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> dict[str, int]:
+        """Return ``camera_id -> count`` for the list predicate.
+
+        The aggregate reuses exactly the keywords :meth:`find` and
+        :meth:`count` take, so it is chip-aware and camera-scoped by
+        construction. It is a scope total, never a page count: the camera
+        switcher badges must not depend on how many rows the viewer has loaded.
+        """
+        ...
+
+    async def histogram(
+        self,
+        *,
+        start_time: datetime,
+        end_time: datetime,
+        bucket_count: int = 48,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> EventHistogram:
+        """Return bucketed density for the list predicate inside the window.
+
+        ``start_time``/``end_time`` are the same predicate keywords the list
+        route uses, so the bucket sum equals the filtered count over the
+        window regardless of the viewer's loaded page.
+        """
+        ...
+
+    async def count_summary(
+        self,
+        camera_id: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        min_threat: ThreatLevel | None = None,
+    ) -> EventCountSummary:
+        """Return one scope aggregate for the per-chip counts contract.
+
+        Scope only: the active chip is deliberately not a parameter, so counts
+        describe the current camera/time/search scope and each chip is a
+        membership count. ``min_threat`` is a user scope dimension (the minimum
+        severity the viewer asked for), never a chip, so it narrows the
+        denominator alongside the other scope keywords.
+        """
         ...
 
     async def delete(self, event_id: str) -> bool:

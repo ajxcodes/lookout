@@ -648,3 +648,83 @@ async def test_first_ingest_and_non_native_replace_keep_today_semantics(
 
     assert generic is not None
     assert generic.metadata == {"stage": "second"}
+
+
+@pytest.mark.asyncio
+async def test_filtered_count_and_count_summary_match_find(tmp_path: Path) -> None:
+    """TR-9: filtered count and count_summary agree with find and the memory repo."""
+    from lookout.adapters.memory import InMemoryEventRepository
+    from lookout.domain.models import EventCategory
+
+    db_file = tmp_path / "test.db"
+    repo = SqliteEventRepository(db_path=db_file)
+    memory = InMemoryEventRepository()
+    now = datetime.now(UTC)
+
+    plan = (
+        [EventCategory.VEHICLE] * 2
+        + [EventCategory.UNKNOWN_VISITOR] * 3
+        + [EventCategory.FALSE_POSITIVE] * 2
+        + [EventCategory.KNOWN_PET]
+    )
+    for index, category in enumerate(plan):
+        event = CameraEvent(
+            id=f"f{index}",
+            camera_id="front-porch",
+            timestamp=now,
+            category=category,
+            threat_level=ThreatLevel.LOW,
+            summary=f"{category.value} {index}",
+        )
+        await repo.save(event)
+        await memory.save(event)
+
+    categories = [EventCategory.VEHICLE, EventCategory.UNKNOWN_VISITOR]
+    excluded = [EventCategory.FALSE_POSITIVE]
+
+    found = await repo.find(categories=categories, exclude_categories=excluded, limit=500)
+    counted = await repo.count(categories=categories, exclude_categories=excluded)
+    assert counted == len(found) == 5
+
+    summary = await repo.count_summary()
+    memory_summary = await memory.count_summary()
+    assert summary == memory_summary
+    assert summary.total == 8
+    for category in plan:
+        per_category = await repo.count(categories=[category])
+        assert summary.by_category.get(category, 0) == per_category
+    repo.manager.close()
+
+
+@pytest.mark.asyncio
+async def test_metadata_kind_predicate_matches_kind_and_trigger(tmp_path: Path) -> None:
+    """TR-10: metadata_kinds matches metadata.kind or metadata.trigger, not plain rows."""
+    db_file = tmp_path / "test.db"
+    repo = SqliteEventRepository(db_path=db_file)
+    now = datetime.now(UTC)
+
+    rows = (
+        ("ding-kind", {"kind": "ding"}),
+        ("ding-trigger", {"trigger": "ding"}),
+        ("plain", {}),
+    )
+    for event_id, metadata in rows:
+        await repo.save(
+            CameraEvent(
+                id=event_id,
+                camera_id="front-porch",
+                timestamp=now,
+                category=EventCategory.ABSTAINED,
+                threat_level=ThreatLevel.INFO,
+                summary=f"Abstained {event_id}",
+                metadata=metadata,
+            )
+        )
+
+    found = await repo.find(metadata_kinds=["ding"], limit=500)
+    counted = await repo.count(metadata_kinds=["ding"])
+
+    assert {event.id for event in found} == {"ding-kind", "ding-trigger"}
+    assert counted == 2
+    assert "plain" not in {event.id for event in found}
+    repo.manager.close()

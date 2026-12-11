@@ -523,3 +523,26 @@ def test_config_example_documents_native_polling_defaults() -> None:
     example_path = Path(__file__).parent.parent / "config.example.yaml"
     config = load_config(example_path)
     assert config.native.lookback_seconds == 600.0
+
+
+def test_detection_interval_rejects_negative_values() -> None:
+    """TR-13: the local detection interval must be non-negative."""
+    accepted = CameraConfig(id="c", name="c", stream_url="rtsp://x/y", detection_interval_seconds=0)
+    assert accepted.detection_interval_seconds == 0
+    with pytest.raises(ValidationError):
+        CameraConfig(id="c", name="c", stream_url="rtsp://x/y", detection_interval_seconds=-1)
+
+
+def test_cascade_fallback_category_rejects_false_positive() -> None:
+    """TR-4 (AC3): a neutral fallback can never be false_positive."""
+    with pytest.raises(ValidationError):
+        CascadeConfig(fallback_category=EventCategory.FALSE_POSITIVE)
+
+    assert CascadeConfig(fallback_category=EventCategory.ABSTAINED).fallback_category == (
+        EventCategory.ABSTAINED
+    )
+    assert (
+        CascadeConfig(fallback_category=EventCategory.UNKNOWN_VISITOR).fallback_category
+        == EventCategory.UNKNOWN_VISITOR
+    )
+    assert CascadeConfig().fallback_category == EventCategory.ABSTAINED

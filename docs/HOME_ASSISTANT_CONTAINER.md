@@ -101,7 +101,21 @@ for `runtime_health.max_camera_silence_seconds`, an unwritable database, high PI
 usage, zombie processes, or no ingested event for
 `runtime_health.max_event_age_seconds`. `GET /api/health` is an exact alias of
 `GET /health` (same status code and payload). The payload carries non-secret
-per-camera ages plus PID/zombie counts. Inspect the baked healthcheck and the
+per-camera ages plus PID/zombie counts.
+
+AI cascade degradation is additive and distinct from a hard runtime failure.
+When any enabled cascade tier records a failure that has not been followed by a
+success, `checks.ai` reports `degraded: true`, `degraded_tiers`,
+`last_success_tier`, `serving_tier`, `last_success_at`, `last_cycle_at`, and a
+per-tier breakdown, and the aggregate `status` becomes `degraded`. A `degraded`
+payload is served with **HTTP 200**, so an AI-only outage never makes the
+container healthcheck red; only the hard runtime reasons above return `503`.
+`GET /api/cameras` also carries an allowlisted per-camera `health` object
+(`last_event_at`, `last_event_age_seconds`, `consecutive_failures`,
+`retry_after_seconds`, `backoff_active`, `silent`, `status`) with no error text,
+stream URL, or credentials. The viewer polls `/api/health` every 30 seconds and
+shows a dismissible `AI degraded — using offline heuristics` banner that clears
+automatically on recovery. Inspect the baked healthcheck and the
 running status:
 
 ```bash

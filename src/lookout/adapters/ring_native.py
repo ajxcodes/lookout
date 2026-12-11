@@ -804,18 +804,18 @@ class RingNativeAdapter(VideoRecorderPort):
             return None
         return content
 
-    async def capture_snapshot(self, camera_id: str) -> str:
-        """Capture a real JPEG frame, preferring the opt-in REST snapshot lane.
+    async def capture_snapshot_bytes(self, camera_id: str) -> bytes:
+        """Capture a validated JPEG frame as bytes, with nothing written to disk.
 
-        The old ``ring:...&snapshot`` producer re-ran Ring's 406-prone
-        ``clients_api/session`` bootstrap inside go2rtc. The documented fallback
-        chain is REST snapshot → go2rtc bridge frame → snapshot polling; with
-        ``RingConfig.snapshot_rest`` off the REST lane is never constructed.
+        Prefers the opt-in REST snapshot lane, then the go2rtc bridge frame
+        (including cleanup of a stale ``{camera_id}_snapshot`` stream left by an
+        older build). ``RingConfig.snapshot_rest`` off never constructs the REST
+        client.
         """
         camera_id = str(camera_id)
         rest = await self._capture_rest_snapshot(camera_id)
         if rest is not None:
-            return self._write_temp(".jpg", rest)
+            return rest
         manager = self._require_stream_manager()
         # Best-effort cleanup of a stale snapshot stream left by an older build,
         # so it stops reconnecting and logging 406 from go2rtc.
@@ -841,6 +841,17 @@ class RingNativeAdapter(VideoRecorderPort):
             raise MediaCaptureError(
                 f"Snapshot for '{camera_id}' is not a JPEG ({len(content)} bytes)"
             )
+        return content
+
+    async def capture_snapshot(self, camera_id: str) -> str:
+        """Capture a real JPEG frame, preferring the opt-in REST snapshot lane.
+
+        The old ``ring:...&snapshot`` producer re-ran Ring's 406-prone
+        ``clients_api/session`` bootstrap inside go2rtc. The documented fallback
+        chain is REST snapshot → go2rtc bridge frame → snapshot polling; with
+        ``RingConfig.snapshot_rest`` off the REST lane is never constructed.
+        """
+        content = await self.capture_snapshot_bytes(camera_id)
         return self._write_temp(".jpg", content)
 
     async def _record_live_clip(self, camera_id: str, duration_seconds: float) -> str:

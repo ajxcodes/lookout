@@ -373,3 +373,18 @@ def test_snapshot_ref_accepts_snake_case_aliases() -> None:
     assert ref.snapshot_id == "synthetic-snapshot-0002"
     assert ref.content_type == "image/jpeg"
     assert ref.expires_in == 60
+
+
+async def test_capture_snapshot_bytes_returns_jpeg_without_temp_file(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """TR-11: the bytes lane returns a validated JPEG and writes no temp path."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    manager = FakeStreamManager()
+    adapter = _adapter(manager=manager, snapshot_rest=False)
+
+    content = await adapter.capture_snapshot_bytes("front_door")
+
+    assert content == JPEG
+    assert manager.frame_calls == ["front_door"]
+    assert list(tmp_path.iterdir()) == []

@@ -42,6 +42,21 @@ def _rule_body(css: str, selector: str) -> str:
     return match.group(1)
 
 
+def _fn_body(source: str, name: str) -> str:
+    match = re.search(rf"(?m)^  {re.escape(name)}\([^)]*\)\s*\{{", source)
+    assert match is not None, f"missing method {name}"
+    brace = match.end() - 1
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace : index + 1]
+    raise AssertionError(f"unterminated function {name}")
+
+
 def test_control_overlay_keeps_all_existing_ids_without_duplicates() -> None:
     html = INDEX.read_text(encoding="utf-8")
     overlay_start = html.index('id="focus-control-overlay"')
@@ -248,17 +263,63 @@ def test_focus_stage_has_min_height_for_empty_selection() -> None:
     assert int(floor.group(1)) >= 180
 
 
-def test_control_bar_reveals_on_activity_and_hides_only_when_playing() -> None:
+def test_control_bar_hides_on_entry_for_a_still_snapshot_and_auto_hides_on_idle() -> None:
     app = APP.read_text(encoding="utf-8")
 
     assert "this.controlsIdleTimer = setTimeout(" in app
     assert "}, 3000);" in app
     assert "_autoHideAllowed()" in app
-    assert "this.isPlayerPlaying()" in app
-    assert "!this.controlsFocusWithin" in app
-    assert "!this.controlsHover" in app
+    auto_hide = _fn_body(app, "_autoHideAllowed")
+    # The idle timer applies to live playback *and* a still snapshot fallback.
+    assert "this.isPlayerPlaying() ||" in auto_hide
+    assert "this._snapshotFallbackVisible()" in auto_hide
+    assert "!this.controlsFocusWithin" in auto_hide
+    assert "!this.controlsHover" in auto_hide
     assert "controls-hidden" in app
     assert 'setAttribute("aria-hidden", String(!this.controlsVisible))' in app
+
+    # A still snapshot fallback starts with the bar hidden so its 43-44px top
+    # bar cannot cover the frame's top border. The reveal affordance is how the
+    # controls come back.
+    switch_body = _fn_body(app, "switchToFocus")
+    assert "stillSnapshot" in switch_body
+    assert "this.setControlsVisible(!stillSnapshot)" in switch_body
+
+
+def test_still_snapshot_has_a_real_reveal_affordance_outside_the_inert_bar() -> None:
+    app = APP.read_text(encoding="utf-8")
+    html = INDEX.read_text(encoding="utf-8")
+    css = CSS.read_text(encoding="utf-8")
+
+    # One dedicated control, hidden by default and marked up as an action.
+    assert html.count('id="focus-reveal-controls-btn"') == 1
+    button = html[html.index('id="focus-reveal-controls-btn"') - 120 :]
+    assert 'type="button"' in button[:260]
+    assert "aria-label=" in button[:260]
+    assert "hidden" in button[:260]
+
+    # JS wires it to revealControls and keeps its visibility in sync with the
+    # bar; it lives outside the (possibly inert) overlay so it stays actionable.
+    assert 'this.revealControlsBtn.addEventListener("click"' in app
+    assert "this.revealControls();" in app
+    sync = _fn_body(app, "_syncRevealControls")
+    assert "this.revealControlsBtn" in sync
+    assert "button.hidden = !show" in sync
+    assert "!this.controlsVisible" in sync
+    assert "this._cleanViewActive()" in sync
+
+    # Tapping the stage or the video surface also reveals a hidden bar.
+    bind = _fn_body(app, "bindControlAutoHide")
+    assert 'stage.addEventListener("click"' in bind
+    assert 'this.videoSurface.addEventListener("click"' in bind
+    assert "this.revealControls();" in bind
+    assert "if (!this.controlsVisible) {" in bind
+
+    # CSS anchors the affordance to the bottom edge, never the top border.
+    reveal_css = _rule_body(css, ".focus-reveal-controls")
+    assert "position: absolute" in reveal_css
+    assert "bottom:" in reveal_css
+    assert "top:" not in reveal_css
 
 
 def test_surface_tap_toggles_bar_but_bar_clicks_keep_it_visible() -> None:

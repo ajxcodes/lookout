@@ -1,0 +1,61 @@
+"""Tests for the pure relative frame-window policy."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from lookout.domain.frame_window import (
+    WindowPolicy,
+    evenly_spaced,
+    resolve_window,
+    sampling_interval,
+)
+
+
+def test_default_window_is_five_seconds_before_and_after() -> None:
+    anchor = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    window = resolve_window(anchor, [], WindowPolicy())
+    assert window.duration_seconds == 10.0
+    assert window.start == anchor - timedelta(seconds=5)
+    assert window.end == anchor + timedelta(seconds=5)
+
+
+def test_window_extends_to_cap_while_activity_continues() -> None:
+    anchor = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    activity = [anchor - timedelta(seconds=s) for s in range(6, 41)]
+    window = resolve_window(anchor, activity, WindowPolicy())
+    assert (anchor - window.start).total_seconds() == 30.0
+    assert window.extended_before == 25.0
+
+
+def test_window_stops_after_five_seconds_quiet() -> None:
+    anchor = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    short = [anchor - timedelta(seconds=s) for s in (6, 7, 8)]
+    window = resolve_window(anchor, short, WindowPolicy())
+    assert (anchor - window.start).total_seconds() == 10.0
+    assert window.extended_before == 5.0
+
+
+def test_post_side_extends_symmetrically() -> None:
+    anchor = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    activity = [anchor + timedelta(seconds=s) for s in range(1, 21)]
+    window = resolve_window(anchor, activity, WindowPolicy())
+    assert (window.end - anchor).total_seconds() == 20.0
+
+
+def test_sampling_interval_doubles_under_pressure() -> None:
+    assert sampling_interval(0.5, pressure=True) == 1.0
+    assert sampling_interval(0.5, pressure=False) == 0.5
+    assert sampling_interval(4.0, pressure=True) == 5.0
+
+
+def test_evenly_spaced_keeps_first_and_last() -> None:
+    items = list(range(100))
+    picked = evenly_spaced(items, 12)
+    assert len(picked) == 12
+    assert picked[0] == 0 and picked[-1] == 99
+
+
+def test_evenly_spaced_returns_all_when_count_covers_items() -> None:
+    assert evenly_spaced([1, 2, 3], 12) == [1, 2, 3]
+    assert evenly_spaced([1, 2, 3], 1) == [1, 2, 3]

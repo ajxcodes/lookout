@@ -190,7 +190,7 @@ def test_focus_stage_is_viewport_fitting_flex_column() -> None:
     assert "overflow: hidden" in rule
 
 
-def test_video_shrinks_while_panels_stay_visible() -> None:
+def test_panels_never_take_video_space() -> None:
     video_rule = _css_rule_body(".focus-stage .video-container")
 
     assert "flex: 1 1 auto" in video_rule
@@ -203,9 +203,16 @@ def test_video_shrinks_while_panels_stay_visible() -> None:
     panel_rule = _css_rule_body(".focus-stage .acoustic-panel")
     assert "flex: 0 0 auto" in panel_rule
 
+    # The AI card is an out-of-flow drawer, so showing it moves no video pixel.
     ai_rule = _css_rule_body(".focus-stage > .focus-ai-details-card")
+    assert "position: absolute" in ai_rule
     assert "max-height" in ai_rule
     assert "overflow-y: auto" in ai_rule
+    assert "flex: 0 1 auto" not in ai_rule
+
+    # A silent panel consumes zero layout height.
+    silent_rule = _css_rule_body(".video-container.acoustic-silent .acoustic-panel")
+    assert "display: none" in silent_rule
 
 
 def test_maximized_and_fullscreen_share_one_full_width_column() -> None:
@@ -289,3 +296,20 @@ def test_narrow_overlay_keeps_video_height_with_css_rule() -> None:
     assert "position: absolute" in rule
     assert "bottom: 0" in rule
     assert "backdrop-filter: blur" in rule
+
+
+# --- Debounced silence state -------------------------------------------------
+
+
+def test_visualizer_publishes_signal_transitions() -> None:
+    canvas = CANVAS_JS.read_text(encoding="utf-8")
+    app = APP_JS.read_text(encoding="utf-8")
+
+    assert "onSignalChange" in canvas
+    assert "SilenceLatch" in canvas
+    assert "_observeSignal(" in canvas
+    assert "audible: false" in canvas
+
+    assert "_handleAcousticSignal" in app
+    assert "_applyAcousticPresentation" in app
+    assert 'classList.toggle("acoustic-silent"' in app

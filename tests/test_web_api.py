@@ -4,7 +4,9 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 import pytest
+import respx
 from fastapi.testclient import TestClient
 
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
@@ -307,7 +309,7 @@ def test_list_entities_emits_emoji_for_all_sources(client: TestClient) -> None:
 
 
 def test_enrich_event_endpoint(client: TestClient) -> None:
-    """Verify POST /api/events/{event_id}/enrich runs Pass 2 clip enrichment."""
+    """Verify POST /api/events/{event_id}/enrich runs Pass 2 without false positives."""
     sample_frames = [
         "dog pet squatting elimination lawn",
         "dog pet squatting elimination lawn",
@@ -319,8 +321,9 @@ def test_enrich_event_endpoint(client: TestClient) -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == "event-2"
-    assert data["category"] == "pet_elimination"
-    assert data["metadata"]["sustained_elimination"] is True
+    # A bare box carries no pose evidence, so the event stays a known pet.
+    assert data["category"] == "known_pet"
+    assert data["metadata"]["sustained_elimination"] is False
 
     res_404 = client.post("/api/events/non-existent-event/enrich", json={"frames": []})
     assert res_404.status_code == 404
@@ -339,9 +342,51 @@ def test_enrich_event_endpoint_second_pass(client: TestClient) -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == "event-2"
-    # Enriched fields present in body
+    # Enriched fields present in body; cue-free frames never confirm elimination.
     assert "metadata" in data
-    assert data["metadata"].get("sustained_elimination") is True
+    assert data["metadata"].get("sustained_elimination") is False
+    assert data["category"] == "known_pet"
+
+
+def test_enrich_event_endpoint_confirmed_stub_classifier(
+    test_config: LookoutConfig, seeded_repo: InMemoryEventRepository
+) -> None:
+    """A confirmed structured stub classifier can promote the event in Pass 2."""
+    from lookout.adapters.light_ml import LightMLObjectDetector, PostureResult
+    from lookout.domain.service import EventProcessingService
+
+    class ConfirmedClassifier:
+        def classify_posture(self, _box, _evidence=None):
+            return PostureResult(
+                is_elimination=True,
+                posture="squatting",
+                confidence=0.9,
+                telemetry={
+                    "source": "keypoints",
+                    "reason": "confirmed_keypoints",
+                    "confirmed": True,
+                },
+                source="keypoints",
+                reason="confirmed_keypoints",
+                confirmed=True,
+            )
+
+    service = EventProcessingService(
+        repository=seeded_repo,
+        light_ml_detector=LightMLObjectDetector(pet_classifier=ConfirmedClassifier()),
+        pet_classifier=ConfirmedClassifier(),
+        config=test_config,
+    )
+    app = create_app(config=test_config, repository=seeded_repo, event_service=service)
+    with TestClient(app) as stub_client:
+        response = stub_client.post(
+            "/api/events/event-2/enrich",
+            json={"frames": ["dog pet f1", "dog pet f2", "dog pet f3"]},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["category"] == "pet_elimination"
+    assert data["metadata"]["sustained_elimination"] is True
 
 
 def test_entity_photo_upload_and_delete(client: TestClient) -> None:
@@ -465,3 +510,109 @@ def test_events_api_preserves_contract_and_exposes_abstain_reason(
         assert key in entry
     assert entry["category"] == "abstained"
     assert entry["metadata"]["abstain_reason"] == "unmapped_label"
+
+
+def test_camera_settings_patch_persists_detection_fields() -> None:
+    """TR-12: detection settings PATCH persists values and clears on explicit null."""
+    cfg = LookoutConfig(
+        cameras=[CameraConfig(id="front-door", name="Door", stream_url="rtsp://x/front")]
+    )
+    app = create_app(config=cfg, repository=InMemoryEventRepository())
+    client = TestClient(app)
+
+    response = client.patch(
+        "/api/cameras/front-door/settings",
+        json={
+            "detection_mode": "both",
+            "detection_interval_seconds": 6.0,
+            "detection_cooldown_seconds": 45.0,
+            "detection_clip_seconds": 12.0,
+            "detection_ai_enabled": False,
+        },
+    )
+    assert response.status_code == 200, response.text
+    camera = app.state.config.cameras[0]
+    assert camera.detection_mode == "both"
+    assert camera.detection_interval_seconds == 6.0
+    assert camera.detection_cooldown_seconds == 45.0
+    assert camera.detection_clip_seconds == 12.0
+    assert camera.detection_ai_enabled is False
+
+    cleared = client.patch(
+        "/api/cameras/front-door/settings",
+        json={
+            "detection_mode": None,
+            "detection_cooldown_seconds": None,
+            "detection_clip_seconds": None,
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+    camera = app.state.config.cameras[0]
+    assert camera.detection_mode is None
+    assert camera.detection_cooldown_seconds is None
+    assert camera.detection_clip_seconds is None
+
+
+def test_cameras_endpoint_merges_runtime_health(client: TestClient) -> None:
+    """TR-12: the camera card carries allowlisted per-camera health only."""
+    client.app.state.runtime_health_snapshot = {
+        "cameras": {
+            "front-porch": {
+                "last_event_at": "2026-12-10T06:00:00+00:00",
+                "last_event_age_seconds": 300.0,
+                "consecutive_failures": 2,
+                "retry_after_seconds": 30.0,
+                "backoff_active": True,
+                "silent": False,
+                "status": "degraded",
+                "error": "token=SECRET",
+            }
+        }
+    }
+    response = client.get("/api/cameras")
+
+    assert response.status_code == 200
+    cards = {card["id"]: card for card in response.json()["cameras"]}
+    health = cards["front-porch"]["health"]
+    assert health["backoff_active"] is True
+    assert health["last_event_age_seconds"] == 300.0
+    assert "error" not in health
+    assert "SECRET" not in str(health)
+
+
+@respx.mock
+def test_setup_test_ai_reports_http_error_for_4xx(client: TestClient) -> None:
+    """TR-13: a 4xx provider response is an error, not a validated success."""
+    route = respx.get("https://api.opencode.ai/v1/models").mock(return_value=httpx.Response(404))
+    response = client.post(
+        "/api/setup/test-ai",
+        json={"provider": "opencode", "api_key": "test-key"},
+    )
+
+    assert route.called
+    body = response.json()
+    assert body["status"] == "error"
+    assert "404" in body["message"]
+
+
+def test_setup_test_ai_rejects_unknown_provider(client: TestClient) -> None:
+    """TR-14: an unknown provider is never reported as accepted."""
+    response = client.post("/api/setup/test-ai", json={"provider": "nonsense"})
+
+    body = response.json()
+    assert body["status"] == "error"
+    assert "nonsense" in body["message"]
+
+
+def test_setup_test_ai_probes_local_edge_model(client: TestClient) -> None:
+    """TR-15: local_edge reports a missing model instead of lying; mock stays ok."""
+    missing = client.post(
+        "/api/setup/test-ai",
+        json={"provider": "local_edge", "model": "definitely-missing-198.onnx"},
+    )
+    body = missing.json()
+    assert body["status"] == "error"
+    assert "model" in body["message"].lower()
+
+    mock = client.post("/api/setup/test-ai", json={"provider": "mock"})
+    assert mock.json()["status"] == "ok"

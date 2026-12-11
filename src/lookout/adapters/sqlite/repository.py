@@ -1,13 +1,17 @@
 """SQLite event repository implementing EventRepositoryPort and ViewerApiPort."""
 
 import json
+import logging
 import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from lookout.adapters.sqlite.connection import SqliteConnectionManager
+from lookout.domain.event_filters import EventCountSummary
+from lookout.domain.histogram import EventHistogram, build_histogram
 from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
@@ -16,9 +20,129 @@ from lookout.domain.models import (
     InferenceProvenance,
     ThreatLevel,
 )
+from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
 from lookout.ports.egress import EventRepositoryPort
 from lookout.ports.ingress import ViewerApiPort
+
+logger = logging.getLogger(__name__)
+
+#: SQL predicate matching the doorbell ``ding`` metadata flag. ``json_extract``
+#: is already used by the schema's FTS triggers, and ``json_valid`` guards
+#: malformed rows.
+_DING_PREDICATE = (
+    "(json_valid(c.metadata_json) AND ("
+    "lower(json_extract(c.metadata_json, '$.kind')) = 'ding'"
+    " OR "
+    "lower(json_extract(c.metadata_json, '$.trigger')) = 'ding'"
+    "))"
+)
+
+
+def _in_clause(
+    column: str, values: Sequence[str], *, negate: bool = False
+) -> tuple[str, list[str]]:
+    """Build an ``IN`` (or ``NOT IN``) clause and its placeholder values."""
+    placeholders = ", ".join("?" for _ in values)
+    operator = "NOT IN" if negate else "IN"
+    return f"{column} {operator} ({placeholders})", list(values)
+
+
+def _build_event_query(
+    *,
+    camera_id: str | None = None,
+    camera_ids: Sequence[str] | None = None,
+    category: EventCategory | None = None,
+    categories: Sequence[EventCategory] | None = None,
+    exclude_categories: Sequence[EventCategory] | None = None,
+    min_threat: ThreatLevel | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    query: str | None = None,
+    zone_id: str | None = None,
+    entity: str | None = None,
+    metadata_kinds: Sequence[str] | None = None,
+    cursor: EventCursor | None = None,
+) -> tuple[str, list[str], list[Any]] | None:
+    """Build the shared from-clause/conditions/params for event queries.
+
+    Returns ``None`` when a full-text query sanitizes to no searchable tokens,
+    which callers translate to "no matching rows" without touching SQLite.
+    """
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    sanitized_query: str | None = None
+    if query is not None:
+        sanitized_query = _sanitize_fts_query(query)
+        if not sanitized_query:
+            return None
+
+    if sanitized_query is not None:
+        from_clause = "FROM camera_events c JOIN camera_events_fts fts ON c.id = fts.event_id"
+        conditions.append("camera_events_fts MATCH ?")
+        params.append(sanitized_query)
+    else:
+        from_clause = "FROM camera_events c"
+
+    if camera_id is not None:
+        conditions.append("c.camera_id = ?")
+        params.append(camera_id)
+    if camera_ids:
+        clause, values = _in_clause("c.camera_id", camera_ids)
+        conditions.append(clause)
+        params.extend(values)
+    if category is not None:
+        conditions.append("c.category = ?")
+        params.append(category.value)
+    if categories:
+        clause, values = _in_clause("c.category", [candidate.value for candidate in categories])
+        conditions.append(clause)
+        params.extend(values)
+    if exclude_categories:
+        clause, values = _in_clause(
+            "c.category",
+            [candidate.value for candidate in exclude_categories],
+            negate=True,
+        )
+        conditions.append(clause)
+        params.extend(values)
+    if min_threat is not None:
+        conditions.append("c.threat_level >= ?")
+        params.append(int(min_threat))
+    if metadata_kinds:
+        kinds = [str(kind).lower() for kind in metadata_kinds]
+        placeholders = ", ".join("?" for _ in kinds)
+        conditions.append(
+            "(json_valid(c.metadata_json) AND ("
+            f"lower(json_extract(c.metadata_json, '$.kind')) IN ({placeholders})"
+            " OR "
+            f"lower(json_extract(c.metadata_json, '$.trigger')) IN ({placeholders})"
+            "))"
+        )
+        params.extend(kinds)
+        params.extend(kinds)
+    if start_time is not None:
+        conditions.append("c.timestamp >= ?")
+        params.append(start_time.isoformat())
+    if end_time is not None:
+        conditions.append("c.timestamp <= ?")
+        params.append(end_time.isoformat())
+    if zone_id is not None:
+        conditions.append("c.zone_id = ?")
+        params.append(zone_id)
+    if entity is not None:
+        conditions.append(
+            "(c.resident_id = ? OR c.pet_id = ? OR c.vehicle_id = ?"
+            " OR c.matched_entities_json LIKE ?)"
+        )
+        params.extend([entity, entity, entity, f"%{entity}%"])
+    if cursor is not None:
+        conditions.append("(c.timestamp < ? OR (c.timestamp = ? AND c.id < ?))")
+        cursor_timestamp = cursor.timestamp.isoformat()
+        params.extend([cursor_timestamp, cursor_timestamp, cursor.event_id])
+
+    return from_clause, conditions, params
 
 
 def _sanitize_fts_query(raw_query: str) -> str:
@@ -166,11 +290,20 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
     native_provider = row["native_provider"] if "native_provider" in keys else None
     native_event_id = row["native_event_id"] if "native_event_id" in keys else None
 
+    raw_category = row["category"]
+    try:
+        category = EventCategory(raw_category)
+    except ValueError:
+        # A newer writer may persist a category this build does not know yet;
+        # degrade to ABSTAINED instead of failing the whole query.
+        logger.warning("Unknown stored event category %r; using ABSTAINED", raw_category)
+        category = EventCategory.ABSTAINED
+
     return CameraEvent(
         id=row["id"],
         camera_id=row["camera_id"],
         timestamp=ts,
-        category=EventCategory(row["category"]),
+        category=category,
         threat_level=ThreatLevel(row["threat_level"]),
         summary=row["summary"],
         metrics=_deserialize_metrics(row["metrics_json"]),
@@ -355,74 +488,256 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         offset: int = 0,
         zone_id: str | None = None,
         entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+        cursor: EventCursor | None = None,
     ) -> list[CameraEvent]:
         """Find events matching search criteria with pagination and optional FTS search."""
-        sanitized_query: str | None = None
-        if query is not None:
-            sanitized_query = _sanitize_fts_query(query)
-            if not sanitized_query:
-                return []
+        built = _build_event_query(
+            camera_id=camera_id,
+            camera_ids=camera_ids,
+            category=category,
+            categories=categories,
+            exclude_categories=exclude_categories,
+            min_threat=min_threat,
+            start_time=start_time,
+            end_time=end_time,
+            query=query,
+            zone_id=zone_id,
+            entity=entity,
+            metadata_kinds=metadata_kinds,
+            cursor=cursor,
+        )
+        if built is None:
+            return []
+        from_clause, conditions, params = built
 
         def _read(conn: sqlite3.Connection) -> list[CameraEvent]:
-            cursor = conn.cursor()
-            conditions: list[str] = []
-            params: list[Any] = []
-
-            if sanitized_query is not None:
-                from_clause = (
-                    "FROM camera_events c JOIN camera_events_fts fts ON c.id = fts.event_id"
-                )
-                conditions.append("camera_events_fts MATCH ?")
-                params.append(sanitized_query)
-            else:
-                from_clause = "FROM camera_events c"
-
-            if camera_id is not None:
-                conditions.append("c.camera_id = ?")
-                params.append(camera_id)
-            if category is not None:
-                conditions.append("c.category = ?")
-                params.append(category.value)
-            if min_threat is not None:
-                conditions.append("c.threat_level >= ?")
-                params.append(int(min_threat))
-            if start_time is not None:
-                conditions.append("c.timestamp >= ?")
-                params.append(start_time.isoformat())
-            if end_time is not None:
-                conditions.append("c.timestamp <= ?")
-                params.append(end_time.isoformat())
-            if zone_id is not None:
-                conditions.append("c.zone_id = ?")
-                params.append(zone_id)
-            if entity is not None:
-                conditions.append(
-                    "(c.resident_id = ? OR c.pet_id = ? OR c.vehicle_id = ?"
-                    " OR c.matched_entities_json LIKE ?)"
-                )
-                params.extend([entity, entity, entity, f"%{entity}%"])
-
+            cursor_row = conn.cursor()
             where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
             sql = (
                 f"SELECT c.* {from_clause} {where_clause} "
-                f"ORDER BY c.timestamp DESC LIMIT ? OFFSET ?;"
+                f"ORDER BY c.timestamp DESC, c.id DESC LIMIT ? OFFSET ?;"
             )
-            params.extend([limit, offset])
+            query_params = [*params, limit, offset]
 
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
+            cursor_row.execute(sql, query_params)
+            rows = cursor_row.fetchall()
             return [_row_to_event(row) for row in rows]
 
         return await self._manager.execute_read(_read)
 
-    async def count(self) -> int:
-        """Return total number of saved events."""
+    async def count(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> int:
+        """Return the number of saved events matching the supplied filters."""
+        built = _build_event_query(
+            camera_id=camera_id,
+            camera_ids=camera_ids,
+            category=category,
+            categories=categories,
+            exclude_categories=exclude_categories,
+            min_threat=min_threat,
+            start_time=start_time,
+            end_time=end_time,
+            query=query,
+            zone_id=zone_id,
+            entity=entity,
+            metadata_kinds=metadata_kinds,
+        )
+        if built is None:
+            return 0
+        from_clause, conditions, params = built
 
         def _read(conn: sqlite3.Connection) -> int:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM camera_events;")
+            where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            cursor.execute(f"SELECT COUNT(*) {from_clause} {where_clause};", params)
             row = cursor.fetchone()
             return int(row[0]) if row else 0
+
+        return await self._manager.execute_read(_read)
+
+    async def count_by_camera(
+        self,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> dict[str, int]:
+        """Return ``camera_id -> count`` for the same predicate as ``find``/``count``."""
+        built = _build_event_query(
+            camera_id=camera_id,
+            camera_ids=camera_ids,
+            category=category,
+            categories=categories,
+            exclude_categories=exclude_categories,
+            min_threat=min_threat,
+            start_time=start_time,
+            end_time=end_time,
+            query=query,
+            zone_id=zone_id,
+            entity=entity,
+            metadata_kinds=metadata_kinds,
+        )
+        if built is None:
+            return {}
+        from_clause, conditions, params = built
+
+        def _read(conn: sqlite3.Connection) -> dict[str, int]:
+            cursor = conn.cursor()
+            where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            sql = (
+                f"SELECT c.camera_id AS camera_id, COUNT(*) AS total_count "
+                f"{from_clause} {where_clause} GROUP BY c.camera_id;"
+            )
+            cursor.execute(sql, params)
+            return {str(row["camera_id"]): int(row["total_count"]) for row in cursor.fetchall()}
+
+        return await self._manager.execute_read(_read)
+
+    async def histogram(
+        self,
+        *,
+        start_time: datetime,
+        end_time: datetime,
+        bucket_count: int = 48,
+        camera_id: str | None = None,
+        category: EventCategory | None = None,
+        min_threat: ThreatLevel | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        categories: Sequence[EventCategory] | None = None,
+        exclude_categories: Sequence[EventCategory] | None = None,
+        metadata_kinds: Sequence[str] | None = None,
+    ) -> EventHistogram:
+        """Bucket the filtered window's timestamps for the 24-hour scrubber."""
+        built = _build_event_query(
+            camera_id=camera_id,
+            camera_ids=camera_ids,
+            category=category,
+            categories=categories,
+            exclude_categories=exclude_categories,
+            min_threat=min_threat,
+            start_time=start_time,
+            end_time=end_time,
+            query=query,
+            zone_id=zone_id,
+            entity=entity,
+            metadata_kinds=metadata_kinds,
+        )
+        if built is None:
+            return build_histogram([], start_time, end_time, bucket_count)
+        from_clause, conditions, params = built
+
+        def _read(conn: sqlite3.Connection) -> list[datetime]:
+            cursor = conn.cursor()
+            where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            cursor.execute(f"SELECT c.timestamp {from_clause} {where_clause};", params)
+            timestamps: list[datetime] = []
+            for row in cursor.fetchall():
+                timestamp = datetime.fromisoformat(row["timestamp"])
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=UTC)
+                timestamps.append(timestamp)
+            return timestamps
+
+        timestamps = await self._manager.execute_read(_read)
+        return build_histogram(timestamps, start_time, end_time, bucket_count)
+
+    async def count_summary(
+        self,
+        camera_id: str | None = None,
+        camera_ids: Sequence[str] | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        query: str | None = None,
+        zone_id: str | None = None,
+        entity: str | None = None,
+        min_threat: ThreatLevel | None = None,
+    ) -> EventCountSummary:
+        """Return the scope aggregate behind the per-chip counts contract."""
+        built = _build_event_query(
+            camera_id=camera_id,
+            camera_ids=camera_ids,
+            start_time=start_time,
+            end_time=end_time,
+            query=query,
+            zone_id=zone_id,
+            entity=entity,
+            min_threat=min_threat,
+        )
+        if built is None:
+            return EventCountSummary(
+                total=0,
+                by_category={},
+                doorbell=0,
+                threat_medium_or_higher=0,
+            )
+        from_clause, conditions, params = built
+
+        def _read(conn: sqlite3.Connection) -> EventCountSummary:
+            cursor = conn.cursor()
+            where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            sql = (
+                "SELECT c.category AS category, COUNT(*) AS total_count, "
+                "SUM(CASE WHEN c.threat_level >= ? THEN 1 ELSE 0 END) AS threat_count, "
+                f"SUM(CASE WHEN {_DING_PREDICATE} THEN 1 ELSE 0 END) AS doorbell_count "
+                f"{from_clause} {where_clause} GROUP BY c.category;"
+            )
+            cursor.execute(sql, [int(ThreatLevel.MEDIUM), *params])
+
+            by_category: dict[EventCategory, int] = {}
+            total = 0
+            doorbell = 0
+            threat_medium_or_higher = 0
+            for row in cursor.fetchall():
+                raw_category = row["category"]
+                try:
+                    category = EventCategory(raw_category)
+                except ValueError:
+                    logger.warning(
+                        "Unknown stored event category %r; folding into ABSTAINED",
+                        raw_category,
+                    )
+                    category = EventCategory.ABSTAINED
+                count = int(row["total_count"])
+                by_category[category] = by_category.get(category, 0) + count
+                total += count
+                if category == EventCategory.FALSE_POSITIVE:
+                    continue
+                threat_medium_or_higher += int(row["threat_count"] or 0)
+                doorbell += int(row["doorbell_count"] or 0)
+            return EventCountSummary(
+                total=total,
+                by_category=by_category,
+                doorbell=doorbell,
+                threat_medium_or_higher=threat_medium_or_higher,
+            )
 
         return await self._manager.execute_read(_read)
 

@@ -1,4 +1,4 @@
-"""TR-11/TR-12: fluid resizable events panel and capped Auto-Fit grid."""
+"""TR-11/TR-12: fluid resizable events panel and container-fitted Auto-Fit grid."""
 
 import re
 from pathlib import Path
@@ -55,20 +55,22 @@ def test_events_panel_width_is_fluid_and_resizable() -> None:
     assert "Math.min(900" in app
 
 
-def test_auto_fit_columns_capped_and_rows_stretch() -> None:
+def test_auto_fit_is_container_fitted_and_rows_fill_stage() -> None:
     css = CSS.read_text(encoding="utf-8")
 
+    container = _rule(css, ".live-grid-container")
+    assert "grid-template-rows: repeat(var(--grid-rows" in container
+    assert "height: 100%" in container
+    assert "min-height: 0" in container
+
     auto = _rule(css, ".live-grid-container.density-auto")
-    assert "auto-fit" not in auto
-    assert "grid-auto-rows" in auto
+    assert "repeat(var(--grid-cols" in auto
+
+    assert "minmax(200px, 1fr)" not in css
 
     wide = _media_blocks(css, "min-width: 1440px")
-    assert any(
-        ".live-grid-container.density-auto" in block and "repeat(3, minmax(0, 1fr))" in block
-        for block in wide
-    ), wide
+    assert not any(".live-grid-container.density-auto" in block for block in wide), wide
 
-    roomy = _media_blocks(css, "min-width: 961px")
-    assert any(".density-auto .tile-stage" in block and "flex: 1" in block for block in roomy), (
-        roomy
-    )
+    stage = _rule(css, ".live-grid-container .tile-stage")
+    assert "flex: 1 1 0" in stage
+    assert "min-height: 0" in stage

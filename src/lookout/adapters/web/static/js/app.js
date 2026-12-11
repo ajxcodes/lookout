@@ -2,16 +2,26 @@
  * Main Single Page Application controller for Lookout Web Viewer.
  */
 import { CameraSwitcher } from "./components/switcher.js";
+import { AiHealthBanner } from "./components/ai-health.js";
 import { LivePlayer } from "./components/live-player.js";
 import { EventPlayer } from "./components/event-player.js";
 import { LiveGrid } from "./components/live-grid.js";
 import { AcousticVisualizer } from "./components/acoustic-canvas.js";
 import { CategoryFilter } from "./components/filters.js";
+import { EventSearchBar } from "./components/event-search.js";
 import { TimelineList } from "./components/timeline.js";
 import { TimelineScrubber } from "./components/scrubber.js";
 import { SettingsModal } from "./components/settings-modal.js";
 import { ZoomController } from "./components/zoom-controller.js";
+import { CaptureController } from "./components/capture-controller.js";
+import { ToastCenter } from "./components/toast.js";
+import { EventActions } from "./components/event-actions.js";
+import { confirmDestructive } from "./components/confirm-dialog.js";
 import { resolveUrl } from "./utils/url.js";
+import { initTheme } from "./utils/theme.js";
+import { apiFetch, readErrorDetail } from "./utils/api.js";
+import { runMutation } from "./utils/mutation.js";
+import { ConnectionState } from "./utils/connection-state.js";
 import { buildCameraSettingsPayload } from "./utils/camera-settings.js";
 import {
   eventTimeWithLocalHint,
@@ -22,6 +32,8 @@ import {
   setDisplayTimezone,
 } from "./utils/timezone.js";
 import { liveUnavailableControlTitle } from "./utils/live-health.js";
+import { resolveAcousticPresentation } from "./utils/focus-layout.js";
+import { DialogController } from "./utils/dialog-controller.js";
 
 // AC10: labels live here so the viewer keeps a single, explicit vocabulary for
 // the universal camera-management controls rendered by LiveGrid.
@@ -31,13 +43,36 @@ const CAMERA_MANAGEMENT_LABELS = {
   authRequired: "Authentication required",
 };
 
+// One server page per request: scrolling asks for the next keyset page rather
+// than one unbounded request, and the cap stays below the route's 500 limit.
+const EVENTS_PAGE_LIMIT = 100;
+
+// Advanced event-search defaults: no text, no date window, no scope narrowing.
+const DEFAULT_EVENT_FILTERS = Object.freeze({
+  query: "",
+  preset: "any",
+  startTime: null,
+  endTime: null,
+  minThreat: null,
+  zoneId: "",
+  zoneName: "",
+  entity: "",
+});
+
 class LookoutApp {
   constructor() {
     this.cameras = [];
     this.events = [];
     this.eventsTotal = 0; // server total from /api/events (may exceed the loaded page)
+    this.nextCursor = null; // keyset cursor advertising the next older page
+    this.hasMore = false; // server says another page exists
+    this._loadingEvents = false;
+    this.scrubberHistogram = null; // server-side 24h density for the filtered window
+    this.sseScopeKey = null; // scope+chip key so reconnects are idempotent
+    this._sseLoadBuffer = null; // stream rows captured during a first-page load
     this.activeCamera = null;
     this.activeCategory = "all";
+    this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
     this.viewMode = "grid"; // Default primary main landing view
     this.sseEventSource = null;
     this.currentSettingsCamera = null;
@@ -48,8 +83,12 @@ class LookoutApp {
       eventsCollapsed: false,
       aiDetailsVisible: true,
       clockPinned: false,
+      cleanView: false,
     };
     this._acousticUserOverridden = false;
+    // Last published acoustic state: silence is the honest default until an
+    // analyser produces frames above the audibility floor.
+    this.acousticSignal = { audible: false, db: -60 };
     this.displayMenuOpen = false;
 
     // Session-only playback/control state (never persisted). Pause ownership
@@ -69,6 +108,9 @@ class LookoutApp {
 
   initElements() {
     this.switcherEl = document.getElementById("switcher-container");
+    this.aiDegradedBannerEl = document.getElementById("ai-degraded-banner");
+    this.aiDegradedTextEl = document.getElementById("ai-degraded-text");
+    this.dismissAiDegradedBtn = document.getElementById("dismiss-ai-degraded");
     this.liveGridSection = document.getElementById("live-grid-section");
     this.liveGridContainer = document.getElementById("live-grid-container");
     this.focusStage = document.getElementById("focus-stage");
@@ -80,6 +122,7 @@ class LookoutApp {
     this.focusSettingsBtn = document.getElementById("focus-settings-btn");
     this.returnToLiveBtn = document.getElementById("return-to-live-btn");
     this.densitySelect = document.getElementById("grid-density-select");
+    this.gridDensityControls = document.getElementById("grid-density-controls");
 
     this.liveVideo = document.getElementById("live-video");
     this.eventVideo = document.getElementById("event-video");
@@ -100,6 +143,11 @@ class LookoutApp {
     this.displayMenu = document.getElementById("display-menu");
     this.displayAiDetailsToggle = document.getElementById("display-ai-details-toggle");
     this.displayClockPinToggle = document.getElementById("display-clock-pin-toggle");
+    this.cleanViewToggle = document.getElementById("display-clean-view-toggle");
+    this.cleanViewExitBtn = document.getElementById("clean-view-exit-btn");
+    this.revealControlsBtn = document.getElementById("focus-reveal-controls-btn");
+    this.aiDetailsCloseBtn = document.getElementById("ai-details-close-btn");
+    this.aiDrawerScrim = document.getElementById("ai-drawer-scrim");
     this.eventsToggle = document.getElementById("events-panel-toggle");
     this.focusTimeReadout = document.getElementById("focus-time-readout");
     this.focusClockLocal = document.getElementById("focus-clock-local");
@@ -111,6 +159,7 @@ class LookoutApp {
     this.vuBarEl = document.getElementById("vu-bar");
     this.vuTextEl = document.getElementById("vu-db-text");
     this.filterBarEl = document.getElementById("filter-bar");
+    this.eventSearchBarEl = document.getElementById("event-search-bar");
     this.timelineEl = document.getElementById("timeline-list");
     this.timelineAside = document.querySelector(".timeline-section");
     this.jumpToEventsBtn = document.getElementById("jump-to-events-btn");
@@ -171,9 +220,72 @@ class LookoutApp {
     this.speed2x = document.getElementById("speed-2x");
     this.loopToggle = document.getElementById("loop-toggle");
     this.downloadBtn = document.getElementById("download-btn");
+
+    // Shared manual-capture controls (Focus) and toast stack.
+    this.captureSnapshotBtn = document.getElementById("capture-snapshot-btn");
+    this.captureRecordBtn = document.getElementById("capture-record-btn");
+    this.toastStack = document.getElementById("capture-toast-stack");
+    this.connectionPill = document.getElementById("connection-state-pill");
+    this.csSaveError = document.getElementById("cs-save-error");
+  }
+
+  _bindCaptureButtons() {
+    if (this.captureSnapshotBtn) {
+      this.captureSnapshotBtn.addEventListener("click", () =>
+        this.triggerCapture("snapshot")
+      );
+    }
+    if (this.captureRecordBtn) {
+      this.captureRecordBtn.addEventListener("click", () => this.triggerCapture("clip"));
+    }
+  }
+
+  triggerCapture(kind) {
+    const cam = this.activeCamera;
+    if (!cam || !this.captureController) return;
+    this.captureController.capture(cam.id, kind, {
+      duration: cam.record_duration || 10,
+    });
+  }
+
+  updateCaptureControls(cameraId, state) {
+    if (!this.activeCamera || this.activeCamera.id !== cameraId) return;
+    const busy = state.status !== "idle";
+    if (this.captureSnapshotBtn) {
+      this.captureSnapshotBtn.disabled = busy;
+      this.captureSnapshotBtn.textContent =
+        state.status === "snapshot" ? "📸 Capturing…" : "📸 Snapshot";
+    }
+    if (this.captureRecordBtn) {
+      this.captureRecordBtn.disabled = busy;
+      if (state.status === "clip") {
+        this.captureRecordBtn.textContent = `⏺ Recording… ${state.remaining}s`;
+      } else if (state.status === "processing") {
+        this.captureRecordBtn.textContent = "⏺ Finishing…";
+      } else {
+        this.captureRecordBtn.textContent = "⏺ Record clip";
+      }
+    }
   }
 
   initComponents() {
+    this.toastCenter = new ToastCenter({ container: this.toastStack });
+    this.connectionState = new ConnectionState({
+      pill: this.connectionPill,
+      onRetry: () => this._reconnectFeed(),
+      onStateChange: (state) => this._applyFeedState(state),
+    });
+    this.aiHealthBanner = new AiHealthBanner({
+      banner: this.aiDegradedBannerEl,
+      text: this.aiDegradedTextEl,
+      dismissButton: this.dismissAiDegradedBtn,
+    });
+    this.captureController = new CaptureController({ toastCenter: this.toastCenter });
+    this.captureController.subscribe((cameraId, state) =>
+      this.updateCaptureControls(cameraId, state)
+    );
+    this._bindCaptureButtons();
+
     this.liveGrid = new LiveGrid({
       container: this.liveGridContainer,
       densitySelector: this.densitySelect,
@@ -181,6 +293,7 @@ class LookoutApp {
       onRemoveCamera: (cam) => this.removeCamera(cam),
       onReauthenticateCamera: (cam) => this.reauthenticateCamera(cam),
       cameraManagementLabels: CAMERA_MANAGEMENT_LABELS,
+      captureController: this.captureController,
       onLiveStateChange: () => {
         // A tile gaining/losing playable media changes whether pause is honest.
         this.updateGlobalPauseButton();
@@ -192,6 +305,7 @@ class LookoutApp {
       canvasElement: this.canvasEl,
       vuBarElement: this.vuBarEl,
       vuTextElement: this.vuTextEl,
+      onSignalChange: (signal) => this._handleAcousticSignal(signal),
     });
 
     this.livePlayer = new LivePlayer({
@@ -231,6 +345,9 @@ class LookoutApp {
       onSelectCamera: (cam) => {
         this.activeCamera = cam;
         this.livePlayer.setCamera(cam);
+        if (this.captureController) {
+          this.updateCaptureControls(cam.id, this.captureController.stateFor(cam.id));
+        }
         this.applyLivePauseState();
         const isLiveRtc =
           cam.stream_mode === "live_rtc" ||
@@ -278,6 +395,16 @@ class LookoutApp {
       container: this.filterBarEl,
       onFilterChange: (catId) => {
         this.activeCategory = catId;
+        this.connectSse();
+        this.fetchEvents();
+      },
+    });
+
+    this.eventSearch = new EventSearchBar({
+      container: this.eventSearchBarEl,
+      onChange: (filters) => {
+        this.eventFilters = filters;
+        this.connectSse();
         this.fetchEvents();
       },
     });
@@ -287,23 +414,23 @@ class LookoutApp {
       onSelectEvent: (eventItem) => {
         this.playEvent(eventItem);
       },
-      onDeleteEvent: async (eventId) => {
-        await this.deleteEvent(eventId);
-      },
+      onDeleteEvent: (evt, meta) => this.deleteEvent(evt, meta),
+      onToggleBookmark: (evt, meta) => this.toggleBookmark(evt, meta),
+    });
+    this.timeline.setOnRetry(() => this.fetchEvents());
+    this.liveGrid.setOnRetry(() => this.fetchCameras());
+
+    this.eventActions = new EventActions({
+      timeline: this.timeline,
+      toastCenter: this.toastCenter,
+      onCommitted: (evt, ok) => this._afterEventDeleteCommitted(evt, ok),
     });
 
     if (this.scrubberEl) {
       this.scrubber = new TimelineScrubber({
         container: this.scrubberEl,
         onTimeSelect: (selectedTime) => {
-          const target = this.events.find(
-            (e) =>
-              Math.abs(new Date(e.timestamp).getTime() - selectedTime.getTime()) < 30 * 60 * 1000
-          );
-          if (target) {
-            this.timeline.setSelectedEvent(target.id);
-            this.playEvent(target);
-          }
+          this.resolveEventNearTime(selectedTime);
         },
       });
     }
@@ -311,11 +438,30 @@ class LookoutApp {
     this.settingsModal = new SettingsModal({
       modalBackdrop: this.settingsModalEl,
       onClose: () => {},
+      toastCenter: this.toastCenter,
+      confirmFn: confirmDestructive,
+      fetchImpl: apiFetch,
       onAiModeChanged: (mode) => {
         console.log("Runtime AI mode updated to:", mode);
+        this.refreshAiHealth();
       },
       onFocusViewChanged: (prefs) => this.updateFocusPreferences(prefs),
       onCamerasChanged: () => this.fetchCameras(),
+      onEntitiesChanged: (entities) => {
+        if (this.eventSearch) this.eventSearch.setEntities(entities);
+      },
+    });
+
+    this.cameraSettingsDialog = new DialogController({
+      dialog: this.cameraSettingsModal,
+      initialFocus: this.csCamName,
+      onClose: () => this._afterCameraSettingsClosed(),
+    });
+
+    this.addCameraDialog = new DialogController({
+      dialog: this.addCameraModal,
+      initialFocus: this.addCamName,
+      onClose: () => this._afterAddCameraClosed(),
     });
 
     const videoContainer = document.querySelector(".video-container");
@@ -384,8 +530,8 @@ class LookoutApp {
 
   /**
    * Cap the focus stage to the space actually available below the header,
-   * switcher and scrubber. The video then flex-shrinks while the controls,
-   * acoustic panel and AI card remain visible without page scrolling.
+   * switcher and scrubber. The video then flex-shrinks while any in-flow
+   * panel keeps its height, and the whole stage still fits the viewport.
    */
   fitFocusStage() {
     const stage = this.focusStage;
@@ -393,12 +539,20 @@ class LookoutApp {
     if (stage.classList.contains("maximized") || document.fullscreenElement === stage) {
       stage.classList.remove("is-fitted");
       stage.style.removeProperty("--focus-available-height");
+      this._syncControlBarScrollable();
       return;
     }
     const top = stage.getBoundingClientRect().top;
-    const available = Math.max(180, Math.round(window.innerHeight - top - 8));
+    const viewportHeight = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    const compact = typeof window.matchMedia === "function"
+      && window.matchMedia("(max-width: 960px)").matches;
+    const scrubber = this.scrubberEl ? this.scrubberEl.getBoundingClientRect().height : 0;
+    const reserved = compact ? Math.round(scrubber + 16) : 0;
+    const available = Math.max(180, Math.round(viewportHeight - top - 8 - reserved));
     stage.style.setProperty("--focus-available-height", `${available}px`);
     stage.classList.add("is-fitted");
+    this._syncAiDrawer();
+    this._syncControlBarScrollable();
   }
 
   /** Narrow screens keep the video tall by defaulting the acoustic panel to a
@@ -411,6 +565,30 @@ class LookoutApp {
     );
   }
 
+  /** Receive one debounced audible/silent transition from the visualizer. */
+  _handleAcousticSignal(signal) {
+    this.acousticSignal = signal && typeof signal === "object"
+      ? { audible: Boolean(signal.audible), db: Number(signal.db) }
+      : { audible: false, db: -60 };
+    this._applyAcousticPresentation();
+  }
+
+  /** Apply the silence/mode/user-override contract to the acoustic panel. */
+  _applyAcousticPresentation({ refit = true } = {}) {
+    const container = this.videoContainer || document.querySelector(".video-container");
+    if (!container) return;
+    const presentation = resolveAcousticPresentation({
+      mode: (this.focusPrefs || {}).acousticMode,
+      userOverridden: Boolean(this._acousticUserOverridden),
+      audible: Boolean((this.acousticSignal || {}).audible),
+    });
+    const wasCollapsed = container.classList.contains("acoustic-silent");
+    container.classList.toggle("acoustic-silent", presentation.collapsed);
+    const panel = container.querySelector(".acoustic-panel");
+    if (panel) panel.setAttribute("aria-hidden", String(presentation.collapsed));
+    if (refit && wasCollapsed !== presentation.collapsed) this.fitFocusStage();
+  }
+
   /** Read the persisted focus-view layout preferences, falling back safely. */
   readFocusPreferences() {
     const prefs = {
@@ -420,6 +598,7 @@ class LookoutApp {
       eventsCollapsed: false,
       aiDetailsVisible: true,
       clockPinned: false,
+      cleanView: false,
     };
     try {
       this._acousticUserOverridden =
@@ -439,6 +618,8 @@ class LookoutApp {
       if (aiDetails !== null) prefs.aiDetailsVisible = aiDetails !== "0";
       const clockPinned = localStorage.getItem("lookout_display_clock_pinned");
       if (clockPinned !== null) prefs.clockPinned = clockPinned === "1";
+      const cleanView = localStorage.getItem("lookout_clean_view");
+      if (cleanView !== null) prefs.cleanView = cleanView === "1";
     } catch (_) {}
     if (!this._acousticUserOverridden && this._isNarrowLayout()) {
       prefs.acousticMode = "overlay";
@@ -465,9 +646,11 @@ class LookoutApp {
         "acoustic-overlay",
         "acoustic-below",
         "acoustic-hidden",
-        "acoustic-collapsed"
+        "acoustic-collapsed",
+        "acoustic-silent"
       );
       container.classList.add(`acoustic-${prefs.acousticMode}`);
+      this._applyAcousticPresentation({ refit: false });
     }
     // One 3-state segmented control: exactly one of Overlay / Below / Hidden
     // is active. The mode class on .video-container drives the actual layout.
@@ -483,6 +666,7 @@ class LookoutApp {
     const aside = this.timelineAside || document.querySelector(".timeline-section");
     if (aside) aside.classList.toggle("collapsed", prefs.eventsCollapsed);
     if (this.viewerMain) this.viewerMain.classList.toggle("events-collapsed", prefs.eventsCollapsed);
+    this._syncDisplayContext();
 
     // Unified Display popover mirrors every preference into its controls.
     if (this.eventsToggle) {
@@ -493,16 +677,7 @@ class LookoutApp {
       this.eventsToggle.textContent = prefs.eventsCollapsed ? "▴ Expand" : "▾ Collapse / Expand";
     }
     if (this.displayAiDetailsToggle) {
-      const available = this._displayModeIsEvent();
-      this.displayAiDetailsToggle.disabled = !available;
-      this.displayAiDetailsToggle.setAttribute("aria-disabled", String(!available));
-      this.displayAiDetailsToggle.setAttribute("aria-pressed", String(Boolean(prefs.aiDetailsVisible)));
-      this.displayAiDetailsToggle.title = available
-        ? prefs.aiDetailsVisible
-          ? "Hide AI details for events"
-          : "Show AI details for events"
-        : "Available for events only";
-      this.displayAiDetailsToggle.textContent = prefs.aiDetailsVisible ? "✨ Show" : "✨ Hide";
+      this._syncAiDetailsToggle();
     }
     if (this.displayClockPinToggle) {
       this.displayClockPinToggle.setAttribute("aria-pressed", String(Boolean(prefs.clockPinned)));
@@ -515,12 +690,31 @@ class LookoutApp {
       this.focusControlOverlay.classList.toggle("time-readout-pinned", Boolean(prefs.clockPinned));
     }
     this._applyAiDetailsVisibility();
+    this._applyCleanView({ refit: false });
     this.updateTimeReadout();
 
     if (this.settingsModal && this.settingsModal.setFocusViewPreferences) {
       this.settingsModal.setFocusViewPreferences(prefs);
     }
     this.fitFocusStage();
+  }
+
+  /** Show only the Display rows that apply to the current view and media mode. */
+  _syncDisplayContext() {
+    const menu = this.displayMenu;
+    if (!menu) return;
+    const focus = this.viewMode === "focus";
+    const event = focus && this._displayModeIsEvent();
+    menu.querySelectorAll(".display-menu-row[data-context]").forEach((row) => {
+      const context = row.dataset.context;
+      const applies =
+        context === "any" || (context === "focus" && focus) || (context === "event" && event);
+      row.hidden = !applies;
+    });
+    const active = document.activeElement;
+    if (active && active !== document.body && active.closest(".display-menu-row[hidden]")) {
+      if (this.displayMenuBtn) this.displayMenuBtn.focus();
+    }
   }
 
   /** True when the focus bar is currently in event mode (AI details apply). */
@@ -530,6 +724,22 @@ class LookoutApp {
     );
   }
 
+  /** One source of truth for the AI details text, title and pressed state. */
+  _syncAiDetailsToggle() {
+    if (!this.displayAiDetailsToggle) return;
+    const available = this._displayModeIsEvent();
+    const visible = Boolean(this.focusPrefs && this.focusPrefs.aiDetailsVisible);
+    this.displayAiDetailsToggle.disabled = !available;
+    this.displayAiDetailsToggle.setAttribute("aria-disabled", String(!available));
+    this.displayAiDetailsToggle.setAttribute("aria-pressed", String(visible));
+    this.displayAiDetailsToggle.title = available
+      ? visible
+        ? "Hide AI details for events"
+        : "Show AI details for events"
+      : "Available for events only";
+    this.displayAiDetailsToggle.textContent = visible ? "✨ Hide" : "✨ Show";
+  }
+
   /** The AI card is owned by event-player.js; a class forces the user's
    *  Display choice without moving or restyling the card itself. */
   _applyAiDetailsVisibility() {
@@ -537,7 +747,57 @@ class LookoutApp {
     const show = Boolean(
       this.focusPrefs && this.focusPrefs.aiDetailsVisible && this._displayModeIsEvent()
     );
+    const wasHidden = this.aiDetailsCard.classList.contains("ai-details-hidden");
     this.aiDetailsCard.classList.toggle("ai-details-hidden", !show);
+    this._syncAiDrawer();
+    // Only an actual change can change layout; avoid a refit on every apply.
+    if (wasHidden === show) this.fitFocusStage();
+  }
+
+  /** Keep the drawer's scrim and close affordance in sync with its visibility.
+   *  The card is absolutely (desktop) or fixed (phone) positioned, so this can
+   *  never change the video's flex box. */
+  _syncAiDrawer() {
+    const card = this.aiDetailsCard;
+    if (!card) return;
+    const open = card.style.display !== "none" && !card.classList.contains("ai-details-hidden");
+    if (this.aiDrawerScrim) this.aiDrawerScrim.hidden = !(open && this._isNarrowLayout());
+    if (this.aiDetailsCloseBtn) this.aiDetailsCloseBtn.hidden = !open;
+  }
+
+  /** True while the explicit clean-view chrome hiding is active. */
+  _cleanViewActive() {
+    return Boolean(this.focusStage && this.focusStage.classList.contains("clean-view"));
+  }
+
+  /** Hide/reveal every overlay without moving the stage box or the scrubber. */
+  _applyCleanView({ refit = true, focus = false } = {}) {
+    const stage = this.focusStage;
+    if (!stage) return;
+    const on = Boolean(this.focusPrefs && this.focusPrefs.cleanView);
+    const wasActive = stage.classList.contains("clean-view");
+    stage.classList.toggle("clean-view", on);
+    if (this.cleanViewExitBtn) this.cleanViewExitBtn.hidden = !on;
+    this._syncRevealControls();
+    if (this.cleanViewToggle) {
+      this.cleanViewToggle.setAttribute("aria-pressed", String(on));
+      this.cleanViewToggle.title = on
+        ? "Show every control again"
+        : "Hide all controls for an unobstructed view";
+      this.cleanViewToggle.textContent = on ? "🫥 On" : "🫥 Off";
+    }
+    if (on) {
+      // The hidden bar is inert, so Tab can never enter invisible controls.
+      this.setControlsVisible(false);
+      this.disarmControlsIdleTimer();
+    } else if (wasActive) {
+      this.setControlsVisible(true);
+    }
+    if (focus) {
+      if (on && this.cleanViewExitBtn) this.cleanViewExitBtn.focus();
+      else if (!on && this.displayMenuBtn) this.displayMenuBtn.focus();
+    }
+    if (refit && wasActive !== on) this.fitFocusStage();
   }
 
   /** Merge, persist and immediately apply one or more focus preferences. */
@@ -574,6 +834,7 @@ class LookoutApp {
         "lookout_display_clock_pinned",
         this.focusPrefs.clockPinned ? "1" : "0"
       );
+      localStorage.setItem("lookout_clean_view", this.focusPrefs.cleanView ? "1" : "0");
     } catch (_) {}
     this.applyFocusPreferences();
   }
@@ -584,19 +845,12 @@ class LookoutApp {
   setPlayerMode(mode) {
     if (!this.focusControlOverlay) return;
     this.focusControlOverlay.setAttribute("data-mode", mode === "event" ? "event" : "live");
+    this._syncDisplayContext();
     this._applyAiDetailsVisibility();
-    if (this.displayAiDetailsToggle) {
-      const available = this._displayModeIsEvent();
-      this.displayAiDetailsToggle.disabled = !available;
-      this.displayAiDetailsToggle.setAttribute("aria-disabled", String(!available));
-      this.displayAiDetailsToggle.title = available
-        ? this.focusPrefs && this.focusPrefs.aiDetailsVisible
-          ? "Hide AI details for events"
-          : "Show AI details for events"
-        : "Available for events only";
-    }
+    this._syncAiDetailsToggle();
     this.updateTimeReadout();
     this.updatePlayerButtons();
+    this._syncControlBarScrollable();
   }
 
   _activeVideo() {
@@ -648,16 +902,47 @@ class LookoutApp {
     );
   }
 
-  /** Idle auto-hide is allowed only while media is playing and neither focus
-   *  nor hover is inside the control bar. */
+  /** True while the focus stage is honestly showing the snapshot fallback. */
+  _snapshotFallbackVisible() {
+    return Boolean(
+      this.viewMode === "focus" &&
+        this.snapshotOverlay &&
+        this.snapshotOverlay.style.display !== "none"
+    );
+  }
+
+  /** Idle auto-hide is allowed while media is playing (or a still snapshot
+   *  fallback is shown) and neither focus nor hover is inside the control bar.
+   *  The snapshot fallback is revealed on demand through the dedicated reveal
+   *  affordance, so it can hide again on the idle timer. */
   _autoHideAllowed() {
     return (
-      this.isPlayerPlaying() &&
+      (this.isPlayerPlaying() || this._snapshotFallbackVisible()) &&
       !this.controlsFocusWithin &&
       !this.controlsHover &&
       !this.displayMenuOpen &&
       !this._controlHasFocus()
     );
+  }
+
+  /** Keep the always-actionable reveal affordance in sync with the bar. It is
+   *  never inside the (possibly inert) control bar and sits at the bottom edge
+   *  so it can never cover the frame's top border. */
+  _syncRevealControls() {
+    const button = this.revealControlsBtn;
+    if (!button) return;
+    const show =
+      this.viewMode === "focus" && !this.controlsVisible && !this._cleanViewActive();
+    button.hidden = !show;
+  }
+
+  /** Mark the bar when its controls overflow so the fade affordance appears. */
+  _syncControlBarScrollable() {
+    const el = this.controlBarScroll;
+    if (!el) return;
+    const scrollable = el.scrollWidth > el.clientWidth + 2;
+    el.dataset.scrollable = scrollable ? "true" : "false";
+    if (!scrollable && el.scrollLeft !== 0) el.scrollLeft = 0;
   }
 
   setControlsVisible(visible) {
@@ -673,6 +958,7 @@ class LookoutApp {
       this._hideDisplayMenu();
       this.disarmControlsIdleTimer();
     }
+    this._syncRevealControls();
   }
 
   disarmControlsIdleTimer() {
@@ -692,6 +978,8 @@ class LookoutApp {
   }
 
   revealControls() {
+    // Clean view is explicit: pointer movement must not resurrect the bar.
+    if (this._cleanViewActive()) return;
     if (!this.controlsVisible) this.setControlsVisible(true);
     this.armControlsIdleTimer();
   }
@@ -700,6 +988,10 @@ class LookoutApp {
    *  never hide it - they only reset the idle timer. */
   toggleControls() {
     if (!this.focusControlOverlay) return;
+    if (this._cleanViewActive()) {
+      this.updateFocusPreferences({ cleanView: false });
+      return;
+    }
     if (this.focusControlOverlay.classList.contains("controls-hidden")) {
       this.revealControls();
     } else {
@@ -717,13 +1009,16 @@ class LookoutApp {
 
   openDisplayMenu() {
     if (!this.displayMenu || !this.displayMenuBtn) return;
+    this._syncDisplayContext();
     this.displayMenu.hidden = false;
     this.displayMenuBtn.setAttribute("aria-expanded", "true");
     this.displayMenuOpen = true;
     // Focus inside the menu (and displayMenuOpen itself) blocks auto-hide.
     this.revealControls();
     this.disarmControlsIdleTimer();
-    const first = this.displayMenu.querySelector("button:not(:disabled)");
+    const first = this.displayMenu.querySelector(
+      ".display-menu-row:not([hidden]) button:not(:disabled)"
+    );
     if (first) first.focus();
   }
 
@@ -863,6 +1158,11 @@ class LookoutApp {
       });
       stage.addEventListener("focusin", () => {
         if (this.viewMode !== "focus") return;
+        // Focusing the reveal affordance itself must not reveal (and hide) it
+        // before the user can activate it. Activating it is what reveals.
+        if (this.revealControlsBtn && document.activeElement === this.revealControlsBtn) {
+          return;
+        }
         this.controlsFocusWithin = Boolean(overlay && overlay.contains(document.activeElement));
         this.revealControls();
         if (this.controlsFocusWithin) this.disarmControlsIdleTimer();
@@ -876,11 +1176,52 @@ class LookoutApp {
         });
       });
     }
+    // Tapping/clicking the stage anywhere that is not an action reveals the
+    // bar. This keeps a still snapshot's controls reachable even when its
+    // decorative overlay is pointer-events:none and swallows nothing.
+    if (stage) {
+      stage.addEventListener("click", (event) => {
+        if (this.viewMode !== "focus" || this._cleanViewActive()) return;
+        const target = event.target;
+        if (
+          target &&
+          target.closest &&
+          target.closest("button, a[href], input, select, textarea, [role='button']")
+        ) {
+          return;
+        }
+        if (!this.controlsVisible) this.revealControls();
+      });
+    }
     if (this.videoSurface) {
       this.videoSurface.addEventListener("click", (event) => {
         if (this.viewMode !== "focus") return;
         event.stopPropagation();
+        // Clean view keeps its explicit exit-on-tap behavior.
+        if (this._cleanViewActive()) {
+          this.toggleControls();
+          return;
+        }
+        // A tap while the bar is hidden is always a reveal; a visible bar
+        // keeps the established toggle behavior.
+        if (!this.controlsVisible) {
+          this.revealControls();
+          return;
+        }
         this.toggleControls();
+      });
+    }
+    if (this.revealControlsBtn) {
+      this.revealControlsBtn.addEventListener("click", (event) => {
+        this.revealControls();
+        // A keyboard activation hands focus to the now-visible bar so the
+        // controls are immediately reachable; a pointer click keeps its place.
+        if (event.detail === 0) {
+          const first = this.focusControlOverlay
+            ? this.focusControlOverlay.querySelector("button:not(:disabled)")
+            : null;
+          if (first) first.focus();
+        }
       });
     }
     if (overlay) {
@@ -896,6 +1237,7 @@ class LookoutApp {
       });
     }
     document.addEventListener("keydown", (event) => this._handleSpaceKey(event));
+    document.addEventListener("keydown", (event) => this._handleCleanViewKey(event));
   }
 
   _bindNarrowAcousticDefault() {
@@ -923,7 +1265,7 @@ class LookoutApp {
     const btn = this.globalPauseBtn;
     if (!btn || !this.liveGrid) return;
     const paused = this.liveGrid.globalPaused;
-    const label = paused ? "Resume all live streams" : "Pause all live streams";
+    const label = paused ? "Resume Live" : "Pause Live";
     // No camera currently has playable live media (e.g. all tiles are in
     // snapshot fallback): the global pause must not pretend to do anything.
     const hasPlayable =
@@ -1047,12 +1389,72 @@ class LookoutApp {
     }
   }
 
+  /** True while a modal/dialog layer is open. Global viewer shortcuts must
+   *  never fire underneath it (the modal owns Escape and every printable key). */
+  _modalOpen() {
+    const dialogs = document.querySelectorAll(
+      "[role='dialog'][aria-modal='true'], dialog[open], .modal-backdrop.open"
+    );
+    return Array.from(dialogs).some((dialog) => {
+      if (dialog.hidden) return false;
+      return (
+        dialog.open === true ||
+        dialog.classList.contains("open") ||
+        dialog.style.display === "flex"
+      );
+    });
+  }
+
+  /** Esc leaves clean view / closes the phone drawer; `c` toggles clean view.
+   *  Never steals keys from inputs, editable content, an open modal, or
+   *  modifier shortcuts. */
+  _handleCleanViewKey(event) {
+    if (this.viewMode !== "focus") return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (this._modalOpen()) return;
+    const active = document.activeElement;
+    if (
+      active &&
+      (active.isContentEditable ||
+        (active.closest &&
+          active.closest("input, textarea, select, [contenteditable='true']")))
+    ) {
+      return;
+    }
+    if (event.key === "Escape") {
+      if (this._cleanViewActive()) {
+        event.preventDefault();
+        this.updateFocusPreferences({ cleanView: false });
+        this._applyCleanView({ focus: true });
+        return;
+      }
+      const drawerOpen = Boolean(
+        this.aiDetailsCard &&
+          this.aiDetailsCard.style.display !== "none" &&
+          !this.aiDetailsCard.classList.contains("ai-details-hidden")
+      );
+      if (drawerOpen && this._isNarrowLayout()) {
+        event.preventDefault();
+        this.updateFocusPreferences({ aiDetailsVisible: false });
+        if (this.displayMenuBtn) this.displayMenuBtn.focus();
+      }
+      return;
+    }
+    if (event.key === "c" || event.key === "C") {
+      event.preventDefault();
+      const on = !this._cleanViewActive();
+      this.updateFocusPreferences({ cleanView: on });
+      this._applyCleanView({ focus: true });
+    }
+  }
+
   bindGlobalEvents() {
     this.restoreFocusPreferences();
     this.bindControlAutoHide();
     this.bindDisplayMenu();
     this.bindTimeReadout();
     this._bindNarrowAcousticDefault();
+    this._syncViewModeAffordances();
 
     if (this.viewGridBtn) {
       this.viewGridBtn.addEventListener("click", () => this.switchToGrid());
@@ -1115,6 +1517,29 @@ class LookoutApp {
     // when entering or leaving native fullscreen.
     window.addEventListener("resize", () => this.fitFocusStage());
     document.addEventListener("fullscreenchange", () => this.fitFocusStage());
+    // Dynamic browser toolbars shrink innerHeight late; visualViewport is the
+    // honest height when it exists.
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", () => this.fitFocusStage());
+    }
+
+    // A vertical wheel over the overflowing control bar reaches the clipped
+    // controls instead of scrolling the page underneath it.
+    if (this.controlBarScroll) {
+      this.controlBarScroll.addEventListener(
+        "wheel",
+        (event) => {
+          const el = this.controlBarScroll;
+          if (!el || el.scrollWidth <= el.clientWidth + 2) return;
+          const delta = event.deltaY !== 0 ? event.deltaY : event.deltaX;
+          if (!delta) return;
+          event.preventDefault();
+          el.scrollLeft += delta;
+        },
+        { passive: false }
+      );
+    }
+    this._syncControlBarScrollable();
 
     // Camera settings modal handlers
     if (this.csCloseBtn) {
@@ -1127,11 +1552,10 @@ class LookoutApp {
       this.csSaveBtn.addEventListener("click", () => this.saveCameraSettings());
     }
     if (this.csRemoveBtn) {
-      this.csRemoveBtn.addEventListener("click", () => {
-        if (this.currentSettingsCamera) {
-          this.removeCamera(this.currentSettingsCamera);
-          this.closeCameraSettings();
-        }
+      this.csRemoveBtn.addEventListener("click", async () => {
+        if (!this.currentSettingsCamera) return;
+        const removed = await this.removeCamera(this.currentSettingsCamera);
+        if (removed) this.closeCameraSettings();
       });
     }
     if (this.csReauthBtn) {
@@ -1189,6 +1613,38 @@ class LookoutApp {
       });
     }
 
+    // Explicit clean view: the menu closes itself, the bar goes inert, and the
+    // exit affordance takes focus so keyboard users are never stranded.
+    if (this.cleanViewToggle) {
+      this.cleanViewToggle.addEventListener("click", () => {
+        const on = !(this.focusPrefs && this.focusPrefs.cleanView);
+        this.closeDisplayMenu({ returnFocus: false, rearm: false });
+        this.updateFocusPreferences({ cleanView: on });
+        this._applyCleanView({ focus: true });
+      });
+    }
+    if (this.cleanViewExitBtn) {
+      this.cleanViewExitBtn.addEventListener("click", () => {
+        this.updateFocusPreferences({ cleanView: false });
+        this._applyCleanView({ focus: true });
+      });
+    }
+
+    // The AI drawer closes through the same single source of truth as the
+    // Display toggle: the persisted "AI details visible" preference.
+    if (this.aiDetailsCloseBtn) {
+      this.aiDetailsCloseBtn.addEventListener("click", () => {
+        this.updateFocusPreferences({ aiDetailsVisible: false });
+        if (this.displayMenuBtn) this.displayMenuBtn.focus();
+      });
+    }
+    if (this.aiDrawerScrim) {
+      this.aiDrawerScrim.addEventListener("click", () => {
+        this.updateFocusPreferences({ aiDetailsVisible: false });
+        if (this.displayMenuBtn) this.displayMenuBtn.focus();
+      });
+    }
+
     // Narrow layouts: jump straight to events instead of scrolling past every tile.
     if (this.jumpToEventsBtn) {
       this.jumpToEventsBtn.addEventListener("click", () => {
@@ -1208,10 +1664,12 @@ class LookoutApp {
         return Math.max(280, Math.min(max, px));
       };
       const setPanelWidth = (px) => {
-        this.viewerMain.style.setProperty(
-          "--events-panel-width",
-          `${Math.round(clampPanelWidth(px))}px`
-        );
+        const width = Math.round(clampPanelWidth(px));
+        this.viewerMain.style.setProperty("--events-panel-width", `${width}px`);
+        if (this.eventsResizeHandle) {
+          this.eventsResizeHandle.setAttribute("aria-valuenow", String(width));
+          this.eventsResizeHandle.setAttribute("aria-valuetext", `${width} pixels`);
+        }
       };
       let startX = 0;
       let startWidth = 0;
@@ -1231,6 +1689,7 @@ class LookoutApp {
         if (this.eventsResizeHandle.hasPointerCapture && this.eventsResizeHandle.hasPointerCapture(e.pointerId)) {
           this.eventsResizeHandle.releasePointerCapture(e.pointerId);
         }
+        this.fitFocusStage();
       };
       this.eventsResizeHandle.addEventListener("pointerup", endResize);
       this.eventsResizeHandle.addEventListener("pointercancel", endResize);
@@ -1241,6 +1700,19 @@ class LookoutApp {
         const current = aside ? aside.getBoundingClientRect().width : 320;
         setPanelWidth(current + (e.key === "ArrowLeft" ? 16 : -16));
       });
+
+      // Seed the separator's value from the measured panel so its first
+      // announced value matches what is on screen. A collapsed panel is
+      // measured at its full width, so leave the stored width untouched then.
+      const initialAside = this.timelineAside || document.querySelector(".timeline-section");
+      const initialWidth = initialAside ? initialAside.getBoundingClientRect().width : 0;
+      if (!this.focusPrefs.eventsCollapsed && window.innerWidth > 960) {
+        // Seed only the announced value; writing the CSS var here would pin the
+        // inline width and stop the panel from tracking viewport resizes.
+        const seededWidth = Math.round(clampPanelWidth(initialWidth || 380));
+        this.eventsResizeHandle.setAttribute("aria-valuenow", String(seededWidth));
+        this.eventsResizeHandle.setAttribute("aria-valuetext", `${seededWidth} pixels`);
+      }
     }
 
     if (this.addCameraBtn) {
@@ -1257,8 +1729,12 @@ class LookoutApp {
       item.addEventListener("click", () => {
         const action = item.dataset.action;
         if (this.addCameraDropdown) this.addCameraDropdown.classList.remove("open");
-        if (action === "camera") this.openAddCameraModal();
-        else if (action === "provider") {
+        if (action === "camera") {
+          // The menu item disappears with the dropdown, so the visible "+"
+          // trigger is the control that can receive focus back on close.
+          if (this.addCameraBtn) this.addCameraBtn.focus();
+          this.openAddCameraModal();
+        } else if (action === "provider") {
           // Route to settings modal integrations tab
           if (this.settingsModal) this.settingsModal.open();
         }
@@ -1326,6 +1802,26 @@ class LookoutApp {
         this.checkDeepLink(`?camera_id=${encodeURIComponent(e.data.camera)}`);
       }
     });
+
+    // Connection truth is browser truth: an offline event wins over any open
+    // stream, and a pending deferred delete is committed before the page hides.
+    window.addEventListener("offline", () => this.connectionState.wentOffline());
+    window.addEventListener("online", () => this.connectionState.wentOnline());
+    window.addEventListener("pagehide", () => this.eventActions.flush());
+  }
+
+  /** Mark the timeline stale whenever the feed is not actually Live. */
+  _applyFeedState(state) {
+    if (!this.timelineEl) return;
+    const feedLive = state === "live";
+    this.timelineEl.classList.toggle("is-stale", !feedLive);
+  }
+
+  /** Re-open the stream after the browser regains connectivity. */
+  _reconnectFeed() {
+    this.sseScopeKey = null;
+    this.connectSse();
+    this.fetchEvents();
   }
 
   returnToLive() {
@@ -1345,23 +1841,39 @@ class LookoutApp {
     this.suspendEventAudio();
     const aiDetails = document.getElementById("focus-ai-details-card");
     if (aiDetails) aiDetails.style.display = "none";
+    this._syncAiDrawer();
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
     if (this.timeline) this.timeline.setSelectedEvent(null);
     if (this.zoomController) this.zoomController.resetZoom(false);
     this.switchToFocus(this.activeCamera, { autoStartLive: true, fetchTimeline: false });
   }
 
+  /** Reflect the view mode in the Grid/Focus toggle: accent style + ARIA. */
+  _syncViewModeAffordances() {
+    const isGrid = this.viewMode === "grid";
+    if (this.viewGridBtn) {
+      this.viewGridBtn.classList.toggle("active", isGrid);
+      this.viewGridBtn.setAttribute("aria-pressed", String(isGrid));
+    }
+    if (this.viewFocusBtn) {
+      this.viewFocusBtn.classList.toggle("active", !isGrid);
+      this.viewFocusBtn.setAttribute("aria-pressed", String(!isGrid));
+    }
+    if (this.gridDensityControls) this.gridDensityControls.hidden = !isGrid;
+  }
+
   switchToGrid() {
     this.viewMode = "grid";
+    this._syncViewModeAffordances();
     if (this.zoomController) this.zoomController.resetZoom(false);
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
     const aiDetails = document.getElementById("focus-ai-details-card");
     if (aiDetails) aiDetails.style.display = "none";
+    this._syncAiDrawer();
     if (this.liveGridSection) this.liveGridSection.style.display = "block";
     if (this.focusStage) this.focusStage.style.display = "none";
+    this._syncRevealControls();
     if (this.viewerMain) this.viewerMain.style.display = "grid";
-    if (this.viewGridBtn) this.viewGridBtn.classList.add("active");
-    if (this.viewFocusBtn) this.viewFocusBtn.classList.remove("active");
     this.cameraSwitcher.setMode("grid");
     this.livePlayer.stopLive();
     if (this.eventPlayer) {
@@ -1379,13 +1891,12 @@ class LookoutApp {
 
   switchToFocus(cam = null, { autoStartLive = true, fetchTimeline = true } = {}) {
     this.viewMode = "focus";
+    this._syncViewModeAffordances();
     this.setPlayerMode(autoStartLive ? "live" : this.currentEventItem ? "event" : "live");
     if (this.zoomController) this.zoomController.resetZoom(false);
     if (this.liveGridSection) this.liveGridSection.style.display = "none";
     if (this.focusStage) this.focusStage.style.display = "flex";
     if (this.viewerMain) this.viewerMain.style.display = "grid";
-    if (this.viewGridBtn) this.viewGridBtn.classList.remove("active");
-    if (this.viewFocusBtn) this.viewFocusBtn.classList.add("active");
     this.cameraSwitcher.setMode("focus");
 
     const targetCam =
@@ -1394,6 +1905,12 @@ class LookoutApp {
       this.activeCamera = targetCam;
       this.cameraSwitcher.setActiveCamera(targetCam.id);
       this.livePlayer.setCamera(targetCam);
+      if (this.captureController) {
+        this.updateCaptureControls(
+          targetCam.id,
+          this.captureController.stateFor(targetCam.id)
+        );
+      }
       const isLiveRtc =
         targetCam.stream_mode === "live_rtc" ||
         targetCam.provider_badge === "wyze" ||
@@ -1427,7 +1944,13 @@ class LookoutApp {
     this.loadSdCoverage(targetCam || null);
     // Mirror the effective per-camera pause state onto the focus player.
     this.applyLivePauseState();
-    this.setControlsVisible(true);
+    // A still snapshot fallback has nothing to pause or scrub: starting with
+    // the bar over the frame is exactly the "top 43px is covered" complaint.
+    // Live and event media keep the bar visible on entry; the dedicated reveal
+    // affordance (bottom edge, never over the top border) brings it back.
+    const stillSnapshot =
+      autoStartLive && this._snapshotFallbackVisible() && !this.isPlayerPlaying();
+    this.setControlsVisible(!stillSnapshot);
     // Re-apply saved layout preferences each time focus view is entered.
     this.applyFocusPreferences();
     this.fitFocusStage();
@@ -1449,7 +1972,7 @@ class LookoutApp {
     });
     try {
       const response = await fetch(
-        `/api/cameras/${encodeURIComponent(cam.id)}/sd_coverage?${params.toString()}`,
+        resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/sd_coverage?${params.toString()}`),
       );
       if (!response.ok) {
         this.hideSdCoverage();
@@ -1504,6 +2027,8 @@ class LookoutApp {
     this.resumeEventAudio();
     this.eventPlayer.loadEvent(eventItem);
     this.eventPlayer.setMuted(this.eventMuted);
+    this._applyAiDetailsVisibility();
+    this._syncAiDrawer();
 
     if (cameraChanged || modeChanged) {
       await this.fetchEvents();
@@ -1528,16 +2053,31 @@ class LookoutApp {
     this.fitFocusStage();
   }
 
-  async deleteEvent(eventId) {
-    try {
-      const res = await fetch(resolveUrl(`/api/events/${encodeURIComponent(eventId)}`), {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        this.timeline.removeEvent(eventId);
-      }
-    } catch (err) {
-      console.error("Failed to delete event:", err);
+  /** Delegate event deletion to the deferred, confirm-gated action owner. */
+  async deleteEvent(eventItem, meta) {
+    return this.eventActions.requestDelete(eventItem, meta);
+  }
+
+  async toggleBookmark(eventItem, meta) {
+    return this.eventActions.toggleBookmark(eventItem, meta);
+  }
+
+  /** Refresh aggregates and playback after a deferred delete settles. */
+  _afterEventDeleteCommitted(eventItem, ok) {
+    if (!ok) return;
+    this.events = this.timeline.events;
+    this.eventsTotal = Math.max(0, this.eventsTotal - 1);
+    this.fetchCameraCounts();
+    this.fetchFilterCounts();
+    this.fetchScrubberHistogram();
+    if (
+      this.currentEventItem &&
+      eventItem &&
+      this.currentEventItem.id === eventItem.id
+    ) {
+      this.currentEventItem = null;
+      this.timeline.setSelectedEvent(null);
+      this.returnToLive();
     }
   }
 
@@ -1545,52 +2085,21 @@ class LookoutApp {
   // (see components/camera-management.js) rather than attached after the fact
   // with a selector that did not match the real `.camera-grid-tile` elements.
 
-  async addCamera() {
-    try {
-      const id = window.prompt("Camera ID:");
-      if (!id) return;
-      const name = window.prompt("Display name:", id) || id;
-      const streamUrl = window.prompt("Stream URL (rtsp/http/https/ring/wyze):");
-      if (!streamUrl) return;
-      const provider = window.prompt("Native provider (ring/wyze/blank for generic):", "") || null;
-      const nativeDeviceId = provider ? window.prompt("Native device id:", "") || null : null;
-      const body = {
-        id: id.trim(),
-        name: name.trim(),
-        stream_url: streamUrl.trim(),
-        camera_type: provider || "generic",
-      };
-      if (provider) {
-        body.native_provider = provider.trim();
-        if (nativeDeviceId) body.native_device_id = nativeDeviceId.trim();
-      }
-      const res = await fetch(resolveUrl("/api/cameras"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) await this.fetchCameras();
-      else {
-        const data = await res.json().catch(() => ({}));
-        window.alert(data.detail || "Failed to add camera");
-      }
-    } catch (err) {
-      console.warn("Camera add failed:", err);
-    }
-  }
-
   async removeCamera(cam) {
     if (!window.confirm(`Remove camera '${cam.name || cam.id}'? Recorded history is kept.`)) {
-      return;
+      return false;
     }
-    try {
-      const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}`), {
-        method: "DELETE",
-      });
-      if (res.ok) await this.fetchCameras();
-    } catch (err) {
-      console.warn("Camera removal failed:", err);
-    }
+    const result = await runMutation({
+      label: `Remove camera ${cam.name || cam.id}`,
+      path: `api/cameras/${encodeURIComponent(cam.id)}`,
+      options: { method: "DELETE" },
+      fetchImpl: apiFetch,
+      toastCenter: this.toastCenter,
+      successMessage: `Removed ${cam.name || cam.id}`,
+      retry: true,
+    });
+    if (result.ok) await this.fetchCameras();
+    return result.ok;
   }
 
   toggleFullscreen() {
@@ -1606,10 +2115,13 @@ class LookoutApp {
     const stage = this.focusStage;
     if (!stage) return;
     stage.classList.toggle("maximized");
-    if (stage.classList.contains("maximized")) {
-      if (this.maximizeBtn) this.maximizeBtn.textContent = "( ) Restore";
-    } else {
-      if (this.maximizeBtn) this.maximizeBtn.textContent = "( ) Maximize";
+    const maximized = stage.classList.contains("maximized");
+    if (this.maximizeBtn) {
+      this.maximizeBtn.textContent = maximized ? "⤢ Restore" : "⤢ Maximize";
+      this.maximizeBtn.dataset.icon = maximized ? "⤡" : "⤢";
+      const label = maximized ? "Restore from maximize" : "Maximize in app";
+      this.maximizeBtn.setAttribute("aria-label", label);
+      this.maximizeBtn.title = label;
     }
     this.fitFocusStage();
   }
@@ -1617,6 +2129,10 @@ class LookoutApp {
   openCameraSettings(cam) {
     this.currentSettingsCamera = cam || null;
     if (!this.cameraSettingsModal) return;
+    if (this.csSaveError) {
+      this.csSaveError.hidden = true;
+      this.csSaveError.textContent = "";
+    }
     if (cam) {
       if (this.csCamName) this.csCamName.value = cam.name || "";
       if (this.csCamLocation) this.csCamLocation.value = cam.location || "";
@@ -1659,13 +2175,24 @@ class LookoutApp {
     }
     this.cameraSettingsModal.style.display = "flex";
     this.cameraSettingsModal.classList.add("open");
+    if (this.cameraSettingsDialog) this.cameraSettingsDialog.open();
   }
 
   closeCameraSettings() {
     if (!this.cameraSettingsModal) return;
+    if (this.cameraSettingsDialog) {
+      this.cameraSettingsDialog.close();
+      return;
+    }
     this.cameraSettingsModal.classList.remove("open");
-    this.cameraSettingsModal.style.display = "none";
+    this.cameraSettingsModal.hidden = true;
+    this.cameraSettingsModal.inert = true;
+    this._afterCameraSettingsClosed();
+  }
+
+  _afterCameraSettingsClosed() {
     this.currentSettingsCamera = null;
+    this.cameraSettingsModal.style.display = "none";
   }
 
   async loadMotionTagSupport(cam) {
@@ -1755,7 +2282,21 @@ class LookoutApp {
 
   async saveCameraSettings() {
     const cam = this.currentSettingsCamera;
-    if (!cam) return;
+    if (!cam || this._savingCameraSettings) return;
+    this._savingCameraSettings = true;
+    const saveBtn = this.csSaveBtn;
+    const originalLabel = saveBtn ? saveBtn.textContent : "Save";
+    const saveErrorEl =
+      this.csSaveError || document.getElementById("cs-save-error");
+    if (saveErrorEl) {
+      saveErrorEl.hidden = true;
+      saveErrorEl.textContent = "";
+    }
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving…";
+    }
+
     const payload = buildCameraSettingsPayload({
       name: this.csCamName ? this.csCamName.value : undefined,
       location: this.csCamLocation ? this.csCamLocation.value : undefined,
@@ -1770,93 +2311,144 @@ class LookoutApp {
       notifyPass2: this.csCamNotifyPass2 ? this.csCamNotifyPass2.checked : undefined,
       icon: this.csCamIcon ? this.csCamIcon.value : undefined,
     });
+
     try {
-      const res = await fetch(resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/settings`), {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      const result = await runMutation({
+        label: "Save camera settings",
+        path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
+        options: {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        fetchImpl: apiFetch,
+        toastCenter: this.toastCenter,
+        control: null,
+        showProgress: false,
       });
-      if (res.ok) await this.fetchCameras();
-    } catch (err) {
-      console.warn("Camera settings save failed:", err);
-    }
-    if (
-      this.csMotionTagGroup &&
-      this.csMotionTagGroup.style.display !== "none" &&
-      this.csCamMotionTag &&
-      this.csCamMotionTag.checked !== this._motionTagBaseline
-    ) {
-      try {
-        const mtRes = await fetch(
-          resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/motion_tag`),
-          {
+      if (!result.ok) {
+        if (saveErrorEl) {
+          saveErrorEl.textContent =
+            (result.error && result.error.message) || "Couldn't save camera settings.";
+          saveErrorEl.hidden = false;
+        }
+        return;
+      }
+
+      const failures = [];
+      if (
+        this.csMotionTagGroup &&
+        this.csMotionTagGroup.style.display !== "none" &&
+        this.csCamMotionTag &&
+        this.csCamMotionTag.checked !== this._motionTagBaseline
+      ) {
+        const mtResult = await runMutation({
+          label: "Motion tagging",
+          path: `api/cameras/${encodeURIComponent(cam.id)}/motion_tag`,
+          options: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: this.csCamMotionTag.checked }),
-          }
-        );
-        if (mtRes.ok) {
-          const mtData = await mtRes.json();
-          cam.motion_tag_enabled = mtData.enabled === true;
+          },
+          fetchImpl: apiFetch,
+          toastCenter: null,
+          showProgress: false,
+        });
+        if (mtResult.ok) {
+          cam.motion_tag_enabled = mtResult.data && mtResult.data.enabled === true;
           this._motionTagBaseline = cam.motion_tag_enabled;
+        } else {
+          failures.push(
+            `Motion tagging: ${(mtResult.error && mtResult.error.message) || "failed"}`
+          );
         }
-      } catch (err) {
-        console.warn("Motion tag save failed:", err);
       }
-    }
-    if (
-      this.csPanScanGroup &&
-      this.csPanScanGroup.style.display !== "none" &&
-      this.csCamPanScan &&
-      this.csCamPanScan.checked !== this._panScanBaseline
-    ) {
-      try {
-        const psRes = await fetch(
-          resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/pan_scan`),
-          {
+      if (
+        this.csPanScanGroup &&
+        this.csPanScanGroup.style.display !== "none" &&
+        this.csCamPanScan &&
+        this.csCamPanScan.checked !== this._panScanBaseline
+      ) {
+        const psResult = await runMutation({
+          label: "Pan Scan",
+          path: `api/cameras/${encodeURIComponent(cam.id)}/pan_scan`,
+          options: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: this.csCamPanScan.checked }),
-          }
-        );
-        if (psRes.ok) {
-          const psData = await psRes.json();
-          cam.pan_scan_enabled = psData.enabled === true;
+          },
+          fetchImpl: apiFetch,
+          toastCenter: null,
+          showProgress: false,
+        });
+        if (psResult.ok) {
+          cam.pan_scan_enabled = psResult.data && psResult.data.enabled === true;
           this._panScanBaseline = cam.pan_scan_enabled;
+        } else {
+          failures.push(
+            `Pan Scan: ${(psResult.error && psResult.error.message) || "failed"}`
+          );
         }
-      } catch (err) {
-        console.warn("Pan Scan save failed:", err);
       }
-    }
-    if (this.csWyzePushGroup && this.csWyzePushGroup.style.display !== "none") {
-      const baseline = this._pushSettingsBaseline || {};
-      for (const row of this.csWyzePushRows) {
-        const key = row.getAttribute("data-push-key");
-        const input = row.querySelector("input[type=checkbox]");
-        if (!key || !input) continue;
-        if (!Object.prototype.hasOwnProperty.call(baseline, key)) continue;
-        if (input.checked === baseline[key]) continue;
-        try {
-          const pushRes = await fetch(
-            resolveUrl(`/api/cameras/${encodeURIComponent(cam.id)}/wyze_push_settings`),
-            {
+      if (this.csWyzePushGroup && this.csWyzePushGroup.style.display !== "none") {
+        const baseline = this._pushSettingsBaseline || {};
+        for (const row of this.csWyzePushRows) {
+          const key = row.getAttribute("data-push-key");
+          const input = row.querySelector("input[type=checkbox]");
+          if (!key || !input) continue;
+          if (!Object.prototype.hasOwnProperty.call(baseline, key)) continue;
+          if (input.checked === baseline[key]) continue;
+          const pushResult = await runMutation({
+            label: `Wyze push ${key}`,
+            path: `api/cameras/${encodeURIComponent(cam.id)}/wyze_push_settings`,
+            options: {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ key, enabled: input.checked }),
-            }
-          );
-          if (pushRes.ok) {
-            const pushData = await pushRes.json();
-            cam.wyze_push_settings = (pushData && pushData.settings) || {};
+            },
+            fetchImpl: apiFetch,
+            toastCenter: null,
+            showProgress: false,
+          });
+          if (pushResult.ok) {
+            cam.wyze_push_settings =
+              (pushResult.data && pushResult.data.settings) || {};
             baseline[key] = input.checked;
+          } else {
+            failures.push(
+              `Wyze push ${key}: ${(pushResult.error && pushResult.error.message) || "failed"}`
+            );
           }
-        } catch (err) {
-          console.warn("Wyze push settings save failed:", err);
         }
+        this._pushSettingsBaseline = baseline;
       }
-      this._pushSettingsBaseline = baseline;
+
+      if (failures.length > 0) {
+        if (saveErrorEl) {
+          saveErrorEl.textContent = `Camera saved, but some settings failed: ${failures.join(
+            "; "
+          )}`;
+          saveErrorEl.hidden = false;
+        }
+        return;
+      }
+
+      await this.fetchCameras();
+      if (this.toastCenter) {
+        this.toastCenter.show({
+          kind: "success",
+          title: "Camera settings saved",
+          message: cam.name || cam.id,
+        });
+      }
+      this.closeCameraSettings();
+    } finally {
+      this._savingCameraSettings = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = originalLabel;
+      }
     }
-    this.closeCameraSettings();
   }
 
   autoGenerateCamId() {
@@ -1905,7 +2497,7 @@ class LookoutApp {
     this.updateCamTypeFields();
     this.addCameraModal.style.display = "flex";
     this.addCameraModal.classList.add("open");
-    if (this.addCamName) this.addCamName.focus();
+    if (this.addCameraDialog) this.addCameraDialog.open();
     // Track manual ID edits
     if (this.addCamId) {
       this.addCamId.addEventListener("input", () => {
@@ -1916,7 +2508,17 @@ class LookoutApp {
 
   closeAddCameraModal() {
     if (!this.addCameraModal) return;
+    if (this.addCameraDialog) {
+      this.addCameraDialog.close();
+      return;
+    }
     this.addCameraModal.classList.remove("open");
+    this.addCameraModal.hidden = true;
+    this.addCameraModal.inert = true;
+    this._afterAddCameraClosed();
+  }
+
+  _afterAddCameraClosed() {
     this.addCameraModal.style.display = "none";
   }
 
@@ -1966,26 +2568,28 @@ class LookoutApp {
         this.addCamSubmit.disabled = true;
         this.addCamSubmit.textContent = "Adding...";
       }
-      const res = await fetch(resolveUrl("/api/cameras"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      const result = await runMutation({
+        label: "Add camera",
+        path: "api/cameras",
+        options: {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        fetchImpl: apiFetch,
+        toastCenter: null,
+        showProgress: false,
       });
-      if (res.ok) {
+      if (result.ok) {
         this.showAddCamStatus("Camera added successfully", "success");
         await this.fetchCameras();
         setTimeout(() => this.closeAddCameraModal(), 800);
       } else {
-        let detail = "Failed to add camera";
-        try {
-          const data = await res.json();
-          detail = data.detail || detail;
-        } catch (_) {}
-        this.showAddCamStatus(detail, "error");
+        this.showAddCamStatus(
+          (result.error && result.error.message) || "Failed to add camera",
+          "error"
+        );
       }
-    } catch (err) {
-      this.showAddCamStatus("Network error: " + err.message, "error");
-      console.warn("Camera addition failed:", err);
     } finally {
       if (this.addCamSubmit) {
         this.addCamSubmit.disabled = false;
@@ -2051,22 +2655,72 @@ class LookoutApp {
       return;
     }
     if (params.get("open") !== "settings") return;
-    if (this.settingsModal) {
+    const section = params.get("section") || "";
+    if (!this.settingsModal) return;
+    if (/^[a-z0-9-]+$/.test(section)) {
+      await this.settingsModal.openSection(section);
+    } else {
       await this.settingsModal.open();
     }
-    const section = params.get("section") || "";
-    if (!/^[a-z0-9-]+$/.test(section)) return;
-    const target = document.getElementById(`section-${section}`);
-    if (target && target.scrollIntoView) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async refreshAiHealth() {
+    try {
+      const res = await fetch(resolveUrl("/api/health"));
+      // The aggregate status may be HTTP 503 for a hard runtime failure; the
+      // AI block is still worth rendering in that case.
+      const payload = await res.json();
+      if (this.aiHealthBanner) this.aiHealthBanner.update(payload);
+    } catch (err) {
+      console.warn("AI health refresh unavailable:", err);
     }
+  }
+
+  _dismissToast(key) {
+    if (this.toastCenter) this.toastCenter.removeKey(key);
+  }
+
+  /** One deduped sticky error toast per failed surface, with a Retry action. */
+  _showLoadErrorToast(key, title, message, onRetry) {
+    if (!this.toastCenter) return;
+    this.toastCenter.show({
+      kind: "error",
+      title,
+      message,
+      timeoutMs: 0,
+      key,
+      action: { label: "Retry", onClick: onRetry },
+    });
+  }
+
+  _setSurfaceLoadError(surface, detail) {
+    const why = detail || "request failed";
+    if (surface === "cameras") {
+      const message = `Couldn't load cameras — ${why}. Retry.`;
+      if (this.liveGrid) this.liveGrid.setLoadError(message);
+      this._showLoadErrorToast("load-cameras", "Couldn't load cameras", message, () =>
+        this.fetchCameras()
+      );
+      return;
+    }
+    const message = `Couldn't load events — ${why}. Retry.`;
+    if (this.timeline) this.timeline.setLoadError(message);
+    if (this.timelineEl) this.timelineEl.classList.add("is-stale");
+    this._showLoadErrorToast("load-events", "Couldn't load events", message, () =>
+      this.fetchEvents()
+    );
   }
 
   async fetchCameras() {
     try {
-      const res = await fetch(resolveUrl("/api/cameras"));
-      if (!res.ok) return;
+      const res = await apiFetch("api/cameras");
+      if (!res.ok) {
+        this._setSurfaceLoadError("cameras", await readErrorDetail(res));
+        return;
+      }
       const data = await res.json();
+      if (this.liveGrid) this.liveGrid.setLoadError(null);
+      this._dismissToast("load-cameras");
       this.cameras = data.cameras || [];
       this.liveGrid.setCameras(this.cameras);
       this.timeline.setCameras(this.cameras);
@@ -2089,83 +2743,455 @@ class LookoutApp {
       }
       this.switchToGrid();
     } catch (err) {
-      console.warn("Failed to fetch cameras:", err);
+      this._setSurfaceLoadError("cameras", err && err.message);
     }
   }
 
+  _cameraScopeParams() {
+    const params = new URLSearchParams();
+    if (this.viewMode === "focus" && this.activeCamera) {
+      params.append("camera_id", this.activeCamera.id);
+    } else if (this.viewMode === "grid") {
+      this.cameraSwitcher.getSelectedCameraIds().forEach((id) => {
+        params.append("camera_ids", id);
+      });
+    }
+    return params;
+  }
+
+  _gridSelectionEmpty() {
+    return (
+      this.viewMode === "grid" &&
+      this.cameraSwitcher.getSelectedCameraIds().length === 0
+    );
+  }
+
+  /**
+   * Counts that let the timeline choose the same empty state as the Live Grid:
+   * total cameras, enabled cameras, and (in grid view) the enabled subset of
+   * the user's persisted selection.
+   */
+  _timelineEmptyContext() {
+    const cameras = Array.isArray(this.cameras) ? this.cameras : [];
+    const enabled = cameras.filter((c) => c.enabled !== false);
+    let selectedCameraCount = null;
+    if (this.viewMode === "grid") {
+      const selected = new Set(this.cameraSwitcher.getSelectedCameraIds());
+      selectedCameraCount =
+        selected.size === 0 ? 0 : enabled.filter((c) => selected.has(c.id)).length;
+    }
+    return {
+      cameraCount: cameras.length,
+      enabledCameraCount: enabled.length,
+      selectedCameraCount,
+    };
+  }
+
+  /**
+   * Append the advanced-search predicate to an existing param set.
+   *
+   * A blank query is omitted rather than sent as `query=`; relative date
+   * presets can send a start without a frozen end so pushed rows stay
+   * eligible. Aggregates that own their own window pass `includeDates: false`.
+   */
+  _eventFilterParams(params, { includeDates = true, includeEnd = true } = {}) {
+    const filters = this.eventFilters || DEFAULT_EVENT_FILTERS;
+    const query = String(filters.query || "").trim();
+    if (query) params.append("query", query);
+    if (includeDates && filters.startTime) {
+      params.append("start_time", new Date(filters.startTime).toISOString());
+    }
+    if (includeDates && includeEnd && filters.endTime) {
+      params.append("end_time", new Date(filters.endTime).toISOString());
+    }
+    if (filters.minThreat !== null && filters.minThreat !== undefined) {
+      params.append("min_threat", String(filters.minThreat));
+    }
+    if (filters.zoneId) params.append("zone_id", filters.zoneId);
+    if (filters.entity) params.append("entity", filters.entity);
+    return params;
+  }
+
+  /** Camera scope plus the advanced-search predicate: one shared source. */
+  _eventScopeParams() {
+    const params = this._cameraScopeParams();
+    this._eventFilterParams(params);
+    return params;
+  }
+
+  /** The empty-state context (chip label plus active filters and reset action). */
+  _timelineFilterContext() {
+    return {
+      label: this.categoryFilter.getActiveLabel(),
+      ...this._timelineEmptyContext(),
+      activeFilters: this.eventSearch ? this.eventSearch.activeFilterLabels() : [],
+      onResetFilters: () => this.resetEventFilters(),
+    };
+  }
+
+  /** Clear every advanced filter and reload the first page. */
+  resetEventFilters() {
+    if (this.eventSearch) {
+      this.eventSearch.reset();
+      return;
+    }
+    this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
+    this.connectSse();
+    this.fetchEvents();
+  }
+
   async fetchEvents() {
+    this.nextCursor = null;
+    this.hasMore = false;
+    this.timeline.setOnRequestMore(() => this.loadNextEventsPage());
+    await this._loadEventsPage({ append: false });
+  }
+
+  /**
+   * Load one cursor page. The first page replaces state; later pages append by
+   * cursor so rows fetched before an SSE insert keep their positions.
+   */
+  async _loadEventsPage({ append = false } = {}) {
+    // A first-page response replaces the timeline, so stream rows that arrive
+    // while it is in flight are buffered and merged back after the replace.
+    let sseLoadBuffer = null;
     try {
-      const params = new URLSearchParams();
-      if (this.viewMode === "focus" && this.activeCamera) {
-        params.append("camera_id", this.activeCamera.id);
-      }
-      if (this.activeCategory && this.activeCategory !== "all") {
-        params.append("category", this.activeCategory);
+      // A scope change commits any deferred delete instead of hiding it.
+      if (!append && this.eventActions) await this.eventActions.flush();
+
+      if (this._gridSelectionEmpty()) {
+        // No camera scope: never issue a global request and label the empty
+        // camera selection distinctly from a filter miss.
+        this.events = [];
+        this.eventsTotal = 0;
+        this.nextCursor = null;
+        this.hasMore = false;
+        this.timeline.setLoadError(null);
+        this._dismissToast("load-events");
+        this.timeline.setFilterContext(this._timelineFilterContext());
+        this.timeline.setHasMore(false);
+        this.timeline.setEvents([]);
+        await this.fetchCameraCounts();
+        await this.fetchScrubberHistogram();
+        this._closeSseStream();
+        this.categoryFilter.setCounts({});
+        return;
       }
 
-      const res = await fetch(resolveUrl(`/api/events?${params.toString()}`));
-      if (!res.ok) return;
+      if (!append) {
+        // Subscribe before the page request and its aggregate refreshes: a
+        // pushed event must not be lost while the viewer is still loading.
+        // connectSse() is idempotent on the scope key, so repeated first-page
+        // loads reuse the existing stream instead of opening a second one.
+        this.connectSse();
+        sseLoadBuffer = [];
+        this._sseLoadBuffer = sseLoadBuffer;
+      }
+
+      const params = this._eventScopeParams();
+      params.append("filter", this.activeCategory || "all");
+      params.append("limit", String(EVENTS_PAGE_LIMIT));
+      if (append && this.nextCursor) {
+        params.append("cursor", this.nextCursor);
+      }
+
+      const res = await apiFetch(`api/events?${params.toString()}`);
+      if (!res.ok) {
+        this._setSurfaceLoadError("events", await readErrorDetail(res));
+        return;
+      }
       const data = await res.json();
-      let events = data.events || [];
-      // Capture the server total before local camera filtering shrinks the page.
-      this.eventsTotal = Number(data.total) || events.length;
+      const events = (data.events || []).filter(
+        (eventData) =>
+          !this.eventActions || !this.eventActions.isSuppressed(eventData.id)
+      );
+      this.eventsTotal = Number(data.total) || (append ? this.eventsTotal : events.length);
+      this.nextCursor = data.next_cursor || null;
+      this.hasMore = Boolean(data.has_more);
 
-      if (this.viewMode === "grid") {
-        const selectedIds = this.cameraSwitcher.getSelectedCameraIds();
-        if (selectedIds.length === 0) {
-          events = [];
-        } else {
-          events = events.filter((e) => selectedIds.includes(e.camera_id));
-        }
+      this.timeline.setLoadError(null);
+      this._dismissToast("load-events");
+      this._dismissToast("load-counts");
+      this._applyFeedState(
+        this.connectionState ? this.connectionState.state : "reconnecting"
+      );
+      this.timeline.setFilterContext(this._timelineFilterContext());
+      if (append) {
+        this.timeline.appendEvents(events);
+      } else {
+        this.timeline.setEvents(events);
+        this._mergeSseLoadBuffer(sseLoadBuffer);
       }
-
-      this.timeline.setEvents(events);
       this.events = this.timeline.events;
+      this.timeline.setHasMore(this.hasMore);
       if (this.currentEventItem) {
         this.timeline.setSelectedEvent(this.currentEventItem.id);
       }
-      if (this.scrubber) this.scrubber.setEvents(this.events, { total: this.eventsTotal });
 
-      // Compute counts per camera
-      const counts = {};
-      this.events.forEach((e) => {
-        counts[e.camera_id] = (counts[e.camera_id] || 0) + 1;
-      });
-      this.cameraSwitcher.setEventCounts(counts);
+      // Badges, chip counts and scrubber density are server aggregates for the
+      // active predicate, never counts of the rows currently in memory.
+      await this.fetchCameraCounts();
+      await this.fetchScrubberHistogram();
+      await this.fetchFilterCounts();
     } catch (err) {
-      console.warn("Failed to fetch events:", err);
+      this._setSurfaceLoadError("events", err && err.message);
+    } finally {
+      if (this._sseLoadBuffer === sseLoadBuffer) this._sseLoadBuffer = null;
+    }
+  }
+
+  /** Re-apply rows the stream delivered while a first-page replace was in flight. */
+  _mergeSseLoadBuffer(buffer) {
+    if (!Array.isArray(buffer) || buffer.length === 0) return;
+    buffer.forEach((eventData) => {
+      if (this.eventActions && this.eventActions.isSuppressed(eventData.id)) return;
+      this.timeline.addEvent(eventData);
+    });
+  }
+
+  async loadNextEventsPage() {
+    if (this._loadingEvents || !this.hasMore || !this.nextCursor) return;
+    this._loadingEvents = true;
+    try {
+      await this._loadEventsPage({ append: true });
+    } finally {
+      this._loadingEvents = false;
+    }
+  }
+
+  async fetchFilterCounts() {
+    if (this._gridSelectionEmpty()) {
+      this.categoryFilter.setCounts({});
+      return;
+    }
+    try {
+      const params = this._eventScopeParams();
+      const res = await fetch(resolveUrl(`/api/events/counts?${params.toString()}`));
+      if (!res.ok) {
+        this._showLoadErrorToast(
+          "load-counts",
+          "Couldn't load event counts",
+          `Couldn't load event counts — ${(await readErrorDetail(res)) || "request failed"}. Retry.`,
+          () => this.fetchEvents()
+        );
+        return;
+      }
+      const data = await res.json();
+      this.categoryFilter.setCounts(data.counts || {});
+    } catch (err) {
+      this._showLoadErrorToast(
+        "load-counts",
+        "Couldn't load event counts",
+        `Couldn't load event counts — ${(err && err.message) || "request failed"}. Retry.`,
+        () => this.fetchEvents()
+      );
+    }
+  }
+
+  /** Server-side per-camera scope totals for the active chip. */
+  async fetchCameraCounts() {
+    if (this._gridSelectionEmpty()) {
+      this.cameraSwitcher.setEventCounts({});
+      return;
+    }
+    try {
+      const params = this._eventScopeParams();
+      params.append("filter", this.activeCategory || "all");
+      const res = await fetch(resolveUrl(`/api/events/camera-counts?${params.toString()}`));
+      if (!res.ok) {
+        this._showLoadErrorToast(
+          "load-counts",
+          "Couldn't load event counts",
+          `Couldn't load event counts — ${(await readErrorDetail(res)) || "request failed"}. Retry.`,
+          () => this.fetchEvents()
+        );
+        return;
+      }
+      const data = await res.json();
+      this.cameraSwitcher.setEventCounts(data.counts || {});
+      if (Number.isFinite(Number(data.total))) {
+        this.eventsTotal = Number(data.total);
+      }
+    } catch (err) {
+      this._showLoadErrorToast(
+        "load-counts",
+        "Couldn't load event counts",
+        `Couldn't load event counts — ${(err && err.message) || "request failed"}. Retry.`,
+        () => this.fetchEvents()
+      );
+    }
+  }
+
+  /** Server-side density for the last 24 hours of the filtered scope. */
+  async fetchScrubberHistogram() {
+    if (this._gridSelectionEmpty()) {
+      this.scrubberHistogram = null;
+      this._syncScrubber();
+      return;
+    }
+    try {
+      const params = this._cameraScopeParams();
+      this._eventFilterParams(params, { includeDates: false });
+      params.append("filter", this.activeCategory || "all");
+      params.append("buckets", "48");
+      const window = this.eventSearch
+        ? this.eventSearch.histogramWindow()
+        : {
+            start: new Date(Date.now() - 24 * 60 * 60 * 1000),
+            end: new Date(),
+          };
+      params.append("start_time", new Date(window.start).toISOString());
+      params.append("end_time", new Date(window.end).toISOString());
+      const res = await fetch(resolveUrl(`/api/events/histogram?${params.toString()}`));
+      if (res.ok) {
+        this.scrubberHistogram = await res.json();
+      } else {
+        this._showLoadErrorToast(
+          "load-counts",
+          "Couldn't load event counts",
+          `Couldn't load event counts — ${(await readErrorDetail(res)) || "request failed"}. Retry.`,
+          () => this.fetchEvents()
+        );
+      }
+    } catch (err) {
+      this._showLoadErrorToast(
+        "load-counts",
+        "Couldn't load event counts",
+        `Couldn't load event counts — ${(err && err.message) || "request failed"}. Retry.`,
+        () => this.fetchEvents()
+      );
+    }
+    this._syncScrubber();
+  }
+
+  _syncScrubber() {
+    if (!this.scrubber) return;
+    if (this.scrubberHistogram) {
+      this.scrubber.setEvents(this.events, {
+        total: this.eventsTotal,
+        histogram: this.scrubberHistogram,
+      });
+    } else {
+      this.scrubber.setEvents(this.events, { total: this.eventsTotal });
+    }
+  }
+
+  _cameraScopeKey() {
+    return this._cameraScopeParams().toString();
+  }
+
+  _closeSseStream() {
+    if (this.sseEventSource) {
+      this.sseEventSource.close();
+      this.sseEventSource = null;
+    }
+    this.sseScopeKey = null;
+    if (this.connectionState) this.connectionState.idle();
+  }
+
+  /**
+   * Scrubber clicks resolve through the server so the target event does not
+   * have to be on a loaded page; the loaded array is only a fallback.
+   */
+  async resolveEventNearTime(selectedTime) {
+    const selectedMs = new Date(selectedTime).getTime();
+    const windowMs = 15 * 60 * 1000;
+    try {
+      const params = this._cameraScopeParams();
+      this._eventFilterParams(params, { includeDates: false });
+      params.append("filter", this.activeCategory || "all");
+      params.append("limit", "50");
+      params.append("start_time", new Date(selectedMs - windowMs).toISOString());
+      params.append("end_time", new Date(selectedMs + windowMs).toISOString());
+      const res = await fetch(resolveUrl(`/api/events?${params.toString()}`));
+      if (res.ok) {
+        const data = await res.json();
+        const candidates = data.events || [];
+        let target = null;
+        let minDiff = Infinity;
+        candidates.forEach((evt) => {
+          const diff = Math.abs(new Date(evt.timestamp).getTime() - selectedMs);
+          if (diff < minDiff) {
+            minDiff = diff;
+            target = evt;
+          }
+        });
+        if (target) {
+          this.timeline.setSelectedEvent(target.id);
+          this.playEvent(target);
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to resolve scrubber time server-side:", err);
+    }
+    const fallback = this.events.find(
+      (e) => Math.abs(new Date(e.timestamp).getTime() - selectedMs) < 30 * 60 * 1000
+    );
+    if (fallback) {
+      this.timeline.setSelectedEvent(fallback.id);
+      this.playEvent(fallback);
     }
   }
 
   connectSse() {
-    if (this.sseEventSource) {
-      this.sseEventSource.close();
-    }
+    const params = new URLSearchParams();
+    params.append("filter", this.activeCategory || "all");
+    this._cameraScopeParams().forEach((value, name) => params.append(name, value));
+    // Relative presets send a start only: a frozen end would reject events
+    // pushed after the page loaded. A custom range keeps both bounds.
+    this._eventFilterParams(params, {
+      includeEnd: (this.eventFilters || DEFAULT_EVENT_FILTERS).preset === "custom",
+    });
+    const scopeKey = params.toString();
+    if (this.sseEventSource && this.sseScopeKey === scopeKey) return;
+    this._closeSseStream();
+    this.sseScopeKey = scopeKey;
+    if (this.connectionState) this.connectionState.reconnecting();
 
-    this.sseEventSource = new EventSource(resolveUrl("/api/events/stream"));
+    this.sseEventSource = new EventSource(
+      `${resolveUrl("/api/events/stream")}?${params.toString()}`
+    );
 
-    this.sseEventSource.addEventListener("camera_event", (e) => {
+    this.sseEventSource.onopen = () => {
+      const recovering = this.connectionState.consecutiveFailures > 0;
+      this.connectionState.opened();
+      // A recovery open refreshes the feed; the startup open does not refetch.
+      if (recovering) this.fetchEvents();
+    };
+
+    this.sseEventSource.addEventListener("camera_event", async (e) => {
       try {
         const eventData = JSON.parse(e.data);
+        if (this.eventActions && this.eventActions.isSuppressed(eventData.id)) {
+          return;
+        }
         const isNew = !this.timeline.events.some((ev) => ev.id === eventData.id);
         this.timeline.addEvent(eventData);
+        if (this._sseLoadBuffer) this._sseLoadBuffer.push(eventData);
         this.events = this.timeline.events;
-        if (isNew) this.eventsTotal += 1;
-        if (this.scrubber) this.scrubber.setEvents(this.events, { total: this.eventsTotal });
 
+        const isManualCapture =
+          eventData.metadata && eventData.metadata.kind === "manual_capture";
         const snapUri = eventData.snapshot_url || eventData.snapshot_uri || null;
-        if (this.liveGrid && typeof this.liveGrid.updateCameraSnapshot === "function") {
-          this.liveGrid.updateCameraSnapshot(eventData.camera_id, snapUri);
-        }
-        if (this.livePlayer && typeof this.livePlayer.updateCameraSnapshot === "function") {
-          this.livePlayer.updateCameraSnapshot(eventData.camera_id, snapUri);
+        // Manual captures are timeline events, not a new rolling live poster.
+        if (!isManualCapture) {
+          if (this.liveGrid && typeof this.liveGrid.updateCameraSnapshot === "function") {
+            this.liveGrid.updateCameraSnapshot(eventData.camera_id, snapUri);
+          }
+          if (this.livePlayer && typeof this.livePlayer.updateCameraSnapshot === "function") {
+            this.livePlayer.updateCameraSnapshot(eventData.camera_id, snapUri);
+          }
         }
 
         if (isNew) {
-          // Update counts only for new events
-          const currentCounts = { ...this.cameraSwitcher.eventCounts };
-          currentCounts[eventData.camera_id] = (currentCounts[eventData.camera_id] || 0) + 1;
-          this.cameraSwitcher.setEventCounts(currentCounts);
+          // Never bump counters blind: refresh the server scope aggregates so
+          // eventsTotal, badges and density all describe the same filtered set.
+          await this.fetchCameraCounts();
+          await this.fetchScrubberHistogram();
+          await this.fetchFilterCounts();
+        } else {
+          this._syncScrubber();
         }
         if (this.currentEventItem && this.currentEventItem.id === eventData.id) {
           this.currentEventItem = eventData;
@@ -2183,7 +3209,8 @@ class LookoutApp {
     });
 
     this.sseEventSource.onerror = () => {
-      // Reconnection handled automatically by browser EventSource
+      // The browser retries EventSource itself; the pill must not claim Live.
+      this.connectionState.failed();
     };
   }
 
@@ -2291,17 +3318,41 @@ class LookoutApp {
     }
   }
 
+  /** Fetch the zone vocabulary and entity catalog for the search filters. */
+  async loadViewerFilterOptions() {
+    try {
+      const [zonesRes, entitiesRes] = await Promise.all([
+        fetch(resolveUrl("/api/zones")),
+        fetch(resolveUrl("/api/entities")),
+      ]);
+      if (zonesRes.ok) {
+        const data = await zonesRes.json();
+        if (this.eventSearch) this.eventSearch.setZones(data.zones || []);
+      }
+      if (entitiesRes.ok) {
+        const data = await entitiesRes.json();
+        if (this.eventSearch) this.eventSearch.setEntities(data.entities || []);
+      }
+    } catch (err) {
+      console.warn("Viewer filter options unavailable; advanced filters stay empty", err);
+    }
+  }
+
   async start() {
+    await this.refreshAiHealth();
     await this.loadPublicConfig();
+    await this.loadViewerFilterOptions();
     await this.fetchCameras();
     await this.fetchEvents();
     this.connectSse();
     this.checkDeepLink();
     await this.openSettingsFromLocation();
+    setInterval(() => this.refreshAiHealth(), 30000);
   }
 }
 
 function initApp() {
+  initTheme();
   const app = new LookoutApp();
   app.start();
   window.lookoutApp = app;

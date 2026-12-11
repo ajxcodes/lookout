@@ -36,3 +36,9 @@ class InvalidRequestError(DomainError):
     """The request payload violates a domain invariant; maps to 400."""
 
     kind = "invalid_request"
+
+
+class CaptureFailedError(DomainError):
+    """A manual snapshot/clip could not be produced; maps to 502."""
+
+    kind = "capture_failed"

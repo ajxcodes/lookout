@@ -19,6 +19,7 @@ MANAGED_FILES = (
     "ha-addon/config.yaml",
     "custom_components/lookout/manifest.json",
     "src/lookout/adapters/web/static/index.html",
+    "src/lookout/adapters/web/static/setup.html",
     "Dockerfile",
     "ha-addon/Dockerfile",
 )
@@ -112,6 +113,19 @@ def test_runtime_and_http_version_surfaces_match_package_json() -> None:
         "version": canonical,
         "storage_root": str(Path("./data").resolve()),
     }
+
+
+def test_setup_assets_are_versioned_and_drift_checked() -> None:
+    """TR-23: setup.html carries exactly two canonical cache-buster tokens."""
+    canonical = _canonical()
+    html = Path("src/lookout/adapters/web/static/setup.html").read_text(encoding="utf-8")
+    tokens = re.findall(r"[?&]v=([^\"'<>\s]+)", html)
+    assert len(tokens) == 2 and set(tokens) == {canonical}
+
+    script = SYNC_SCRIPT.read_text(encoding="utf-8")
+    assert script.count('"src/lookout/adapters/web/static/setup.html"') == 1, (
+        "setup.html must be a managed cache-buster target exactly once"
+    )
 
 
 def test_sync_script_check_detects_and_repairs_drift(tmp_path: Path) -> None:

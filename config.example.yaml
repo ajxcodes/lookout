@@ -6,6 +6,16 @@ system_name: "Lookout Home"
 # and the browser-local value is shown as a secondary label / tooltip.
 display_timezone: ""
 
+# Pet-elimination alerts are opt-in. Notifications also require the
+# `pet_elimination` entry in each camera's notification_event_types list.
+# pet_elimination_notifications: false
+
+# Optional shared API key for local-control REST routes (snapshot, clip, PTZ,
+# stream restart/toggle). Leave unset to allow local controls without a key;
+# when set, viewers prompt once and retry with X-API-Key or Authorization: Bearer.
+# The LOOKOUT_API_KEY environment variable overrides this value.
+# api_key: "change-me"
+
 residents:
   - id: "resident-alice"
     name: "Alice"
@@ -29,6 +39,14 @@ cameras:
     sensitivity: 0.75
     record_duration: 15.0
     sd_coverage_enabled: false
+    # Local detection (no provider subscription required). null inherits
+    # continuous_recording.local_detection_enabled; "both" keeps cloud events
+    # alongside the local path.
+    detection_mode: null
+    detection_interval_seconds: 0
+    detection_cooldown_seconds: null
+    detection_clip_seconds: null
+    detection_ai_enabled: true
 
 notification_targets:
   - name: "primary-webhook"
@@ -72,11 +90,48 @@ continuous_recording:
   segment_seconds: 60
   retention_days: 1
   max_storage_gb: 50.0
+  # In-memory rolling frame buffer used for instant snapshots, pre/post clips,
+  # local candidate detection, and the story pass. Retention here is memory
+  # only; disk retention remains retention_days / max_storage_gb.
+  buffer_enabled: true
+  buffer_seconds: 45
+  buffer_fps: 2.0
+  buffer_max_bytes: 50331648
+  buffer_max_staleness_seconds: 5.0
+  window_pre_seconds: 5.0
+  window_post_seconds: 5.0
+  window_max_side_seconds: 30.0
+  window_step_seconds: 5.0
+  window_quiet_seconds: 5.0
+  window_max_samples: 12
+  # Local motion candidates from buffered frames (off by default). Candidates
+  # are deduped against provider cloud events within dedupe_window_seconds.
+  local_detection_enabled: false
+  motion_threshold: 0.015
+  motion_min_frames: 2
+  candidate_cooldown_seconds: 30.0
+  dedupe_window_seconds: 60.0
 
 # Per-camera opt-in example:
 # cameras:
 #   - id: "front-porch"
 #     continuous_recording: true   # explicit opt-in for a supported RTSP camera
+#
+# Subscription-free local detection examples. Ring uses snapshot sampling and
+# an on-demand clip; Wyze/generic stream cameras use the rolling buffer and the
+# pre/post clip window. Neither reads provider cloud history.
+# cameras:
+#   - id: "front-door"
+#     native_provider: "ring"
+#     detection_mode: "local"           # no Ring Protect needed
+#     detection_interval_seconds: 6.0   # 0 uses the 6.0 s Ring default
+#     detection_clip_seconds: 12.0
+#     detection_ai_enabled: true
+#   - id: "driveway"
+#     native_provider: "wyze"
+#     continuous_recording: false       # detection-only; no segment recorder
+#     detection_mode: "both"            # keep cloud events and add local detection
+#     detection_cooldown_seconds: 45.0
 
 go2rtc:
   api_url: "http://localhost:1984"
@@ -163,6 +218,9 @@ light_ml:
   input_size: 640
   execution_provider: "auto"
   max_entities: 20
+  # Consecutive confirmed elimination frames required before a pet event is
+  # promoted to pet_elimination (2-10; default 3).
+  elimination_min_frames: 3
 
 face_recognition:
   similarity_threshold: 0.6

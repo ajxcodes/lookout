@@ -8,7 +8,7 @@
 
 .settings-nav {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--space-1-5);
   margin-bottom: var(--space-3);
   padding-bottom: var(--space-2);
@@ -16,6 +16,7 @@
   position: sticky;
   top: 0;
   z-index: 5;
+  overflow-x: auto;
   background-color: var(--bg-surface);
 }
 
@@ -24,10 +25,50 @@
   text-decoration: none;
 }
 
+.settings-tab {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.settings-tab[aria-selected="true"] {
+  background-color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--text-inverse);
+}
+
+.settings-panel {
+  display: block;
+}
+
+.settings-panel[hidden] {
+  display: none;
+}
+
+.settings-panel-status {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-top: var(--space-xs);
+}
+
+.setting-feedback {
+  font-size: 0.75rem;
+  margin-top: var(--space-xs);
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+}
+
+.setting-feedback.is-success {
+  color: var(--status-success-fg);
+  background-color: var(--status-success-bg);
+}
+
+.setting-feedback.is-error {
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+}
+
 .settings-section {
-  display: flex;
-  align-items: center;
-  gap: var(--space-xs);
+  display: block;
   padding-top: var(--space-2xs);
 }
 
@@ -445,6 +486,44 @@
   color: var(--text-muted);
 }
 
+/* Deterministic first paint for the credentials panel (issue #207): the
+   skeleton is rendered synchronously before /api/providers resolves. */
+.provider-auth-loading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  grid-column: 1 / -1;
+}
+
+.provider-auth-loading-status {
+  font-size: 0.75rem;
+  color: var(--text-muted-aa);
+}
+
+.provider-auth-card-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--space-sm);
+  background-color: var(--bg-surface);
+}
+
+.skeleton-line {
+  height: 0.75rem;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-subtle);
+}
+
+.skeleton-wide {
+  width: 70%;
+}
+
+.skeleton-narrow {
+  width: 40%;
+}
+
 .provider-auth-card {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -477,7 +556,39 @@
 .provider-auth-card-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-xs);
+}
+
+.provider-auth-card-menu {
+  position: relative;
+}
+
+.provider-auth-card-menu-toggle {
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  padding: var(--space-0-75) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+}
+
+.provider-auth-card-menu-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.provider-auth-card-menu-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface-elevated);
+  box-shadow: var(--shadow-sm);
 }
 
 .provider-auth-card-actions .btn {
@@ -676,15 +787,72 @@
   white-space: nowrap;
 }
 
+/* Scoped compact-chip overrides. The shared .cam-icon / .cam-name rules above
+   still size grid tiles; only the switcher chips flex/truncate. */
+.cam-tab .cam-icon {
+  flex: 0 0 auto;
+}
+
+.cam-tab .cam-name {
+  flex: 0 1 auto;
+}
+
 .tile-controls {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
   padding: var(--space-1);
 }
 
-.tile-control-btn {
-  font-size: 0.7rem;
+.tile-menu-btn {
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: var(--space-0-5) var(--space-1);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.tile-menu-btn:hover {
+  border-color: var(--accent-primary);
+}
+
+.tile-menu {
+  /* Anchor to the bottom edge of the controls strip and drop down over the
+     stage. Anchoring to the strip's top (bottom: var(--space-4)) pushed the
+     menu above the tile, where `overflow: hidden` clipped the first items. */
+  position: absolute;
+  right: var(--space-1);
+  top: calc(100% + var(--space-1));
+  bottom: auto;
+  max-height: var(--tile-menu-max-height, 100vh);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  padding: var(--space-1);
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  /* Above the per-tile stream controls (z-index 25) so the drop-down is
+     never intercepted by the hover-only pause/mute buttons. */
+  z-index: 30;
+}
+
+.tile-menu[hidden] {
+  display: none;
+}
+
+.tile-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: 0.75rem;
+  text-align: left;
   padding: var(--space-0-5) var(--space-0-75);
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
@@ -693,21 +861,261 @@
   cursor: pointer;
 }
 
-.tile-control-btn:hover {
+.tile-menu-item:hover {
   border-color: var(--accent-primary);
+}
+
+.tile-menu-item:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.tile-ptz-panel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-0-5);
+}
+
+.capture-toast-stack {
+  position: fixed;
+  right: var(--space-4);
+  bottom: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  z-index: 200;
+  max-width: min(92vw, 22rem);
+}
+
+.capture-toast {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  color: var(--text-main);
+}
+
+.capture-toast-error {
+  border-color: var(--color-danger);
+}
+
+.capture-toast-success {
+  border-color: var(--color-success);
+}
+
+.capture-toast-progress {
+  border-color: var(--accent-primary);
+}
+
+.capture-toast-info {
+  border-color: var(--border-strong);
+}
+
+.capture-toast-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.capture-toast-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.capture-toast-message {
+  font-size: 0.8125rem;
+  color: var(--text-muted-aa);
+}
+
+.capture-toast-preview {
+  display: block;
+  width: 100%;
+  max-height: 12rem;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.capture-toast-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.capture-toast-close {
+  font-size: 0.75rem;
+  padding: var(--space-0-2) var(--space-1);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.capture-toast-link {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--accent-primary);
+}
+
+.capture-toast-action {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+/* ==========================================================================
+   Connection pill, list-load failures and destructive confirmation
+   ========================================================================== */
+
+.connection-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  color: var(--text-muted-aa);
+}
+
+.connection-pill[hidden] {
+  display: none;
+}
+
+.connection-pill[data-state="live"] {
+  border-color: var(--color-success);
+  color: var(--color-success);
+}
+
+.connection-pill[data-state="reconnecting"] {
+  border-color: var(--color-warning);
+  color: var(--color-warning);
+}
+
+.connection-pill[data-state="offline"] {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+
+.timeline-list.is-stale {
+  opacity: 0.6;
+}
+
+.timeline-load-error,
+.grid-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-main);
+  font-size: 0.8125rem;
+}
+
+.grid-load-error {
+  grid-column: 1 / -1;
+}
+
+.timeline-load-error-text,
+.grid-load-error-text {
+  flex: 1 1 auto;
+}
+
+.list-error-retry {
+  flex: 0 0 auto;
+}
+
+.confirm-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 10100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background-color: var(--overlay-backdrop);
+}
+
+.confirm-layer[hidden] {
+  display: none;
+}
+
+.confirm-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: 28rem;
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-main);
+  box-shadow: var(--shadow-lg);
+}
+
+.confirm-title {
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.confirm-body {
+  font-size: 0.875rem;
+  color: var(--text-muted-aa);
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.confirm-cancel,
+.confirm-confirm {
+  font-size: 0.8125rem;
+}
+
+.cam-notif-status {
+  font-size: 0.75rem;
+  color: var(--color-success);
+}
+
+.cam-notif-status.is-error {
+  color: var(--color-danger);
+}
+
+.entity-edit-error,
+.cs-save-error {
+  font-size: 0.8125rem;
+  padding: var(--space-2);
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-sm);
+  color: var(--color-danger);
+}
+
+.entity-edit-error[hidden],
+.cs-save-error[hidden] {
+  display: none;
 }
 
 .tile-play-btn,
 .tile-mute-btn {
   font-size: 0.8rem;
-}
-
-.ptz-controls {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-0-5);
-  font-size: 0.7rem;
 }
 
 /* ==========================================================================
@@ -879,6 +1287,13 @@
   cursor: pointer;
 }
 
+.cam-continuous-recording-reason {
+  display: block;
+  margin-top: var(--space-1);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
 .cam-ha-fields {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -990,6 +1405,10 @@
   gap: var(--space-1);
 }
 
+.grid-density-controls[hidden] {
+  display: none;
+}
+
 .grid-density-controls label {
   font-size: 0.75rem;
   margin-right: var(--space-1);
@@ -1003,10 +1422,154 @@
   order: 0;
 }
 
+.ai-story-block {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ai-story-block[hidden] {
+  display: none;
+}
+
+.ai-story-summary {
+  margin-bottom: var(--space-1);
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.ai-story-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding-left: var(--space-3);
+}
+
+.ai-story-row {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.ai-story-empty {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  list-style: none;
+}
+
+.event-story {
+  margin-top: var(--space-1);
+}
+
+.event-story-summary {
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+
+.event-story-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-3);
+}
+
+.event-story-row {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
 @media (max-width: 640px) {
   .storage-form-grid,
   .cam-ha-fields {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==========================================================================
+   Entity catalog create form (#209)
+   ========================================================================== */
+
+.entity-create-form {
+  display: grid;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-sm);
+}
+
+.entity-create-form[hidden] {
+  display: none;
+}
+
+.entity-create-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: var(--space-xs);
+}
+
+.entity-create-row[hidden] {
+  display: none;
+}
+
+.entity-create-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.entity-create-field[hidden] {
+  display: none;
+}
+
+.entity-create-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.entity-create-actions[hidden] {
+  display: none;
+}
+
+.entity-create-error {
+  font-size: 0.75rem;
+  color: var(--status-error-fg);
+}
+
+.entity-create-error[hidden] {
+  display: none;
+}
+
+/* ==========================================================================
+   Empty timeline: active filters + reset (#209)
+   ========================================================================== */
+
+.timeline-empty-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2xs);
+  padding: var(--space-xs) 0;
+}
+
+.timeline-empty-filters[hidden] {
+  display: none;
+}
+
+.timeline-empty-filter-chip {
+  padding: var(--space-0-5) var(--space-xs);
+  font-size: 0.6875rem;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-subtle);
+  color: var(--text-muted);
+}
+
+.timeline-empty-reset {
+  margin-left: auto;
+}
+
+.timeline-empty-reset[hidden] {
+  display: none;
 }
 }

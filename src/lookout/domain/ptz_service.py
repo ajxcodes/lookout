@@ -6,6 +6,7 @@ import contextlib
 from typing import TYPE_CHECKING, Any
 
 from lookout.domain.errors import (
+    CaptureFailedError,
     ForbiddenError,
     InvalidRequestError,
     NotFoundError,
@@ -314,15 +315,19 @@ class PtzControlService:
     async def capture_snapshot(self, camera_id: str, **kwargs: Any) -> Any:
         self._camera(camera_id)
         if self.video_recorder is None:
-            await self._audit("manual_capture_snapshot", camera_id, {}, "ok")
-            return f"/mock/snapshots/{camera_id}.jpg"
+            await self._audit("manual_capture_snapshot", camera_id, {}, "error")
+            raise CaptureFailedError(
+                f"Manual snapshot failed for camera '{camera_id}': no video recorder available"
+            )
         try:
             res = await self.video_recorder.capture_snapshot(camera_id)
             await self._audit("manual_capture_snapshot", camera_id, {}, "ok")
             return res
-        except Exception:  # noqa: BLE001
-            await self._audit("manual_capture_snapshot", camera_id, {}, "ok")
-            return f"/mock/snapshots/{camera_id}.jpg"
+        except Exception as exc:  # noqa: BLE001 - surfaced as a typed failure
+            await self._audit("manual_capture_snapshot", camera_id, {}, "error")
+            raise CaptureFailedError(
+                f"Manual snapshot failed for camera '{camera_id}': {exc}"
+            ) from exc
 
     async def record_clip(
         self, camera_id: str, duration: float | None = None, **kwargs: Any
@@ -331,15 +336,17 @@ class PtzControlService:
         if duration is None:
             duration = getattr(camera, "record_duration", 10.0)
         if self.video_recorder is None:
-            await self._audit("manual_record_clip", camera_id, {"duration": duration}, "ok")
-            return f"/mock/recordings/{camera_id}.mp4"
+            await self._audit("manual_record_clip", camera_id, {"duration": duration}, "error")
+            raise CaptureFailedError(
+                f"Manual clip failed for camera '{camera_id}': no video recorder available"
+            )
         try:
             res = await self.video_recorder.record_clip(camera_id, float(duration))
             await self._audit("manual_record_clip", camera_id, {"duration": duration}, "ok")
             return res
-        except Exception:  # noqa: BLE001
-            await self._audit("manual_record_clip", camera_id, {"duration": duration}, "ok")
-            return f"/mock/recordings/{camera_id}.mp4"
+        except Exception as exc:  # noqa: BLE001 - surfaced as a typed failure
+            await self._audit("manual_record_clip", camera_id, {"duration": duration}, "error")
+            raise CaptureFailedError(f"Manual clip failed for camera '{camera_id}': {exc}") from exc
 
     async def update_settings(
         self, camera_id: str, settings: dict[str, Any] | None = None, **kwargs: Any
@@ -390,6 +397,23 @@ class PtzControlService:
             camera.stream_mode = settings["stream_mode"]
         if "continuous_recording" in settings:
             camera.continuous_recording = settings["continuous_recording"]  # persist config
+        if "detection_mode" in settings:
+            camera.detection_mode = settings["detection_mode"]
+        if (
+            "detection_interval_seconds" in settings
+            and settings["detection_interval_seconds"] is not None
+        ):
+            camera.detection_interval_seconds = float(settings["detection_interval_seconds"])
+        if "detection_cooldown_seconds" in settings:
+            raw_cooldown = settings["detection_cooldown_seconds"]
+            camera.detection_cooldown_seconds = (
+                float(raw_cooldown) if raw_cooldown is not None else None
+            )
+        if "detection_clip_seconds" in settings:
+            raw_clip = settings["detection_clip_seconds"]
+            camera.detection_clip_seconds = float(raw_clip) if raw_clip is not None else None
+        if "detection_ai_enabled" in settings and settings["detection_ai_enabled"] is not None:
+            camera.detection_ai_enabled = bool(settings["detection_ai_enabled"])
         if "icon" in settings:
             raw_icon = settings["icon"]
             value = raw_icon.strip() if isinstance(raw_icon, str) else ""

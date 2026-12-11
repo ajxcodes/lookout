@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from auth_test_helpers import FakeWyzeIssuer, ReachableNativeAdapter, inject_fake_issuers
@@ -78,6 +79,85 @@ def test_setup_test_notification_ping(unconfigured_app) -> None:
         json={"target_type": "webhook", "destination": "http://localhost:8080/test-webhook"},
     )
     assert response.status_code == 200 and response.json()["sent"] is True
+
+
+def test_setup_notification_probe_reports_invalid_destination_and_delivery_failure(
+    unconfigured_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-15: an invalid webhook and a delivery exception both report sent: false."""
+    app, _ = unconfigured_app
+    client = TestClient(app)
+
+    invalid = client.post(
+        "/api/setup/test-notification",
+        json={"target_type": "webhook", "destination": "not-a-url"},
+    )
+    invalid_body = invalid.json()
+    assert invalid.status_code == 200
+    assert invalid_body["sent"] is False
+    assert "success" not in invalid_body["message"].lower()
+
+    async def failing_post(self, *args, **kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", failing_post)
+    failed = client.post(
+        "/api/setup/test-notification",
+        json={"target_type": "webhook", "destination": "http://localhost:9999/alert"},
+    )
+    failed_body = failed.json()
+    assert failed.status_code == 200
+    assert failed_body["sent"] is False
+    assert "success" not in failed_body["message"].lower()
+
+
+def test_setup_face_upload_rejects_non_image_and_oversize_payloads(
+    unconfigured_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-16: only a small JPEG/PNG/WebP upload is stored."""
+    app, _ = unconfigured_app
+    client = TestClient(app)
+    monkeypatch.chdir(tmp_path)
+
+    non_image = client.post(
+        "/api/setup/upload-face",
+        files={"file": ("notes.txt", b"not an image", "text/plain")},
+        data={"resident_id": "resident-1"},
+    )
+    assert non_image.status_code == 422
+
+    oversize = client.post(
+        "/api/setup/upload-face",
+        files={"file": ("huge.jpg", b"x" * (5 * 1024 * 1024 + 1), "image/jpeg")},
+        data={"resident_id": "resident-1"},
+    )
+    assert oversize.status_code == 422
+
+    accepted = client.post(
+        "/api/setup/upload-face",
+        files={"file": ("alice.jpg", b"tiny-jpeg-bytes", "image/jpeg")},
+        data={"resident_id": "alice_1"},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == "uploaded"
+    assert (tmp_path / "data" / "faces" / "alice_1" / "alice.jpg").exists()
+
+
+def test_setup_camera_probe_accepts_wyze_scheme_and_rejects_unknown(
+    unconfigured_app,
+) -> None:
+    """TR-17: Wyze native URLs short-circuit and unknown schemes name themselves."""
+    app, _ = unconfigured_app
+    client = TestClient(app)
+
+    wyze = client.post("/api/setup/test-camera", json={"stream_url": "wyze:camera-1"})
+    assert wyze.status_code == 200 and wyze.json()["reachable"] is True
+
+    unknown = client.post("/api/setup/test-camera", json={"stream_url": "ftp://camera"})
+    body = unknown.json()
+    assert unknown.status_code == 200
+    assert body["reachable"] is False
+    assert "ftp" in body["error"]
 
 
 def test_wizard_renders_four_auth_states_without_hardcoded_credentials() -> None:
@@ -321,9 +401,9 @@ def _run_provider_cards_dom_check(tmp_path: Path) -> dict[str, Any]:
 
 
 def test_every_provider_card_exposes_canonical_actions(tmp_path: Path) -> None:
-    """TR-8 (AC1/AC5): every manifest provider card exposes the canonical five actions."""
+    """TR-8 (AC1/AC5): every connected manifest provider card exposes the canonical actions."""
     rendered = _run_provider_cards_dom_check(tmp_path)
-    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
+    expected = ["Test", "Adopt Stream", "Rotate credentials", "Log out"]
 
     cards = rendered["before"]["cards"]
     assert {card["id"] for card in cards} == {
@@ -334,7 +414,7 @@ def test_every_provider_card_exposes_canonical_actions(tmp_path: Path) -> None:
         assert card["buttons"] == expected
         for label in expected:
             assert card["buttons"].count(label) == 1
-        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 5
+        assert len(card["buttonIds"]) == len(set(card["buttonIds"])) == 4
 
 
 def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -> None:
@@ -352,7 +432,7 @@ def test_rotate_button_opens_forced_reauth_and_posts_to_rotate(tmp_path: Path) -
 def test_provider_cards_do_not_duplicate_on_rerender(tmp_path: Path) -> None:
     """TR-3 (AC3): re-entering Step 2 rebuilds the cards without duplicates."""
     rendered = _run_provider_cards_dom_check(tmp_path)
-    expected = ["Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"]
+    expected = ["Test", "Adopt Stream", "Rotate credentials", "Log out"]
 
     after = rendered["after"]
     assert after["cardCount"] == 2
@@ -387,7 +467,7 @@ def test_setup_html_has_no_hardcoded_provider_cards() -> None:
 
     assert "ProviderAuthPanel" in script
     assert "renderProviderCards" not in script
-    for label in ("Adopt Stream", "Authenticate", "Rotate credentials", "Log out", "Test"):
+    for label in ("Test", "Adopt Stream", "Rotate credentials", "Log out", "Connect"):
         assert label in component
 
 
