@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from lookout.adapters.continuous_recorder import ClipWindowInfo
+from lookout.adapters.continuous_recorder import ClipWindowInfo, ContinuousRecorderService
 from lookout.adapters.sqlite.repository import _row_to_event
 from lookout.adapters.web.app import create_app
 from lookout.adapters.web.helpers import build_camera_card_data
@@ -27,6 +28,9 @@ DOCS = ROOT / "docs/HOME_ASSISTANT.md"
 
 JPEG = b"\xff\xd8\xff\xe0" + b"manual-frame" * 32 + b"\xff\xd9"
 CLIP = b"\x00\x00\x00\x18ftypmp42" + b"manual-clip" * 32
+BUFFER_FRAME = b"\xff\xd8\xff\xe0" + b"buffer-frame" * 16 + b"\xff\xd9"
+BUFFER_FPS = 2.0
+SPAN_TOLERANCE = 0.5
 
 
 @pytest.fixture(autouse=True)
@@ -137,6 +141,43 @@ def _build(tmp_path: Path, recorder: Any = None, ptz: Any = None, **camera_kwarg
     if ptz is not None:
         app.state.ptz_service = ptz
     return app, TestClient(app)
+
+
+def _span_probe(path: Path | str, **_kwargs: Any) -> float:
+    return struct.unpack(">d", Path(path).read_bytes())[0]
+
+
+def _install_span_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub ffmpeg so the file duration is the encoded frame count over fps."""
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        fps = float(cmd[cmd.index("-framerate") + 1])
+        frames = len(kwargs.get("input") or b"") // len(BUFFER_FRAME)
+        output = Path(cmd[-1])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(struct.pack(">d", frames / fps))
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr("lookout.adapters.continuous_recorder.subprocess.run", fake_run)
+    monkeypatch.setattr("lookout.adapters.continuous_recorder._probe_duration", _span_probe)
+
+
+def _buffered_recorder(
+    app: Any, *, seconds: float, stale: float = 0.4
+) -> ContinuousRecorderService:
+    """Build a real recorder whose 2 fps grid ends ``stale`` seconds before now."""
+    recorder = ContinuousRecorderService(
+        config=app.state.config,
+        cameras=app.state.config.cameras,
+        storage_base_path=str(app.state.media_dir),
+    )
+    end = datetime.now(UTC) - timedelta(seconds=stale)
+    count = max(1, int(seconds * BUFFER_FPS))
+    for index in range(count):
+        recorder.ingest_frame(
+            "cam1", BUFFER_FRAME, at=end - timedelta(seconds=(count - 1 - index) / BUFFER_FPS)
+        )
+    return recorder
 
 
 # TR-1 / AC1
@@ -261,6 +302,51 @@ def test_buffered_ten_second_request_reports_probed_media_duration(tmp_path: Pat
     assert body["event"]["metrics"]["duration_seconds"] == 10.0
     assert body["event"]["metadata"]["clip_duration_seconds"] == 10.0
     assert body["event"]["metadata"]["clip_partial"] is True
+
+
+# TR-12 / AC1, AC4
+def test_buffered_ten_second_request_anchor_at_now_matches_file_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = _build(tmp_path, recorder=None, continuous_recording=True)
+    _install_span_encoder(monkeypatch)
+    recorder = _buffered_recorder(app, seconds=43.0)
+    app.state.continuous_recorder = recorder
+    app.state.clip_duration_probe = _span_probe
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    metadata = body["event"]["metadata"]
+    duration = metadata["clip_duration_seconds"]
+    assert metadata["clip_requested_duration_seconds"] == 10.0
+    assert duration == pytest.approx(10.0, abs=SPAN_TOLERANCE)
+    assert body["window"]["pre"] + body["window"]["post"] == pytest.approx(duration, abs=0.05)
+    assert metadata["clip_partial"] is False
+    assert metadata["clip_resolved_span_seconds"] == 10.0
+
+
+# TR-13 / AC2, AC4
+def test_buffered_clip_window_total_matches_probed_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = _build(tmp_path, recorder=None, continuous_recording=True)
+    _install_span_encoder(monkeypatch)
+    recorder = _buffered_recorder(app, seconds=8.0)
+    app.state.continuous_recorder = recorder
+    app.state.clip_duration_probe = _span_probe
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    metadata = body["event"]["metadata"]
+    duration = metadata["clip_duration_seconds"]
+    assert duration == pytest.approx(7.5, abs=SPAN_TOLERANCE)
+    assert metadata["clip_partial"] is True
+    assert metadata["clip_partial_reason"] == "buffer_underflow"
+    assert body["window"]["pre"] + body["window"]["post"] == pytest.approx(duration, abs=0.05)
 
 
 # TR-18 / AC4
