@@ -77,8 +77,16 @@ The persisted clip is the source of truth for every story timestamp:
   `ClipFrameExtractor.probe_duration`) and store the actual payload as
   `clip_started_at`, `clip_duration_seconds`, `clip_partial`, and
   `clip_partial_reason`; the requested span is retained separately as
-  `clip_requested_duration_seconds`. A provider clip's timeline starts at the
-  event timestamp because that is the only start time the provider API exposes.
+  `clip_requested_duration_seconds` and the resolved span (which activity may
+  widen) as `clip_resolved_span_seconds`. A provider clip's timeline starts at
+  the event timestamp because that is the only start time the provider API
+  exposes.
+- A manual clip anchored at "now" fills its requested span from pre-roll and
+  ends at the last buffered frame, so it never waits for post media that cannot
+  exist. Its reported `window.pre + window.post` equals `clip_duration_seconds`
+  exactly. A short buffer is marked `partial` with `buffer_underflow`, and a
+  frontier older than `buffer_max_staleness_seconds` with `stale_buffer`;
+  event-timestamp anchors keep the pre/post policy and `pre_roll_unavailable`.
 - The analysis window is clamped to the media span. A story is `partial` with
   one of `clamped_to_media`, `analysis_window_subset`, `media_bounds_invalid`,
   or `media_duration_unavailable` when it does not cover the full known media.
