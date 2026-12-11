@@ -15,6 +15,12 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, ValidationError
 
 from lookout.adapters.light_ml import resolve_model_path
+from lookout.adapters.ntfy import SUPPORTED_NOTIFICATION_TARGET_TYPES, NtfyDispatcher
+from lookout.config.compat import (
+    PARSE_FAILED_REASON,
+    ConfigCompatibility,
+    inspect_config_document,
+)
 from lookout.config.schema import LookoutConfig
 from lookout.config.setup_wizard import (
     is_blank_secret_value,
@@ -59,10 +65,26 @@ _FACE_CONTENT_TYPES = ("image/jpeg", "image/png", "image/webp")
 _FACE_MAX_BYTES = 5 * 1024 * 1024
 _RESIDENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# A webhook needs a real HTTP destination; ntfy/mobile topics do not.
-_WEBHOOK_SCHEMES = ("http", "https")
-# ntfy and mobile targets address a bare topic instead of an HTTP endpoint.
-_TOPIC_TARGET_TYPES = ("ntfy", "mobile")
+
+def _config_compatibility(request: Request) -> ConfigCompatibility:
+    """Classify the on-disk configuration for the setup routes."""
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path is None:
+        return ConfigCompatibility(True, None, (), (), "")
+    path = Path(config_path)
+    if not path.exists():
+        return ConfigCompatibility(True, None, (), (), "")
+    try:
+        document = read_config_document(path)
+    except Exception:  # noqa: BLE001 - never echo parser text (it can hold secrets)
+        return ConfigCompatibility(
+            compatible=False,
+            reason=PARSE_FAILED_REASON,
+            unknown_fields=(),
+            invalid_fields=(),
+            detail="Configuration could not be parsed",
+        )
+    return inspect_config_document(document)
 
 
 def _merge_live_provider_state(body: dict[str, Any], live_config: Any) -> None:
@@ -167,15 +189,21 @@ class NotificationTestRequest(BaseModel):
     """Payload for verifying alert dispatch destination."""
 
     target_type: str = Field(
-        ..., description="Notification destination type (webhook, ntfy, mobile)"
+        ..., description="Notification destination type (only ntfy is implemented)"
     )
-    destination: str = Field(..., description="Webhook endpoint URL, topic name, or phone number")
+    destination: str = Field(..., description="ntfy topic URL or bare topic name")
 
 
 @router.get("/setup/status")
 async def get_setup_status(request: Request) -> dict[str, Any]:
     """Check whether Lookout is configured or requires first-run onboarding."""
-    return {"configured": bool(request.app.state.is_configured)}
+    compatibility = _config_compatibility(request)
+    return {
+        "configured": bool(request.app.state.is_configured),
+        "compatible": compatibility.compatible,
+        "reason": compatibility.reason,
+        "unknown_fields": list(compatibility.unknown_fields),
+    }
 
 
 @router.get("/setup/config")
@@ -183,8 +211,12 @@ async def get_setup_config(request: Request) -> dict[str, Any]:
     """Return a secret-free view of the current configuration for prefill."""
     config = _load_prefill_config(request)
     sanitized, secrets = sanitize_config_payload(config)
+    compatibility = _config_compatibility(request)
     return {
         "configured": bool(request.app.state.is_configured),
+        "compatible": compatibility.compatible,
+        "reason": compatibility.reason,
+        "unknown_fields": list(compatibility.unknown_fields),
         "config": sanitized,
         "secrets": secrets,
         "providers": provider_status(config),
@@ -399,59 +431,40 @@ async def upload_setup_face(
 
 
 @router.post("/setup/test-notification")
-async def test_notification_target(payload: NotificationTestRequest) -> dict[str, Any]:
-    """Dispatch a verification test ping to the configured notification destination."""
+async def test_notification_target(
+    payload: NotificationTestRequest, request: Request
+) -> dict[str, Any]:
+    """Perform a real ntfy test request and report the HTTP outcome."""
     dest = payload.destination.strip()
     target_type = payload.target_type.strip().lower()
 
-    # Local fakes keep the historical success short-circuit.
-    if "mock" in dest or "test" in dest:
-        return {
-            "sent": True,
-            "destination": dest,
-            "message": "Notification ping sent successfully",
-        }
-
-    # ntfy and mobile targets address a bare topic, not an HTTP endpoint.
-    if target_type in _TOPIC_TARGET_TYPES:
-        if not dest:
-            return {
-                "sent": False,
-                "destination": dest,
-                "message": "Invalid notification destination: a topic is required.",
-            }
-        return {
-            "sent": True,
-            "destination": dest,
-            "message": "Notification topic accepted",
-        }
-
-    scheme = urlparse(dest).scheme.lower()
-    if scheme not in _WEBHOOK_SCHEMES:
+    if target_type not in SUPPORTED_NOTIFICATION_TARGET_TYPES:
         return {
             "sent": False,
             "destination": dest,
-            "message": ("Invalid notification destination: a webhook needs an http or https URL."),
+            "message": (
+                f"Unsupported notification target type '{target_type}'; "
+                "this build only dispatches ntfy."
+            ),
         }
 
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            response = await client.post(
-                dest, json={"event": "ping", "message": "Lookout Setup Test Ping"}
-            )
-            response.raise_for_status()
-        return {
-            "sent": True,
-            "destination": dest,
-            "message": "Notification ping sent successfully",
-        }
-    except Exception as exc:
-        logger.warning("Notification test ping delivery failure: %s", exc)
+    if not dest:
         return {
             "sent": False,
             "destination": dest,
-            "message": (f"Notification delivery failed: {type(exc).__name__}"),
+            "message": "Invalid notification destination: a topic is required.",
         }
+
+    resolved = dest
+    if urlparse(dest).scheme not in ("http", "https"):
+        runtime = getattr(request.app.state, "notification_runtime", None)
+        dispatcher = getattr(runtime, "dispatcher", None) if runtime is not None else None
+        server = getattr(dispatcher, "server_url", None) or "https://ntfy.sh"
+        resolved = f"{str(server).rstrip('/')}/{dest.lstrip('/')}"
+
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        dispatcher = NtfyDispatcher(destination=resolved, client=client)
+        return await dispatcher.ping()
 
 
 @router.post("/setup/finalize")
@@ -482,11 +495,47 @@ async def finalize_setup(request: Request) -> dict[str, Any]:
                 ),
             ) from err
 
+    compatibility = inspect_config_document(existing)
+    if compatibility.unknown_fields:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Configuration at {target_path} was written by a newer Lookout "
+                f"(unknown field(s): {', '.join(compatibility.unknown_fields)}). "
+                "Refusing to overwrite; upgrade Lookout instead of rewriting it."
+            ),
+        )
+
+    # The wizard has no delete-all control, so an empty submitted list means
+    # "leave the on-disk targets alone" rather than "erase notifications".
+    submitted_targets = body.get("notification_targets")
+    if (submitted_targets is None or submitted_targets == []) and existing.get(
+        "notification_targets"
+    ):
+        body = dict(body)
+        body["notification_targets"] = copy.deepcopy(existing["notification_targets"])
+
     merged = merge_wizard_payload(existing, body)
 
     # Preserve credentials attached by the step-2 authentication before the
     # body (which may omit provider sections) replaces the runtime config.
     _merge_live_provider_state(merged, getattr(request.app.state, "config", None))
+
+    for target in merged.get("notification_targets") or []:
+        if not isinstance(target, Mapping) or not target.get("enabled", True):
+            continue
+        target_type = str(target.get("target_type") or "").strip().lower()
+        if target_type in SUPPORTED_NOTIFICATION_TARGET_TYPES:
+            continue
+        name = target.get("name") or "unnamed"
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Notification target '{name}' has unsupported type '{target_type}'; "
+                "this build only dispatches ntfy. Switch the target_type to 'ntfy' "
+                "or disable the target."
+            ),
+        )
 
     try:
         validated_config = LookoutConfig.model_validate(merged)
@@ -504,6 +553,11 @@ async def finalize_setup(request: Request) -> dict[str, Any]:
     # Update runtime state
     request.app.state.config = resolve_lookout_storage(validated_config)
     request.app.state.is_configured = True
+    request.app.state.config_load_error = None
+
+    from lookout.adapters.web.app import rebind_notification
+
+    rebind_notification(request.app)
 
     try:
         from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer

@@ -33,8 +33,9 @@ def test_standalone_onboarding_wizard_redirect_and_finalization(
             body=json.dumps({"status": "ok", "provider": "local_edge", "message": "stubbed"}),
         ),
     )
-    # The notification probe is honest now (#207): a real localhost:8080 webhook
-    # is not listening in CI, so the delivery ping is stubbed to a success.
+    # The notification probe is honest now (#207): CI has no ntfy server, so the
+    # destination is filled explicitly and the delivery ping is stubbed to a
+    # success.
     page.route(
         "**/api/setup/test-notification",
         lambda route: route.fulfill(
@@ -71,6 +72,7 @@ def test_standalone_onboarding_wizard_redirect_and_finalization(
 
     # Step 4: Notifications & Webhooks
     expect(page.locator("#step-4")).to_be_visible()
+    page.locator("#notif-dest").fill("http://ntfy.local:8089/cameras")
     page.locator("#btn-test-notif").click()
     expect(page.locator("#notif-status-pill.success")).to_be_visible(timeout=5000)
     page.locator("#btn-next").click()

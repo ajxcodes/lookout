@@ -212,19 +212,19 @@
 
         <div class="form-group">
           <label class="form-label" for="notif-name">Target Name</label>
-          <input class="form-input" id="notif-name" type="text" value="home-assistant-webhook">
+          <input class="form-input" id="notif-name" type="text" value="">
         </div>
         <div class="form-group">
           <label class="form-label" for="notif-type">Destination Type</label>
           <select class="form-select" id="notif-type">
-            <option value="webhook">HTTP Webhook (Home Assistant / Node-RED)</option>
-            <option value="ntfy">ntfy.sh Push Notifications</option>
-            <option value="mobile">Pushover / Mobile Push</option>
+            <option value="ntfy" selected>ntfy Push Notifications</option>
+            <option value="webhook" disabled>HTTP Webhook (unsupported — no adapter)</option>
+            <option value="mobile" disabled>Pushover / Mobile Push (unsupported — no adapter)</option>
           </select>
         </div>
         <div class="form-group">
-          <label class="form-label" for="notif-dest">Endpoint URL or Topic Name</label>
-          <input class="form-input" id="notif-dest" type="text" placeholder="http://homeassistant.local:8123/api/webhook/lookout_alert" value="http://localhost:8080/webhook" aria-describedby="notif-dest-error">
+          <label class="form-label" for="notif-dest">ntfy Topic URL or Topic Name</label>
+          <input class="form-input" id="notif-dest" type="text" placeholder="http://ntfy.local:8089/cameras" value="" aria-describedby="notif-dest-error">
           <p class="field-error" id="notif-dest-error" role="alert" hidden></p>
         </div>
 

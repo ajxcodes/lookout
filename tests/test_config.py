@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from lookout.config.compat import inspect_config_document
 from lookout.config.loader import (
     load_config,
     load_config_from_dict,
@@ -255,6 +256,13 @@ def test_notification_target_threat_level_parsing() -> None:
             destination="http://localhost",
             min_threat_level=12.34,  # type: ignore[arg-type]
         )
+
+
+def test_config_compatibility_flags_unknown_field_as_newer_lookout() -> None:
+    """TR-7: an extra field is classified as a document from a newer build."""
+    report = inspect_config_document({"system_name": "Lookout", "future_field": True})
+    assert report.reason == "config_from_newer_lookout"
+    assert report.unknown_fields == ("future_field",)
 
 
 def test_storage_config_sqlite_settings() -> None:

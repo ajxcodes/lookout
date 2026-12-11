@@ -14,6 +14,7 @@ from typing import Any
 
 from lookout import __version__
 from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
+from lookout.config.compat import CONFIG_LOAD_FAILED_REASON
 from lookout.config.schema import RuntimeHealthConfig
 from lookout.domain.local_detection import uses_cloud_events
 
@@ -32,6 +33,20 @@ REASON_RTSP_PORT_IN_USE = "rtsp_port_in_use"
 REASON_RTSP_PORT_FALLBACK = "rtsp_port_fallback"
 REASON_RECORDING_RTSP_PORT_CONFLICT = "continuous_recording_rtsp_port_conflict"
 _DEGRADED_REASONS = frozenset({REASON_AI_CASCADE_DEGRADED, REASON_RTSP_PORT_FALLBACK})
+_DEGRADED_REASON_PREFIXES = (
+    "notification_target_unsupported:",
+    "notification_dispatch_failed:",
+)
+_DEGRADED_EXACT_REASONS = frozenset({"notifications_unconfigured"})
+
+
+def _is_degraded_reason(reason: str) -> bool:
+    return (
+        reason in _DEGRADED_REASONS
+        or reason in _DEGRADED_EXACT_REASONS
+        or reason.startswith(_DEGRADED_REASON_PREFIXES)
+    )
+
 
 Clock = Callable[[], datetime]
 ProcessReader = Callable[[], Any]
@@ -215,11 +230,67 @@ class RuntimeHealthProbe:
     # Helpers
     # ------------------------------------------------------------------
     def _shallow(self) -> dict[str, Any]:
+        load_error = getattr(self.state, "config_load_error", None)
+        if isinstance(load_error, dict) and load_error:
+            fields = [str(field) for field in (load_error.get("fields") or [])]
+            reasons = (
+                [f"{CONFIG_LOAD_FAILED_REASON}:{field}" for field in fields]
+                if fields
+                else [CONFIG_LOAD_FAILED_REASON]
+            )
+            return {
+                "status": "degraded",
+                "configured": False,
+                "version": __version__,
+                "reasons": reasons,
+                "checks": {
+                    "config": {
+                        "ok": False,
+                        "path": load_error.get("path"),
+                        "fields": fields,
+                        "reason": load_error.get("cause"),
+                        "detail": load_error.get("detail"),
+                    },
+                    "notifications": {
+                        "ok": False,
+                        "configured": False,
+                        "reasons": [CONFIG_LOAD_FAILED_REASON],
+                    },
+                },
+            }
         return {
             "status": "ok",
             "configured": bool(getattr(self.state, "is_configured", False)),
             "version": __version__,
         }
+
+    def _notification_status(self) -> dict[str, Any] | None:
+        """Return the notification runtime snapshot; never raise into ``/health``."""
+        runtime = getattr(self.state, "notification_runtime", None)
+        if runtime is None:
+            return None
+        try:
+            snapshot = runtime.status()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        return snapshot if isinstance(snapshot, dict) else None
+
+    def _shallow_with_notifications(self) -> dict[str, Any]:
+        payload = self._shallow()
+        snapshot = self._notification_status()
+        if snapshot is None:
+            return payload
+        checks = payload.setdefault("checks", {})
+        checks["notifications"] = snapshot
+        reasons = list(payload.get("reasons") or [])
+        for reason in snapshot.get("reasons") or []:
+            if reason not in reasons:
+                reasons.append(reason)
+        if reasons:
+            payload["reasons"] = reasons
+            if payload.get("status") == "ok":
+                payload["status"] = "degraded"
+        return payload
 
     def _cameras(self) -> list[Any]:
         config = getattr(self.state, "config", None)
@@ -552,7 +623,7 @@ class RuntimeHealthProbe:
         config = getattr(self.state, "config", None)
         cameras = self._cameras()
         if config is None or not self.config.enabled or not cameras:
-            return self._shallow()
+            return self._shallow_with_notifications()
 
         now = _as_utc(self.clock()) or datetime.now(UTC)
         reasons: list[str] = []
@@ -713,7 +784,12 @@ class RuntimeHealthProbe:
         ai_health = self._ai_health()
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
-        hard_reasons = [reason for reason in reasons if reason not in _DEGRADED_REASONS]
+        notification_status = self._notification_status()
+        if notification_status is not None:
+            for reason in notification_status.get("reasons") or []:
+                if reason not in reasons:
+                    reasons.append(reason)
+        hard_reasons = [reason for reason in reasons if not _is_degraded_reason(reason)]
         status = "unhealthy" if hard_reasons else ("degraded" if reasons else "ok")
 
         payload: dict[str, Any] = {
@@ -778,6 +854,8 @@ class RuntimeHealthProbe:
             },
             "reasons": reasons,
         }
+        if notification_status is not None:
+            payload["checks"]["notifications"] = notification_status
         if manager is not None:
             payload["checks"]["stream_manager"] = rtsp_diagnostics(manager)
         if isinstance(ai_health, dict):

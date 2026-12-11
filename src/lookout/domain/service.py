@@ -725,11 +725,13 @@ class EventProcessingService(EventIngressPort):
         await self.repository.save(event)
 
         if self.notification is not None and self.should_notify(event, pass_num=1):
-            await self.notification.send_notification(
+            delivered = await self.notification.send_notification(
                 event=event,
                 target=self.notification_target,
                 message=f"[{event.threat_level.name}] {event.summary}",
             )
+            if delivered is False:
+                logger.debug("Notification for event %s was not delivered", event.id)
 
         return event
 
