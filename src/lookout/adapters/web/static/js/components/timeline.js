@@ -47,6 +47,8 @@ export class TimelineList {
     this.selectedCameraCount = null;
     this.loadError = null;
     this._onRetry = null;
+    this.activeFilters = [];
+    this.onResetFilters = null;
   }
 
   /**
@@ -58,6 +60,8 @@ export class TimelineList {
     cameraCount = 0,
     enabledCameraCount = 0,
     selectedCameraCount = null,
+    activeFilters = [],
+    onResetFilters = null,
   } = {}) {
     this.filterLabel = label;
     this.cameraCount = Number(cameraCount) || 0;
@@ -66,6 +70,8 @@ export class TimelineList {
       selectedCameraCount === null || selectedCameraCount === undefined
         ? null
         : Number(selectedCameraCount) || 0;
+    this.activeFilters = Array.isArray(activeFilters) ? [...activeFilters] : [];
+    this.onResetFilters = typeof onResetFilters === "function" ? onResetFilters : null;
     this.render();
   }
 
@@ -78,6 +84,7 @@ export class TimelineList {
       selectedCameraCount: this.selectedCameraCount,
       eventCount: this.events.length,
       filterLabel: this.filterLabel,
+      hasActiveFilters: this.activeFilters.length > 0,
     });
     return resolved ? resolved.message : "";
   }
@@ -133,6 +140,31 @@ export class TimelineList {
 
   setOnRetry(fn) {
     this._onRetry = typeof fn === "function" ? fn : null;
+  }
+
+  /**
+   * Render the active advanced filters plus a one-click reset under the empty
+   * message, so an advanced-filter miss explains itself.
+   */
+  _renderEmptyFilters() {
+    if (!this.activeFilters.length) return;
+    const wrap = document.createElement("div");
+    wrap.className = "timeline-empty-filters";
+    this.activeFilters.forEach((label) => {
+      const chip = document.createElement("span");
+      chip.className = "timeline-empty-filter-chip";
+      chip.textContent = label;
+      wrap.appendChild(chip);
+    });
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "btn btn-sm timeline-empty-reset";
+    reset.textContent = "Reset filters";
+    reset.addEventListener("click", () => {
+      if (this.onResetFilters) this.onResetFilters();
+    });
+    wrap.appendChild(reset);
+    this.container.appendChild(wrap);
   }
 
   _renderLoadError() {
@@ -341,6 +373,7 @@ export class TimelineList {
       emptyCard.className = "text-muted timeline-empty-message";
       emptyCard.textContent = this.emptyMessage();
       this.container.appendChild(emptyCard);
+      this._renderEmptyFilters();
       return;
     }
 

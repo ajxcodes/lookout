@@ -678,6 +678,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         query: str | None = None,
         zone_id: str | None = None,
         entity: str | None = None,
+        min_threat: ThreatLevel | None = None,
     ) -> EventCountSummary:
         """Return the scope aggregate behind the per-chip counts contract."""
         built = _build_event_query(
@@ -688,6 +689,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             query=query,
             zone_id=zone_id,
             entity=entity,
+            min_threat=min_threat,
         )
         if built is None:
             return EventCountSummary(

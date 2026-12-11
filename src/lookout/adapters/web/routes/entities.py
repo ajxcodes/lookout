@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from lookout.adapters.sqlite.members import HouseholdMember, HouseholdMembersRepository
 
@@ -28,14 +28,23 @@ router = APIRouter(tags=["entities"])
 
 
 class EntityPayload(BaseModel):
-    id: str
-    name: str
-    entity_type: str = "resident"  # resident, pet, vehicle, thing
-    emoji: str | None = None
-    species: str | None = None
+    id: str = Field(..., min_length=1, max_length=80)
+    name: str = Field(..., max_length=120)
+    entity_type: Literal["resident", "pet", "vehicle", "thing"] = "resident"
+    emoji: str | None = Field(default=None, max_length=16)
+    species: str | None = Field(default=None, max_length=80)
     attributes: dict[str, Any] = Field(default_factory=dict)
     enrolled_photos: list[str] = Field(default_factory=list)
     enrolled_faces: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _strip_and_reject_blank_name(cls, value: str) -> str:
+        """Trim surrounding whitespace and refuse a blank display name."""
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
 
 
 def resolve_entity_emoji(

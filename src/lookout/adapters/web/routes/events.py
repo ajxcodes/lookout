@@ -17,8 +17,10 @@ from lookout.domain.event_filters import (
     EventFilterError,
     EventFilterSpec,
     counts_by_chip,
+    matches_scope_payload,
     resolve_event_filter,
 )
+from lookout.domain.models import ThreatLevel
 from lookout.domain.pagination import (
     CursorError,
     EventCursor,
@@ -58,6 +60,18 @@ def _parse_end_time(end_time: str | None) -> datetime | None:
         with contextlib.suppress(ValueError):
             dt_end = datetime.fromisoformat(end_time)
     return dt_end
+
+
+def _parse_min_threat_or_400(min_threat: int | None) -> ThreatLevel | None:
+    """Validate a scope minimum threat level, mapping unknown values to HTTP 400."""
+    if min_threat is None:
+        return None
+    try:
+        return ThreatLevel(min_threat)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown minimum threat level: {min_threat}"
+        ) from exc
 
 
 @router.get("/events")
@@ -150,6 +164,7 @@ async def count_events(
     camera_ids: Annotated[
         list[str] | None, Query(description="Filter by repeated camera IDs")
     ] = None,
+    min_threat: int | None = Query(None, description="Minimum threat level (0-4)"),
     start_time: str | None = Query(None, description="ISO format start datetime"),
     end_time: str | None = Query(None, description="ISO format end datetime"),
     query: str | None = Query(None, description="Full text search query"),
@@ -161,11 +176,14 @@ async def count_events(
     Counts ignore the active chip by contract: the caller is not asked to send
     one. Rows overlap (``doorbell``/``threat``), so ``all`` is not the sum of
     the remaining chips; ``scope_total`` is the unfiltered scope total.
+    ``min_threat`` is a user scope dimension, so it narrows that denominator
+    rather than selecting a chip.
     """
     repo: EventRepositoryPort = request.app.state.repository
     summary = await repo.count_summary(
         camera_id=camera_id,
         camera_ids=camera_ids or None,
+        min_threat=_parse_min_threat_or_400(min_threat),
         start_time=_parse_start_time(start_time),
         end_time=_parse_end_time(end_time),
         query=query,
@@ -295,6 +313,11 @@ async def stream_events(
     camera_ids: Annotated[
         list[str] | None, Query(description="Only stream these repeated camera IDs")
     ] = None,
+    query: str | None = Query(None, description="Full text search query"),
+    zone_id: str | None = Query(None, description="Spatial zone identifier"),
+    entity: str | None = Query(None, description="Entity name or identifier"),
+    start_time: str | None = Query(None, description="ISO format start datetime"),
+    end_time: str | None = Query(None, description="ISO format end datetime"),
 ) -> StreamingResponse:
     """Server-Sent Events endpoint streaming real-time live events to web clients."""
     hub: SSEBroadcastHub = request.app.state.broadcast_hub
@@ -302,9 +325,20 @@ async def stream_events(
     camera_scope = set(camera_ids or [])
     if camera_id:
         camera_scope.add(camera_id)
+    scope_start = _parse_start_time(start_time)
+    scope_end = _parse_end_time(end_time)
 
     def _matches(payload: dict[str, Any]) -> bool:
         if not spec.matches_payload(payload):
+            return False
+        if not matches_scope_payload(
+            payload,
+            query=query,
+            zone_id=zone_id,
+            entity=entity,
+            start_time=scope_start,
+            end_time=scope_end,
+        ):
             return False
         # An empty scope keeps today's all-camera behaviour.
         return not camera_scope or payload.get("camera_id") in camera_scope

@@ -50,10 +50,24 @@ export class TimelineScrubber {
       ? `${loaded} of ${total.toLocaleString()} events`
       : `${loaded} events`;
 
+    // Density window: the server histogram owns its own start/end, so the
+    // density and the hover-time mapping describe the filtered range rather
+    // than the last 24h of whatever rows happen to be loaded.
+    const histogram = this.histogram;
+    const now = new Date();
+    const windowStart = histogram
+      ? new Date(histogram.start)
+      : new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const windowEnd = histogram ? new Date(histogram.end) : now;
+    const windowMs = Math.max(1, windowEnd.getTime() - windowStart.getTime());
+    const windowHours = windowMs / (60 * 60 * 1000);
+    const windowLabel =
+      windowHours >= 23.5 ? "24-Hour Continuous Scrubber" : "Event Density Scrubber";
+
     const header = document.createElement("div");
     header.className = "scrubber-header";
     header.innerHTML = `
-      <span>24-Hour Continuous Scrubber</span>
+      <span>${windowLabel}</span>
       <span>${countLabel}</span>
     `;
     scrubberWrap.appendChild(header);
@@ -65,17 +79,6 @@ export class TimelineScrubber {
     trackContainer.setAttribute("aria-label", "Event timeline scrubber");
     trackContainer.setAttribute("aria-valuemin", "0");
     trackContainer.setAttribute("aria-valuemax", "100");
-
-    // Density window: the server histogram owns its own start/end, so the
-    // density and the hover-time mapping describe the filtered range rather
-    // than the last 24h of whatever rows happen to be loaded.
-    const histogram = this.histogram;
-    const now = new Date();
-    const windowStart = histogram
-      ? new Date(histogram.start)
-      : new Date(now.getTime() - 24 * 60 * 60 * 1000);
-    const windowEnd = histogram ? new Date(histogram.end) : now;
-    const windowMs = Math.max(1, windowEnd.getTime() - windowStart.getTime());
 
     let buckets;
     if (histogram) {

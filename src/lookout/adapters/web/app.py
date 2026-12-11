@@ -67,6 +67,7 @@ from lookout.adapters.web.routes import (
     setup_router,
     storage_router,
     system_router,
+    zones_router,
 )
 from lookout.adapters.wyze_hl import HualaiBridgePropertyTransport, WyzeHlMotionTagAdapter
 from lookout.adapters.wyze_iot_cloud import WyzeIotCloudAdapter, WyzeMotionTagAdapter
@@ -2060,6 +2061,7 @@ def create_app(
     app.include_router(native_alias_router, prefix="/api")
     app.include_router(cameras_router, prefix="/api")
     app.include_router(entities_router, prefix="/api")
+    app.include_router(zones_router, prefix="/api")
     app.include_router(settings_router, prefix="/api")
     app.include_router(home_assistant_router, prefix="/api")
     app.include_router(setup_router, prefix="/api")

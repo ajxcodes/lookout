@@ -287,6 +287,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         query: str | None = None,
         zone_id: str | None = None,
         entity: str | None = None,
+        min_threat: ThreatLevel | None = None,
     ) -> EventCountSummary:
         """Tally the same scope matcher into the per-chip counts contract."""
         by_category: dict[EventCategory, int] = {}
@@ -303,6 +304,7 @@ class InMemoryEventRepository(EventRepositoryPort):
                 query=query,
                 zone_id=zone_id,
                 entity=entity,
+                min_threat=min_threat,
             ):
                 continue
             total += 1

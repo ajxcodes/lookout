@@ -33,6 +33,7 @@ export function resolveEmptyState({
   selectedCameraCount = null,
   eventCount = 0,
   filterLabel = null,
+  hasActiveFilters = false,
 } = {}) {
   if (!camerasLoaded) {
     return result("loading", EMPTY_STATE_MESSAGES.loading);
@@ -50,6 +51,12 @@ export function resolveEmptyState({
   }
   if (surface === "grid") return null;
   if (eventCount > 0) return null;
+
+  // Advanced search/filter misses explain themselves separately from chip
+  // misses; the default keeps every pre-search state's copy unchanged.
+  if (hasActiveFilters) {
+    return result("filter_miss", "No events match the active filters");
+  }
 
   const label = String(filterLabel ?? "")
     .trim()
