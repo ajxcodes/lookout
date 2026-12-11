@@ -1309,3 +1309,37 @@ async def test_poller_attaches_clip_window_and_frame_metadata(tmp_path: Any) -> 
     assert updated["clip_media_uri"] == "/media/events/door_evt-frames.mp4"
     assert len(updated["clip_frame_samples"]) == 12
     assert len(updated["clip_frame_times"]) == 12
+
+
+async def test_poller_uses_probed_clip_duration_for_window_and_frame_times(tmp_path: Any) -> None:
+    started = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    clip = Path(tmp_path) / "provider.mp4"
+    clip.write_bytes(b"fake-mp4")
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "evt-probed"}
+
+    poller = NativeEventPoller(
+        config=_config(),
+        wyze=None,
+        ring=None,
+        ingest=ingest,
+        clip_duration_probe=lambda _path: 8.45,
+        clip_frame_extractor=lambda _path, count: [b"\xff\xd8f\xff\xd9"] * count,
+        story_frames_per_clip=4,
+    )
+    event: dict[str, Any] = {"id": "evt-probed", "timestamp": started.isoformat()}
+
+    poller._attach_clip_context(
+        event,
+        started_at=started,
+        duration=10.0,
+        media_uri="/media/events/provider.mp4",
+        clip_path=clip,
+        suffix=".mp4",
+    )
+
+    assert event["clip_duration_seconds"] == 8.45
+    times = [datetime.fromisoformat(value) for value in event["clip_frame_times"]]
+    assert times[-1] == started + timedelta(seconds=8.45)
+    assert event["clip_partial"] is True

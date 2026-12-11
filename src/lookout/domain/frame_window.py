@@ -43,6 +43,90 @@ class TimeWindow:
         return (self.end - self.start).total_seconds()
 
 
+@dataclass(frozen=True)
+class MediaBounds:
+    """The valid, ordered span of one persisted media file."""
+
+    start: datetime
+    end: datetime
+
+    @property
+    def duration_seconds(self) -> float:
+        """Total media length in seconds (may be negative when inverted)."""
+        return (_as_utc(self.end) - _as_utc(self.start)).total_seconds()
+
+    @property
+    def valid(self) -> bool:
+        """Whether the bounds describe a non-empty span."""
+        return _as_utc(self.end) > _as_utc(self.start)
+
+    def contains(self, moment: datetime, tolerance: float = 0.0) -> bool:
+        """Whether ``moment`` lies inside the span (with an optional tolerance)."""
+        slack = timedelta(seconds=max(0.0, float(tolerance)))
+        return _as_utc(self.start) - slack <= _as_utc(moment) <= _as_utc(self.end) + slack
+
+    def clamp_moment(self, moment: datetime) -> datetime:
+        """Clamp one instant to the media edges."""
+        value = _as_utc(moment)
+        return min(max(value, _as_utc(self.start)), _as_utc(self.end))
+
+    def clamp_window(self, window: TimeWindow) -> TimeWindow:
+        """Clamp a window to the media edges, never widening the media."""
+        start = max(_as_utc(window.start), _as_utc(self.start))
+        end = min(_as_utc(window.end), _as_utc(self.end))
+        if end < start:
+            end = start
+        return TimeWindow(
+            start=start,
+            end=end,
+            extended_before=window.extended_before,
+            extended_after=window.extended_after,
+        )
+
+
+# Coverage slack used to decide whether a window already spans the whole media.
+_FULL_COVERAGE_TOLERANCE_SECONDS = 0.5
+
+
+def fit_window_to_media(
+    window: TimeWindow, media_bounds: MediaBounds | None
+) -> tuple[TimeWindow, bool, str | None]:
+    """Fit a requested window inside the actual media span.
+
+    Returns ``(fitted, partial, reason)``. ``partial`` is false only when the
+    fitted window covers the full known media span; otherwise the reason names
+    why the story is not a complete view of the media.
+    """
+    if media_bounds is None:
+        return window, False, None
+    if not media_bounds.valid:
+        return window, True, "media_bounds_invalid"
+
+    media_start = _as_utc(media_bounds.start)
+    media_end = _as_utc(media_bounds.end)
+    requested_start = _as_utc(window.start)
+    requested_end = _as_utc(window.end)
+    if requested_end <= media_start or requested_start >= media_end:
+        return window, True, "media_bounds_invalid"
+
+    fitted_start = max(requested_start, media_start)
+    fitted_end = min(requested_end, media_end)
+    fitted = TimeWindow(
+        start=fitted_start,
+        end=fitted_end,
+        extended_before=window.extended_before,
+        extended_after=window.extended_after,
+    )
+    covered = fitted_start <= media_start + timedelta(
+        seconds=_FULL_COVERAGE_TOLERANCE_SECONDS
+    ) and fitted_end >= media_end - timedelta(seconds=_FULL_COVERAGE_TOLERANCE_SECONDS)
+    if covered:
+        return fitted, False, None
+    if requested_start < media_start or requested_end > media_end:
+        return fitted, True, "clamped_to_media"
+    return window, True, "analysis_window_subset"
+
+
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)

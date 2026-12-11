@@ -583,6 +583,7 @@ def _manual_capture_service(request: Request) -> ManualCaptureService:
         media_dir=Path(state.media_dir),
         recorder=getattr(state, "continuous_recorder", None),
         ptz_service=getattr(state, "ptz_service", None),
+        duration_probe=getattr(state, "clip_duration_probe", None),
     )
 
 
