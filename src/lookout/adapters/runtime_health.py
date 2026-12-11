@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from lookout import __version__
-from lookout.adapters.native_stream_manager import redact_error
+from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
 from lookout.config.schema import RuntimeHealthConfig
 from lookout.domain.local_detection import uses_cloud_events
 
@@ -28,6 +28,10 @@ REASON_DATABASE_UNWRITABLE = "database_unwritable"
 REASON_DATABASE_PROBE_TIMEOUT = "database_probe_timeout"
 REASON_NO_EVENTS_INGESTED = "no_events_ingested"
 REASON_AI_CASCADE_DEGRADED = "ai_cascade_degraded"
+REASON_RTSP_PORT_IN_USE = "rtsp_port_in_use"
+REASON_RTSP_PORT_FALLBACK = "rtsp_port_fallback"
+REASON_RECORDING_RTSP_PORT_CONFLICT = "continuous_recording_rtsp_port_conflict"
+_DEGRADED_REASONS = frozenset({REASON_AI_CASCADE_DEGRADED, REASON_RTSP_PORT_FALLBACK})
 
 Clock = Callable[[], datetime]
 ProcessReader = Callable[[], Any]
@@ -426,6 +430,7 @@ class RuntimeHealthProbe:
             "local_candidates": 0,
             "deduped": 0,
             "unhealthy_cameras": [],
+            "failure_reasons": {},
         }
         if recorder is None:
             return block
@@ -442,6 +447,7 @@ class RuntimeHealthProbe:
         cameras: dict[str, Any] = {}
         pressure_cameras: list[str] = []
         unhealthy: list[str] = []
+        failure_reasons: dict[str, str] = {}
         total_bytes = 0
         total_candidates = 0
         total_deduped = 0
@@ -469,6 +475,7 @@ class RuntimeHealthProbe:
             cameras[cid] = {
                 "state": entry.get("state"),
                 "running": bool(entry.get("running", False)),
+                "failure_reason": entry.get("failure_reason"),
                 "buffer_frames": frames,
                 "buffer_bytes": buffer_bytes,
                 "pressure": bool(buffer.get("pressure", False)),
@@ -502,6 +509,7 @@ class RuntimeHealthProbe:
                 and entry.get("state") == "unhealthy"
             ):
                 unhealthy.append(cid)
+                failure_reasons[cid] = str(entry.get("failure_reason") or "")
 
         block.update(
             {
@@ -516,6 +524,7 @@ class RuntimeHealthProbe:
                 "ai_classified": total_ai_classified,
                 "recorded": total_recorded,
                 "unhealthy_cameras": sorted(unhealthy),
+                "failure_reasons": failure_reasons,
             }
         )
         return block
@@ -654,9 +663,25 @@ class RuntimeHealthProbe:
                 f"(threshold {self.config.max_event_age_seconds:.0f}s)"
             )
 
+        # Embedded go2rtc RTSP listener state (#240): a failed bind is a hard
+        # reason; a verified fallback port is a degraded (200) reason.
+        manager = self._stream_manager()
+        if manager is not None:
+            if getattr(manager, "rtsp_bound", None) is False:
+                reasons.append(REASON_RTSP_PORT_IN_USE)
+            elif getattr(manager, "running", False) and bool(
+                getattr(manager, "rtsp_port_conflict", False)
+            ):
+                reasons.append(REASON_RTSP_PORT_FALLBACK)
+
         recording = await self._recording_health(getattr(self.state, "continuous_recorder", None))
-        for camera_id in recording.pop("unhealthy_cameras", []):
-            reasons.append(f"continuous_recording_unhealthy:{camera_id}")
+        unhealthy_cameras = recording.pop("unhealthy_cameras", [])
+        recording_failure_reasons = recording.pop("failure_reasons", {}) or {}
+        for camera_id in unhealthy_cameras:
+            if recording_failure_reasons.get(str(camera_id)) == "rtsp_port_conflict":
+                reasons.append(f"{REASON_RECORDING_RTSP_PORT_CONFLICT}:{camera_id}")
+            else:
+                reasons.append(f"continuous_recording_unhealthy:{camera_id}")
         # Merge the detection block into the sibling per-camera payload so the
         # #176 watchdog and the recording summary expose the same evidence.
         recording_cameras = recording.get("cameras")
@@ -669,7 +694,7 @@ class RuntimeHealthProbe:
         ai_health = self._ai_health()
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
-        hard_reasons = [reason for reason in reasons if reason != REASON_AI_CASCADE_DEGRADED]
+        hard_reasons = [reason for reason in reasons if reason not in _DEGRADED_REASONS]
         status = "unhealthy" if hard_reasons else ("degraded" if reasons else "ok")
 
         payload: dict[str, Any] = {
@@ -734,6 +759,8 @@ class RuntimeHealthProbe:
             },
             "reasons": reasons,
         }
+        if manager is not None:
+            payload["checks"]["stream_manager"] = rtsp_diagnostics(manager)
         if isinstance(ai_health, dict):
             payload["checks"]["ai"] = ai_health
         return payload

@@ -938,3 +938,90 @@ def test_health_route_stays_200_when_only_ai_is_degraded() -> None:
 
     assert response.status_code == 200
     assert response.json()["status"] == "degraded"
+
+
+def _rtsp_manager(**overrides: Any) -> SimpleNamespace:
+    values: dict[str, Any] = {
+        "running": True,
+        "requested_rtsp_port": 8554,
+        "rtsp_port": 8554,
+        "rtsp_port_source": "configured",
+        "rtsp_bound": True,
+        "rtsp_port_conflict": False,
+        "last_bind_error": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+async def test_health_reports_rtsp_port_in_use_reason() -> None:
+    """TR-17: an unbound listener is a hard rtsp_port_in_use reason."""
+    now = datetime.now(UTC)
+    manager = _rtsp_manager(
+        rtsp_bound=False,
+        rtsp_port_conflict=True,
+        last_bind_error="listen tcp 127.0.0.1:8554: bind: address already in use",
+    )
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=manager,
+    )
+    payload = await _collect(state, now=now)
+
+    assert "rtsp_port_in_use" in payload["reasons"]
+    assert payload["status"] == "unhealthy"
+    assert payload["checks"]["stream_manager"]["rtsp_bound"] is False
+
+
+async def test_health_reports_rtsp_fallback_as_degraded() -> None:
+    """TR-18: a verified fallback port is a degraded (not hard) reason."""
+    now = datetime.now(UTC)
+    manager = _rtsp_manager(
+        rtsp_bound=True,
+        rtsp_port_conflict=True,
+        requested_rtsp_port=8554,
+        rtsp_port=19554,
+        rtsp_port_source="fallback",
+    )
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=manager,
+    )
+    payload = await _collect(state, now=now)
+
+    assert "rtsp_port_fallback" in payload["reasons"]
+    assert payload["status"] == "degraded"
+    stream_manager = payload["checks"]["stream_manager"]
+    assert stream_manager["requested_rtsp_port"] == 8554
+    assert stream_manager["rtsp_port"] == 19554
+
+
+class _PortConflictRecorder:
+    def status(self) -> dict[str, Any]:
+        return {
+            "cam1": {
+                "enabled": True,
+                "supported": True,
+                "state": "unhealthy",
+                "running": False,
+                "failure_reason": "rtsp_port_conflict",
+            }
+        }
+
+
+async def test_health_maps_recorder_port_conflict_reason() -> None:
+    """TR-19: a recorder port conflict maps to its own health reason."""
+    now = datetime.now(UTC)
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+    )
+    state.continuous_recorder = _PortConflictRecorder()
+    payload = await _collect(state, now=now)
+
+    assert "continuous_recording_rtsp_port_conflict:cam1" in payload["reasons"]
+    assert (
+        payload["checks"]["recording"]["cameras"]["cam1"]["failure_reason"] == "rtsp_port_conflict"
+    )

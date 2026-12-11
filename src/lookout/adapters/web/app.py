@@ -454,7 +454,11 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         config=config,
         cameras=(config.cameras if config is not None else []),
         storage_base_path=media_dir,
-        native_rtsp_port=getattr(getattr(config, "go2rtc", None), "native_rtsp_port", None),
+        native_rtsp_port=(
+            getattr(manager, "rtsp_port", None)
+            or getattr(getattr(config, "go2rtc", None), "native_rtsp_port", None)
+        ),
+        native_stream_manager=manager,
         on_preload_change=_on_continuous_preload_change,
         frame_provider=frame_provider,
         snapshot_provider=snapshot_provider,
@@ -594,6 +598,13 @@ async def activate_native_runtime(app: FastAPI) -> dict[str, Any]:
             logger.warning("Failed to start native stream manager: %s", exc)
             if detail is None:
                 detail = redact_error(exc)
+        if getattr(native_manager, "rtsp_bound", True) is False:
+            logger.warning(
+                "Embedded go2rtc RTSP listener unavailable on 127.0.0.1:%s (%s). "
+                "Stop the legacy wyze-bridge or set go2rtc.native_rtsp_port to a free port.",
+                getattr(native_manager, "rtsp_port", None),
+                redact_error(getattr(native_manager, "last_bind_error", None)),
+            )
 
     poller = getattr(app.state, "native_event_poller", None)
     if native_enabled:

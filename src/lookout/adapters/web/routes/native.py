@@ -13,7 +13,7 @@ import yaml
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
-from lookout.adapters.native_stream_manager import redact_error
+from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
 from lookout.adapters.runtime_health import camera_silence
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.config.native_adoption import (
@@ -526,6 +526,7 @@ async def native_status(request: Request) -> dict[str, Any]:
             },
             "binary": getattr(manager, "binary_path", None),
             "stream_health": stream_health,
+            **rtsp_diagnostics(manager),
         }
     poller = getattr(request.app.state, "native_event_poller", None)
     # #64: auth state + per-camera auth-required list.
