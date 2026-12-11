@@ -2892,3 +2892,30 @@
   }
 }
 
+/* Snapshot-only focus stages shrink-wrap their media on phones (#236).
+   The <=960px fitted rule sets a definite `height`, so resetting only flex
+   or min-height leaves the dead band inside a fixed-height stage; `height:
+   auto` is required. Immersive modes keep their full-height fill, and the
+   card floor stops a purged/missing snapshot collapsing to the broken-image
+   icon. */
+@media (max-width: 960px) {
+  .focus-stage.is-fitted:not(.maximized):not(:fullscreen):has(.video-container.snapshot-only) {
+    height: auto;
+    max-height: none;
+  }
+
+  .focus-stage:not(.maximized):not(:fullscreen):has(.video-container.snapshot-only) {
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+
+  .focus-stage:not(.maximized):not(:fullscreen) .video-container.snapshot-only {
+    flex: 0 0 auto;
+    height: auto;
+    max-height: min(70vh, 480px);
+  }
+
+  .focus-stage:not(.maximized):not(:fullscreen) .video-container.snapshot-only .event-snapshot-card {
+    min-height: min(50vh, 180px);
+  }
+}
