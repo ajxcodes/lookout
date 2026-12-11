@@ -212,9 +212,13 @@ async def _attach(request: Request, body: AttachRequest) -> Any:
                 pass
         # Return serialized event if possible.
         try:
-            from lookout.adapters.web.serialization import serialize_event
+            from lookout.adapters.web.serialization import serialize_request_event
 
-            return {"status": "ok", "event": serialize_event(event), "media_uri": media_uri}
+            return {
+                "status": "ok",
+                "event": await serialize_request_event(request, event),
+                "media_uri": media_uri,
+            }
         except Exception:
             return {
                 "status": "ok",

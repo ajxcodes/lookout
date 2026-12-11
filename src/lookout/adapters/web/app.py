@@ -57,6 +57,7 @@ from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.broadcast import SSEBroadcastHub
 from lookout.adapters.web.helpers import window_policy_from
+from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
 from lookout.adapters.web.routes import (
     auth_router,
     cameras_router,
@@ -1122,35 +1123,6 @@ def create_app(
             extended_after=extended_after,
         )
 
-    def _clip_source_extent(evt: Any) -> tuple[datetime, datetime] | None:
-        metadata = getattr(evt, "metadata", None)
-        metadata = metadata if isinstance(metadata, dict) else {}
-        started = _parse_frame_time(
-            metadata.get("clip_started_at") or getattr(evt, "clip_started_at", None)
-        )
-        raw_duration = metadata.get("clip_duration_seconds") or getattr(
-            evt, "clip_duration_seconds", None
-        )
-        duration = 0.0
-        if raw_duration is not None:
-            try:
-                duration = float(raw_duration)
-            except (TypeError, ValueError):
-                duration = 0.0
-        if started is None or duration <= 0:
-            return None
-        return started, started + timedelta(seconds=duration)
-
-    def _media_file_for(evt: Any) -> Path | None:
-        """Return the stored media file for an event, if one exists."""
-        media_uri = getattr(evt, "media_uri", None)
-        if not media_uri:
-            return None
-        for candidate in media_path_candidates(media_uri, media_dir):
-            if candidate.is_file():
-                return candidate
-        return None
-
     async def _media_bounds_for_event(evt: Any) -> TimeWindow | None:
         """Resolve the persisted media span for an event."""
         bounds, _duration_unavailable = await _media_bounds_state(evt)
@@ -1160,52 +1132,22 @@ def create_app(
         """Resolve the persisted media span and whether its duration is unknown.
 
         The returned flag is true when a media file exists but neither metadata
-        nor ffprobe can establish its duration.
+        nor the duration probe can establish its duration. Fallback ordering is
+        owned by :func:`resolve_media_bounds`; this wrapper only maps the
+        resolved bounds back to ``TimeWindow``.
         """
-        media_uri = getattr(evt, "media_uri", None)
         metadata = getattr(evt, "metadata", None)
         metadata = metadata if isinstance(metadata, dict) else {}
-        extent = _clip_source_extent(evt)
-        if not media_uri:
-            # No saved media file: an explicit clip window is still a known
-            # bound; otherwise AC2 is not applicable.
-            if extent is not None:
-                return TimeWindow(start=extent[0], end=extent[1]), False
-            return None, False
-        media_file = _media_file_for(evt)
-        if media_file is not None:
-            extractor = _story_clip_extractor()
-            try:
-                probed = await asyncio.to_thread(extractor.probe_duration, media_file)
-            except Exception as probe_err:  # noqa: BLE001 - probing is best effort
-                logger.debug("Media duration probe failed for %s: %s", media_file, probe_err)
-                probed = None
-            if probed is not None and float(probed) > 0:
-                duration = float(probed)
-                if extent is not None:
-                    start = extent[0]
-                    requested_duration = (extent[1] - extent[0]).total_seconds()
-                    if duration < requested_duration - 0.05:
-                        # A shortened file is the tail of the stored window.
-                        start = extent[1] - timedelta(seconds=duration)
-                else:
-                    start = _parse_frame_time(
-                        metadata.get("clip_started_at")
-                        or getattr(evt, "clip_started_at", None)
-                        or getattr(evt, "timestamp", None)
-                    ) or datetime.now(UTC)
-                return TimeWindow(start=start, end=start + timedelta(seconds=duration)), False
-            # Probe failed: fall back to the stored window payload, then to the
-            # metadata extent. The caller marks the story partial.
-            fallback = _window_from_payload(metadata.get("window"))
-            if fallback is not None:
-                return fallback, extent is None
-            if extent is not None:
-                return TimeWindow(start=extent[0], end=extent[1]), False
-            return None, True
-        if extent is not None:
-            return TimeWindow(start=extent[0], end=extent[1]), False
-        return _window_from_payload(metadata.get("window")), False
+        resolution = await resolve_media_bounds(
+            evt,
+            media_dir,
+            app.state.clip_duration_probe,
+            stored_window=metadata.get("window"),
+        )
+        bounds = resolution.bounds
+        if bounds is None:
+            return None, resolution.duration_unavailable
+        return TimeWindow(start=bounds.start, end=bounds.end), resolution.duration_unavailable
 
     def _recorder_has_buffer(camera_id: str) -> bool:
         recorder = getattr(app.state, "continuous_recorder", None)
@@ -2116,6 +2058,11 @@ def create_app(
     app.state.broadcast_event = _broadcast_event
     app.state.media_dir = media_dir
     app.state.clip_duration_probe = lambda path: _story_clip_extractor().probe_duration(path)
+    # Reads share one cached probe so a stored story is clamped to the same
+    # media bounds the write path used, without re-probing every poll.
+    app.state.media_duration_probe = CachedDurationProbe(
+        lambda path: app.state.clip_duration_probe(path)
+    )
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
     app.state.broadcast_hub = SSEBroadcastHub()

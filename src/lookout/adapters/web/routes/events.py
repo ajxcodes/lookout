@@ -12,7 +12,10 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from lookout.adapters.web.broadcast import SSEBroadcastHub
-from lookout.adapters.web.serialization import serialize_event
+from lookout.adapters.web.serialization import (
+    serialize_request_event,
+    serialize_request_events,
+)
 from lookout.domain.event_filters import (
     EventFilterError,
     EventFilterSpec,
@@ -148,7 +151,7 @@ async def list_events(
         entity=entity,
     )
     return {
-        "events": [serialize_event(e) for e in events],
+        "events": await serialize_request_events(request, events),
         "total": total,
         "limit": limit,
         "offset": offset if decoded_cursor is None else 0,
@@ -388,7 +391,7 @@ async def get_event(event_id: str, request: Request) -> dict[str, Any]:
                 break
     if event is None:
         raise HTTPException(status_code=404, detail=f"Event '{event_id}' not found")
-    return serialize_event(event)
+    return await serialize_request_event(request, event)
 
 
 @router.delete("/events/{event_id}")
@@ -446,7 +449,7 @@ async def enrich_event(event_id: str, request: Request) -> dict[str, Any]:
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Event '{event_id}' not found")
 
-    return serialize_event(updated)
+    return await serialize_request_event(request, updated)
 
 
 @router.post("/events/{event_id}/bookmark")
