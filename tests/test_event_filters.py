@@ -17,6 +17,7 @@ from lookout.domain.event_filters import (
     CHIP_FILTERS,
     FILTERS_BY_KEY,
     EventFilterSpec,
+    matches_scope_payload,
     resolve_event_filter,
 )
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
@@ -414,3 +415,48 @@ def test_live_shaped_dataset_hides_false_positives_from_default_surfaces(
     ).json()
     assert visible_histogram["total"] == 173
     assert all_histogram["total"] == 277
+
+
+# TR-7
+def test_scope_payload_matcher_filters_query_zone_entity_and_time() -> None:
+    payload = {
+        "id": "e1",
+        "camera_id": "cam-front",
+        "timestamp": "2026-02-01T12:00:00+00:00",
+        "category": "vehicle",
+        "threat_level": 3,
+        "summary": "Silver Honda idling",
+        "zone_id": "driveway",
+        "vehicle_id": "veh-honda",
+        "matched_entities": ["Silver Honda"],
+        "metadata": {"tags": ["delivery"]},
+    }
+    start = datetime(2026, 2, 1, 11, 0, tzinfo=UTC)
+    end = datetime(2026, 2, 1, 13, 0, tzinfo=UTC)
+    in_scope = {
+        "query": "honda delivery",
+        "zone_id": "driveway",
+        "entity": "Silver Honda",
+        "start_time": start,
+        "end_time": end,
+    }
+    assert matches_scope_payload(payload, **in_scope) is True
+
+    assert matches_scope_payload(payload, **{**in_scope, "zone_id": "lawn"}) is False
+    assert matches_scope_payload(payload, **{**in_scope, "entity": "Blue Civic"}) is False
+    assert (
+        matches_scope_payload(
+            payload,
+            **{
+                **in_scope,
+                "start_time": datetime(2026, 2, 1, 13, 0, tzinfo=UTC),
+                "end_time": datetime(2026, 2, 1, 14, 0, tzinfo=UTC),
+            },
+        )
+        is False
+    )
+    assert matches_scope_payload(payload, **{**in_scope, "query": "honda courier"}) is False
+
+    # A naive stored timestamp is treated as UTC rather than rejected.
+    naive = {**payload, "timestamp": "2026-02-01T12:00:00"}
+    assert matches_scope_payload(naive, start_time=start, end_time=end) is True

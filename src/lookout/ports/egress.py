@@ -200,12 +200,15 @@ class EventRepositoryPort(Protocol):
         query: str | None = None,
         zone_id: str | None = None,
         entity: str | None = None,
+        min_threat: ThreatLevel | None = None,
     ) -> EventCountSummary:
         """Return one scope aggregate for the per-chip counts contract.
 
         Scope only: the active chip is deliberately not a parameter, so counts
         describe the current camera/time/search scope and each chip is a
-        membership count.
+        membership count. ``min_threat`` is a user scope dimension (the minimum
+        severity the viewer asked for), never a chip, so it narrows the
+        denominator alongside the other scope keywords.
         """
         ...
 

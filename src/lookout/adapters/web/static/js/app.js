@@ -8,6 +8,7 @@ import { EventPlayer } from "./components/event-player.js";
 import { LiveGrid } from "./components/live-grid.js";
 import { AcousticVisualizer } from "./components/acoustic-canvas.js";
 import { CategoryFilter } from "./components/filters.js";
+import { EventSearchBar } from "./components/event-search.js";
 import { TimelineList } from "./components/timeline.js";
 import { TimelineScrubber } from "./components/scrubber.js";
 import { SettingsModal } from "./components/settings-modal.js";
@@ -46,6 +47,18 @@ const CAMERA_MANAGEMENT_LABELS = {
 // than one unbounded request, and the cap stays below the route's 500 limit.
 const EVENTS_PAGE_LIMIT = 100;
 
+// Advanced event-search defaults: no text, no date window, no scope narrowing.
+const DEFAULT_EVENT_FILTERS = Object.freeze({
+  query: "",
+  preset: "any",
+  startTime: null,
+  endTime: null,
+  minThreat: null,
+  zoneId: "",
+  zoneName: "",
+  entity: "",
+});
+
 class LookoutApp {
   constructor() {
     this.cameras = [];
@@ -59,6 +72,7 @@ class LookoutApp {
     this._sseLoadBuffer = null; // stream rows captured during a first-page load
     this.activeCamera = null;
     this.activeCategory = "all";
+    this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
     this.viewMode = "grid"; // Default primary main landing view
     this.sseEventSource = null;
     this.currentSettingsCamera = null;
@@ -145,6 +159,7 @@ class LookoutApp {
     this.vuBarEl = document.getElementById("vu-bar");
     this.vuTextEl = document.getElementById("vu-db-text");
     this.filterBarEl = document.getElementById("filter-bar");
+    this.eventSearchBarEl = document.getElementById("event-search-bar");
     this.timelineEl = document.getElementById("timeline-list");
     this.timelineAside = document.querySelector(".timeline-section");
     this.jumpToEventsBtn = document.getElementById("jump-to-events-btn");
@@ -385,6 +400,15 @@ class LookoutApp {
       },
     });
 
+    this.eventSearch = new EventSearchBar({
+      container: this.eventSearchBarEl,
+      onChange: (filters) => {
+        this.eventFilters = filters;
+        this.connectSse();
+        this.fetchEvents();
+      },
+    });
+
     this.timeline = new TimelineList({
       container: this.timelineEl,
       onSelectEvent: (eventItem) => {
@@ -423,6 +447,9 @@ class LookoutApp {
       },
       onFocusViewChanged: (prefs) => this.updateFocusPreferences(prefs),
       onCamerasChanged: () => this.fetchCameras(),
+      onEntitiesChanged: (entities) => {
+        if (this.eventSearch) this.eventSearch.setEntities(entities);
+      },
     });
 
     this.cameraSettingsDialog = new DialogController({
@@ -2760,6 +2787,59 @@ class LookoutApp {
     };
   }
 
+  /**
+   * Append the advanced-search predicate to an existing param set.
+   *
+   * A blank query is omitted rather than sent as `query=`; relative date
+   * presets can send a start without a frozen end so pushed rows stay
+   * eligible. Aggregates that own their own window pass `includeDates: false`.
+   */
+  _eventFilterParams(params, { includeDates = true, includeEnd = true } = {}) {
+    const filters = this.eventFilters || DEFAULT_EVENT_FILTERS;
+    const query = String(filters.query || "").trim();
+    if (query) params.append("query", query);
+    if (includeDates && filters.startTime) {
+      params.append("start_time", new Date(filters.startTime).toISOString());
+    }
+    if (includeDates && includeEnd && filters.endTime) {
+      params.append("end_time", new Date(filters.endTime).toISOString());
+    }
+    if (filters.minThreat !== null && filters.minThreat !== undefined) {
+      params.append("min_threat", String(filters.minThreat));
+    }
+    if (filters.zoneId) params.append("zone_id", filters.zoneId);
+    if (filters.entity) params.append("entity", filters.entity);
+    return params;
+  }
+
+  /** Camera scope plus the advanced-search predicate: one shared source. */
+  _eventScopeParams() {
+    const params = this._cameraScopeParams();
+    this._eventFilterParams(params);
+    return params;
+  }
+
+  /** The empty-state context (chip label plus active filters and reset action). */
+  _timelineFilterContext() {
+    return {
+      label: this.categoryFilter.getActiveLabel(),
+      ...this._timelineEmptyContext(),
+      activeFilters: this.eventSearch ? this.eventSearch.activeFilterLabels() : [],
+      onResetFilters: () => this.resetEventFilters(),
+    };
+  }
+
+  /** Clear every advanced filter and reload the first page. */
+  resetEventFilters() {
+    if (this.eventSearch) {
+      this.eventSearch.reset();
+      return;
+    }
+    this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
+    this.connectSse();
+    this.fetchEvents();
+  }
+
   async fetchEvents() {
     this.nextCursor = null;
     this.hasMore = false;
@@ -2788,10 +2868,7 @@ class LookoutApp {
         this.hasMore = false;
         this.timeline.setLoadError(null);
         this._dismissToast("load-events");
-        this.timeline.setFilterContext({
-          label: this.categoryFilter.getActiveLabel(),
-          ...this._timelineEmptyContext(),
-        });
+        this.timeline.setFilterContext(this._timelineFilterContext());
         this.timeline.setHasMore(false);
         this.timeline.setEvents([]);
         await this.fetchCameraCounts();
@@ -2811,7 +2888,7 @@ class LookoutApp {
         this._sseLoadBuffer = sseLoadBuffer;
       }
 
-      const params = this._cameraScopeParams();
+      const params = this._eventScopeParams();
       params.append("filter", this.activeCategory || "all");
       params.append("limit", String(EVENTS_PAGE_LIMIT));
       if (append && this.nextCursor) {
@@ -2838,10 +2915,7 @@ class LookoutApp {
       this._applyFeedState(
         this.connectionState ? this.connectionState.state : "reconnecting"
       );
-      this.timeline.setFilterContext({
-        label: this.categoryFilter.getActiveLabel(),
-        ...this._timelineEmptyContext(),
-      });
+      this.timeline.setFilterContext(this._timelineFilterContext());
       if (append) {
         this.timeline.appendEvents(events);
       } else {
@@ -2891,7 +2965,7 @@ class LookoutApp {
       return;
     }
     try {
-      const params = this._cameraScopeParams();
+      const params = this._eventScopeParams();
       const res = await fetch(resolveUrl(`/api/events/counts?${params.toString()}`));
       if (!res.ok) {
         this._showLoadErrorToast(
@@ -2921,7 +2995,7 @@ class LookoutApp {
       return;
     }
     try {
-      const params = this._cameraScopeParams();
+      const params = this._eventScopeParams();
       params.append("filter", this.activeCategory || "all");
       const res = await fetch(resolveUrl(`/api/events/camera-counts?${params.toString()}`));
       if (!res.ok) {
@@ -2957,12 +3031,17 @@ class LookoutApp {
     }
     try {
       const params = this._cameraScopeParams();
+      this._eventFilterParams(params, { includeDates: false });
       params.append("filter", this.activeCategory || "all");
       params.append("buckets", "48");
-      const end = new Date();
-      const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
-      params.append("start_time", start.toISOString());
-      params.append("end_time", end.toISOString());
+      const window = this.eventSearch
+        ? this.eventSearch.histogramWindow()
+        : {
+            start: new Date(Date.now() - 24 * 60 * 60 * 1000),
+            end: new Date(),
+          };
+      params.append("start_time", new Date(window.start).toISOString());
+      params.append("end_time", new Date(window.end).toISOString());
       const res = await fetch(resolveUrl(`/api/events/histogram?${params.toString()}`));
       if (res.ok) {
         this.scrubberHistogram = await res.json();
@@ -3019,6 +3098,7 @@ class LookoutApp {
     const windowMs = 15 * 60 * 1000;
     try {
       const params = this._cameraScopeParams();
+      this._eventFilterParams(params, { includeDates: false });
       params.append("filter", this.activeCategory || "all");
       params.append("limit", "50");
       params.append("start_time", new Date(selectedMs - windowMs).toISOString());
@@ -3055,15 +3135,20 @@ class LookoutApp {
   }
 
   connectSse() {
-    const scopeKey = `${this.activeCategory || "all"}|${this._cameraScopeKey()}`;
+    const params = new URLSearchParams();
+    params.append("filter", this.activeCategory || "all");
+    this._cameraScopeParams().forEach((value, name) => params.append(name, value));
+    // Relative presets send a start only: a frozen end would reject events
+    // pushed after the page loaded. A custom range keeps both bounds.
+    this._eventFilterParams(params, {
+      includeEnd: (this.eventFilters || DEFAULT_EVENT_FILTERS).preset === "custom",
+    });
+    const scopeKey = params.toString();
     if (this.sseEventSource && this.sseScopeKey === scopeKey) return;
     this._closeSseStream();
     this.sseScopeKey = scopeKey;
     if (this.connectionState) this.connectionState.reconnecting();
 
-    const params = new URLSearchParams();
-    params.append("filter", this.activeCategory || "all");
-    this._cameraScopeParams().forEach((value, name) => params.append(name, value));
     this.sseEventSource = new EventSource(
       `${resolveUrl("/api/events/stream")}?${params.toString()}`
     );
@@ -3233,9 +3318,30 @@ class LookoutApp {
     }
   }
 
+  /** Fetch the zone vocabulary and entity catalog for the search filters. */
+  async loadViewerFilterOptions() {
+    try {
+      const [zonesRes, entitiesRes] = await Promise.all([
+        fetch(resolveUrl("/api/zones")),
+        fetch(resolveUrl("/api/entities")),
+      ]);
+      if (zonesRes.ok) {
+        const data = await zonesRes.json();
+        if (this.eventSearch) this.eventSearch.setZones(data.zones || []);
+      }
+      if (entitiesRes.ok) {
+        const data = await entitiesRes.json();
+        if (this.eventSearch) this.eventSearch.setEntities(data.entities || []);
+      }
+    } catch (err) {
+      console.warn("Viewer filter options unavailable; advanced filters stay empty", err);
+    }
+  }
+
   async start() {
     await this.refreshAiHealth();
     await this.loadPublicConfig();
+    await this.loadViewerFilterOptions();
     await this.fetchCameras();
     await this.fetchEvents();
     this.connectSse();

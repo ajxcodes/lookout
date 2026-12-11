@@ -21,13 +21,20 @@ The ``ignored`` chip and every egress gate resolve through
 the viewer, the notification path and the Home Assistant adapter can never
 disagree about what is hidden.
 
+:func:`matches_scope_payload` mirrors the non-chip list scope (search text,
+zone, entity and the time window) for pushed SSE payloads, so the live stream
+keeps obviously non-matching rows out of the timeline. FTS stemming and prefix
+ranking stay authoritative on the next page fetch.
+
 This module imports only :mod:`lookout.domain.models` and the standard
 library, keeping the domain free of adapter and web-framework dependencies.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
@@ -227,6 +234,122 @@ ALIASES: dict[str, str] = {
 
 #: Default chip when no filter token is supplied: false positives are hidden.
 DEFAULT_FILTER_KEY = "all"
+
+
+_SCOPE_QUERY_TOKEN = re.compile(r"[^\w]+")
+_SCOPE_QUERY_OPERATORS = frozenset({"and", "or", "not"})
+_SCOPE_ENTITY_KEYS = ("resident_id", "pet_id", "vehicle_id")
+
+
+def _ensure_utc(moment: datetime) -> datetime:
+    """Return ``moment`` in UTC, treating a naive value as UTC."""
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _payload_timestamp(payload: dict[str, Any]) -> datetime | None:
+    """Parse the payload timestamp, normalizing naive values to UTC."""
+    raw = payload.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return _ensure_utc(datetime.fromisoformat(raw))
+    except ValueError:
+        return None
+
+
+def _payload_query_haystack(payload: dict[str, Any]) -> str:
+    """Join the FTS-visible payload fields into one lowercase haystack."""
+    parts: list[str] = []
+    for key in ("summary", "category", "zone_id"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        tags = metadata.get("tags")
+        if isinstance(tags, list):
+            parts.extend(str(tag) for tag in tags)
+        elif isinstance(tags, str):
+            parts.append(tags)
+    matched = payload.get("matched_entities")
+    if isinstance(matched, list):
+        parts.extend(str(name) for name in matched)
+    return " ".join(parts).lower()
+
+
+def _scope_query_tokens(query: str) -> list[str]:
+    """Split a raw search string into lowercase content tokens."""
+    tokens = [
+        token.lower()
+        for token in _SCOPE_QUERY_TOKEN.split(query)
+        if token and token.lower() not in _SCOPE_QUERY_OPERATORS
+    ]
+    return tokens
+
+
+def _scope_entity_matches(payload: dict[str, Any], entity: str) -> bool:
+    """Mirror the SQL entity predicate: id equality or name substring."""
+    needle = entity.strip().lower()
+    if not needle:
+        return True
+    for key in _SCOPE_ENTITY_KEYS:
+        value = payload.get(key)
+        if isinstance(value, str) and value.lower() == needle:
+            return True
+    matched = payload.get("matched_entities")
+    if isinstance(matched, list):
+        for name in matched:
+            if isinstance(name, str) and needle in name.lower():
+                return True
+    return False
+
+
+def matches_scope_payload(
+    payload: dict[str, Any],
+    *,
+    query: str | None = None,
+    zone_id: str | None = None,
+    entity: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+) -> bool:
+    """Return True when a pushed payload satisfies the non-chip list scope.
+
+    The predicate mirrors the SQL list scope for zone equality, entity
+    identity/name matching and the inclusive time window, and requires every
+    query token to appear as a case-insensitive substring of the FTS-visible
+    fields. A malformed payload is treated as non-matching rather than raising
+    inside the broadcast loop.
+    """
+    if not isinstance(payload, dict):
+        return False
+
+    if zone_id is not None and payload.get("zone_id") != zone_id:
+        return False
+
+    if entity is not None and not _scope_entity_matches(payload, entity):
+        return False
+
+    start = _ensure_utc(start_time) if start_time is not None else None
+    end = _ensure_utc(end_time) if end_time is not None else None
+    if start is not None or end is not None:
+        timestamp = _payload_timestamp(payload)
+        if timestamp is None:
+            return False
+        if start is not None and timestamp < start:
+            return False
+        if end is not None and timestamp > end:
+            return False
+
+    tokens = _scope_query_tokens(query) if query else []
+    if tokens:
+        haystack = _payload_query_haystack(payload)
+        if any(token not in haystack for token in tokens):
+            return False
+
+    return True
 
 
 def is_ignored_event(event: CameraEvent) -> bool:

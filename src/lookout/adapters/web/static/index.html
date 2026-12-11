@@ -284,6 +284,7 @@
       <div class="timeline-section-header">
         <span class="timeline-section-title">Events</span>
       </div>
+      <div class="event-search-bar" id="event-search-bar"></div>
       <div class="filter-bar" id="filter-bar"></div>
       <div class="timeline-list" id="timeline-list"></div>
     </aside>
@@ -376,6 +377,65 @@
           <div class="setting-group">
             <label class="setting-label">Entity Reference Catalog (People, Pets &amp; Vehicles)</label>
             <p class="setting-desc">Manage enrolled household people, pets, and vehicles for visual matching.</p>
+            <form class="entity-create-form" id="entity-create-form" aria-label="Add a catalog entity">
+              <div class="entity-create-row">
+                <div class="entity-create-field">
+                  <label for="entity-create-type">Type</label>
+                  <select class="input-control" id="entity-create-type">
+                    <option value="resident">Resident</option>
+                    <option value="pet">Pet</option>
+                    <option value="vehicle">Vehicle</option>
+                    <option value="thing">Thing</option>
+                  </select>
+                </div>
+                <div class="entity-create-field">
+                  <label for="entity-create-name">Name</label>
+                  <input class="input-control" id="entity-create-name" type="text" maxlength="120" required placeholder="e.g. Luna">
+                </div>
+                <div class="entity-create-field">
+                  <label for="entity-create-emoji">Emoji</label>
+                  <input class="input-control" id="entity-create-emoji" type="text" maxlength="16" placeholder="🐶">
+                </div>
+              </div>
+              <div class="entity-create-row" data-entity-field="pet" hidden>
+                <div class="entity-create-field">
+                  <label for="entity-create-species">Species</label>
+                  <input class="input-control" id="entity-create-species" type="text" maxlength="80" placeholder="dog">
+                </div>
+                <div class="entity-create-field">
+                  <label for="entity-create-breed">Breed</label>
+                  <input class="input-control" id="entity-create-breed" type="text" maxlength="80" placeholder="e.g. Corgi">
+                </div>
+              </div>
+              <div class="entity-create-row" data-entity-field="vehicle" hidden>
+                <div class="entity-create-field">
+                  <label for="entity-create-make">Make</label>
+                  <input class="input-control" id="entity-create-make" type="text" maxlength="80" placeholder="e.g. Toyota">
+                </div>
+                <div class="entity-create-field">
+                  <label for="entity-create-model">Model</label>
+                  <input class="input-control" id="entity-create-model" type="text" maxlength="80" placeholder="e.g. Corolla">
+                </div>
+                <div class="entity-create-field">
+                  <label for="entity-create-color">Colour</label>
+                  <input class="input-control" id="entity-create-color" type="text" maxlength="40" placeholder="Silver">
+                </div>
+                <div class="entity-create-field">
+                  <label for="entity-create-license-plate">License plate</label>
+                  <input class="input-control" id="entity-create-license-plate" type="text" maxlength="20" placeholder="ABC123">
+                </div>
+              </div>
+              <div class="entity-create-row" data-entity-field="thing" hidden>
+                <div class="entity-create-field">
+                  <label for="entity-create-description">Description</label>
+                  <input class="input-control" id="entity-create-description" type="text" maxlength="120" placeholder="Blue recycling bin">
+                </div>
+              </div>
+              <div class="entity-create-actions">
+                <button class="btn btn-primary" id="entity-create-submit" type="submit">Add entity</button>
+              </div>
+              <div class="entity-create-error" id="entity-create-error" role="alert" hidden></div>
+            </form>
             <div id="entity-catalog-list" class="entity-catalog-list"></div>
           </div>
         </section>

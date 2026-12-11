@@ -8,6 +8,7 @@ import { confirmDestructive } from "./confirm-dialog.js";
 import { ProviderAuthPanel } from "./provider-auth-card.js";
 import { NativeDiscoveryPanel } from "./native-discovery.js";
 import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
+import { slugifyEntityId } from "../utils/entity-form.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
 import { readThemePreference, setThemePreference } from "../utils/theme.js";
@@ -19,6 +20,7 @@ export class SettingsModal {
     onAiModeChanged,
     onFocusViewChanged,
     onCamerasChanged,
+    onEntitiesChanged = null,
     toastCenter = null,
     confirmFn = confirmDestructive,
     fetchImpl = apiFetch,
@@ -28,6 +30,7 @@ export class SettingsModal {
     this.onAiModeChanged = onAiModeChanged;
     this.onFocusViewChanged = onFocusViewChanged;
     this.onCamerasChanged = onCamerasChanged;
+    this.onEntitiesChanged = onEntitiesChanged;
     this.toastCenter = toastCenter;
     this.confirmFn = confirmFn;
     this.fetchImpl = fetchImpl;
@@ -43,6 +46,27 @@ export class SettingsModal {
     this.dropzone = this.modal ? this.modal.querySelector("#face-dropzone") : null;
     this.facesContainer = this.modal ? (this.modal.querySelector("#face-gallery-list") || this.modal.querySelector("#faces-grid")) : null;
     this.entitiesContainer = this.modal ? this.modal.querySelector("#entity-catalog-list") : null;
+    this.entityList = [];
+    this.entityCreateForm = this.modal ? this.modal.querySelector("#entity-create-form") : null;
+    this.entityCreateType = this.modal ? this.modal.querySelector("#entity-create-type") : null;
+    this.entityCreateName = this.modal ? this.modal.querySelector("#entity-create-name") : null;
+    this.entityCreateEmoji = this.modal ? this.modal.querySelector("#entity-create-emoji") : null;
+    this.entityCreateSpecies = this.modal ? this.modal.querySelector("#entity-create-species") : null;
+    this.entityCreateBreed = this.modal ? this.modal.querySelector("#entity-create-breed") : null;
+    this.entityCreateMake = this.modal ? this.modal.querySelector("#entity-create-make") : null;
+    this.entityCreateModel = this.modal ? this.modal.querySelector("#entity-create-model") : null;
+    this.entityCreateColor = this.modal ? this.modal.querySelector("#entity-create-color") : null;
+    this.entityCreateLicensePlate = this.modal
+      ? this.modal.querySelector("#entity-create-license-plate")
+      : null;
+    this.entityCreateDescription = this.modal
+      ? this.modal.querySelector("#entity-create-description")
+      : null;
+    this.entityCreateSubmit = this.modal ? this.modal.querySelector("#entity-create-submit") : null;
+    this.entityCreateError = this.modal ? this.modal.querySelector("#entity-create-error") : null;
+    this.entityCreateRows = this.modal
+      ? Array.from(this.modal.querySelectorAll("[data-entity-field]"))
+      : [];
     this.integrationsContainer = this.modal ? this.modal.querySelector("#sidecar-integrations-list") : null;
     this.nativeDiscoveryContainer = this.modal ? this.modal.querySelector("#native-discovery-panel") : null;
     this.providerAuthPanel = null;
@@ -232,6 +256,19 @@ export class SettingsModal {
         this.close();
       }
     });
+
+    // Entity-catalog create flow: type-driven conditional rows plus one
+    // submit path that runs through the shared mutation runner.
+    if (this.entityCreateForm) {
+      this.entityCreateForm.addEventListener("submit", (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        void this.createEntity();
+      });
+    }
+    if (this.entityCreateType) {
+      this.entityCreateType.addEventListener("change", () => this._syncEntityCreateFields());
+      this._syncEntityCreateFields();
+    }
 
     // Keyboard focus lifecycle: Escape closes, Tab is trapped inside the dialog.
     document.addEventListener("keydown", (event) => this._handleKeydown(event));
@@ -609,6 +646,10 @@ export class SettingsModal {
       this.entitiesContainer.innerHTML = "";
 
       const entities = data.entities || [];
+      this.entityList = entities;
+      if (typeof this.onEntitiesChanged === "function") {
+        this.onEntitiesChanged(entities);
+      }
       if (entities.length === 0) {
         this.entitiesContainer.innerHTML =
           '<span class="text-muted" style="font-size:0.75rem;">No catalog entities enrolled yet</span>';
@@ -765,6 +806,131 @@ export class SettingsModal {
     } catch (err) {
       console.warn("Failed to load entities:", err);
     }
+  }
+
+  _entityFieldValue(element) {
+    if (!element) return "";
+    return String(element.value ?? "").trim();
+  }
+
+  /** Show only the conditional create rows belonging to the selected type. */
+  _syncEntityCreateFields() {
+    const type = (this.entityCreateType && this.entityCreateType.value) || "resident";
+    this.entityCreateRows.forEach((row) => {
+      if (!row) return;
+      const field =
+        (row.dataset && row.dataset.entityField) ||
+        (typeof row.getAttribute === "function" ? row.getAttribute("data-entity-field") : null);
+      row.hidden = field !== type;
+    });
+  }
+
+  /**
+   * Build the create payload, or `null` when the display name is blank.
+   *
+   * The id is derived client-side so re-submitting the same name edits the
+   * existing row instead of duplicating it; the server keeps upsert semantics.
+   */
+  _entityCreatePayload() {
+    const name = this._entityFieldValue(this.entityCreateName);
+    if (!name) return null;
+    const type = (this.entityCreateType && this.entityCreateType.value) || "resident";
+    const attributes = {};
+    if (type === "pet") {
+      const breed = this._entityFieldValue(this.entityCreateBreed);
+      if (breed) attributes.breed = breed;
+    } else if (type === "vehicle") {
+      const make = this._entityFieldValue(this.entityCreateMake);
+      const model = this._entityFieldValue(this.entityCreateModel);
+      const color = this._entityFieldValue(this.entityCreateColor);
+      const plate = this._entityFieldValue(this.entityCreateLicensePlate);
+      if (make) attributes.make = make;
+      if (model) attributes.model = model;
+      if (color) attributes.color = color;
+      if (plate) attributes.license_plate = plate;
+    } else if (type === "thing") {
+      const description = this._entityFieldValue(this.entityCreateDescription);
+      if (description) attributes.description = description;
+    }
+    const species = type === "pet" ? this._entityFieldValue(this.entityCreateSpecies) : "";
+    const existingIds = Array.isArray(this.entityList)
+      ? this.entityList.map((entity) => entity && entity.id).filter(Boolean)
+      : [];
+    return {
+      id: slugifyEntityId(name, type, existingIds),
+      name: name,
+      entity_type: type,
+      species: species || null,
+      attributes: attributes,
+      emoji:
+        normalizeEmoji(this.entityCreateEmoji ? this.entityCreateEmoji.value : "") ||
+        this._defaultEntityEmoji(type),
+    };
+  }
+
+  _defaultEntityEmoji(type) {
+    const defaults = { resident: "👤", pet: "🐶", vehicle: "🚗", thing: "📦" };
+    return defaults[type] || "👤";
+  }
+
+  /** Validate client-side, then POST through `runMutation` and refresh the list. */
+  async createEntity() {
+    if (this.entityCreateError) {
+      this.entityCreateError.hidden = true;
+      this.entityCreateError.textContent = "";
+    }
+    const payload = this._entityCreatePayload();
+    if (!payload) {
+      if (this.entityCreateError) {
+        this.entityCreateError.textContent = "Enter a name for the entity.";
+        this.entityCreateError.hidden = false;
+      }
+      return;
+    }
+    const result = await runMutation({
+      label: `Add ${payload.name}`,
+      path: "api/entities",
+      options: {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.entityCreateSubmit,
+      showProgress: false,
+      successMessage: `Added ${payload.name}`,
+    });
+    if (result.ok) {
+      this.resetEntityCreateForm();
+      await this.loadEntities();
+    } else if (this.entityCreateError) {
+      this.entityCreateError.textContent =
+        (result.error && result.error.message) || "Couldn't add entity.";
+      this.entityCreateError.hidden = false;
+    }
+  }
+
+  /** Clear the create inputs while keeping the selected type for quick repeats. */
+  resetEntityCreateForm() {
+    [
+      this.entityCreateName,
+      this.entityCreateEmoji,
+      this.entityCreateSpecies,
+      this.entityCreateBreed,
+      this.entityCreateMake,
+      this.entityCreateModel,
+      this.entityCreateColor,
+      this.entityCreateLicensePlate,
+      this.entityCreateDescription,
+    ].forEach((element) => {
+      if (element) element.value = "";
+    });
+    if (this.entityCreateError) {
+      this.entityCreateError.hidden = true;
+      this.entityCreateError.textContent = "";
+    }
+    this._syncEntityCreateFields();
   }
 
   async loadSettings() {
