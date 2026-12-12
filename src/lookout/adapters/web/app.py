@@ -1599,9 +1599,24 @@ def create_app(
                                 enriched.metadata["audio_reason"] = getattr(
                                     extended_info, "audio_reason", None
                                 )
-                                enriched.metadata["audio_duration_seconds"] = getattr(
+                                audio_duration = getattr(
                                     extended_info, "audio_duration_seconds", None
                                 )
+                                enriched.metadata["audio_duration_seconds"] = audio_duration
+                                if audio_status in ("audio_present", "audio_partial"):
+                                    enriched.metadata["audio_started_at"] = (
+                                        extended_window.start.isoformat()
+                                    )
+                                    if audio_duration is not None:
+                                        enriched.metadata["audio_ended_at"] = (
+                                            extended_window.start
+                                            + timedelta(
+                                                seconds=min(
+                                                    audio_duration,
+                                                    extended_window.duration_seconds,
+                                                )
+                                            )
+                                        ).isoformat()
                                 classification = enriched.metadata.get("audio_classification")
                                 if isinstance(classification, dict) and classification.get("label"):
                                     # The media changed after analysis: the label is
