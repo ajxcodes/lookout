@@ -68,6 +68,18 @@ class EntityCatalogMatcher:
         self.residents = [r for r in self.residents if r.id != resident.id]
         self.residents.append(resident)
 
+    def unregister_resident(self, resident_id: str) -> None:
+        """Remove a resident reference from the matcher."""
+        self.residents = [r for r in self.residents if r.id != resident_id]
+
+    def unregister_pet(self, pet_id: str) -> None:
+        """Remove a pet reference from the matcher."""
+        self.pets = [p for p in self.pets if p.id != pet_id]
+
+    def unregister_vehicle(self, vehicle_id: str) -> None:
+        """Remove a vehicle reference from the matcher."""
+        self.vehicles = [v for v in self.vehicles if v.id != vehicle_id]
+
     def _catalog(self, entity_type: str) -> list[ResidentConfig | PetConfig | VehicleConfig]:
         if entity_type == "resident":
             return list(self.residents)

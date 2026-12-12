@@ -9,6 +9,19 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, ValidationError
 
 from lookout.adapters.ntfy import SUPPORTED_NOTIFICATION_TARGET_TYPES, redact_destination
+from lookout.adapters.web.entity_catalog import (
+    ENTITY_PHOTO_CHUNK_SIZE,
+    ENTITY_PHOTO_EXTENSIONS,
+    MAX_ENTITY_PHOTO_BYTES,
+    add_reference,
+    canonical_face_ref,
+    catalog_record,
+    gallery_dir,
+    photo_filename,
+    remove_references_by_filename,
+    sanitize_entity_id,
+    union_references,
+)
 from lookout.config.compat import inspect_config_document
 from lookout.config.deep_links import normalize_public_url, resolve_deep_link
 from lookout.config.schema import (
@@ -16,6 +29,7 @@ from lookout.config.schema import (
     NotificationControlsConfig,
     NotificationTargetConfig,
 )
+from lookout.media_paths import reference_media_url, resolve_entity_reference
 from lookout.providers.config_io import (
     ConfigWriteError,
     atomic_write_config,
@@ -52,18 +66,17 @@ def _links_snapshot(config: Any) -> dict[str, Any]:
 
 def _get_gallery_dir(request: Request) -> Path:
     """Resolve face gallery directory from configuration or default fallback."""
-    config = request.app.state.config
-    if config is not None:
-        if getattr(config, "face_recognition", None) and config.face_recognition.gallery_dir:
-            path = Path(config.face_recognition.gallery_dir)
-        elif getattr(config, "storage", None) and config.storage.base_path:
-            path = Path(config.storage.base_path) / "faces"
-        else:
-            path = Path("./data/faces")
-    else:
-        path = Path("./data/faces")
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return gallery_dir(getattr(request.app.state, "config", None))
+
+
+def _media_root(request: Request) -> Path:
+    media_dir = getattr(request.app.state, "media_dir", None)
+    if media_dir:
+        return Path(media_dir)
+    config = getattr(request.app.state, "config", None)
+    if config is not None and getattr(config, "storage", None) and config.storage.base_path:
+        return Path(config.storage.base_path)
+    return Path("./data")
 
 
 @router.get("/settings/audio")
@@ -187,23 +200,80 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
 
 @router.get("/settings/faces")
 async def list_faces(request: Request) -> dict[str, Any]:
-    """List enrolled resident face images and household member profiles."""
-    gallery_dir = _get_gallery_dir(request)
-    faces: list[dict[str, str]] = []
+    """List resident face images as a view over the unified entity catalog."""
+    gallery = _get_gallery_dir(request)
+    media_root = _media_root(request)
+    faces: list[dict[str, Any]] = []
+    seen: set[Any] = set()
 
-    valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
-    for p in gallery_dir.rglob("*"):
-        if p.is_file() and p.suffix.lower() in valid_exts:
-            resident_id = p.parent.name if p.parent != gallery_dir else "unassigned"
-            faces.append(
-                {
-                    "resident_id": resident_id,
-                    "filename": p.name,
-                    "path": str(p),
-                }
-            )
+    def _append(resident_id: str, filename: str, path_value: str, url: str | None) -> None:
+        key: Any = url or (resident_id, filename)
+        if key in seen:
+            return
+        seen.add(key)
+        faces.append(
+            {
+                "resident_id": resident_id,
+                "filename": filename,
+                "path": path_value,
+                "url": url,
+            }
+        )
+
+    repo = getattr(request.app.state, "members_repo", None)
+    if repo is not None:
+        try:
+            members = await repo.list_members(member_type="resident")
+        except Exception as exc:  # noqa: BLE001 - catalog listing is best effort
+            logger.warning("Could not list resident members for face gallery: %s", exc)
+            members = []
+        for member in members:
+            for reference in union_references(member.enrolled_photos):
+                try:
+                    filename = photo_filename(reference)
+                except ValueError:
+                    continue
+                resolved = resolve_entity_reference(media_root, member.id, reference)
+                _append(
+                    member.id,
+                    filename,
+                    str(resolved) if resolved is not None else reference,
+                    reference_media_url(media_root, member.id, reference),
+                )
 
     config = request.app.state.config
+    if config is not None:
+        for resident in getattr(config, "residents", []):
+            for reference in union_references(resident.enrolled_faces):
+                try:
+                    filename = photo_filename(reference)
+                except ValueError:
+                    continue
+                resolved = resolve_entity_reference(media_root, resident.id, reference)
+                _append(
+                    resident.id,
+                    filename,
+                    str(resolved) if resolved is not None else reference,
+                    reference_media_url(media_root, resident.id, reference),
+                )
+
+    valid_exts = {ext.lstrip(".") for ext in ENTITY_PHOTO_EXTENSIONS}
+    for p in gallery.rglob("*"):
+        if not p.is_file() or p.suffix.lower().lstrip(".") not in valid_exts:
+            continue
+        resident_id = p.parent.name if p.parent != gallery else "unassigned"
+        try:
+            relative = p.resolve().relative_to(media_root.resolve())
+            reference = f"/media/{relative.as_posix()}"
+        except (OSError, RuntimeError, ValueError):
+            reference = canonical_face_ref(resident_id, p.name)
+        _append(
+            resident_id,
+            p.name,
+            str(p),
+            reference_media_url(media_root, resident_id, reference),
+        )
+
     residents = (
         [r.model_dump() for r in config.residents]
         if config and hasattr(config, "residents")
@@ -224,22 +294,71 @@ async def upload_face(
     file: Annotated[UploadFile, File(...)],
     resident_id: Annotated[str, Form()] = "unassigned",
 ) -> dict[str, Any]:
-    """Upload a resident face reference photo to the face gallery."""
-    gallery_dir = _get_gallery_dir(request)
-    target_dir = gallery_dir / resident_id
-    target_dir.mkdir(parents=True, exist_ok=True)
+    """Upload a resident face reference and persist it into the entity catalog."""
+    try:
+        safe_id = sanitize_entity_id(resident_id)
+        filename = photo_filename(Path(file.filename or "face.jpg").name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    filename = Path(file.filename or "face.jpg").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ENTITY_PHOTO_EXTENSIONS:
+        allowed = ", ".join(sorted(ENTITY_PHOTO_EXTENSIONS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file extension '{suffix}'. Allowed extensions: {allowed}",
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_ENTITY_PHOTO_BYTES:
+        raise HTTPException(status_code=413, detail="File too large. Max size is 15MB.")
+    if file.size is not None and file.size > MAX_ENTITY_PHOTO_BYTES:
+        raise HTTPException(status_code=413, detail="File too large. Max size is 15MB.")
+
+    gallery = _get_gallery_dir(request)
+    target_dir = gallery / safe_id
+    target_dir.mkdir(parents=True, exist_ok=True)
     dest_path = target_dir / filename
 
-    with open(dest_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    total_size = 0
+    try:
+        with dest_path.open("wb") as buffer:
+            while chunk := await file.read(ENTITY_PHOTO_CHUNK_SIZE):
+                total_size += len(chunk)
+                if total_size > MAX_ENTITY_PHOTO_BYTES:
+                    raise HTTPException(status_code=413, detail="File too large. Max size is 15MB.")
+                buffer.write(chunk)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+
+    media_root = _media_root(request)
+    try:
+        relative = dest_path.resolve().relative_to(media_root.resolve())
+        reference = f"/media/{relative.as_posix()}"
+    except (OSError, RuntimeError, ValueError):
+        media_target = media_root / "faces" / safe_id / filename
+        media_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dest_path, media_target)
+        reference = canonical_face_ref(safe_id, filename)
+
+    record = await catalog_record(request.app, safe_id)
+    display_name = str(record.get("name")) if record is not None else safe_id
+    enrolled = await add_reference(
+        request.app,
+        safe_id,
+        reference,
+        name=display_name,
+        entity_type="resident",
+    )
 
     return {
         "filename": filename,
-        "resident_id": resident_id,
+        "resident_id": safe_id,
         "status": "uploaded",
         "path": str(dest_path),
+        "url": reference_media_url(media_root, safe_id, reference),
+        "enrolled_photos": enrolled,
     }
 
 
@@ -249,26 +368,31 @@ async def delete_face(
     filename: str,
     request: Request,
 ) -> dict[str, Any]:
-    """Delete an enrolled resident face reference photo."""
-    gallery_dir = _get_gallery_dir(request)
-    safe_filename = Path(filename).name
+    """Delete an enrolled resident face reference from the catalog and disk."""
+    try:
+        safe_id = sanitize_entity_id(resident_id)
+        safe_filename = photo_filename(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    candidates = [
-        gallery_dir / resident_id / safe_filename,
-        gallery_dir / safe_filename,
-    ]
+    removed, _photos = await remove_references_by_filename(request.app, safe_id, safe_filename)
+    deleted = removed
 
-    deleted = False
-    for path in candidates:
-        if path.exists() and path.is_file():
-            path.unlink()
-            deleted = True
-            break
+    if not deleted:
+        gallery = _get_gallery_dir(request)
+        for path in (
+            gallery / safe_id / safe_filename,
+            gallery / safe_filename,
+        ):
+            if path.exists() and path.is_file():
+                path.unlink()
+                deleted = True
+                break
 
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Face file '{filename}' not found")
 
-    return {"deleted": True, "filename": safe_filename, "resident_id": resident_id}
+    return {"deleted": True, "filename": safe_filename, "resident_id": safe_id}
 
 
 # ---------------------------------------------------------------------------

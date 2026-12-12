@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS household_members (
     name TEXT NOT NULL,
     species TEXT,
     enrolled_faces_json TEXT NOT NULL DEFAULT '[]',
+    enrolled_photos_json TEXT NOT NULL DEFAULT '[]',
     notification_targets_json TEXT NOT NULL DEFAULT '[]',
     attributes_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -209,10 +210,18 @@ def initialize_database(
         "ALTER TABLE camera_events ADD COLUMN native_provider TEXT;",
         "ALTER TABLE camera_events ADD COLUMN native_event_id TEXT;",
         "ALTER TABLE household_members ADD COLUMN attributes_json TEXT NOT NULL DEFAULT '{}';",
+        "ALTER TABLE household_members ADD COLUMN enrolled_photos_json TEXT NOT NULL DEFAULT '[]';",
         "CREATE INDEX IF NOT EXISTS idx_camera_events_bookmarked ON camera_events(bookmarked);",
     ]:
         with contextlib.suppress(sqlite3.OperationalError):
             cursor.execute(col_ddl)
+
+    # One-time canonical photo backfill: preserve every pre-#286 face reference.
+    with contextlib.suppress(sqlite3.OperationalError):
+        cursor.execute(
+            "UPDATE household_members SET enrolled_photos_json = enrolled_faces_json "
+            "WHERE enrolled_photos_json = '[]' AND enrolled_faces_json != '[]';"
+        )
 
     _backfill_native_identity(cursor)
     cursor.execute(

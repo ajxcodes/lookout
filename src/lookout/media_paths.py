@@ -58,6 +58,65 @@ def media_path_candidates(uri: str | None, base_path: str | Path) -> list[Path]:
     return candidates
 
 
+def resolve_entity_reference(
+    media_root: str | Path, entity_id: str, reference: str | None
+) -> Path | None:
+    """Map one stored entity reference to its filesystem path.
+
+    This is the single resolver shared by the matcher and the API. It keeps the
+    historical reference rules byte-compatible: a ``/media/...`` URI maps under
+    ``media_root``, an absolute path is used as-is, a bare filename maps under
+    ``<media_root>/entities/<entity_id>/``, and any ``..`` component is
+    rejected. The result is not required to exist.
+    """
+    if not reference:
+        return None
+    raw = str(reference).split("?", 1)[0].split("#", 1)[0].strip()
+    if not raw:
+        return None
+    if ".." in Path(raw).parts:
+        return None
+
+    root = Path(media_root)
+    if raw.startswith(_MEDIA_PREFIX):
+        return root / raw[len(_MEDIA_PREFIX) :]
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    if len(path.parts) == 1:
+        return root / "entities" / entity_id / path
+    return root / path
+
+
+def reference_media_url(
+    media_root: str | Path, entity_id: str, reference: str | None
+) -> str | None:
+    """Return the servable ``/media/...`` URL for a reference inside the media root.
+
+    The file must already exist and resolve inside ``media_root``; otherwise
+    ``None`` is returned so callers never emit a broken URL. Because
+    :func:`resolve_entity_reference` is shared with the matcher, the URL served
+    here always points at the exact file the matcher reads.
+    """
+    resolved = resolve_entity_reference(media_root, entity_id, reference)
+    if resolved is None:
+        return None
+    try:
+        root = Path(media_root).resolve()
+        target = resolved.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not target.is_file():
+        return None
+    if target != root and root not in target.parents:
+        return None
+    try:
+        relative = target.relative_to(root)
+    except ValueError:
+        return None
+    return f"{_MEDIA_PREFIX}{relative.as_posix()}"
+
+
 def resolve_relative_media_path(base: str | Path, value: str | None) -> Path | None:
     """Resolve a relative media path against ``base`` with containment checks.
 

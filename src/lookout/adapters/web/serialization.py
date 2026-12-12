@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import Request
 
+from lookout.adapters.web.entity_catalog import build_reference_index, references_for_event
 from lookout.adapters.web.media_bounds import DurationProbe, resolve_story_media_bounds
 from lookout.domain.copy import describe_event, matched_entity_types
 from lookout.domain.models import (
@@ -117,6 +118,7 @@ async def serialize_event_for_read(
     *,
     media_dir: str | Path | None,
     duration_probe: DurationProbe | None = None,
+    reference_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize an event, projecting a stored story onto its real media bounds.
 
@@ -126,6 +128,7 @@ async def serialize_event_for_read(
     existing payload objects unchanged.
     """
     payload = serialize_event(event)
+    payload["matched_references"] = references_for_event(event, reference_index or {})
     story = payload.get("story")
     if not isinstance(story, dict):
         return payload
@@ -156,6 +159,7 @@ async def serialize_events_for_read(
     media_dir: str | Path | None,
     duration_probe: DurationProbe | None = None,
     concurrency: int = 4,
+    reference_index: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Serialize many events, bounding parallel probe work on list responses."""
     semaphore = asyncio.Semaphore(max(1, concurrency))
@@ -166,6 +170,7 @@ async def serialize_events_for_read(
                 event,
                 media_dir=media_dir,
                 duration_probe=duration_probe,
+                reference_index=reference_index,
             )
 
     return list(await asyncio.gather(*(_one(event) for event in events)))
@@ -173,19 +178,23 @@ async def serialize_events_for_read(
 
 async def serialize_request_event(request: Request, event: CameraEvent) -> dict[str, Any]:
     """Serialize one event for a route, reading the probe from app state."""
+    reference_index = await build_reference_index(request.app)
     return await serialize_event_for_read(
         event,
         media_dir=getattr(request.app.state, "media_dir", None),
         duration_probe=getattr(request.app.state, "media_duration_probe", None),
+        reference_index=reference_index,
     )
 
 
 async def serialize_request_events(
     request: Request, events: Iterable[CameraEvent]
 ) -> list[dict[str, Any]]:
-    """Serialize many events for a route, reading the probe from app state."""
+    """Serialize many events for a route, building the reference index once."""
+    reference_index = await build_reference_index(request.app)
     return await serialize_events_for_read(
         events,
         media_dir=getattr(request.app.state, "media_dir", None),
         duration_probe=getattr(request.app.state, "media_duration_probe", None),
+        reference_index=reference_index,
     )

@@ -61,6 +61,7 @@ from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.broadcast import SSEBroadcastHub
+from lookout.adapters.web.entity_catalog import hydrate_catalog_references
 from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
 from lookout.adapters.web.routes import (
@@ -934,6 +935,13 @@ def create_app(
                 logger.info("Hydrated %d pet/vehicle entities into the entity matcher", hydrated)
         except Exception as exc:  # noqa: BLE001 - startup hydration is best effort
             logger.warning("Could not hydrate entity matcher from members: %s", exc)
+
+        try:
+            migrated = await hydrate_catalog_references(app)
+            if migrated:
+                logger.info("Reconciled %d entity reference catalog entries", migrated)
+        except Exception as exc:  # noqa: BLE001 - startup hydration is best effort
+            logger.warning("Could not hydrate entity reference catalog: %s", exc)
 
         ha_sync_startup = getattr(app.state, "ha_sync", None)
         if ha_sync_startup is not None:
@@ -2166,6 +2174,9 @@ def create_app(
         getattr(active_config, "api_key", None) or os.getenv("LOOKOUT_API_KEY") or None
     )
     app.state.config_path = resolved_config_path
+    app.state.config_path_explicit = config_path is not None or (
+        config is None and ("LOOKOUT_CONFIG" in os.environ or resolved_config_path.exists())
+    )
     app.state.is_configured = is_configured
     app.state.config_load_error = config_load_error
     app.state.notification_runtime = notification
@@ -2181,6 +2192,7 @@ def create_app(
     )
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
+    app.state.face_recognition = active_faces
     app.state.audio_classifier = active_audio
     app.state.media_audio_extractor = media_audio
     app.state.broadcast_hub = SSEBroadcastHub()

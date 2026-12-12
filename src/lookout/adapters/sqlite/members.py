@@ -10,19 +10,71 @@ from typing import Any
 from lookout.adapters.sqlite.connection import SqliteConnectionManager
 
 
-@dataclass
+@dataclass(init=False)
 class HouseholdMember:
-    """Enrolled household resident, pet, vehicle, or thing entity."""
+    """Enrolled household resident, pet, vehicle, or thing entity.
+
+    ``enrolled_photos`` is the canonical reference list for every entity type.
+    ``enrolled_faces`` is a compatibility alias kept for pre-#286 callers and
+    the legacy ``enrolled_faces_json`` column.
+    """
 
     id: str
     name: str
     member_type: str = "resident"  # "resident", "pet", "vehicle", "thing"
     species: str | None = None
-    enrolled_faces: list[str] = field(default_factory=list)
+    enrolled_photos: list[str] = field(default_factory=list)
     notification_targets: list[str] = field(default_factory=list)
     attributes: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __init__(
+        self,
+        id: str,
+        name: str,
+        member_type: str = "resident",
+        species: str | None = None,
+        enrolled_photos: list[str] | None = None,
+        notification_targets: list[str] | None = None,
+        attributes: dict[str, Any] | None = None,
+        created_at: datetime | None = None,
+        updated_at: datetime | None = None,
+        *,
+        enrolled_faces: list[str] | None = None,
+    ) -> None:
+        self.id = id
+        self.name = name
+        self.member_type = member_type
+        self.species = species
+        if enrolled_photos is None:
+            enrolled_photos = enrolled_faces
+        self.enrolled_photos = list(enrolled_photos or [])
+        self.notification_targets = list(notification_targets or [])
+        self.attributes = dict(attributes or {})
+        self.created_at = created_at or datetime.now(UTC)
+        self.updated_at = updated_at or datetime.now(UTC)
+
+    @property
+    def enrolled_faces(self) -> list[str]:
+        """Legacy alias for :attr:`enrolled_photos`."""
+        return self.enrolled_photos
+
+    @enrolled_faces.setter
+    def enrolled_faces(self, value: list[str]) -> None:
+        self.enrolled_photos = list(value or [])
+
+
+def _reference_list(dict_row: dict[str, Any]) -> list[str]:
+    """Prefer the canonical photo column, falling back to the legacy face column."""
+    raw = dict_row.get("enrolled_photos_json")
+    if raw is None:
+        raw = dict_row.get("enrolled_faces_json") or "[]"
+    try:
+        parsed = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(item) for item in parsed] if isinstance(parsed, list) else []
 
 
 def _row_to_member(row: sqlite3.Row) -> HouseholdMember:
@@ -47,7 +99,7 @@ def _row_to_member(row: sqlite3.Row) -> HouseholdMember:
         name=row["name"],
         member_type=row["member_type"],
         species=row["species"],
-        enrolled_faces=json.loads(row["enrolled_faces_json"]),
+        enrolled_photos=_reference_list(row_dict),
         notification_targets=json.loads(row["notification_targets_json"]),
         attributes=attributes,
         created_at=created,
@@ -74,13 +126,15 @@ class HouseholdMembersRepository:
                 """
                 INSERT INTO household_members (
                     id, member_type, name, species, enrolled_faces_json,
-                    notification_targets_json, attributes_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    enrolled_photos_json, notification_targets_json, attributes_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     member_type = excluded.member_type,
                     name = excluded.name,
                     species = excluded.species,
                     enrolled_faces_json = excluded.enrolled_faces_json,
+                    enrolled_photos_json = excluded.enrolled_photos_json,
                     notification_targets_json = excluded.notification_targets_json,
                     attributes_json = excluded.attributes_json,
                     updated_at = excluded.updated_at;
@@ -90,7 +144,8 @@ class HouseholdMembersRepository:
                     member.member_type,
                     member.name,
                     member.species,
-                    json.dumps(member.enrolled_faces),
+                    json.dumps(member.enrolled_photos),
+                    json.dumps(member.enrolled_photos),
                     json.dumps(member.notification_targets),
                     json.dumps(member.attributes),
                     member.created_at.isoformat(),

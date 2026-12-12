@@ -103,6 +103,26 @@ class FaceRecognitionAdapter(FaceRecognitionPort):
             self._gallery[resident_id] = []
         self._gallery[resident_id].extend(to_add)
 
+    def remove_resident(self, resident_id: str) -> None:
+        """Drop a resident from the live gallery."""
+        self._gallery.pop(resident_id, None)
+
+    def replace_resident_faces(self, resident_id: str, face_refs: list[str]) -> None:
+        """Replace a resident's gallery with deterministic embeddings for ``face_refs``.
+
+        Removing the entry entirely when ``face_refs`` is empty keeps a deleted
+        reference from surviving in the live gallery. No biometric claim is
+        added: this is the same deterministic pseudo-embedding the adapter has
+        always used for gallery plumbing.
+        """
+        refs = [str(ref) for ref in face_refs if str(ref).strip()]
+        if not refs:
+            self._gallery.pop(resident_id, None)
+            return
+        self._gallery[resident_id] = [
+            generate_deterministic_embedding(ref.encode("utf-8")) for ref in refs
+        ]
+
     def extract_embeddings(self, image_bytes: bytes) -> list[list[float]]:
         """Extract facial embedding vectors from image bytes."""
         if self._extractor is not None:
