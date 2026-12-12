@@ -159,11 +159,6 @@
   padding: var(--space-2);
 }
 
-.timeline-section-title {
-  font-weight: 600;
-  font-size: 0.85rem;
-}
-
 .timeline-collapse,
 .events-panel-toggle {
   cursor: pointer;

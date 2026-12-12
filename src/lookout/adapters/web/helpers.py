@@ -87,6 +87,7 @@ def build_camera_card_data(
     *,
     auth_required: bool = False,
     buffer_frames: int | None = None,
+    continuous_enabled: bool = False,
 ) -> dict[str, Any]:
     """Generate structured camera card metadata with provider and stream badges."""
     provider_candidate = cam.provider or cam.native_provider or cam.camera_type
@@ -135,6 +136,12 @@ def build_camera_card_data(
         threat_name = min_threat
 
     continuous_supported, continuous_reason = continuous_recording_support(cam)
+    per_camera_continuous = getattr(cam, "continuous_recording", None)
+    continuous_active = (
+        bool(per_camera_continuous)
+        if per_camera_continuous is not None
+        else bool(continuous_enabled)
+    )
     record_duration = float(getattr(cam, "record_duration", 10.0) or 10.0)
     buffer_available = bool(buffer_frames)
 
@@ -151,6 +158,7 @@ def build_camera_card_data(
         "provider_badge": provider_badge,
         "stream_mode": stream_mode,
         "continuous_recording": getattr(cam, "continuous_recording", None),
+        "continuous_recording_active": continuous_active,
         "continuous_recording_supported": continuous_supported,
         "continuous_recording_reason": continuous_reason,
         "detection_mode": getattr(cam, "detection_mode", None),

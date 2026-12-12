@@ -56,3 +56,40 @@ def media_path_candidates(uri: str | None, base_path: str | Path) -> list[Path]:
         seen.add(candidate)
         candidates.append(candidate)
     return candidates
+
+
+def resolve_relative_media_path(base: str | Path, value: str | None) -> Path | None:
+    """Resolve a relative media path against ``base`` with containment checks.
+
+    Absolute paths, empty components, and ``..`` traversal are rejected. A
+    leading ``/media/`` (or ``media/``) prefix is stripped first so API media
+    URIs round-trip through the resolver. The resolved target must stay inside
+    the resolved base; otherwise ``None`` is returned.
+    """
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.startswith(_MEDIA_PREFIX):
+        raw = raw[len(_MEDIA_PREFIX) :]
+    elif raw.startswith("media/"):
+        raw = raw[len("media/") :]
+    if not raw:
+        return None
+
+    relative = Path(raw)
+    if relative.is_absolute():
+        return None
+    parts = relative.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+
+    try:
+        base_resolved = Path(base).resolve()
+        resolved = (base_resolved / relative).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved != base_resolved and base_resolved not in resolved.parents:
+        return None
+    return resolved

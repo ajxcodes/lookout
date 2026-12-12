@@ -1088,6 +1088,195 @@
   overflow: hidden;
 }
 
+.timeline-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.timeline-tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: var(--space-2xs) var(--space-xs);
+}
+
+.timeline-tab.is-active {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent-primary);
+}
+
+.timeline-tab:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.timeline-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.timeline-panel[hidden] {
+  display: none;
+}
+
+/* Continuous recordings browser */
+.recordings-browser {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  gap: var(--space-sm);
+  min-height: 0;
+  min-width: 0;
+  padding: var(--space-sm);
+}
+
+.recordings-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.recordings-toolbar select {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.recordings-day-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.recordings-day-row .input-control {
+  flex: 1 1 8rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.recordings-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.recording-segment {
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: var(--space-xs) var(--space-sm);
+  text-align: left;
+  width: 100%;
+}
+
+.recording-segment:hover {
+  border-color: var(--accent-primary);
+}
+
+.recording-segment.is-selected {
+  border-color: var(--accent-primary);
+  background-color: var(--bg-subtle);
+}
+
+.recording-segment:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.recording-segment-time {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+.recording-segment-meta {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.recording-gap {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-style: italic;
+  padding: var(--space-2xs) var(--space-sm);
+}
+
+.recordings-empty {
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  overflow-wrap: anywhere;
+}
+
+.recordings-status {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.recordings-export {
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+  padding-top: var(--space-sm);
+}
+
+.recordings-export-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.recordings-export-fields .input-control {
+  flex: 1 1 7rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.recordings-export-status {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.recordings-export-status.is-error {
+  color: var(--danger, #ef4444);
+}
+
+.recordings-export-download {
+  align-self: flex-start;
+  color: var(--accent-primary);
+  font-size: 0.8rem;
+}
+
 .filter-bar {
   padding: var(--space-sm) var(--space-md);
   border-bottom: 1px solid var(--border-subtle);
@@ -1678,6 +1867,26 @@
   height: 100%;
   background-color: var(--accent-secondary, #22c55e);
   pointer-events: none;
+}
+
+.sd-coverage-track {
+  cursor: pointer;
+}
+
+.sd-coverage-track:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.sd-coverage-track .scrubber-playhead {
+  left: var(--lane-playhead, 0%);
+}
+
+.sd-coverage-status {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .scrubber-playhead {

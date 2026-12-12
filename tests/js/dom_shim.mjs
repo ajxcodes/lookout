@@ -10,7 +10,15 @@ export class El {
     this.parentNode = null;
     this.id = "";
     this.dataset = {};
-    this.style = {};
+    this.style = {
+      _properties: {},
+      setProperty(name, value) {
+        this._properties[name] = String(value);
+      },
+      getPropertyValue(name) {
+        return this._properties[name] ?? "";
+      },
+    };
     this._class = "";
     this._text = "";
     this._html = "";

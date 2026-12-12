@@ -101,6 +101,8 @@ async def list_cameras(request: Request) -> dict[str, Any]:
     recorder = getattr(request.app.state, "continuous_recorder", None)
     snapshot = getattr(request.app.state, "runtime_health_snapshot", None)
     snapshot_cameras = snapshot.get("cameras") if isinstance(snapshot, dict) else None
+    continuous_config = getattr(config, "continuous_recording", None)
+    continuous_enabled = bool(getattr(continuous_config, "enabled", False))
     cameras = []
     for cam in config.cameras:
         buffer_frames: int | None = None
@@ -114,6 +116,7 @@ async def list_cameras(request: Request) -> dict[str, Any]:
             auth_required=str(getattr(cam, "native_provider", "") or "").lower()
             in auth_required_cameras,
             buffer_frames=buffer_frames,
+            continuous_enabled=continuous_enabled,
         )
         if isinstance(snapshot_cameras, dict):
             cam_health = snapshot_cameras.get(cam.id)

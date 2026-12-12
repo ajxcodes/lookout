@@ -38,3 +38,25 @@ def test_camera_card_reports_continuous_recording_support() -> None:
     generic_card = build_camera_card_data(generic)
     assert generic_card["continuous_recording_supported"] is True
     assert generic_card["continuous_recording_reason"] is None
+
+
+def test_camera_card_reports_active_continuous_recording() -> None:
+    generic = CameraConfig(id="cam1", name="Cam", stream_url="rtsp://x")
+    assert build_camera_card_data(generic)["continuous_recording_active"] is False
+    assert (
+        build_camera_card_data(generic, continuous_enabled=True)["continuous_recording_active"]
+        is True
+    )
+
+    explicit_off = CameraConfig(
+        id="cam2", name="Cam 2", stream_url="rtsp://x", continuous_recording=False
+    )
+    assert (
+        build_camera_card_data(explicit_off, continuous_enabled=True)["continuous_recording_active"]
+        is False
+    )
+
+    ring = CameraConfig(id="ring1", name="Ring", stream_url="ring://1", provider="ring")
+    ring_card = build_camera_card_data(ring, continuous_enabled=True)
+    assert ring_card["continuous_recording_active"] is True
+    assert ring_card["continuous_recording_supported"] is False
