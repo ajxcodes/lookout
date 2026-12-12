@@ -364,10 +364,8 @@ def test_npu_adapters_and_hwaccel_maintain_hexagonal_boundaries() -> None:
 # edges). These are intra-vendor composition, shared utility leaves and thin
 # alias modules; see docs/ARCHITECTURE.md §6 "Tracked exceptions".
 TRACKED_SIBLING_ADAPTER_IMPORTS: dict[str, frozenset[str]] = {
-    "ffmpeg": frozenset({"benchmark", "media_audio"}),
+    "ffmpeg": frozenset({"benchmark"}),
     "light_ml": frozenset({"benchmark", "ai_cascade"}),
-    "clip_audio": frozenset({"continuous_recorder", "media_audio"}),
-    "recordings_index": frozenset({"clip_audio"}),
     "subprocess_utils": frozenset({"continuous_recorder", "ffmpeg", "native_stream_manager"}),
     "native_event_poller": frozenset({"continuous_recorder", "ring_native", "wyze_native"}),
     "memory": frozenset({"fastapi_ingress"}),
@@ -517,6 +515,18 @@ def test_architecture_guide_register_counts_match() -> None:
     edge_count = len(_tracked_sibling_edges())
     assert f"| V6 | {edge_count} top-level adapter sibling imports |" in guide
     assert f"the {edge_count} edges are intra-vendor composition" in guide
+
+
+def test_audio_pipeline_sibling_edges_are_not_registered() -> None:
+    """TR-278-8: the audio pipeline composes from the root, not between siblings."""
+    edges = _sibling_adapter_edges()
+    assert len(_tracked_sibling_edges()) == 46
+    assert ("media_audio", "ffmpeg") not in edges
+    assert ("media_audio", "clip_audio") not in edges
+    assert ("continuous_recorder", "clip_audio") not in edges
+    assert ("clip_audio", "recordings_index") not in edges
+    assert "clip_audio" not in TRACKED_SIBLING_ADAPTER_IMPORTS
+    assert "recordings_index" not in TRACKED_SIBLING_ADAPTER_IMPORTS
 
 
 def test_provider_adapter_imports_are_tracked() -> None:

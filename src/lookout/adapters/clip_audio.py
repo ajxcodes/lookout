@@ -8,7 +8,6 @@ segment audio onto such a clip, verifying the result before replacing the file.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import subprocess
@@ -18,21 +17,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from lookout.adapters.recordings_index import collect_segments
+from lookout.audio_probe import AudioStreamProbe, probe_audio_stream
 from lookout.domain.frame_window import TimeWindow
+from lookout.domain.recordings import SegmentSpan
 
 logger = logging.getLogger(__name__)
 
 Runner = Callable[..., Any]
-
-
-@dataclass(frozen=True)
-class AudioStreamProbe:
-    """Whether a media file has an audio track and its duration."""
-
-    has_audio: bool
-    duration_seconds: float | None = None
-    reason: str | None = None
+SegmentSpanLookup = Callable[[Path, str, int], Sequence[SegmentSpan]]
 
 
 @dataclass(frozen=True)
@@ -42,52 +34,6 @@ class AudioMuxResult:
     ok: bool
     reason: str | None = None
     duration_seconds: float | None = None
-
-
-def probe_audio_stream(
-    path: Path | str,
-    *,
-    ffprobe_path: str = "ffprobe",
-    runner: Runner | None = None,
-) -> AudioStreamProbe:
-    """Probe the first audio stream without treating a probe failure as silence."""
-    run = runner or subprocess.run
-    cmd = [
-        ffprobe_path,
-        "-v",
-        "error",
-        "-select_streams",
-        "a:0",
-        "-show_entries",
-        "stream=codec_type,duration",
-        "-of",
-        "json",
-        str(path),
-    ]
-    try:
-        completed = run(cmd, capture_output=True, timeout=10.0, check=False)
-    except Exception:  # noqa: BLE001 - probing is best effort
-        return AudioStreamProbe(False, None, "media_unprobeable")
-    if getattr(completed, "returncode", 1) != 0:
-        return AudioStreamProbe(False, None, "media_unprobeable")
-    raw = getattr(completed, "stdout", b"") or b""
-    try:
-        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-        payload = json.loads(text or "{}")
-    except (ValueError, UnicodeDecodeError):
-        return AudioStreamProbe(False, None, "media_unprobeable")
-    streams = payload.get("streams") if isinstance(payload, dict) else None
-    if not isinstance(streams, list) or not streams:
-        return AudioStreamProbe(False, None, "no_audio_track")
-    duration: float | None = None
-    try:
-        raw_duration = streams[0].get("duration")
-        duration = float(raw_duration) if raw_duration is not None else None
-    except (TypeError, ValueError, AttributeError):
-        duration = None
-    if duration is not None and duration <= 0:
-        duration = None
-    return AudioStreamProbe(True, duration, None)
 
 
 class ClipAudioMuxer:
@@ -101,22 +47,27 @@ class ClipAudioMuxer:
         runner: Runner | None = None,
         segment_seconds: int = 60,
         timeout_seconds: float = 60.0,
+        segment_lookup: SegmentSpanLookup | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
         self.ffprobe_path = ffprobe_path
         self._runner = runner
         self.segment_seconds = max(1, int(segment_seconds))
         self.timeout_seconds = float(timeout_seconds)
+        # The composition root injects the segment index; without it segment
+        # discovery is simply unavailable and the clip stays silent.
+        self._segment_lookup = segment_lookup
 
     def find_segments(
         self, storage_base: str | Path, camera_id: str, window: TimeWindow
     ) -> list[tuple[Path, datetime]]:
         """Return the continuous segments overlapping ``window``, sorted by start."""
+        lookup = self._segment_lookup
+        if lookup is None:
+            return []
         base = Path(storage_base)
         try:
-            spans = collect_segments(
-                base, camera_id=camera_id, segment_seconds=self.segment_seconds
-            )
+            spans = lookup(base, camera_id, self.segment_seconds)
         except Exception:  # noqa: BLE001 - index scanning is best effort
             return []
         matched: list[tuple[Path, datetime]] = []

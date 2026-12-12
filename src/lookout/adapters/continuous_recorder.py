@@ -21,7 +21,6 @@ from uuid import NAMESPACE_URL, uuid5
 
 from PIL import Image
 
-from lookout.adapters.clip_audio import ClipAudioMuxer
 from lookout.adapters.native_stream_manager import redact_error
 from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.config.schema import (
@@ -499,13 +498,10 @@ class ContinuousRecorderService:
             or 60
         )
 
-        # Buffer clips are encoded from frames and carry no audio; the muxer
-        # attaches the matching continuous-segment audio when record_audio is on.
-        self._audio_muxer: Any = kwargs.get("audio_muxer") or ClipAudioMuxer(
-            ffmpeg_path=str(self.ffmpeg_path),
-            ffprobe_path=_ffprobe_for(self.ffmpeg_path),
-            segment_seconds=self.segment_seconds,
-        )
+        # Buffer clips are encoded from frames and carry no audio. The
+        # composition root injects the matching muxer; ``None`` disables muxing
+        # without coupling this adapter to a sibling adapter.
+        self._audio_muxer: Any = kwargs.get("audio_muxer")
 
         self.health_check_seconds = float(kwargs.get("health_check_seconds", 10.0))
         self.stderr_drain_timeout = max(

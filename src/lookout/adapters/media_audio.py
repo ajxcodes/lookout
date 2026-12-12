@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, Protocol
 
-from lookout.adapters.clip_audio import AudioStreamProbe, probe_audio_stream
-from lookout.adapters.ffmpeg import FFmpegTranscoderAdapter
+from lookout.audio_probe import AudioStreamProbe, probe_audio_stream
 from lookout.config.schema import TranscodeConfig
 from lookout.domain.audio import MediaAudioSample, wav_duration_seconds
 from lookout.media_paths import media_path_candidates
@@ -16,6 +18,74 @@ from lookout.ports.egress import MediaAudioPort
 logger = logging.getLogger(__name__)
 
 RecordAudioResolver = Callable[[str | None], bool]
+
+
+class AudioTranscoder(Protocol):
+    """Minimal async extraction seam so tests can inject a fake transcoder."""
+
+    async def extract_audio(
+        self,
+        input_path: str,
+        *,
+        start_offset: float | None = None,
+        duration: float | None = None,
+    ) -> bytes: ...
+
+
+class _SubprocessAudioTranscoder:
+    """Bounded WAV extraction executed in-adapter, with ffmpeg's priority policy."""
+
+    def __init__(self, config: TranscodeConfig) -> None:
+        self.config = config
+
+    async def _run_command(self, cmd: list[str]) -> tuple[int, bytes]:
+        kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "start_new_session": True,
+        }
+        if hasattr(os, "nice") and os.name == "posix" and self.config.nice_level != 0:
+            kwargs["preexec_fn"] = lambda: os.nice(self.config.nice_level)
+        proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+        stdout, _stderr = await proc.communicate()
+        return proc.returncode or 0, stdout
+
+    async def extract_audio(
+        self,
+        input_path: str,
+        *,
+        start_offset: float | None = None,
+        duration: float | None = None,
+    ) -> bytes:
+        """Extract 16kHz mono PCM WAV audio, bounded to the requested span."""
+        cmd = [self.config.ffmpeg_path, "-y"]
+        if start_offset is not None:
+            cmd.extend(["-ss", f"{float(start_offset):.3f}"])
+        if duration is not None:
+            cmd.extend(["-t", f"{float(duration):.3f}"])
+        cmd.extend(
+            [
+                "-i",
+                input_path,
+                "-vn",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "wav",
+                "pipe:1",
+            ]
+        )
+        try:
+            code, stdout = await self._run_command(cmd)
+        except Exception:
+            return b""
+        if code != 0:
+            return b""
+        return stdout
 
 
 class FfmpegMediaAudioExtractor(MediaAudioPort):
@@ -27,12 +97,12 @@ class FfmpegMediaAudioExtractor(MediaAudioPort):
         media_dir: str | Path = "./data",
         *,
         record_audio_resolver: RecordAudioResolver | None = None,
-        transcoder: FFmpegTranscoderAdapter | None = None,
+        transcoder: AudioTranscoder | None = None,
     ) -> None:
         self.config = transcode_config or TranscodeConfig()
         self.media_dir = Path(media_dir)
         self._record_audio_resolver = record_audio_resolver
-        self._transcoder = transcoder or FFmpegTranscoderAdapter(self.config)
+        self._transcoder: AudioTranscoder = transcoder or _SubprocessAudioTranscoder(self.config)
 
     async def extract(
         self,
