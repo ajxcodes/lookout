@@ -57,6 +57,13 @@ _DEFAULT_CAMERA_SENSITIVITY = 0.5
 # comparison would mark a healthy clip partial.
 _SPAN_TOLERANCE_SECONDS = 0.5
 
+# Audio-bearing continuous segments are written as fragmented MP4 so a segment
+# that FFmpeg is still writing has a readable ``moov`` and flushed fragments.
+# Without this, ``ffprobe`` reports ``moov atom not found`` until rotation and
+# buffered clips cannot mux audio from the newest (in-progress) segment.
+_AUDIO_SEGMENT_FORMAT_OPTIONS = (
+    "flush_packets=1:movflags=+frag_keyframe+empty_moov+default_base_moof:frag_duration=250000"
+)
 # Age formatting bounds for the sampling-health wording. Seconds are shown
 # below ``90``, minutes below ``90`` minutes, hours below ``48`` hours, and
 # whole days above that so a stale camera reads at a glance.
@@ -1332,6 +1339,12 @@ class ContinuousRecorderService:
             return "audio_unavailable", "buffer_audio_unavailable", None
         if bool(getattr(result, "ok", False)):
             duration = getattr(result, "duration_seconds", None)
+            if bool(getattr(result, "partial", False)):
+                return (
+                    "audio_partial",
+                    getattr(result, "reason", None) or "audio_shorter_than_window",
+                    duration,
+                )
             return "audio_present", None, duration
         return (
             "audio_unavailable",
@@ -1608,9 +1621,18 @@ class ContinuousRecorderService:
                 "1",
                 "-strftime",
                 "1",
-                output,
             ]
         )
+        if record_audio:
+            cmd.extend(
+                [
+                    "-segment_format",
+                    "mp4",
+                    "-segment_format_options",
+                    _AUDIO_SEGMENT_FORMAT_OPTIONS,
+                ]
+            )
+        cmd.append(output)
         return cmd
 
     # Aliases for command building.
