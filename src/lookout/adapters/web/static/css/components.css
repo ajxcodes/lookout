@@ -1670,4 +1670,185 @@
 .timeline-empty-reset[hidden] {
   display: none;
 }
+
+/* ==========================================================================
+   Per-camera diagnostics panel (#288)
+   ========================================================================== */
+
+.camera-diagnostics-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2-5);
+  margin-top: var(--space-2);
+  min-width: 0;
+}
+
+.camera-diagnostics-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2-5);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.camera-diagnostics-title {
+  min-width: 0;
+  font-weight: 600;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-badge {
+  flex: none;
+  padding: var(--space-0-5) var(--space-2);
+  border: 1px solid currentColor;
+  border-radius: var(--radius-full);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.camera-diagnostics-badge.is-ok {
+  color: var(--color-success);
+}
+
+.camera-diagnostics-badge.is-failing {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-badge.is-unhealthy {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-badge.is-degraded {
+  color: var(--color-warning);
+}
+
+.camera-diagnostics-badge.is-unsupported {
+  color: var(--text-muted);
+}
+
+.camera-diagnostics-badge.is-unknown {
+  color: var(--text-muted);
+}
+
+.camera-diagnostics-detail {
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.camera-diagnostics-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.camera-diagnostics-field.is-error .camera-diagnostics-value {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-label {
+  min-width: 0;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.camera-diagnostics-value {
+  min-width: 0;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
+}
+
+.camera-diagnostics-targets {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.camera-diagnostics-targets select {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.camera-diagnostics-result {
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-result[data-diagnostics-result-state="error"] {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-result[data-diagnostics-result-state="ok"] {
+  color: var(--color-success);
+}
+
+.camera-diagnostics-logs {
+  min-width: 0;
+  max-height: 180px;
+  margin: 0;
+  padding: var(--space-1-5);
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  font-size: 0.6875rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-empty {
+  padding: var(--space-2);
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+}
+
+@media (max-width: 640px) {
+  .camera-diagnostics-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .camera-diagnostics-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
 }

@@ -18,6 +18,10 @@ from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsError,
     RingDeviceSettingsNotFoundError,
 )
+from lookout.adapters.web.camera_diagnostics import (
+    build_camera_diagnostics,
+    redact_diagnostic_text,
+)
 from lookout.adapters.web.errors import http_exception_from
 from lookout.adapters.web.helpers import (
     build_camera_card_data,
@@ -469,6 +473,143 @@ async def get_camera_snapshot(camera_id: str, request: Request) -> Response:
                 pass
 
     return Response(content=TINY_JPEG, media_type="image/jpeg")
+
+
+@router.get("/cameras/{camera_id}/diagnostics")
+async def get_camera_diagnostics(camera_id: str, request: Request) -> dict[str, Any]:
+    """Aggregate every live health source for one camera.
+
+    Each source is duck-typed and best-effort: a raising recorder, stream,
+    audio, or notification probe degrades only its own section, never the
+    response. No raw stream URL, credential, or filesystem path is emitted.
+    """
+    from lookout.adapters.native_stream_manager import rtsp_diagnostics
+    from lookout.adapters.web.app import _base_camera_id, _source_scheme
+    from lookout.adapters.web.routes.recordings import _recorder_status
+
+    config = request.app.state.config
+    cam = _get_camera(config, camera_id)
+    if cam is None:
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+
+    status: dict[str, Any] = {}
+    try:
+        raw_status = await _recorder_status(request)
+        if isinstance(raw_status, dict):
+            status = raw_status
+    except Exception:  # noqa: BLE001 - recorder status is best effort
+        status = {}
+    raw_entry = status.get(camera_id)
+    recorder_entry = dict(raw_entry) if isinstance(raw_entry, dict) else None
+
+    health_entry: dict[str, Any] | None = None
+    snapshot = getattr(request.app.state, "runtime_health_snapshot", None)
+    if isinstance(snapshot, dict):
+        snapshot_cameras = snapshot.get("cameras")
+        if isinstance(snapshot_cameras, dict):
+            candidate = snapshot_cameras.get(camera_id)
+            if isinstance(candidate, dict):
+                health_entry = dict(candidate)
+
+    manager = getattr(request.app.state, "native_stream_manager", None)
+    base_id = _base_camera_id(camera_id) or camera_id
+    stream_health: dict[str, Any] | None = None
+    rtsp: dict[str, Any] | None = None
+    if manager is not None:
+        probe = getattr(manager, "stream_health", None)
+        if callable(probe):
+            try:
+                result = probe(base_id)
+                if inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, dict):
+                    stream_health = dict(result)
+            except Exception:  # noqa: BLE001 - stream health is best effort
+                stream_health = None
+        try:
+            rtsp = rtsp_diagnostics(manager)
+        except Exception:  # noqa: BLE001 - RTSP diagnostics are best effort
+            rtsp = None
+
+    streams = getattr(manager, "streams", None) if manager is not None else None
+    source = getattr(cam, "stream_url", None)
+    if not source and isinstance(streams, dict):
+        source = streams.get(camera_id)
+    scheme = _source_scheme(source) if source else None
+    if stream_health is not None:
+        stream_health["source_scheme"] = scheme
+
+    classifier = getattr(request.app.state, "audio_classifier", None)
+    status_fn = getattr(classifier, "status", None)
+    audio_status: dict[str, Any] | None = None
+    if callable(status_fn):
+        try:
+            result = status_fn()
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, dict):
+                audio_status = result
+        except Exception:  # noqa: BLE001 - audio capability is best effort
+            audio_status = None
+    if audio_status is None:
+        audio_status = {"available": False, "reason": "audio_classifier_missing"}
+
+    runtime = getattr(request.app.state, "notification_runtime", None)
+    notification_status: dict[str, Any] | None = None
+    if runtime is not None:
+        try:
+            result = runtime.status()
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, dict):
+                notification_status = result
+        except Exception:  # noqa: BLE001 - notification status is best effort
+            notification_status = None
+
+    provider = (getattr(cam, "native_provider", None) or "").lower() or None
+    return build_camera_diagnostics(
+        camera_id=camera_id,
+        camera_name=getattr(cam, "name", None),
+        provider=provider,
+        enabled=bool(getattr(cam, "enabled", True)),
+        recorder_entry=recorder_entry,
+        health_entry=health_entry,
+        stream_health=stream_health,
+        rtsp=rtsp,
+        audio_status=audio_status,
+        record_audio=resolve_record_audio(cam, config),
+        notification_status=notification_status,
+        logs_url=f"/api/cameras/{camera_id}/diagnostics/logs",
+    )
+
+
+@router.get("/cameras/{camera_id}/diagnostics/logs")
+async def get_camera_diagnostics_logs(
+    camera_id: str,
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+) -> dict[str, Any]:
+    """Return a redacted, camera-scoped tail of the in-process log ring."""
+    config = request.app.state.config
+    if _get_camera(config, camera_id) is None:
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found") from None
+    buffer = getattr(request.app.state, "diagnostics_log", None)
+    if buffer is None:
+        entries: list[dict[str, Any]] = []
+        capacity = None
+    else:
+        entries = buffer.entries(
+            camera_id=camera_id,
+            limit=limit,
+            redact=redact_diagnostic_text,
+        )
+        capacity = getattr(buffer, "capacity", None)
+    return {
+        "camera_id": camera_id,
+        "count": len(entries),
+        "entries": entries,
+        "capacity": capacity,
+    }
 
 
 @router.get("/cameras/{camera_id}/webrtc")

@@ -11,6 +11,11 @@ import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
 import { slugifyEntityId } from "../utils/entity-form.js";
 import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
+import {
+  redactDiagnosticText,
+  renderCameraDiagnostics,
+  runDiagnosticAction,
+} from "./camera-diagnostics.js";
 import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
 import { readThemePreference, setThemePreference } from "../utils/theme.js";
 
@@ -73,6 +78,8 @@ export class SettingsModal {
     this.providerAuthPanel = null;
     this.nativeDiscoveryPanel = null;
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
+    this.cameraDiagnosticsContainer = this.modal ? this.modal.querySelector("#camera-diagnostics-list") : null;
+    this.cameraDiagnosticsStatus = this.modal ? this.modal.querySelector("#camera-diagnostics-status") : null;
     this.notificationTargetsStatus = this.modal ? this.modal.querySelector("#notification-targets-status") : null;
     this.notificationTargetsList = this.modal ? this.modal.querySelector("#notification-targets-list") : null;
     this.notificationTargetEditorTitle = this.modal
@@ -1401,6 +1408,7 @@ export class SettingsModal {
   async loadCameraManagement() {
     await this.loadNativeDiscovery();
     await this.loadCameraNotifications();
+    await this.loadCameraDiagnostics();
   }
 
   async loadStorage() {
@@ -1867,6 +1875,97 @@ export class SettingsModal {
     } catch (err) {
       this.cameraNotificationsContainer.innerHTML = '<div style="font-size:0.8rem;color:#ef4444;">Failed to load camera notification settings.</div>';
     }
+  }
+
+  async loadCameraDiagnostics() {
+    if (!this.cameraDiagnosticsContainer) return;
+    if (this.cameraDiagnosticsStatus) this.cameraDiagnosticsStatus.textContent = "Loading diagnostics…";
+    try {
+      const res = await this.fetchImpl("api/cameras");
+      if (!res || !res.ok) throw new Error(`Failed to load cameras (HTTP ${res ? res.status : 0})`);
+      const data = await res.json();
+      const cameras = Array.isArray(data.cameras) ? data.cameras : [];
+      this.cameraDiagnosticsContainer.textContent = "";
+      if (cameras.length === 0) {
+        renderCameraDiagnostics(this.cameraDiagnosticsContainer, []);
+        if (this.cameraDiagnosticsStatus) this.cameraDiagnosticsStatus.textContent = "No cameras configured.";
+        return;
+      }
+
+      const results = await Promise.all(
+        cameras.map(async (cam) => {
+          try {
+            const diagRes = await this.fetchImpl(
+              `api/cameras/${encodeURIComponent(cam.id)}/diagnostics`,
+            );
+            if (!diagRes || !diagRes.ok) {
+              throw new Error(`HTTP ${diagRes ? diagRes.status : 0}`);
+            }
+            return { cam, diag: await diagRes.json(), error: null };
+          } catch (err) {
+            return { cam, diag: null, error: err };
+          }
+        }),
+      );
+
+      for (const item of results) {
+        if (item.diag) {
+          renderCameraDiagnostics(this.cameraDiagnosticsContainer, item.diag, {
+            onTest: (kind, context) => this.runCameraDiagnostic(kind, context),
+          });
+          continue;
+        }
+        const card = document.createElement("div");
+        card.className = "camera-diagnostics-card";
+        const title = document.createElement("div");
+        title.className = "camera-diagnostics-title";
+        title.textContent = item.cam.name || item.cam.id;
+        const detail = document.createElement("div");
+        detail.className = "camera-diagnostics-detail";
+        const message = item.error && item.error.message ? item.error.message : "request failed";
+        detail.textContent = `diagnostics unavailable: ${redactDiagnosticText(message)}`;
+        card.appendChild(title);
+        card.appendChild(detail);
+        this.cameraDiagnosticsContainer.appendChild(card);
+      }
+
+      if (this.cameraDiagnosticsStatus) {
+        const failed = results.filter((item) => !item.diag).length;
+        this.cameraDiagnosticsStatus.textContent = failed
+          ? `${results.length} camera(s) checked · ${failed} unavailable`
+          : `${results.length} camera(s) checked`;
+      }
+    } catch (err) {
+      const message = err && err.message ? err.message : err;
+      if (this.cameraDiagnosticsStatus) {
+        this.cameraDiagnosticsStatus.textContent = `Diagnostics unavailable: ${redactDiagnosticText(message)}`;
+      }
+    }
+  }
+
+  async runCameraDiagnostic(kind, context) {
+    const { cameraId, targetName, logsUrl, resultEl, logsEl } = context || {};
+    if (resultEl) {
+      resultEl.textContent = "Running read-only check…";
+      resultEl.dataset.diagnosticsResultState = "loading";
+    }
+    const result = await runDiagnosticAction(kind, {
+      cameraId,
+      targetName,
+      logsUrl,
+      fetchImpl: this.fetchImpl,
+    });
+    if (resultEl) {
+      resultEl.textContent = `${result.label}: ${result.detail}`;
+      resultEl.dataset.diagnosticsResultState = result.ok ? "ok" : "error";
+    }
+    if (kind === "logs" && logsEl) {
+      const entries = Array.isArray(result.entries) ? result.entries : [];
+      logsEl.textContent = entries.length
+        ? entries.map((entry) => redactDiagnosticText(entry.message)).join("\n")
+        : "No log entries";
+    }
+    return result;
   }
 
   publicUrlSourceLabel(source) {
