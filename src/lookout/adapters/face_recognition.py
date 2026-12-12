@@ -50,7 +50,15 @@ def _is_1d_numeric_vector(val: Sequence[Any]) -> TypeGuard[Sequence[float | int]
 
 
 class FaceRecognitionAdapter(FaceRecognitionPort):
-    """Egress adapter performing local biometric face verification against enrolled gallery."""
+    """Egress adapter performing local biometric face verification against enrolled gallery.
+
+    Without a configured extractor the default path derives a deterministic
+    SHA-256 pseudo-embedding from the image bytes. That is a placeholder for
+    gallery plumbing, **not** biometric evidence: it must not be treated as a
+    real face match until a real embedding extractor is wired. Pet/vehicle
+    reference-photo matching uses a separate appearance adapter and never reads
+    this gallery.
+    """
 
     def __init__(
         self,

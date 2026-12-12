@@ -253,6 +253,10 @@ entity_matching:
   # entity of a class is enrolled, name every box of that class. This is NOT
   # recognition and defaults off; leave it off unless you accept false names.
   allow_singleton_match: false
+  # Minimum appearance similarity for an enrolled pet/vehicle reference photo.
+  # The bundled baseline is a documented colour-layout + average-hash descriptor,
+  # not a trained embedding model; low or ambiguous scores stay "unknown".
+  photo_similarity_threshold: 0.85
 
 immich:
   url: "http://localhost:2283"

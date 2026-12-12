@@ -919,6 +919,17 @@ class EntityMatchingConfig(BaseModel):
             "one entity is enrolled. This is a prior, not recognition, and defaults off"
         ),
     )
+    photo_similarity_threshold: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum appearance similarity for a pet/vehicle reference-photo match. "
+            "The shipped baseline is a documented colour-layout plus average-hash "
+            "descriptor, not biometric recognition; a match is gated again by "
+            "ambiguity_margin and resolves to unknown below this floor"
+        ),
+    )
 
 
 class ImmichConfig(BaseModel):

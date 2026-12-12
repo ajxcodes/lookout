@@ -1732,6 +1732,7 @@
 
 .entity-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: var(--space-xs) var(--space-sm);
@@ -1750,6 +1751,14 @@
   display: flex;
   align-items: center;
   gap: var(--space-xs);
+}
+
+.entity-photos {
+  display: flex;
+  flex-direction: column;
+  flex-basis: 100%;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
 }
 
 /* Storage Warning Banner */
