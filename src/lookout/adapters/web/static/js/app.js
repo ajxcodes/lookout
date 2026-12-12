@@ -5,6 +5,7 @@ import { CameraSwitcher } from "./components/switcher.js";
 import { AiHealthBanner } from "./components/ai-health.js";
 import { LivePlayer } from "./components/live-player.js";
 import { EventPlayer } from "./components/event-player.js";
+import { PlayerController } from "./components/player-controller.js";
 import { LiveGrid } from "./components/live-grid.js";
 import { AcousticVisualizer } from "./components/acoustic-canvas.js";
 import { CategoryFilter } from "./components/filters.js";
@@ -35,6 +36,7 @@ import {
 import { liveUnavailableControlTitle } from "./utils/live-health.js";
 import { resolveAcousticPresentation } from "./utils/focus-layout.js";
 import { DialogController } from "./utils/dialog-controller.js";
+import { buildEventSource, buildSegmentSource } from "./utils/playback-source.js";
 
 // AC10: labels live here so the viewer keeps a single, explicit vocabulary for
 // the universal camera-management controls rendered by LiveGrid.
@@ -132,11 +134,13 @@ class LookoutApp {
     this.densitySelect = document.getElementById("grid-density-select");
     this.gridDensityControls = document.getElementById("grid-density-controls");
 
-    this.liveVideo = document.getElementById("live-video");
-    this.eventVideo = document.getElementById("event-video");
+    this.playerVideo = document.getElementById("event-video");
     this.snapshotOverlay = document.getElementById("snapshot-overlay");
     this.startLiveBtn = document.getElementById("start-live-btn");
     this.playerControlsBar = document.getElementById("player-controls");
+    this.playerSeekEl = document.getElementById("player-seek");
+    this.playerTimeLabelEl = document.getElementById("player-time-label");
+    this.playerScrubEl = document.getElementById("player-scrub");
     this.videoContainer = document.querySelector(".video-container");
     this.videoSurface = document.getElementById("video-surface");
     this.controlBarScroll = document.getElementById("control-bar-scroll");
@@ -321,15 +325,26 @@ class LookoutApp {
       onSignalChange: (signal) => this._handleAcousticSignal(signal),
     });
 
+    this.playerController = new PlayerController({
+      video: this.playerVideo,
+      container: this.videoContainer,
+      surface: this.videoSurface,
+      seekGroup: this.playerScrubEl,
+      seekInput: this.playerSeekEl,
+      timeLabel: this.playerTimeLabelEl,
+      dialogOpen: () => this._modalOpen(),
+      onPlayStateChange: () => this.updatePlayerButtons(),
+    });
+
     this.livePlayer = new LivePlayer({
-      videoElement: this.liveVideo,
+      videoElement: this.playerVideo,
       overlayElement: this.snapshotOverlay,
       onLiveStateChange: (isLive, detail = {}) => {
         if (isLive) {
-          this.eventVideo.style.display = "none";
-          this.eventPlayer.video.pause();
+          // The shared element is already showing the live transport; do not
+          // hide it or pause it from the recorded side of the boundary.
           this.acousticVis.stop();
-          this.suspendEventAudio();
+          this.resumeEventAudio();
           // A pause requested while WebRTC was negotiating must still win.
           this.applyLivePauseState();
         }
@@ -344,8 +359,9 @@ class LookoutApp {
     });
 
     this.eventPlayer = new EventPlayer({
-      videoElement: this.eventVideo,
+      videoElement: this.playerVideo,
       controlsContainer: this.playerControlsBar,
+      controller: this.playerController,
       onEnded: () => {
         // Analysis stops; the Web Audio graph is kept for the next event.
         this.acousticVis.stop();
@@ -503,7 +519,7 @@ class LookoutApp {
    * destination so the clip's audio still plays through the speakers.
    */
   setupEventAudio() {
-    if (this.audioSetupAttempted || !this.eventVideo || !this.acousticVis) {
+    if (this.audioSetupAttempted || !this.playerVideo || !this.acousticVis) {
       return this.analyser || null;
     }
     this.audioSetupAttempted = true;
@@ -516,15 +532,15 @@ class LookoutApp {
         this.analyser = this.audioCtx.createAnalyser();
         this.analyser.fftSize = 2048;
         this.analyser.smoothingTimeConstant = 0.8;
-        const source = this.audioCtx.createMediaElementSource(this.eventVideo);
+        const source = this.audioCtx.createMediaElementSource(this.playerVideo);
         source.connect(this.analyser);
         this.analyser.connect(this.audioCtx.destination);
         this.mediaSource = source;
 
         // Pause/play must suspend/resume the context so analysis stops when
         // there is nothing playing, without tearing down the graph.
-        this.eventVideo.addEventListener("play", () => this.resumeEventAudio());
-        this.eventVideo.addEventListener("pause", () => {
+        this.playerVideo.addEventListener("play", () => this.resumeEventAudio());
+        this.playerVideo.addEventListener("pause", () => {
           this.acousticVis.stop();
           this.suspendEventAudio();
         });
@@ -548,6 +564,9 @@ class LookoutApp {
   }
 
   suspendEventAudio() {
+    // Live audio flows through the same element-wide Web Audio graph, so only
+    // a paused recorded clip may suspend it.
+    if (this.playerController && this.playerController.isLive()) return;
     if (this.audioCtx && this.audioCtx.state === "running") {
       this.audioCtx.suspend().catch(() => {});
     }
@@ -870,6 +889,13 @@ class LookoutApp {
   setPlayerMode(mode) {
     if (!this.focusControlOverlay) return;
     this.focusControlOverlay.setAttribute("data-mode", mode === "event" ? "event" : "live");
+    if (this.playerController) {
+      this.playerController.setMode(mode === "event" ? "event" : "live");
+      if (mode !== "event") {
+        this.playerController.setSourceKind("live");
+        this.resumeEventAudio();
+      }
+    }
     this._syncDisplayContext();
     this._applyAiDetailsVisibility();
     this._syncAiDetailsToggle();
@@ -880,12 +906,8 @@ class LookoutApp {
 
   _activeVideo() {
     if (this.viewMode !== "focus") return null;
-    if (this.currentEventItem) {
-      return this.eventVideo && this.eventVideo.style.display !== "none"
-        ? this.eventVideo
-        : null;
-    }
-    return this.liveVideo && this.liveVideo.style.display !== "none" ? this.liveVideo : null;
+    if (!this.playerVideo || this.playerVideo.style.display === "none") return null;
+    return this.playerVideo;
   }
 
   /** True only when the focus view has real media that pause/mute can act on.
@@ -895,7 +917,7 @@ class LookoutApp {
       if (this.eventPlayer && typeof this.eventPlayer.isSnapshotOnly === "function") {
         if (this.eventPlayer.isSnapshotOnly()) return false;
       }
-      const video = this.eventVideo;
+      const video = this.playerVideo;
       return Boolean(
         video && video.style.display !== "none" && (video.videoWidth > 0 || video.currentTime > 0)
       );
@@ -1222,6 +1244,11 @@ class LookoutApp {
       this.videoSurface.addEventListener("click", (event) => {
         if (this.viewMode !== "focus") return;
         event.stopPropagation();
+        // Clicking the stage or the media element hands keyboard ownership to
+        // the surface without toggling playback.
+        if (event.target === this.videoSurface || event.target === this.playerVideo) {
+          if (typeof this.videoSurface.focus === "function") this.videoSurface.focus();
+        }
         // Clean view keeps its explicit exit-on-tap behavior.
         if (this._cleanViewActive()) {
           this.toggleControls();
@@ -1385,6 +1412,14 @@ class LookoutApp {
       this.playerMuteBtn.dataset.icon = muted ? "🔇" : "🔊";
       this.playerMuteBtn.textContent = muted ? "🔇 Muted" : "🔊 Sound";
     }
+    const recorded = this.playerController ? this.playerController.isRecorded() : isEvent;
+    const recordedPlayable = Boolean(recorded && playable);
+    if (this.playerSeekEl) {
+      this.playerSeekEl.setAttribute("aria-disabled", String(!recordedPlayable));
+    }
+    if (this.downloadBtn) {
+      this.downloadBtn.setAttribute("aria-disabled", String(!recordedPlayable));
+    }
   }
 
   /** Space toggles the focused player/tile, never a focused interactive control. */
@@ -1518,13 +1553,19 @@ class LookoutApp {
     if (this.playerMuteBtn) {
       this.playerMuteBtn.addEventListener("click", () => this.togglePlayerMuted());
     }
+    if (this.videoSurface) {
+      this.videoSurface.addEventListener("keydown", (event) =>
+        this.playerController.handleNavigationKey(event)
+      );
+    }
     // Media can become (un)playable after the state setters ran; re-evaluate
-    // the pause/mute enabled state whenever a video element changes readiness.
-    [this.liveVideo, this.eventVideo].filter(Boolean).forEach((video) => {
+    // the pause/mute enabled state whenever the shared video element changes
+    // readiness. The single element binds exactly once.
+    if (this.playerVideo) {
       ["playing", "loadeddata", "error", "emptied"].forEach((name) => {
-        video.addEventListener(name, () => this.updatePlayerButtons());
+        this.playerVideo.addEventListener(name, () => this.updatePlayerButtons());
       });
-    });
+    }
     this.updateGlobalPauseButton();
     this.updatePlayerButtons();
 
@@ -1799,7 +1840,7 @@ class LookoutApp {
     const setSpeedPill = (btn, speed) => {
       [this.speed1x, this.speed15x, this.speed2x].forEach((b) => b?.classList.remove("active"));
       btn?.classList.add("active");
-      this.eventPlayer.setSpeed(speed);
+      this.playerController.setSpeed(speed);
     };
 
     if (this.speed1x) this.speed1x.addEventListener("click", () => setSpeedPill(this.speed1x, 1.0));
@@ -1808,14 +1849,14 @@ class LookoutApp {
 
     if (this.loopToggle) {
       this.loopToggle.addEventListener("click", () => {
-        const isLooping = this.eventPlayer.toggleLoop();
+        const isLooping = this.playerController.toggleLoop();
         this.loopToggle.classList.toggle("active", isLooping);
       });
     }
 
     if (this.downloadBtn) {
       this.downloadBtn.addEventListener("click", () => {
-        this.eventPlayer.downloadCurrent();
+        this.playerController.download();
       });
     }
 
@@ -1858,6 +1899,7 @@ class LookoutApp {
     this.eventMuted = false;
     if (this.livePlayer) this.livePlayer.setPaused(false);
     this.setPlayerMode("live");
+    if (this.playerVideo) this.playerVideo.style.display = "block";
     this.updateGlobalPauseButton();
     this.setControlsVisible(true);
     if (this.eventPlayer) this.eventPlayer.stop();
@@ -1938,21 +1980,12 @@ class LookoutApp {
 
   playRecordingSegment(segment) {
     if (!segment) return;
-    const cameraId = segment.camera_id || (this.activeCamera ? this.activeCamera.id : null);
-    const start = segment.start || "";
-    const item = {
-      id: `continuous-${cameraId}-${String(start).replaceAll(":", "-")}`,
-      camera_id: cameraId,
-      timestamp: start,
-      media_uri: segment.media_uri,
-      media_type: "video",
-      summary: `Continuous recording · ${cameraId}`,
-      metadata: {},
-    };
     if (this.recordingsBrowser) {
       this.recordingsBrowser.setSelectedSegment(segment.path || segment.media_uri || null);
     }
-    this.playEvent(item, { fromRecording: true });
+    return this._openRecordedPlayback(buildSegmentSource(segment, this.cameras), {
+      fromRecording: true,
+    });
   }
 
   /**
@@ -2021,6 +2054,14 @@ class LookoutApp {
   switchToGrid() {
     this.viewMode = "grid";
     this._syncViewModeAffordances();
+    if (
+      this.liveGrid &&
+      this.liveGridContainer &&
+      !this.liveGridContainer.querySelector(".camera-grid-tile")
+    ) {
+      // A single-camera start skipped the hidden grid; build it on first return.
+      this.liveGrid.setCameras(this.cameras);
+    }
     this._syncScrubberLaneMode();
     if (this.zoomController) this.zoomController.resetZoom(false);
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
@@ -2079,17 +2120,17 @@ class LookoutApp {
         if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
         const aiDetails = document.getElementById("focus-ai-details-card");
         if (aiDetails) aiDetails.style.display = "none";
-        if (this.eventVideo) this.eventVideo.style.display = "none";
+        if (this.playerVideo) this.playerVideo.style.display = "none";
         const snapCard = document.getElementById("event-snapshot-card");
         if (snapCard) snapCard.style.display = "none";
 
         if (isLiveRtc) {
           if (this.snapshotOverlay) this.snapshotOverlay.style.display = "none";
-          if (this.liveVideo) this.liveVideo.style.display = "block";
+          if (this.playerVideo) this.playerVideo.style.display = "block";
           this.livePlayer.startLive();
         } else {
           if (this.snapshotOverlay) this.snapshotOverlay.style.display = "flex";
-          if (this.liveVideo) this.liveVideo.style.display = "none";
+          if (this.playerVideo) this.playerVideo.style.display = "none";
         }
       }
       if (fetchTimeline) {
@@ -2171,19 +2212,32 @@ class LookoutApp {
   }
 
   async playEvent(eventItem, { openStory = false, fromRecording = false } = {}) {
+    return this._openRecordedPlayback(
+      buildEventSource(eventItem, { kind: openStory ? "story" : "event" }),
+      { openStory, fromRecording },
+    );
+  }
+
+  /**
+   * The one recorded entry point for event clips, Pass 2 stories, and
+   * continuous-recording segments. The source descriptor decides the kind;
+   * everything else (one element, one bar, one controller) is shared.
+   */
+  async _openRecordedPlayback(source, { openStory = false, fromRecording = false } = {}) {
+    const item = source.mediaItem;
     if (!fromRecording && this.recordingsBrowser) {
       this.recordingsBrowser.setSelectedSegment(null);
     }
-    const cam = this.cameras.find((c) => c.id === eventItem.camera_id) || {
-      id: eventItem.camera_id,
-      name: eventItem.camera_id,
+    const cam = this.cameras.find((c) => c.id === item.camera_id) || {
+      id: item.camera_id,
+      name: item.camera_id,
     };
     const cameraChanged = !this.activeCamera || this.activeCamera.id !== cam.id;
     const modeChanged = this.viewMode !== "focus";
     this.activeCamera = cam;
-    this.currentEventItem = eventItem;
+    this.currentEventItem = item;
     this.eventPaused = false;
-    this.eventMuted = Boolean(this.eventMutedByCamera.get(eventItem.camera_id));
+    this.eventMuted = Boolean(this.eventMutedByCamera.get(item.camera_id));
     this.setPlayerMode("event");
     this.updatePlayerButtons();
 
@@ -2194,15 +2248,19 @@ class LookoutApp {
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "inline-flex";
 
     if (this.snapshotOverlay) this.snapshotOverlay.style.display = "none";
-    if (this.liveVideo) this.liveVideo.style.display = "none";
-    if (this.eventVideo) this.eventVideo.style.display = "block";
+    if (this.videoSurface && typeof this.videoSurface.focus === "function") {
+      this.videoSurface.focus();
+    }
 
     // Real Web Audio analysis of the playing video. Built once, on the user
     // gesture that selected this event; the graph is reused for later events.
     this.setupEventAudio();
     this.resumeEventAudio();
-    this.eventPlayer.loadEvent(eventItem);
-    if (openStory) {
+    this.playerController.setMode("event");
+    this.playerController.setSourceKind(source.kind);
+    this.eventPlayer.loadEvent(item);
+    this.playerController.setSeekable(!this.eventPlayer.isSnapshotOnly());
+    if (source.kind === "story") {
       this.eventPlayer.setStoryOpen(true, { focus: true });
     }
     this.eventPlayer.setMuted(this.eventMuted);
@@ -2217,10 +2275,10 @@ class LookoutApp {
     if (cameraChanged || modeChanged) {
       await this.fetchEvents();
     }
-    this.timeline.setSelectedEvent(eventItem.id);
+    this.timeline.setSelectedEvent(item.id);
     if (this.timelineEl) {
       const selectedCard = this.timelineEl.querySelector(
-        `.event-card[data-event-id="${eventItem.id}"], .event-card[data-id="${eventItem.id}"]`
+        `.event-card[data-event-id="${item.id}"], .event-card[data-id="${item.id}"]`
       );
       if (selectedCard) {
         const containerRect = this.timelineEl.getBoundingClientRect();
@@ -2235,6 +2293,50 @@ class LookoutApp {
     // waveform values.
     this.acousticVis.start();
     this.fitFocusStage();
+    this._syncPlaybackLocation(source);
+    return source;
+  }
+
+  /** Mirror the selected media into the URL so reloads/deep links stay exact. */
+  _syncPlaybackLocation(source) {
+    if (!source || !source.mediaItem) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (source.kind === "segment") {
+        params.delete("event");
+        params.delete("event_id");
+        params.set("camera", source.cameraId || source.mediaItem.camera_id || "");
+        if (source.mediaItem.day) params.set("day", source.mediaItem.day);
+        if (source.mediaItem.segment_path) {
+          params.set("segment", source.mediaItem.segment_path);
+        }
+      } else {
+        params.delete("camera");
+        params.delete("camera_id");
+        params.delete("day");
+        params.delete("segment");
+        params.set("event", source.mediaItem.id);
+      }
+      const query = params.toString();
+      const next = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash || ""}`;
+      window.history.replaceState(window.history.state, "", next);
+    } catch (_error) {}
+  }
+
+  /** Resolve a `camera/day/segment` deep link through the recordings browser. */
+  async openRecordingDeepLink(cameraId, day, segmentPath) {
+    const cam = this.cameras.find((c) => c.id === cameraId) || {
+      id: cameraId,
+      name: cameraId,
+    };
+    this.switchToFocus(cam, { autoStartLive: false, fetchTimeline: false });
+    this._selectTimelineTab("recordings");
+    if (!this.recordingsBrowser) return null;
+    this.recordingsBrowser.setCamera(cameraId);
+    await this.recordingsBrowser.openDay(cameraId, day);
+    const segment = this.recordingsBrowser.selectSegmentByPath(segmentPath);
+    if (segment) this.playRecordingSegment(segment);
+    return segment;
   }
 
   /** Delegate event deletion to the deferred, confirm-gated action owner. */
@@ -2906,13 +3008,13 @@ class LookoutApp {
       if (this.liveGrid) this.liveGrid.setLoadError(null);
       this._dismissToast("load-cameras");
       this.cameras = data.cameras || [];
-      this.liveGrid.setCameras(this.cameras);
       this.timeline.setCameras(this.cameras);
       this.cameraSwitcher.setCameras(this.cameras);
       if (this.recordingsBrowser) this.recordingsBrowser.setCameras(this.cameras);
       this._syncScrubberLaneMode();
-      // Management controls are now rendered by LiveGrid.setCameras() above.
-
+      // Management controls are rendered by LiveGrid.setCameras(), but a
+      // single-camera install lands directly on the focus stage: do not build
+      // a hidden grid player beside the one shared media element.
       if (this.cameras.length > 0) {
         this.activeCamera = this.cameras[0];
         this.livePlayer.setCamera(this.activeCamera);
@@ -2927,6 +3029,7 @@ class LookoutApp {
           return;
         }
       }
+      this.liveGrid.setCameras(this.cameras);
       this.switchToGrid();
     } catch (err) {
       this._setSurfaceLoadError("cameras", err && err.message);
@@ -3523,7 +3626,16 @@ class LookoutApp {
         })
         .catch(() => {});
       return true;
-    } else if (targetCamId) {
+    } else {
+      const recordingCam = urlParams.get("camera_id") || urlParams.get("camera");
+      const day = urlParams.get("day");
+      const segment = urlParams.get("segment");
+      if (recordingCam && day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        this.openRecordingDeepLink(recordingCam, day, segment).catch(() => {});
+        return true;
+      }
+    }
+    if (targetCamId) {
       const cam = this.cameras.find((c) => c.id === targetCamId);
       if (cam) {
         this.switchToFocus(cam);

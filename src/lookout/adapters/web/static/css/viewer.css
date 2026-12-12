@@ -777,6 +777,47 @@
   display: none;
 }
 
+/* Declarative mode boundary: live-only groups never render over recorded media
+   and recorded-only groups never render over live. `!important` beats the
+   legacy inline `style.display` writes that still adapt snapshot-only events. */
+#video-container[data-mode="event"] [data-player-scope="live"],
+#video-container[data-mode="live"] [data-player-scope="event"] {
+  display: none !important;
+}
+
+/* Compact seek slider + clock. The range input is not a `.btn`, so it keeps
+   its real font size and 24px+ hit area inside the 44px compact bar. */
+.player-scrub {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+/* `display: flex` above outranks the UA `[hidden]` rule, so the
+   snapshot-only hide (`setSeekable(false)`) needs its own declaration. */
+.player-scrub[hidden] {
+  display: none;
+}
+
+.player-seek {
+  width: 140px;
+  accent-color: var(--accent-primary);
+}
+
+.player-time {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .player-seek {
+    width: 96px;
+    min-height: 24px;
+  }
+}
+
 /* Auto-hide: reveal on pointer movement/tap/focus, hide only after idle while
    playing. Focus inside the bar or hover keeps the bar visible indefinitely. */
 .focus-control-overlay {

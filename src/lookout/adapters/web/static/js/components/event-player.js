@@ -16,6 +16,7 @@ import {
   syncStoryPlayback,
 } from "./story.js";
 import { humanizeCategory } from "./categories.js";
+import { downloadFilename } from "../utils/playback-source.js";
 
 export class EventPlayer {
   constructor({
@@ -26,10 +27,12 @@ export class EventPlayer {
     snapshotMetaElement,
     videoControlsElement,
     snapshotControlsElement,
+    controller = null,
     onTimeUpdate,
     onEnded,
   }) {
     this.video = videoElement;
+    this.controller = controller;
     this.videoContainer = this.video
       ? this.video.closest(".video-container")
       : document.querySelector(".video-container");
@@ -180,10 +183,16 @@ export class EventPlayer {
       this.videoContainer.classList.remove("snapshot-only");
     }
     if (this.video) {
-      this.video.pause();
-      this.video.style.display = "none";
-      this.video.removeAttribute("src");
-      this.video.load();
+      if (this.controller) {
+        this.controller.clearRecorded();
+      } else {
+        this.video.pause();
+        this.video.removeAttribute("src");
+        this.video.load();
+      }
+      if (!this.controller || !this.controller.isLive()) {
+        this.video.style.display = "none";
+      }
     }
     if (this.snapshotCard) {
       this.snapshotCard.style.display = "none";
@@ -334,6 +343,10 @@ export class EventPlayer {
     this.video.src = resolveUrl(videoUrl);
     this.video.playbackRate = this.currentSpeed;
     this.video.loop = this.isLooping;
+    if (this.controller) {
+      this.controller.setDownloadTarget(resolveUrl(videoUrl), downloadFilename(eventItem));
+      this.controller.bindRecorded({ durationSeconds: eventItem.duration_seconds });
+    }
 
     this.video.onerror = () => {
       console.warn("Video failed to load/decode, falling back to snapshot card");
@@ -352,22 +365,15 @@ export class EventPlayer {
 
   setSpeed(speed) {
     this.currentSpeed = speed;
-    if (this.video) {
-      this.video.playbackRate = speed;
-    }
+    this.controller.setSpeed(speed);
   }
 
   setPaused(paused) {
-    if (!this.video) return;
-    if (paused) {
-      this.video.pause();
-    } else if (this.video.src) {
-      this.video.play().catch(() => {});
-    }
+    this.controller.setPaused(paused);
   }
 
   setMuted(muted) {
-    if (this.video) this.video.muted = Boolean(muted);
+    this.controller.setMuted(muted);
   }
 
   isSnapshotOnly() {
@@ -384,23 +390,12 @@ export class EventPlayer {
   }
 
   toggleLoop() {
-    this.isLooping = !this.isLooping;
-    if (this.video) {
-      this.video.loop = this.isLooping;
-    }
+    this.isLooping = this.controller.toggleLoop() || false;
     return this.isLooping;
   }
 
   downloadCurrent() {
-    if (!this.currentEvent) return;
-    const url = this.video ? this.video.src : null;
-    if (!url) return;
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${this.currentEvent.camera_id}_${this.currentEvent.id}.mp4`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    this.controller.download();
   }
 
   downloadSnapshot() {

@@ -122,6 +122,28 @@ export class RecordingsBrowser {
     this.render();
   }
 
+  /** Deep links: select a camera/day and wait for exactly one reload. */
+  async openDay(cameraId, day) {
+    if (cameraId) this.cameraId = cameraId;
+    if (typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)) this.day = day;
+    this.selectedSegmentId = null;
+    this.exportJob = null;
+    this.exportError = null;
+    this._stopPolling();
+    await this.reload();
+  }
+
+  /** Find a rendered segment by its path (or media URI) and select it. */
+  selectSegmentByPath(path) {
+    if (!path) return null;
+    const segments = normalizeSegments(this.payload);
+    const found = segments.find(
+      (segment) => segment.path === path || segment.media_uri === path,
+    ) || null;
+    if (found) this.setSelectedSegment(found.path);
+    return found;
+  }
+
   applyExportStatus(job) {
     if (!job) return;
     this.exportJob = job;
