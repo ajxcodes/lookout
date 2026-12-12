@@ -250,9 +250,7 @@ def _serve(page: Page) -> None:
 def _open(page: Page, base_url: str, width: int, height: int) -> None:
     page.set_viewport_size({"width": width, "height": height})
     page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_function(
-        "() => window.lookoutApp?.cameras.length === 5", timeout=15000
-    )
+    page.wait_for_function("() => window.lookoutApp?.cameras.length === 5", timeout=15000)
     page.wait_for_timeout(400)
 
 
@@ -304,9 +302,7 @@ def test_chip_strip_scroll_affordance_reveals_active_chip(
         assert reveal["inside"] is True, (width, reveal)
 
 
-def test_ring_live_overlays_do_not_collide(
-    page: Page, standalone_base_url: str
-) -> None:
+def test_ring_live_overlays_do_not_collide(page: Page, standalone_base_url: str) -> None:
     _serve(page)
     for width, height in VIEWPORTS:
         _open(page, standalone_base_url, width, height)
@@ -320,9 +316,7 @@ def test_ring_live_overlays_do_not_collide(
         assert probe["itemHit"] is True, (width, probe)
 
 
-def test_ring_card_exposes_one_stream_state(
-    page: Page, standalone_base_url: str
-) -> None:
+def test_ring_card_exposes_one_stream_state(page: Page, standalone_base_url: str) -> None:
     _serve(page)
     for width, height in VIEWPORTS:
         _open(page, standalone_base_url, width, height)
