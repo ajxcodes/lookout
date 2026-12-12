@@ -822,6 +822,7 @@ export class SettingsModal {
       entities.forEach((ent) => {
         const row = document.createElement("div");
         row.className = "entity-row";
+        row.dataset.entityId = ent.id;
 
         const renderView = () => {
           const icon = ent.emoji || defaultEmoji[ent.entity_type] || "👤";
