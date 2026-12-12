@@ -46,6 +46,7 @@ from lookout.domain.story import (
     FrameObservation,
     Story,
     TimedFrame,
+    build_story_relationships,
     build_timeline,
     build_tracks,
     decide_correction,
@@ -1113,12 +1114,14 @@ class EventProcessingService(EventIngressPort):
         scene_id: str | None = None
         if skip_reason is None and timed_result is not None:
             tracks = build_tracks(observations, bounds=media_bounds)
+            relationships = build_story_relationships(tracks)
             actions = build_timeline(
                 tracks,
                 anchor=event.timestamp,
                 window_start=story_window.start,
                 window_end=story_window.end,
                 sample_times=[frame.at for frame in effective_timed],
+                relationships=relationships,
             )
             summary = summarize_story(actions, tracks)
             merge_seconds = float(getattr(story_cfg, "scene_merge_seconds", 120.0) or 120.0)
@@ -1127,6 +1130,7 @@ class EventProcessingService(EventIngressPort):
                 summary=summary,
                 timeline=actions,
                 tracks=tuple(tracks),
+                relationships=relationships,
                 window=story_window,
                 backend=backend,
                 frames_analyzed=frames_analyzed,
