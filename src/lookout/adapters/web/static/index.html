@@ -167,6 +167,7 @@
                 <button class="btn btn-sm player-story-close" id="player-story-close" type="button" data-icon="✕" aria-label="Close story panel" title="Close story panel">✕</button>
               </div>
               <p class="player-story-summary" id="player-story-summary"></p>
+              <div class="matched-references" id="player-story-reference"></div>
               <ol class="player-story-timeline" id="player-story-timeline" aria-label="Story timeline"></ol>
               <p class="player-story-empty" id="player-story-empty" hidden>No structured timeline was recorded for this event.</p>
               <p class="visually-hidden" id="player-story-status" role="status" aria-live="polite"></p>
@@ -285,6 +286,7 @@
                     data-icon="✕" aria-label="Close AI details" title="Close AI details">✕</button>
           </div>
           <div class="ai-details-chips" id="ai-details-chips"></div>
+          <div class="matched-references" id="ai-details-reference"></div>
           <div class="ai-summary-text" id="ai-summary-text">Select an event from the timeline to view intelligence details.</div>
           <div class="ai-story-block" id="ai-story-block" hidden>
             <div class="ai-story-summary" id="ai-story-summary"></div>
@@ -413,6 +415,11 @@
           <div class="setting-group">
             <label class="setting-label">Entity Reference Catalog (People, Pets &amp; Vehicles)</label>
             <p class="setting-desc">Manage enrolled household people, pets, and vehicles for visual matching.</p>
+            <div class="dropzone" id="catalog-dropzone" style="padding:var(--space-md);">
+              <div style="font-size:1.25rem;">📷</div>
+              <div style="font-size:0.8125rem;font-weight:600;">Click or drag &amp; drop a reference photo to enroll it</div>
+              <input type="file" id="catalog-file-input" accept="image/*" style="display:none;">
+            </div>
             <form class="entity-create-form" id="entity-create-form" aria-label="Add a catalog entity">
               <div class="entity-create-row">
                 <div class="entity-create-field">

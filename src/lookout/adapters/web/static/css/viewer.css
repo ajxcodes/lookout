@@ -1929,6 +1929,59 @@
   cursor: pointer;
 }
 
+.face-img-link {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background-color: rgba(15, 23, 42, 0.82);
+  color: #ffffff;
+  font-size: 0.625rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* Matched reference photo strip (AI details and player story) */
+.matched-references {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+}
+
+.matched-reference {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+}
+
+.matched-reference-photo {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.matched-reference-caption {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  text-align: center;
+  max-width: 96px;
+}
+
+.matched-reference-unknown {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
+
 /* 24-Hour Continuous Scrubber & Heatmap Track */
 .timeline-scrubber {
   background-color: var(--bg-surface);
@@ -2084,6 +2137,12 @@
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+}
+
+.entity-row.dragover {
+  border-color: var(--color-accent, #38bdf8);
+  background-color: rgba(56, 189, 248, 0.12);
+  box-shadow: 0 0 0 1px var(--color-accent, #38bdf8) inset;
 }
 
 .entity-meta {

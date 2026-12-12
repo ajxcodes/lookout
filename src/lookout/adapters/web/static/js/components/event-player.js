@@ -17,6 +17,10 @@ import {
 } from "./story.js";
 import { humanizeCategory } from "./categories.js";
 import { downloadFilename } from "../utils/playback-source.js";
+import {
+  matchedReferenceState,
+  renderMatchedReferences,
+} from "../utils/matched-reference.js";
 
 export class EventPlayer {
   constructor({
@@ -54,6 +58,8 @@ export class EventPlayer {
     this.storyStatus = document.getElementById("player-story-status");
     this.storyEmpty = document.getElementById("player-story-empty");
     this.storyClose = document.getElementById("player-story-close");
+    this.storyReference = document.getElementById("player-story-reference");
+    this.aiDetailsReference = document.getElementById("ai-details-reference");
     this.storyModel = null;
     this._storyOpen = false;
 
@@ -127,6 +133,9 @@ export class EventPlayer {
     if (!story) {
       if (this.storyButton) this.storyButton.hidden = true;
       if (this.storySummary) this.storySummary.textContent = "";
+      if (this.storyReference) {
+        this.storyReference.innerHTML = "";
+      }
       if (this.storyTimeline) {
         this.storyTimeline.innerHTML = "";
         delete this.storyTimeline.dataset.storyActiveIndex;
@@ -146,6 +155,9 @@ export class EventPlayer {
       : 0;
     if (this.storyEmpty) this.storyEmpty.hidden = rowCount > 0;
     if (this.storyStatus) this.storyStatus.textContent = "";
+    if (this.storyReference) {
+      renderMatchedReferences(this.storyReference, eventItem);
+    }
     this.updateStoryPlayback(this.isSnapshotOnly() ? null : this.video?.currentTime ?? 0);
   }
 
@@ -515,6 +527,33 @@ export class EventPlayer {
   }
 }
 
+/**
+ * Lazily fetch a computed detail payload when the event item came from SSE or
+ * manual capture and therefore lacks ``matched_references``. A computed empty
+ * array never triggers a fetch, so this cannot loop.
+ */
+export function refreshMatchedReferences(eventItem) {
+  if (!eventItem || matchedReferenceState(eventItem) !== "unknown") {
+    return Promise.resolve(eventItem);
+  }
+  if (typeof fetch !== "function" || !eventItem.id) {
+    return Promise.resolve(eventItem);
+  }
+  const url = resolveUrl(`/api/events/${encodeURIComponent(eventItem.id)}`);
+  return fetch(url)
+    .then((response) => (response && response.ok ? response.json() : null))
+    .then((detail) => {
+      if (!detail || !Array.isArray(detail.matched_references)) return eventItem;
+      eventItem.matched_references = detail.matched_references;
+      const aiReference = document.getElementById("ai-details-reference");
+      if (aiReference) renderMatchedReferences(aiReference, eventItem);
+      const storyReference = document.getElementById("player-story-reference");
+      if (storyReference) renderMatchedReferences(storyReference, eventItem);
+      return eventItem;
+    })
+    .catch(() => eventItem);
+}
+
 export function updateAiDetailsCard(eventItem) {
   const card = document.getElementById("focus-ai-details-card");
   if (!card) return;
@@ -708,4 +747,11 @@ export function updateAiDetailsCard(eventItem) {
   // 6. Structured Pass 2 story ("What happened")
   const storyBlock = document.getElementById("ai-story-block");
   renderStoryInto(storyBlock, storyFromEvent(eventItem));
+
+  // 7. Matched reference photo (or an explicit unknown/no-reference state)
+  const referenceEl = document.getElementById("ai-details-reference");
+  if (referenceEl) {
+    renderMatchedReferences(referenceEl, eventItem);
+  }
+  void refreshMatchedReferences(eventItem);
 }

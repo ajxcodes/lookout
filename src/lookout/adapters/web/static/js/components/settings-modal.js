@@ -140,6 +140,10 @@ export class SettingsModal {
       ? this.modal.querySelector("#public-url-effective")
       : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
+    this.catalogDropzone = this.modal ? this.modal.querySelector("#catalog-dropzone") : null;
+    this.catalogFileInput = this.modal
+      ? this.modal.querySelector("#catalog-file-input")
+      : null;
     this.versionLabel = this.modal ? this.modal.querySelector("#settings-version") : null;
     this.versionValue = this.modal ? this.modal.querySelector("#settings-version-value") : null;
     this.currentResetScope = null;
@@ -420,6 +424,33 @@ export class SettingsModal {
       this.fileInput.addEventListener("change", async (e) => {
         if (e.target.files && e.target.files[0]) {
           await this.uploadFace(e.target.files[0]);
+        }
+      });
+    }
+
+    if (this.catalogDropzone && this.catalogFileInput) {
+      this.catalogDropzone.addEventListener("click", () => this.catalogFileInput.click());
+
+      this.catalogDropzone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        this.catalogDropzone.classList.add("dragover");
+      });
+
+      this.catalogDropzone.addEventListener("dragleave", () => {
+        this.catalogDropzone.classList.remove("dragover");
+      });
+
+      this.catalogDropzone.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        this.catalogDropzone.classList.remove("dragover");
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          await this.uploadCatalogPhoto(e.dataTransfer.files[0]);
+        }
+      });
+
+      this.catalogFileInput.addEventListener("change", async (e) => {
+        if (e.target.files && e.target.files[0]) {
+          await this.uploadCatalogPhoto(e.target.files[0]);
         }
       });
     }
@@ -791,6 +822,7 @@ export class SettingsModal {
       entities.forEach((ent) => {
         const row = document.createElement("div");
         row.className = "entity-row";
+        row.dataset.entityId = ent.id;
 
         const renderView = () => {
           const icon = ent.emoji || defaultEmoji[ent.entity_type] || "👤";
@@ -935,14 +967,15 @@ export class SettingsModal {
   }
 
   /**
-   * Append reference-photo controls for a vehicle or pet row.
+   * Append reference-photo controls for a resident, pet, or vehicle row.
    *
-   * Residents, things, and unknown types never get these controls: the face
-   * gallery stays the resident surface. Only the path list is persisted; the
-   * API stores the file under the entity media directory.
+   * Only entity types with a matcher class show the surface; `thing` and
+   * unknown types stay excluded. Every thumbnail is the servable URL the
+   * matcher reads, with view, remove, and add controls.
    */
   _renderEntityPhotos(row, ent) {
-    if (!row || !ent || (ent.entity_type !== "vehicle" && ent.entity_type !== "pet")) return;
+    if (!row || !ent) return;
+    if (!["resident", "pet", "vehicle"].includes(ent.entity_type)) return;
 
     const wrap = document.createElement("div");
     wrap.className = "entity-photos";
@@ -957,14 +990,23 @@ export class SettingsModal {
       if (!filename) return;
       const card = document.createElement("div");
       card.className = "face-card";
+      const photoUrl = resolveUrl(entityPhotoUrl(ent.id, photo));
 
       const img = document.createElement("img");
       img.className = "face-img";
-      img.src = resolveUrl(entityPhotoUrl(ent.id, photo));
+      img.src = photoUrl;
       img.alt = ent.name;
       img.addEventListener("error", () => {
         img.src = placeholderUrl;
       });
+
+      const view = document.createElement("a");
+      view.className = "face-img-link";
+      view.href = photoUrl;
+      view.target = "_blank";
+      view.rel = "noopener";
+      view.title = "View reference photo";
+      view.textContent = "View";
 
       const del = document.createElement("button");
       del.className = "face-card-del";
@@ -992,6 +1034,7 @@ export class SettingsModal {
       });
 
       card.appendChild(img);
+      card.appendChild(view);
       card.appendChild(del);
       grid.appendChild(card);
     });
@@ -1012,25 +1055,85 @@ export class SettingsModal {
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
       if (!file) return;
-      const formData = new FormData();
-      formData.append("file", file);
-      const result = await runMutation({
-        label: `Upload ${ent.name} photo`,
-        path: `api/entities/${encodeURIComponent(ent.id)}/photos`,
-        options: { method: "POST", body: formData },
-        fetchImpl: this.fetchImpl,
-        toastCenter: this.toastCenter,
-        showProgress: false,
-        successMessage: "Photo uploaded",
-      });
-      if (result.ok) await this.loadEntities();
+      await this._uploadEntityPhoto(ent, file);
       input.value = "";
+    });
+
+    row.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      row.classList.add("dragover");
+    });
+    row.addEventListener("dragleave", () => {
+      row.classList.remove("dragover");
+    });
+    row.addEventListener("drop", async (event) => {
+      event.preventDefault();
+      row.classList.remove("dragover");
+      const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+      if (file) await this._uploadEntityPhoto(ent, file);
     });
 
     wrap.appendChild(grid);
     wrap.appendChild(addBtn);
     wrap.appendChild(input);
     row.appendChild(wrap);
+  }
+
+  async _uploadEntityPhoto(ent, file) {
+    const formData = new FormData();
+    formData.append("file", file);
+    const result = await runMutation({
+      label: `Upload ${ent.name} photo`,
+      path: `api/entities/${encodeURIComponent(ent.id)}/photos`,
+      options: { method: "POST", body: formData },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+      successMessage: "Photo uploaded",
+    });
+    if (result.ok) await this.loadEntities();
+    return result;
+  }
+
+  /** Derive the drop target: an existing resident by display name, else a new id. */
+  _catalogDropTarget(file) {
+    const stem = String((file && file.name) || "")
+      .replace(/\.[^.]+$/, "")
+      .replace(/[-_]+/g, " ")
+      .trim();
+    const displayName = stem || "Resident";
+    const entities = Array.isArray(this.entityList) ? this.entityList : [];
+    const existing = entities.find(
+      (entity) =>
+        entity &&
+        entity.entity_type === "resident" &&
+        String(entity.name || "").toLowerCase() === displayName.toLowerCase()
+    );
+    if (existing) {
+      return { id: String(existing.id), name: String(existing.name || displayName) };
+    }
+    const existingIds = entities.map((entity) => entity && entity.id).filter(Boolean);
+    return { id: slugifyEntityId(displayName, "resident", existingIds), name: displayName };
+  }
+
+  /** Upload a catalog drop, creating or updating the resident in one request. */
+  async uploadCatalogPhoto(file) {
+    const target = this._catalogDropTarget(file);
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("name", target.name);
+    formData.append("entity_type", "resident");
+    const result = await runMutation({
+      label: `Upload ${target.name} photo`,
+      path: `api/entities/${encodeURIComponent(target.id)}/photos`,
+      options: { method: "POST", body: formData },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+      successMessage: "Reference photo added",
+    });
+    if (result.ok) await this.loadEntities();
+    return result;
   }
 
   _entityFieldValue(element) {
@@ -1219,7 +1322,8 @@ export class SettingsModal {
       faces.forEach((f) => {
         const card = document.createElement("div");
         card.className = "face-card";
-        const faceImgUrl = resolveUrl(`/media/faces/${encodeURIComponent(f.resident_id)}/${encodeURIComponent(f.filename)}`);
+        const fallbackUrl = `/media/faces/${encodeURIComponent(f.resident_id)}/${encodeURIComponent(f.filename)}`;
+        const faceImgUrl = resolveUrl(f.url || fallbackUrl);
         const placeholderUrl = resolveUrl("/static/placeholder.jpg");
         card.innerHTML = `
           <img class="face-img" src="${faceImgUrl}" alt="${f.filename}" onerror="this.src='${placeholderUrl}'" />
@@ -1247,7 +1351,10 @@ export class SettingsModal {
             showProgress: false,
             successMessage: "Face deleted",
           });
-          if (result.ok) await this.loadFaces();
+          if (result.ok) {
+            await this.loadFaces();
+            await this.loadEntities();
+          }
         });
 
         this.facesContainer.appendChild(card);
@@ -1258,19 +1365,9 @@ export class SettingsModal {
   }
 
   async uploadFace(file) {
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("resident_id", "default");
-
-    const result = await runMutation({
-      label: "Upload face",
-      path: "api/settings/faces/upload",
-      options: { method: "POST", body: formData },
-      fetchImpl: this.fetchImpl,
-      toastCenter: this.toastCenter,
-      showProgress: false,
-      successMessage: "Face uploaded",
-    });
+    // The Face Gallery is a resident view over the unified catalog, so an
+    // upload here creates the same catalog reference a catalog drop would.
+    const result = await this.uploadCatalogPhoto(file);
     if (result.ok) await this.loadFaces();
   }
 

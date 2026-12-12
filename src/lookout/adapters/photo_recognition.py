@@ -45,6 +45,7 @@ from PIL import Image, ImageFilter, ImageStat
 
 from lookout.config.schema import PetConfig, VehicleConfig
 from lookout.domain.models import BoundingBox
+from lookout.media_paths import resolve_entity_reference
 
 logger = logging.getLogger(__name__)
 
@@ -276,20 +277,8 @@ class PhotoRecognitionAdapter:
         return str(reason) if reason else None
 
     def _resolve_path(self, value: str, entity_id: str) -> Path | None:
-        """Map a stored reference to a local file, rejecting traversal."""
-        raw = str(value).split("?", 1)[0].split("#", 1)[0].strip()
-        if not raw:
-            return None
-        if ".." in Path(raw).parts:
-            return None
-        if raw.startswith("/media/"):
-            return self.media_root / raw[len("/media/") :]
-        path = Path(raw)
-        if path.is_absolute():
-            return path
-        if len(path.parts) == 1:
-            return self.media_root / "entities" / entity_id / path
-        return self.media_root / path
+        """Map a stored reference to a local file through the shared resolver."""
+        return resolve_entity_reference(self.media_root, entity_id, value)
 
     def _reference_descriptor(self, path: Path, variant: float) -> PhotoDescriptor | None:
         """Return the cached descriptor for one reference/variant."""

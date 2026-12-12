@@ -35,6 +35,15 @@ class ResidentConfig(BaseModel):
     )
     emoji: str = Field(default="👤", description="Display emoji for this catalog entity")
 
+    @property
+    def enrolled_photos(self) -> list[str]:
+        """Compatibility alias: residents store their reference images as faces."""
+        return self.enrolled_faces
+
+    @enrolled_photos.setter
+    def enrolled_photos(self, value: list[str]) -> None:
+        self.enrolled_faces = list(value or [])
+
 
 class PetConfig(BaseModel):
     """Configuration for an enrolled household pet."""
@@ -48,6 +57,15 @@ class PetConfig(BaseModel):
     color: str | None = Field(default=None, description="Coat color")
     enrolled_photos: list[str] = Field(default_factory=list, description="List of reference photos")
     emoji: str = Field(default="🐶", description="Display emoji for this catalog entity")
+
+    @property
+    def enrolled_faces(self) -> list[str]:
+        """Compatibility alias: pets use the canonical photo list."""
+        return self.enrolled_photos
+
+    @enrolled_faces.setter
+    def enrolled_faces(self, value: list[str]) -> None:
+        self.enrolled_photos = list(value or [])
 
 
 class VehicleConfig(BaseModel):
@@ -65,6 +83,15 @@ class VehicleConfig(BaseModel):
         default_factory=list, description="List of reference photo paths or filenames"
     )
     emoji: str = Field(default="🚗", description="Display emoji for this catalog entity")
+
+    @property
+    def enrolled_faces(self) -> list[str]:
+        """Compatibility alias: vehicles use the canonical photo list."""
+        return self.enrolled_photos
+
+    @enrolled_faces.setter
+    def enrolled_faces(self, value: list[str]) -> None:
+        self.enrolled_photos = list(value or [])
 
 
 class PolygonZoneConfig(BaseModel):
