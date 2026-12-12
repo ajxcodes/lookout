@@ -83,6 +83,7 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "snapshot_uri": snapshot_uri,
         "snapshot_url": snapshot_uri,
         "metadata": event.metadata,
+        "notification_delivery": list(event.metadata.get("notification_delivery") or []),
         "duration": float(event.metrics.duration_seconds or 0.0),
         "is_manual_capture": bool(
             event.category == EventCategory.MANUAL_CAPTURE

@@ -804,6 +804,25 @@ class EventProcessingService(EventIngressPort):
             self.config, "pet_elimination_notifications", False
         ):
             return False
+
+        # Global filters run before per-camera checks: the per-camera settings may
+        # only narrow this allowlist, never add a type the global list rejects.
+        controls = getattr(self.config, "notifications", None)
+        global_types = getattr(controls, "event_types", None) if controls is not None else None
+        detected_types: set[str] | None = None
+        if global_types:
+            detected_types = self.classify_event_types(event)
+            if not (detected_types & set(global_types)):
+                return False
+        min_confidence = (
+            float(getattr(controls, "min_confidence", 0.0) or 0.0) if controls is not None else 0.0
+        )
+        if min_confidence > 0:
+            metrics = getattr(event, "metrics", None)
+            confidence = float(getattr(metrics, "confidence", 0.0) or 0.0)
+            if confidence < min_confidence:
+                return False
+
         cam = self.get_camera(event.camera_id)
         if cam is None:
             return event.threat_level >= self.notification_threshold
@@ -826,8 +845,12 @@ class EventProcessingService(EventIngressPort):
 
         allowed_types = getattr(cam, "notification_event_types", None)
         if allowed_types is not None:
-            detected_types = self.classify_event_types(event)
-            if not (detected_types & set(allowed_types)):
+            allowed = set(allowed_types)
+            if global_types:
+                allowed &= set(global_types)
+            if detected_types is None:
+                detected_types = self.classify_event_types(event)
+            if not (detected_types & allowed):
                 return False
 
         return True
@@ -844,6 +867,12 @@ class EventProcessingService(EventIngressPort):
             )
             if delivered is False:
                 logger.debug("Notification for event %s was not delivered", event.id)
+            # Persist the per-target disposition (delivered/failed/suppressed) so
+            # suppressed alerts stay visible in event history rather than being
+            # silently dropped.
+            metadata = event.metadata if isinstance(event.metadata, dict) else {}
+            if metadata.get("notification_delivery"):
+                await self.repository.save(event)
 
         return event
 

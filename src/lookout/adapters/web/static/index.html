@@ -334,6 +334,7 @@
           <a href="#section-faces" class="btn btn-sm settings-tab" id="tab-face-gallery" role="tab" aria-controls="section-faces" aria-selected="false" tabindex="-1" data-settings-tab="face-gallery">Faces</a>
           <a href="#section-ha" class="btn btn-sm settings-tab" id="tab-home-assistant" role="tab" aria-controls="section-ha" aria-selected="false" tabindex="-1" data-settings-tab="home-assistant">HA</a>
           <a href="#section-cameras" class="btn btn-sm settings-tab" id="tab-camera-management" role="tab" aria-controls="section-cameras" aria-selected="false" tabindex="-1" data-settings-tab="camera-management">Camera Management</a>
+          <a href="#section-notifications" class="btn btn-sm settings-tab" id="tab-notifications" role="tab" aria-controls="section-notifications" aria-selected="false" tabindex="-1" data-settings-tab="notifications">Notifications</a>
           <a href="#section-integrations" class="btn btn-sm settings-tab" id="tab-integrations" role="tab" aria-controls="section-integrations" aria-selected="false" tabindex="-1" data-settings-tab="integrations">Integrations</a>
           <a href="#section-storage" class="btn btn-sm settings-tab" id="tab-storage" role="tab" aria-controls="section-storage" aria-selected="false" tabindex="-1" data-settings-tab="storage">Storage</a>
           <a href="#section-hardware" class="btn btn-sm settings-tab" id="tab-hardware" role="tab" aria-controls="section-hardware" aria-selected="false" tabindex="-1" data-settings-tab="hardware">Hardware</a>
@@ -516,6 +517,68 @@
             <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
             <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
             <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
+          </div>
+        </section>
+
+        <!-- Notification targets, quiet hours, rate limits, and delivery status -->
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-notifications" id="section-notifications" tabindex="0" data-section="notifications" data-settings-panel="notifications" hidden>
+          <h3 class="settings-section-title">Notifications</h3>
+          <div class="setting-group" id="notification-targets-group">
+            <label class="setting-label">Notification Targets</label>
+            <p class="setting-desc">Add, edit, disable, test, or remove push targets. Last delivery shows the most recent success, failure, redacted error, and suppression count for each target.</p>
+            <div class="cam-notif-status" id="notification-targets-status" role="status" aria-live="polite"></div>
+            <div id="notification-targets-list" class="cam-notif-flags"></div>
+            <div class="camera-notification-card" id="notification-target-editor">
+              <div class="cam-notif-header">
+                <div class="cam-notif-title"><span id="notification-target-editor-title">Add target</span></div>
+              </div>
+              <div class="cam-notif-controls">
+                <label><span>Name</span><input class="input-control" id="notification-target-name" type="text" autocomplete="off"></label>
+                <label><span>Type</span><input class="input-control" id="notification-target-type" type="text" value="ntfy"></label>
+                <label><span>Destination</span><input class="input-control" id="notification-target-destination" type="text" autocomplete="off" placeholder="https://ntfy.sh/topic"></label>
+                <label><span>Min Threat</span><select class="input-control" id="notification-target-threat">
+                  <option value="INFO">INFO</option>
+                  <option value="LOW">LOW</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                </select></label>
+              </div>
+              <div class="cam-notif-flags">
+                <label><input type="checkbox" id="notification-target-enabled" checked><span>Enabled</span></label>
+                <label><span>Max/hour</span><input class="input-control" id="notification-target-max-per-hour" type="number" min="0" step="1" placeholder="Inherit"></label>
+                <label><span>Cooldown (s)</span><input class="input-control" id="notification-target-cooldown" type="number" min="0" step="0.1" placeholder="Inherit"></label>
+              </div>
+              <div class="cam-notif-flags">
+                <button class="btn btn-sm" id="notification-target-save" type="button">Save target</button>
+                <button class="btn btn-sm" id="notification-target-cancel" type="button">Cancel</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-group" id="notification-controls-form">
+            <label class="setting-label">Quiet Hours &amp; Rate Limits</label>
+            <p class="setting-desc">Quiet hours silence pushes inside a local-time window (cross-midnight supported). Rate caps suppress excess pushes without dropping the stored event. Global event types and minimum confidence filter every target; per-camera settings can only narrow them.</p>
+            <div class="cam-notif-controls">
+              <label><span>Quiet start</span><input class="input-control" id="notification-quiet-start" type="text" placeholder="23:00" autocomplete="off"></label>
+              <label><span>Quiet end</span><input class="input-control" id="notification-quiet-end" type="text" placeholder="07:00" autocomplete="off"></label>
+              <label><span>Timezone</span><input class="input-control" id="notification-quiet-timezone" type="text" placeholder="UTC" autocomplete="off"></label>
+            </div>
+            <div class="cam-notif-flags">
+              <label><span>Max per hour</span><input class="input-control" id="notification-max-per-hour" type="number" min="0" step="1" value="0"></label>
+              <label><span>Cooldown (s)</span><input class="input-control" id="notification-cooldown" type="number" min="0" step="0.1" value="0"></label>
+              <label><span>Min confidence</span><input class="input-control" id="notification-min-confidence" type="number" min="0" max="1" step="0.05" value="0"></label>
+            </div>
+            <div class="cam-notif-flags" id="notification-event-types">
+              <label><input type="checkbox" data-notification-event-type value="motion"><span>motion</span></label>
+              <label><input type="checkbox" data-notification-event-type value="sound"><span>sound</span></label>
+              <label><input type="checkbox" data-notification-event-type value="person"><span>person</span></label>
+              <label><input type="checkbox" data-notification-event-type value="ding"><span>ding</span></label>
+            </div>
+            <div class="cam-notif-flags">
+              <button class="btn btn-sm" id="notification-controls-save" type="button">Save controls</button>
+            </div>
+            <div class="cam-notif-status" id="notification-controls-status" role="status" aria-live="polite"></div>
           </div>
         </section>
 

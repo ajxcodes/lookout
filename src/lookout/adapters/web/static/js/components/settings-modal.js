@@ -73,6 +73,66 @@ export class SettingsModal {
     this.providerAuthPanel = null;
     this.nativeDiscoveryPanel = null;
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
+    this.notificationTargetsStatus = this.modal ? this.modal.querySelector("#notification-targets-status") : null;
+    this.notificationTargetsList = this.modal ? this.modal.querySelector("#notification-targets-list") : null;
+    this.notificationTargetEditorTitle = this.modal
+      ? this.modal.querySelector("#notification-target-editor-title")
+      : null;
+    this.notificationTargetName = this.modal
+      ? this.modal.querySelector("#notification-target-name")
+      : null;
+    this.notificationTargetType = this.modal
+      ? this.modal.querySelector("#notification-target-type")
+      : null;
+    this.notificationTargetDestination = this.modal
+      ? this.modal.querySelector("#notification-target-destination")
+      : null;
+    this.notificationTargetThreat = this.modal
+      ? this.modal.querySelector("#notification-target-threat")
+      : null;
+    this.notificationTargetEnabled = this.modal
+      ? this.modal.querySelector("#notification-target-enabled")
+      : null;
+    this.notificationTargetMaxPerHour = this.modal
+      ? this.modal.querySelector("#notification-target-max-per-hour")
+      : null;
+    this.notificationTargetCooldown = this.modal
+      ? this.modal.querySelector("#notification-target-cooldown")
+      : null;
+    this.notificationTargetSave = this.modal
+      ? this.modal.querySelector("#notification-target-save")
+      : null;
+    this.notificationTargetCancel = this.modal
+      ? this.modal.querySelector("#notification-target-cancel")
+      : null;
+    this.notificationQuietStart = this.modal
+      ? this.modal.querySelector("#notification-quiet-start")
+      : null;
+    this.notificationQuietEnd = this.modal
+      ? this.modal.querySelector("#notification-quiet-end")
+      : null;
+    this.notificationQuietTimezone = this.modal
+      ? this.modal.querySelector("#notification-quiet-timezone")
+      : null;
+    this.notificationMaxPerHour = this.modal
+      ? this.modal.querySelector("#notification-max-per-hour")
+      : null;
+    this.notificationCooldown = this.modal
+      ? this.modal.querySelector("#notification-cooldown")
+      : null;
+    this.notificationMinConfidence = this.modal
+      ? this.modal.querySelector("#notification-min-confidence")
+      : null;
+    this.notificationEventTypes = this.modal
+      ? Array.from(this.modal.querySelectorAll("[data-notification-event-type]"))
+      : [];
+    this.notificationControlsSave = this.modal
+      ? this.modal.querySelector("#notification-controls-save")
+      : null;
+    this.notificationControlsStatus = this.modal
+      ? this.modal.querySelector("#notification-controls-status")
+      : null;
+    this.notificationEditingName = null;
     this.homeAssistantContainer = this.modal ? this.modal.querySelector("#home-assistant-settings") : null;
     this.publicUrlInput = this.modal ? this.modal.querySelector("#setting-public-url") : null;
     this.savePublicUrlBtn = this.modal ? this.modal.querySelector("#save-public-url-btn") : null;
@@ -94,6 +154,7 @@ export class SettingsModal {
       "face-gallery": () => this.loadFaces(),
       "home-assistant": () => this.loadHomeAssistant(),
       "camera-management": () => this.loadCameraManagement(),
+      notifications: () => this.loadNotificationTargets(),
       integrations: () => this.loadIntegrations(),
       storage: () => this.loadStorage(),
       hardware: async () => {},
@@ -178,6 +239,22 @@ export class SettingsModal {
 
     if (this.triggerEvictionBtn) {
       this.triggerEvictionBtn.addEventListener("click", () => this.triggerEviction());
+    }
+
+    if (this.notificationTargetSave) {
+      this.notificationTargetSave.addEventListener("click", () => {
+        void this.saveNotificationTarget();
+      });
+    }
+    if (this.notificationTargetCancel) {
+      this.notificationTargetCancel.addEventListener("click", () => {
+        this.resetNotificationTargetEditor();
+      });
+    }
+    if (this.notificationControlsSave) {
+      this.notificationControlsSave.addEventListener("click", () => {
+        void this.saveNotificationControls();
+      });
     }
 
     const applyProfileBtn = this.modal.querySelector("#apply-hardware-profile-btn");
@@ -1906,5 +1983,342 @@ export class SettingsModal {
 
     await this.loadPublicUrl();
   }
+  _setNotificationText(el, message, isError = false) {
+    if (!el) return;
+    el.textContent = message || "";
+    el.classList.toggle("is-error", Boolean(isError));
+  }
+
+  _formatNotificationTimestamp(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString();
+  }
+
+  _notificationTargetLastDelivery(target) {
+    const parts = [];
+    if (target.last_success_at) {
+      parts.push(`success ${this._formatNotificationTimestamp(target.last_success_at)}`);
+    }
+    if (target.last_failure_at) {
+      parts.push(`failure ${this._formatNotificationTimestamp(target.last_failure_at)}`);
+    }
+    if (target.last_error) parts.push(`error ${target.last_error}`);
+    if (target.suppressed_total) parts.push(`suppressed ${target.suppressed_total}`);
+    return parts.length ? parts.join(" · ") : "never delivered";
+  }
+
+  _renderNotificationTargets(targets) {
+    if (!this.notificationTargetsList) return;
+    if (!targets.length) {
+      this.notificationTargetsList.innerHTML =
+        '<div class="cam-notif-status">No notification targets configured.</div>';
+      return;
+    }
+    this.notificationTargetsList.innerHTML = targets
+      .map((target) => {
+        const enabledLabel = target.enabled ? "enabled" : "disabled";
+        const toggleLabel = target.enabled ? "Disable" : "Enable";
+        return `
+          <div class="camera-notification-card" data-notification-target="${target.name}">
+            <div class="cam-notif-header">
+              <div class="cam-notif-title">
+                <span>${target.name}</span>
+                <span class="badge">${target.target_type}</span>
+                <span class="badge">${enabledLabel}</span>
+              </div>
+            </div>
+            <div class="cam-notif-controls">
+              <span>Min threat: ${target.min_threat_level}</span>
+              <span>Destination: ${target.destination}</span>
+              <span>Max/hour: ${target.max_per_hour || "unlimited"}</span>
+              <span>Cooldown: ${target.cooldown_seconds || 0}s</span>
+            </div>
+            <div class="cam-notif-status">Last delivery: ${this._notificationTargetLastDelivery(target)}</div>
+            <div class="cam-notif-flags">
+              <button class="btn btn-sm" type="button" data-notif-action="test" data-target-name="${target.name}">Send test</button>
+              <button class="btn btn-sm" type="button" data-notif-action="edit" data-target-name="${target.name}">Edit</button>
+              <button class="btn btn-sm" type="button" data-notif-action="toggle" data-target-name="${target.name}">${toggleLabel}</button>
+              <button class="btn btn-sm" type="button" data-notif-action="remove" data-target-name="${target.name}">Remove</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    this.notificationTargetsList
+      .querySelectorAll("[data-notif-action]")
+      .forEach((button) => {
+        button.addEventListener("click", () => {
+          const name = button.dataset.targetName;
+          const action = button.dataset.notifAction;
+          if (action === "test") void this.testNotificationTarget(name);
+          else if (action === "edit") this.editNotificationTarget(name);
+          else if (action === "toggle") void this.toggleNotificationTarget(name);
+          else if (action === "remove") void this.deleteNotificationTarget(name);
+        });
+      });
+  }
+
+  _renderNotificationControls(controls) {
+    const quiet = (controls && controls.quiet_hours && controls.quiet_hours[0]) || {};
+    if (this.notificationQuietStart) this.notificationQuietStart.value = quiet.start || "";
+    if (this.notificationQuietEnd) this.notificationQuietEnd.value = quiet.end || "";
+    if (this.notificationQuietTimezone) {
+      this.notificationQuietTimezone.value = (controls && controls.timezone) || "";
+    }
+    if (this.notificationMaxPerHour) {
+      this.notificationMaxPerHour.value = Number(controls?.max_per_hour || 0);
+    }
+    if (this.notificationCooldown) {
+      this.notificationCooldown.value = Number(controls?.cooldown_seconds || 0);
+    }
+    if (this.notificationMinConfidence) {
+      this.notificationMinConfidence.value = Number(controls?.min_confidence || 0);
+    }
+    const selected = new Set((controls && controls.event_types) || []);
+    this.notificationEventTypes.forEach((input) => {
+      input.checked = selected.has(input.value);
+    });
+  }
+
+  async loadNotificationTargets() {
+    if (!this.notificationTargetsList) return;
+    this._setNotificationText(this.notificationTargetsStatus, "Loading notification targets…");
+    try {
+      const res = await fetch(resolveUrl("/api/settings/notification-targets"));
+      if (!res.ok) throw new Error("Failed to load notification targets");
+      const data = await res.json();
+      this._notificationSnapshot = data;
+      this._renderNotificationControls(data.controls || {});
+      const targets = data.targets || [];
+      this._renderNotificationTargets(targets);
+      const suppressed = Number(data.status?.suppressed?.total || 0);
+      this._setNotificationText(
+        this.notificationTargetsStatus,
+        `${targets.length} target(s) · suppressed ${suppressed}`
+      );
+    } catch (error) {
+      this._setNotificationText(
+        this.notificationTargetsStatus,
+        "Failed to load notification targets.",
+        true
+      );
+      console.warn("Failed to load notification targets:", error);
+    }
+  }
+
+  resetNotificationTargetEditor() {
+    this.notificationEditingName = null;
+    if (this.notificationTargetEditorTitle) {
+      this.notificationTargetEditorTitle.textContent = "Add target";
+    }
+    if (this.notificationTargetName) this.notificationTargetName.value = "";
+    if (this.notificationTargetType) this.notificationTargetType.value = "ntfy";
+    if (this.notificationTargetDestination) this.notificationTargetDestination.value = "";
+    if (this.notificationTargetThreat) this.notificationTargetThreat.value = "LOW";
+    if (this.notificationTargetEnabled) this.notificationTargetEnabled.checked = true;
+    if (this.notificationTargetMaxPerHour) this.notificationTargetMaxPerHour.value = "";
+    if (this.notificationTargetCooldown) this.notificationTargetCooldown.value = "";
+  }
+
+  editNotificationTarget(name) {
+    const target = (this._notificationSnapshot?.targets || []).find(
+      (item) => item.name === name
+    );
+    if (!target) return;
+    this.notificationEditingName = name;
+    if (this.notificationTargetEditorTitle) {
+      this.notificationTargetEditorTitle.textContent = `Edit ${name}`;
+    }
+    if (this.notificationTargetName) this.notificationTargetName.value = name;
+    if (this.notificationTargetType) this.notificationTargetType.value = target.target_type;
+    if (this.notificationTargetDestination) {
+      this.notificationTargetDestination.value = "";
+      this.notificationTargetDestination.placeholder = target.destination;
+    }
+    if (this.notificationTargetThreat) {
+      this.notificationTargetThreat.value = target.min_threat_level;
+    }
+    if (this.notificationTargetEnabled) {
+      this.notificationTargetEnabled.checked = Boolean(target.enabled);
+    }
+    if (this.notificationTargetMaxPerHour) {
+      this.notificationTargetMaxPerHour.value = target.max_per_hour ?? "";
+    }
+    if (this.notificationTargetCooldown) {
+      this.notificationTargetCooldown.value = target.cooldown_seconds ?? "";
+    }
+  }
+
+  _notificationTargetPayload() {
+    const name = (this.notificationTargetName?.value || "").trim();
+    const destination = (this.notificationTargetDestination?.value || "").trim();
+    const maxValue = this.notificationTargetMaxPerHour?.value;
+    const cooldownValue = this.notificationTargetCooldown?.value;
+    const payload = {
+      name,
+      target_type: (this.notificationTargetType?.value || "ntfy").trim().toLowerCase(),
+      min_threat_level: this.notificationTargetThreat?.value || "LOW",
+      enabled: Boolean(this.notificationTargetEnabled?.checked),
+      max_per_hour: maxValue === "" || maxValue == null ? null : Number(maxValue),
+      cooldown_seconds:
+        cooldownValue === "" || cooldownValue == null ? null : Number(cooldownValue),
+    };
+    if (destination) payload.destination = destination;
+    return payload;
+  }
+
+  async saveNotificationTarget() {
+    const payload = this._notificationTargetPayload();
+    if (!payload.name) {
+      this._setNotificationText(this.notificationTargetsStatus, "Target name is required.", true);
+      return;
+    }
+    const editing = this.notificationEditingName;
+    if (!editing && !payload.destination) {
+      this._setNotificationText(
+        this.notificationTargetsStatus,
+        "Target destination is required.",
+        true
+      );
+      return;
+    }
+    const path = editing
+      ? `api/settings/notification-targets/${encodeURIComponent(editing)}`
+      : "api/settings/notification-targets";
+    const result = await runMutation({
+      label: editing ? `Update ${editing}` : "Add notification target",
+      path,
+      options: {
+        method: editing ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.notificationTargetSave,
+      showProgress: false,
+    });
+    if (result.ok) {
+      this._setNotificationText(this.notificationTargetsStatus, "Notification target saved.");
+      this.resetNotificationTargetEditor();
+      await this.loadNotificationTargets();
+    } else {
+      this._setNotificationText(
+        this.notificationTargetsStatus,
+        `Couldn't save: ${(result.error && result.error.message) || "failed"}`,
+        true
+      );
+    }
+  }
+
+  async testNotificationTarget(name) {
+    const result = await runMutation({
+      label: `Send test notification to ${name}`,
+      path: `api/settings/notification-targets/${encodeURIComponent(name)}/test`,
+      options: { method: "POST" },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
+    if (result.ok) {
+      const data = result.data || {};
+      const detail = data.sent
+        ? `Test delivered${data.status_code ? ` (HTTP ${data.status_code})` : ""}`
+        : `Test failed: ${data.last_error || data.message || "delivery failed"}`;
+      this._setNotificationText(this.notificationTargetsStatus, detail, !data.sent);
+    } else {
+      this._setNotificationText(
+        this.notificationTargetsStatus,
+        `Test failed: ${(result.error && result.error.message) || "failed"}`,
+        true
+      );
+    }
+    await this.loadNotificationTargets();
+  }
+
+  async toggleNotificationTarget(name) {
+    const target = (this._notificationSnapshot?.targets || []).find(
+      (item) => item.name === name
+    );
+    if (!target) return;
+    const result = await runMutation({
+      label: `${target.enabled ? "Disable" : "Enable"} ${name}`,
+      path: `api/settings/notification-targets/${encodeURIComponent(name)}`,
+      options: {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !target.enabled }),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
+    if (result.ok) await this.loadNotificationTargets();
+  }
+
+  async deleteNotificationTarget(name) {
+    const confirmed = await this.confirmFn({
+      title: "Remove notification target",
+      message: `Remove the notification target "${name}"?`,
+      confirmLabel: "Remove",
+    });
+    if (!confirmed) return;
+    const result = await runMutation({
+      label: `Remove ${name}`,
+      path: `api/settings/notification-targets/${encodeURIComponent(name)}`,
+      options: { method: "DELETE" },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
+    if (result.ok) {
+      if (this.notificationEditingName === name) this.resetNotificationTargetEditor();
+      await this.loadNotificationTargets();
+    }
+  }
+
+  async saveNotificationControls() {
+    const start = (this.notificationQuietStart?.value || "").trim();
+    const end = (this.notificationQuietEnd?.value || "").trim();
+    const timezone = (this.notificationQuietTimezone?.value || "").trim();
+    const eventTypes = this.notificationEventTypes
+      .filter((input) => input.checked)
+      .map((input) => input.value);
+    const payload = {
+      quiet_hours: start && end ? [{ start, end, days: [] }] : [],
+      timezone: timezone || null,
+      max_per_hour: Number(this.notificationMaxPerHour?.value || 0),
+      cooldown_seconds: Number(this.notificationCooldown?.value || 0),
+      event_types: eventTypes.length ? eventTypes : null,
+      min_confidence: Number(this.notificationMinConfidence?.value || 0),
+    };
+    const result = await runMutation({
+      label: "Save notification controls",
+      path: "api/settings/notification-controls",
+      options: {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.notificationControlsSave,
+      showProgress: false,
+    });
+    if (result.ok) {
+      this._setNotificationText(this.notificationControlsStatus, "Notification controls saved.");
+      await this.loadNotificationTargets();
+    } else {
+      this._setNotificationText(
+        this.notificationControlsStatus,
+        `Couldn't save: ${(result.error && result.error.message) || "failed"}`,
+        true
+      );
+    }
+  }
+
 }
 
