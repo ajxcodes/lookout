@@ -3298,3 +3298,190 @@
     border-radius: var(--radius-full);
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Phone live view (#271). Appended blocks only: the base rules and the earlier
+   <=480/<=640 blocks stay untouched so the pinned source contracts keep
+   reading their original literals. Scoped to phones so desktop/focus/story
+   layouts are unchanged.
+   --------------------------------------------------------------------------- */
+
+/* Phone-only event-feed scope label. Hidden by default so the desktop brand
+   row keeps its existing text; the <=480 block opts it back in. */
+.connection-feed-label {
+  display: none;
+}
+
+@media (max-width: 480px) {
+  /* 5 x 2 action grid: ten cells (nine controls + the density span) fill two
+     rows with no orphan button and no horizontal overflow. */
+  .header-actions {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+    width: 100%;
+  }
+  .header-actions .view-mode-toggles,
+  .header-actions .add-camera-menu-wrapper {
+    display: contents;
+  }
+  .header-actions .btn,
+  .header-actions .btn-sm {
+    width: 100%;
+    min-width: 0;
+    height: 44px;
+    padding: 0;
+    font-size: 0;
+    justify-content: center;
+    gap: 0;
+  }
+  #global-pause-btn {
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+  }
+  /* Optical centring: the glyph pseudo owns the full box and the (zero-width)
+     label items add no offset, so the glyph centre equals the target centre. */
+  .header-actions .btn::before {
+    content: attr(data-icon);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    font-size: 0.95rem;
+    line-height: 1;
+  }
+  #jump-to-events-btn { order: 1; }
+  #view-grid-btn { order: 2; }
+  #view-focus-btn { order: 3; }
+  #global-pause-btn { order: 4; }
+  #cameras-menu-btn { order: 5; }
+  #display-menu-btn { order: 6; }
+  #grid-density-controls {
+    order: 7;
+    grid-column: span 2;
+    min-width: 0;
+    gap: 0;
+  }
+  #grid-density-controls label {
+    display: none;
+  }
+  #grid-density-select {
+    width: 100%;
+    min-width: 0;
+    height: 44px;
+    min-height: 44px;
+  }
+  #open-settings-btn { order: 9; }
+  #add-camera-dropdown-btn { order: 10; }
+
+  /* Event-feed scope label in the brand row (phone only; see the base rule). */
+  .connection-feed-label {
+    display: inline;
+    font-size: 0.6875rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .brand-section:has(.connection-pill[hidden]) .connection-feed-label {
+    display: none;
+  }
+
+  /* AI health is a page-level banner, never a stream state: compact it so it
+     stays one distinct row above the grid instead of stacking with the pill. */
+  .ai-degraded-banner {
+    padding: 4px 8px;
+    gap: 6px;
+    font-size: 0.6875rem;
+  }
+  .ai-degraded-banner .warning-icon {
+    font-size: 0.875rem;
+  }
+  .ai-degraded-settings-link {
+    margin-left: 0;
+    font-size: 0.6875rem;
+  }
+
+  /* Live tile chrome: the capture menu opens over the stage's left edge, the
+     clock chip is capped on the right, and pause/mute centre on the bottom
+     safe-area edge, so no two overlays can collide. */
+  .tile-controls {
+    min-height: 44px;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    padding: 0 4px;
+  }
+  .tile-menu-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .tile-menu {
+    left: 8px;
+    right: auto;
+    max-width: 44%;
+  }
+  .tile-menu-item {
+    min-height: 44px;
+  }
+  .tile-stream-controls {
+    left: 50%;
+    right: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%);
+    gap: 8px;
+  }
+  .tile-stream-btn {
+    min-width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .tile-clock-badge {
+    max-width: 44%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 640px) {
+  .switcher-shell {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .switcher-bar {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-right: 44px;
+  }
+  .switcher-scroll-btn {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 36px;
+    height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-surface-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-main);
+    font-size: 1.1rem;
+    line-height: 1;
+    z-index: 2;
+  }
+  .switcher-scroll-btn[hidden] {
+    display: none;
+  }
+}

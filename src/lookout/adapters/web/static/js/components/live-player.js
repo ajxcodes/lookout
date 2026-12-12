@@ -13,11 +13,16 @@ import {
 } from "../utils/live-health.js";
 import {
   LiveTileStateMachine,
+  streamStateForTileState,
   surfacesForState,
   TileState,
   tileStateBadge,
 } from "../utils/live-tile-state.js";
-import { formatClock, formatLocalClockTitle } from "../utils/timezone.js";
+import {
+  formatClockTime,
+  formatClockTitle,
+  formatLocalClockTitle,
+} from "../utils/timezone.js";
 
 function resolveWsUrl(path) {
   if (!path) return path;
@@ -47,6 +52,7 @@ export class LivePlayer {
   constructor({ videoElement, overlayElement, onLiveStateChange }) {
     this.video = videoElement;
     this.overlay = overlayElement;
+    this.videoContainer = document.getElementById("video-container");
     this.startBtn = document.getElementById("start-live-btn");
     this.statusBadge = document.getElementById("live-status-badge");
     this.onLiveStateChange = onLiveStateChange;
@@ -171,6 +177,10 @@ export class LivePlayer {
     if (this.statusBadge) {
       this.statusBadge.dataset.state = next;
       this.statusBadge.textContent = tileStateBadge(next);
+    }
+    if (this.videoContainer) {
+      // Mirror the same single stream vocabulary that the grid tiles expose.
+      this.videoContainer.dataset.streamState = streamStateForTileState(next);
     }
 
     const retryVisible =
@@ -672,7 +682,7 @@ export class LivePlayer {
   }
 
   _formatCurrentClock() {
-    return formatClock(new Date());
+    return formatClockTime(new Date());
   }
 
   startDurationTimer() {
@@ -680,7 +690,10 @@ export class LivePlayer {
     if (!this.durationBadge || !this.durationTimer) return;
     this.sessionStartTime = Date.now();
     this.durationTimer.textContent = this._formatCurrentClock();
-    this.durationBadge.title = formatLocalClockTitle(new Date());
+    const localTitle = formatLocalClockTitle(new Date());
+    this.durationBadge.title = localTitle
+      ? `${formatClockTitle(new Date())} · ${localTitle}`
+      : formatClockTitle(new Date());
     this.durationBadge.style.display = "inline-flex";
 
     this.durationInterval = setInterval(() => {

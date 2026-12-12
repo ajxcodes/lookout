@@ -17,11 +17,16 @@ import {
 } from "../utils/live-health.js";
 import {
   LiveTileStateMachine,
+  streamStateForTileState,
   surfacesForState,
   TileState,
   tileStateBadge,
 } from "../utils/live-tile-state.js";
-import { formatClock, formatLocalClockTitle } from "../utils/timezone.js";
+import {
+  formatClockTime,
+  formatClockTitle,
+  formatLocalClockTitle,
+} from "../utils/timezone.js";
 import { resolveEmptyState } from "./empty-state.js";
 import {
   computeGridFit,
@@ -555,7 +560,7 @@ export class LiveGrid {
       clockBadge.hidden = true;
       const clockSpan = document.createElement("span");
       clockSpan.className = "duration-timer";
-      clockBadge.innerHTML = `<span class="live-indicator-dot" title="Live indicator dot" aria-hidden="true">🔴</span> LIVE `;
+      clockBadge.innerHTML = `<span class="live-indicator-dot" title="Live indicator dot" aria-hidden="true">🔴</span> `;
       clockBadge.appendChild(clockSpan);
       stage.appendChild(clockBadge);
 
@@ -639,11 +644,37 @@ export class LiveGrid {
       // Tiles can be short (4-column density on a small screen). Clamp the
       // menu's scrollable height to the space below its anchor so the whole
       // menu box stays inside the tile instead of being clipped by
-      // `.camera-grid-tile { overflow: hidden }`.
+      // `.camera-grid-tile { overflow: hidden }`. On phones the menu opens over
+      // the stage, so the stage bottom (minus an 8px safe gutter) is the limit.
       const fitMenuWithinTile = () => {
         const tileRect = tile.getBoundingClientRect();
         const menuRect = menu.getBoundingClientRect();
-        const available = Math.floor(tileRect.bottom - menuRect.top) - 1;
+        const phone =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(max-width: 480px)").matches;
+        const stageRect =
+          phone && stage && typeof stage.getBoundingClientRect === "function"
+            ? stage.getBoundingClientRect()
+            : null;
+        if (!stageRect) {
+          const available = Math.floor(tileRect.bottom - menuRect.top) - 1;
+          menu.style.setProperty(
+            "--tile-menu-max-height",
+            `${Math.max(available, 0)}px`
+          );
+          return;
+        }
+        const stageLimit = Math.floor(stageRect.bottom - menuRect.top - 8);
+        // Pause/mute own the bottom edge of the stage; stop the scrolling menu
+        // just above them so the two overlays can never intersect.
+        const controlsRect =
+          streamControls && typeof streamControls.getBoundingClientRect === "function"
+            ? streamControls.getBoundingClientRect()
+            : null;
+        const controlsLimit = controlsRect
+          ? Math.floor(controlsRect.top - menuRect.top - 4)
+          : stageLimit;
+        const available = Math.min(stageLimit, controlsLimit);
         menu.style.setProperty(
           "--tile-menu-max-height",
           `${Math.max(available, 0)}px`
@@ -866,6 +897,8 @@ export class LiveGrid {
     }
 
     record.tile.dataset.state = next;
+    // One public stream state per card: `live | reconnecting | offline`.
+    record.tile.dataset.streamState = streamStateForTileState(next);
     if (record.statusBadge) {
       record.statusBadge.dataset.state = next;
       record.statusBadge.textContent = tileStateBadge(next);
@@ -1116,7 +1149,7 @@ export class LiveGrid {
   }
 
   _formatCurrentClock() {
-    return formatClock(new Date());
+    return formatClockTime(new Date());
   }
 
   async startTileLiveWebRTC(cam, video, overlay, streamSrc = null, { automatic = false } = {}) {
@@ -1153,7 +1186,10 @@ export class LiveGrid {
           cam.timestamp_overlay === true);
       if (shouldShow && record.clockBadge && record.clockSpan && !record.clockInterval) {
         record.clockSpan.textContent = this._formatCurrentClock();
-        record.clockBadge.title = formatLocalClockTitle();
+        const localTitle = formatLocalClockTitle();
+        record.clockBadge.title = localTitle
+          ? `${formatClockTitle(new Date())} · ${localTitle}`
+          : formatClockTitle(new Date());
         record.clockBadge.hidden = false;
         record.clockInterval = setInterval(() => {
           record.clockSpan.textContent = this._formatCurrentClock();

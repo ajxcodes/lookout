@@ -115,6 +115,7 @@ class LookoutApp {
 
   initElements() {
     this.switcherEl = document.getElementById("switcher-container");
+    this.switcherScrollBtn = document.getElementById("switcher-scroll-btn");
     this.aiDegradedBannerEl = document.getElementById("ai-degraded-banner");
     this.aiDegradedTextEl = document.getElementById("ai-degraded-text");
     this.dismissAiDegradedBtn = document.getElementById("dismiss-ai-degraded");
@@ -354,6 +355,7 @@ class LookoutApp {
 
     this.cameraSwitcher = new CameraSwitcher({
       container: this.switcherEl,
+      scrollButton: this.switcherScrollBtn,
       onSelectCamera: (cam) => {
         this.activeCamera = cam;
         this.livePlayer.setCamera(cam);
@@ -1953,6 +1955,36 @@ class LookoutApp {
     this.playEvent(item, { fromRecording: true });
   }
 
+  /**
+   * The scrubber lane follows the provider's recording capability: cameras that
+   * cannot record continuously (Ring) get an events-only timeline, while
+   * generic/Wyze cameras keep the continuous lane. Unknown capabilities default
+   * to "continuous" so today's layout is preserved.
+   */
+  _scrubberLaneMode() {
+    if (this.viewMode === "focus") {
+      const cam = this.activeCamera;
+      return cam && cam.continuous_recording_supported === false
+        ? "events"
+        : "continuous";
+    }
+    const cameras = (Array.isArray(this.cameras) ? this.cameras : []).filter(
+      (cam) => cam && cam.enabled !== false
+    );
+    if (
+      cameras.length > 0 &&
+      cameras.every((cam) => cam.continuous_recording_supported === false)
+    ) {
+      return "events";
+    }
+    return "continuous";
+  }
+
+  _syncScrubberLaneMode() {
+    if (!this.scrubber) return;
+    this.scrubber.setLaneMode({ mode: this._scrubberLaneMode() });
+  }
+
   setContinuousCoverage(payload) {
     this._continuousCoverage = payload || null;
     if (!payload) {
@@ -1963,6 +1995,10 @@ class LookoutApp {
     const cameraId = payload.camera_id || (this.activeCamera ? this.activeCamera.id : null);
     this._continuousCoverageCamId = cameraId || null;
     if (this.viewMode !== "focus" || !this.scrubber) return;
+    if (this._scrubberLaneMode() === "events") {
+      this.scrubber.setCoverage(null);
+      return;
+    }
     const coverage = payload.coverage || {};
     const cam = this.cameras.find((item) => item.id === cameraId);
     this.scrubber.onSegmentSelect = (segment) => this.playRecordingSegment(segment);
@@ -1985,6 +2021,7 @@ class LookoutApp {
   switchToGrid() {
     this.viewMode = "grid";
     this._syncViewModeAffordances();
+    this._syncScrubberLaneMode();
     if (this.zoomController) this.zoomController.resetZoom(false);
     if (this.returnToLiveBtn) this.returnToLiveBtn.style.display = "none";
     const aiDetails = document.getElementById("focus-ai-details-card");
@@ -2065,6 +2102,7 @@ class LookoutApp {
     }
     // Coverage is a read-only snapshot for the focused camera; a null target
     // clears the lane. Switching to grid hides it again.
+    this._syncScrubberLaneMode();
     this.loadSdCoverage(targetCam || null);
     // Mirror the effective per-camera pause state onto the focus player.
     this.applyLivePauseState();
@@ -2082,6 +2120,10 @@ class LookoutApp {
 
   async loadSdCoverage(cam) {
     if (!this.scrubber) return;
+    if (this._scrubberLaneMode() === "events") {
+      this.scrubber.setCoverage(null);
+      return;
+    }
     if (cam && this._continuousCoverageCamId === cam.id) return;
     if (!cam || cam.sd_coverage_enabled !== true) {
       this.hideSdCoverage();
@@ -2868,6 +2910,7 @@ class LookoutApp {
       this.timeline.setCameras(this.cameras);
       this.cameraSwitcher.setCameras(this.cameras);
       if (this.recordingsBrowser) this.recordingsBrowser.setCameras(this.cameras);
+      this._syncScrubberLaneMode();
       // Management controls are now rendered by LiveGrid.setCameras() above.
 
       if (this.cameras.length > 0) {
@@ -3242,6 +3285,7 @@ class LookoutApp {
 
   _syncScrubber() {
     if (!this.scrubber) return;
+    this._syncScrubberLaneMode();
     if (this._gridSelectionEmpty()) {
       this.scrubber.setEmpty("No cameras selected");
       return;

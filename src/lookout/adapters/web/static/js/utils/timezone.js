@@ -111,6 +111,17 @@ export function formatClock(date = new Date()) {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
 }
 
+/** Time-only clock chip (HH:MM:SS) for the live tile / focus overlays. */
+export function formatClockTime(date = new Date()) {
+  const parts = zonedParts(date);
+  return `${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
+/** Full date+time used as the chip's title, so no date information is lost. */
+export function formatClockTitle(date = new Date()) {
+  return formatClock(date);
+}
+
 /** Secondary browser-local clock for the "show both" tooltip. */
 export function formatLocalClockTitle(date = new Date()) {
   if (!configuredTimeZone) return "";
