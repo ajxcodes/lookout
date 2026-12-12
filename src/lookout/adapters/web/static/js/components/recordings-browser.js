@@ -243,6 +243,7 @@ export class RecordingsBrowser {
     dayRow.classList.add("recordings-day-row");
     const previous = this._newElement("button", "btn btn-sm", "‹");
     previous.type = "button";
+    previous.dataset.icon = "‹";
     previous.setAttribute("aria-label", "Previous day");
     previous.addEventListener("click", () => this.setDay(shiftDay(this.day, -1)));
     const dayInput = document.createElement("input");
@@ -254,6 +255,7 @@ export class RecordingsBrowser {
     dayInput.addEventListener("change", () => this.setDay(dayInput.value));
     const next = this._newElement("button", "btn btn-sm", "›");
     next.type = "button";
+    next.dataset.icon = "›";
     next.setAttribute("aria-label", "Next day");
     next.addEventListener("click", () => this.setDay(shiftDay(this.day, 1)));
     dayRow.appendChild(previous);
