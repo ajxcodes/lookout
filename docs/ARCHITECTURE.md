@@ -210,7 +210,7 @@ layer.
 | V3 | Domain performs config-file I/O: `import yaml` + `Path(...).write_text(...)` | `src/lookout/domain/ptz_service.py` | **Fixed**: persistence goes through `ConfigStorePort`; `lookout.adapters.config_store.AtomicConfigStore` implements it |
 | V4 | A port depends on the config schema: `from lookout.config.schema import CameraConfig, LookoutConfig` | `src/lookout/ports/sidecar_provider.py` | **Fixed**: the provider SPI moved to `lookout.providers.base` |
 | V5 | Package cycle `providers` <-> `adapters` (8 provider->adapter edges) | `providers/auth_service.py`, `providers/credential_probe.py`, `providers/ring/authenticator.py`, `providers/ring/device_settings.py` | **Tracked** (see below) |
-| V6 | 50 top-level adapter sibling imports | `src/lookout/adapters/*.py` | **Tracked** (see below) |
+| V6 | 46 top-level adapter sibling imports | `src/lookout/adapters/*.py` | **Tracked** (see below) |
 
 ### Tracked exceptions
 
@@ -226,14 +226,16 @@ fails until the register and this document are updated.
   provider drivers. Breaking the cycle means relocating the vendor transport
   modules into `providers/<vendor>/` - a dedicated follow-up. The ratchet
   freezes the exact 8 edges so no new cycle edge can appear.
-- **V6 (adapter sibling imports):** the 50 edges are intra-vendor composition
+- **V6 (adapter sibling imports):** the 46 edges are intra-vendor composition
   (Ring transport family, Wyze transport family, native stream family), shared
   utility leaves (`tempfile`, `subprocess_utils`), and thin alias modules
   (`fastapi` -> `fastapi_ingress`, `ntfy_dispatcher` -> `ntfy`,
   `home_assistant_egress` -> `home_assistant`). The `ai_cascade` -> `light_ml`
   edge is the cascade's local tier composing the ONNX YOLOv8 detector.
   Splitting the adapter families into separate packages is a dedicated
-  follow-up.
+  follow-up. The audio pipeline now shares `lookout/audio_probe.py` and receives
+  the muxer and segment lookup from `adapters/web/app.py`, so the four 0.10.3
+  audio edges are gone (#278).
 
 ### Adding a new adapter
 

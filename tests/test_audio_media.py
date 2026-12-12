@@ -7,6 +7,9 @@ from typing import Any
 
 import pytest
 
+import lookout.adapters.clip_audio
+import lookout.adapters.media_audio
+import lookout.audio_probe
 from lookout.adapters.clip_audio import AudioStreamProbe
 from lookout.adapters.ffmpeg import FFmpegTranscoderAdapter
 from lookout.adapters.media_audio import FfmpegMediaAudioExtractor
@@ -88,3 +91,42 @@ async def test_media_audio_extractor_reports_record_audio_disabled_without_probi
     assert sample.reason == "record_audio_disabled"
     assert probed is False
     assert transcoded is False
+
+
+@pytest.mark.asyncio
+async def test_default_audio_transcoder_extracts_bounded_wav_without_sibling_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-278-12: default extraction runs in-adapter with the bounded command."""
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"fake-mp4")
+    commands: list[list[str]] = []
+
+    async def fake_run(cmd: list[str]) -> tuple[int, bytes]:
+        commands.append(cmd)
+        return 0, wav_bytes(3.0)
+
+    extractor = FfmpegMediaAudioExtractor(TranscodeConfig(), tmp_path)
+    monkeypatch.setattr(extractor._transcoder, "_run_command", fake_run)
+    monkeypatch.setattr(
+        "lookout.adapters.media_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(True, 12.0),
+    )
+
+    sample = await extractor.extract(str(media), start_offset=4.0, duration=3.0)
+
+    assert sample.has_audio is True
+    assert sample.duration_seconds == 3.0
+    assert type(extractor._transcoder).__module__ == "lookout.adapters.media_audio"
+    assert commands
+    joined = " ".join(commands[0])
+    assert "-ss 4.000" in joined
+    assert "-t 3.000" in joined
+    assert "pcm_s16le" in joined
+    assert "pipe:1" in joined
+
+
+def test_shared_audio_probe_module_is_used_by_both_audio_adapters() -> None:
+    """TR-278-13: both audio adapters bind the shared, non-adapter probe module."""
+    assert lookout.audio_probe.probe_audio_stream is lookout.adapters.clip_audio.probe_audio_stream
+    assert lookout.audio_probe.AudioStreamProbe is lookout.adapters.media_audio.AudioStreamProbe

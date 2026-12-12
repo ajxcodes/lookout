@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
+from lookout.adapters.clip_audio import ClipAudioMuxer
 from lookout.adapters.clip_frames import ClipFrameExtractor
 from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
@@ -48,6 +49,7 @@ from lookout.adapters.ntfy import (
     redact_destination,
 )
 from lookout.adapters.photo_recognition import PhotoRecognitionAdapter
+from lookout.adapters.recordings_index import collect_segments
 from lookout.adapters.ring_native import RingNativeAdapter
 from lookout.adapters.runtime_health import (
     RuntimeHealthConfig,
@@ -102,6 +104,7 @@ from lookout.domain.frame_window import MediaBounds, TimeWindow, WindowPolicy, r
 from lookout.domain.local_detection import choose_dedupe_target, resolve_detection_mode
 from lookout.domain.models import EventCategory, ThreatLevel
 from lookout.domain.ptz_service import PtzControlService
+from lookout.domain.recordings import SegmentSpan
 from lookout.domain.service import EventProcessingService, parse_event_timestamp
 from lookout.domain.story import TimedFrame, activity_times, evenly_spaced_times
 from lookout.media_paths import media_path_candidates
@@ -573,6 +576,26 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
 
         snapshot_provider = _snapshot
 
+    # Composition root wiring for buffered-clip audio: the recorder no longer
+    # imports its muxer, and the muxer no longer imports the segment index.
+    transcode = getattr(config, "transcode", None)
+    ffmpeg_path = str(getattr(transcode, "ffmpeg_path", None) or "ffmpeg")
+    ffprobe_path = str(getattr(transcode, "ffprobe_path", None) or "ffprobe")
+    continuous_config = getattr(config, "continuous_recording", None)
+    segment_seconds = int(getattr(continuous_config, "segment_seconds", None) or 60)
+
+    def _segment_lookup(
+        base: str | Path, camera_id: str, segment_seconds: int
+    ) -> list[SegmentSpan]:
+        return collect_segments(base, camera_id=camera_id, segment_seconds=segment_seconds)
+
+    audio_muxer = ClipAudioMuxer(
+        ffmpeg_path=ffmpeg_path,
+        ffprobe_path=ffprobe_path,
+        segment_seconds=segment_seconds,
+        segment_lookup=_segment_lookup,
+    )
+
     return ContinuousRecorderService(
         config=config,
         cameras=(config.cameras if config is not None else []),
@@ -586,6 +609,7 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         frame_provider=frame_provider,
         snapshot_provider=snapshot_provider,
         on_local_candidate=getattr(app.state, "on_local_candidate", None),
+        audio_muxer=audio_muxer,
     )
 
 
