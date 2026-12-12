@@ -59,23 +59,18 @@ export class ZoomController {
 
     const snapImg = document.getElementById("snapshot-card-img");
     const snapCard = document.getElementById("event-snapshot-card");
-    const liveVideo = document.getElementById("live-video");
-    const eventVideo = document.getElementById("event-video");
+    const sharedVideo = document.getElementById("event-video");
     const snapOverlay = document.getElementById("snapshot-overlay");
 
     // 1. Snapshot card in focus mode (event playback)
     if (snapCard && snapCard.style.display !== "none" && snapImg) {
       return snapImg;
     }
-    // 2. Live WebRTC video stream
-    if (liveVideo && liveVideo.style.display !== "none") {
-      return liveVideo;
+    // 2. Single shared media element (live or recorded playback)
+    if (sharedVideo && sharedVideo.style.display !== "none") {
+      return sharedVideo;
     }
-    // 3. Recorded MP4 event video
-    if (eventVideo && eventVideo.style.display !== "none") {
-      return eventVideo;
-    }
-    // 4. On-demand camera live snapshot overlay
+    // 3. On-demand camera live snapshot overlay
     if (snapOverlay && snapOverlay.style.display !== "none") {
       return snapOverlay;
     }
@@ -137,7 +132,6 @@ export class ZoomController {
     const targets = this.customTarget
       ? [this.customTarget]
       : [
-          document.getElementById("live-video"),
           document.getElementById("event-video"),
           document.getElementById("snapshot-card-img"),
           document.getElementById("snapshot-overlay"),

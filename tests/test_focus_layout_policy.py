@@ -302,7 +302,7 @@ def test_no_new_inline_layout_and_pinned_acoustic_literals_survive() -> None:
     app = APP_JS.read_text(encoding="utf-8")
     event_player = EVENT_PLAYER_JS.read_text(encoding="utf-8")
 
-    assert presentation_boundary.scan_inline_layout(app).get("display", 0) == 46
+    assert presentation_boundary.scan_inline_layout(app).get("display", 0) == 44
     assert presentation_boundary.scan_inline_layout(event_player).get("display", 0) == 17
 
     assert "classList.add(`acoustic-${prefs.acousticMode}`)" in app

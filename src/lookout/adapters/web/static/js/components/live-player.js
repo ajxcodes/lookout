@@ -76,6 +76,9 @@ export class LivePlayer {
     this._attemptToken = null;
     this._fallbackHandledToken = null;
     this._lastFailureReason = "";
+    // True only while the live transport itself owns the element's `src`
+    // (MP4 fallback). Recorded playback must survive live teardown.
+    this._liveSrcAttached = false;
     this.liveRetryTimer = null;
     this.mediaReadyTimer = null;
     this.graceTimer = null;
@@ -334,9 +337,10 @@ export class LivePlayer {
       }
       this.video.srcObject = null;
       this.video.pause();
-      if (typeof this.video.removeAttribute === "function") {
+      if (this._liveSrcAttached && typeof this.video.removeAttribute === "function") {
         this.video.removeAttribute("src");
       }
+      this._liveSrcAttached = false;
     }
     this.hasRemoteDescription = false;
     this.iceCandidateQueue = [];
@@ -630,6 +634,7 @@ export class LivePlayer {
           // the authoritative fallback signal in that case.
         }
         this.video.src = mp4Url;
+        this._liveSrcAttached = true;
         this.video.muted = this.muted;
         if (!this.paused) {
           await this.video.play();
