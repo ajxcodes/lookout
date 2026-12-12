@@ -378,8 +378,16 @@ Acoustic events are classified by a real YAMNet-style ONNX model, never by probi
 byte contents. Provision `models/yamnet.onnx` plus the AudioSet class map
 `models/yamnet_class_map.csv` (neither is committed) and install the optional runtime
 with `pip install 'lookout[ml]'` (or the equivalent `uv` extra). Relative paths are
-resolved through `LOOKOUT_MODEL_DIR`, `LOOKOUT_DATA_DIR/models`, the working
-directory, then the repository root.
+resolved through `LOOKOUT_MODEL_DIR`, `LOOKOUT_DATA_DIR/models`, the data-root
+`models` directory, the working directory, then the repository root.
+
+Operators can also provision both files from **Settings → Audio**: choose an
+`.onnx` model and its `.csv` class map, validate the pair, and upload it. The
+classifier is rebound live (no restart) and the same panel shows the active paths,
+effective capability, and last validation. Uploads are content-addressed inside
+`LOOKOUT_MODEL_DIR` (or `<data root>/models`); model weights are never committed
+to git. See [docs/audio-provisioning.md](docs/audio-provisioning.md) for the full
+validation reasons, API examples, and per-camera opt-out.
 
 ```yaml
 audio_classifier:

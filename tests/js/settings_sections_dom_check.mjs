@@ -1,5 +1,5 @@
 // Headless harness for the settings tablist/panel IA (issue #208).
-// Builds the real SettingsModal against a shim modal containing the eleven tabs
+// Builds the real SettingsModal against a shim modal containing the twelve tabs
 // and panels, then proves openSection loads only the requested section and tab
 // activation toggles panels and lazily loads once. Invoked as:
 //   node settings_sections_dom_check.mjs <js-dir>
@@ -27,6 +27,7 @@ globalThis.localStorage = globalThis.window.localStorage;
 const SECTIONS = [
   ["appearance", "section-appearance"],
   ["ai-runtime", "section-ai"],
+  ["audio", "section-audio"],
   ["focus-view", "section-focus"],
   ["entity-catalog", "section-catalog"],
   ["face-gallery", "section-faces"],

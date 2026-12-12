@@ -12,6 +12,13 @@ import { slugifyEntityId } from "../utils/entity-form.js";
 import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 import {
+  AUDIO_CLASS_MAP_ACCEPT,
+  AUDIO_MODEL_ACCEPT,
+  audioProvisioningView,
+  audioValidationMessage,
+  buildAudioUploadForm,
+} from "../utils/audio-provisioning.js";
+import {
   redactDiagnosticText,
   renderCameraDiagnostics,
   runDiagnosticAction,
@@ -80,6 +87,35 @@ export class SettingsModal {
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
     this.cameraDiagnosticsContainer = this.modal ? this.modal.querySelector("#camera-diagnostics-list") : null;
     this.cameraDiagnosticsStatus = this.modal ? this.modal.querySelector("#camera-diagnostics-status") : null;
+    this.audioCapabilityStatus = this.modal ? this.modal.querySelector("#audio-capability-status") : null;
+    this.audioModelPathEl = this.modal ? this.modal.querySelector("#audio-model-path") : null;
+    this.audioClassMapPathEl = this.modal ? this.modal.querySelector("#audio-class-map-path") : null;
+    this.audioLastValidationEl = this.modal
+      ? this.modal.querySelector("#audio-last-validation")
+      : null;
+    this.audioEnabledToggle = this.modal ? this.modal.querySelector("#setting-audio-enabled") : null;
+    this.audioThresholdInput = this.modal
+      ? this.modal.querySelector("#setting-audio-threshold")
+      : null;
+    this.audioTaxonomyInput = this.modal
+      ? this.modal.querySelector("#audio-taxonomy-json")
+      : null;
+    this.audioControlsSave = this.modal ? this.modal.querySelector("#audio-controls-save") : null;
+    this.audioControlsStatus = this.modal
+      ? this.modal.querySelector("#audio-controls-status")
+      : null;
+    this.audioModelFileInput = this.modal
+      ? this.modal.querySelector("#audio-model-file")
+      : null;
+    this.audioClassMapFileInput = this.modal
+      ? this.modal.querySelector("#audio-class-map-file")
+      : null;
+    this.audioValidateBtn = this.modal ? this.modal.querySelector("#audio-validate-btn") : null;
+    this.audioUploadBtn = this.modal ? this.modal.querySelector("#audio-upload-btn") : null;
+    this.audioValidationStatus = this.modal
+      ? this.modal.querySelector("#audio-validation-status")
+      : null;
+    this.audioCameraList = this.modal ? this.modal.querySelector("#audio-camera-list") : null;
     this.notificationTargetsStatus = this.modal ? this.modal.querySelector("#notification-targets-status") : null;
     this.notificationTargetsList = this.modal ? this.modal.querySelector("#notification-targets-list") : null;
     this.notificationTargetEditorTitle = this.modal
@@ -162,6 +198,7 @@ export class SettingsModal {
     this.sectionLoaders = {
       appearance: async () => {},
       "ai-runtime": () => this.loadSettings(),
+      audio: () => this.loadAudioSettings(),
       "focus-view": async () => {},
       "entity-catalog": () => this.loadEntities(),
       "face-gallery": () => this.loadFaces(),
@@ -252,6 +289,28 @@ export class SettingsModal {
 
     if (this.triggerEvictionBtn) {
       this.triggerEvictionBtn.addEventListener("click", () => this.triggerEviction());
+    }
+
+    if (this.audioModelFileInput) {
+      this.audioModelFileInput.accept = AUDIO_MODEL_ACCEPT;
+    }
+    if (this.audioClassMapFileInput) {
+      this.audioClassMapFileInput.accept = AUDIO_CLASS_MAP_ACCEPT;
+    }
+    if (this.audioControlsSave) {
+      this.audioControlsSave.addEventListener("click", () => {
+        void this.saveAudioControls();
+      });
+    }
+    if (this.audioValidateBtn) {
+      this.audioValidateBtn.addEventListener("click", () => {
+        void this.validateAudioPair();
+      });
+    }
+    if (this.audioUploadBtn) {
+      this.audioUploadBtn.addEventListener("click", () => {
+        void this.uploadAudioModel();
+      });
     }
 
     if (this.notificationTargetSave) {
@@ -1310,6 +1369,300 @@ export class SettingsModal {
     } catch (err) {
       console.warn("Could not load AI mode setting:", err);
     }
+  }
+
+  async loadAudioSettings() {
+    if (!this.audioCapabilityStatus && !this.audioModelPathEl && !this.audioCameraList) {
+      return;
+    }
+    try {
+      const res = await this.fetchImpl("api/settings/audio");
+      if (!res || !res.ok) {
+        this._setAudioCapabilityStatus(
+          `Audio settings unavailable (HTTP ${res ? res.status : 0})`
+        );
+        return;
+      }
+      const payload = await res.json();
+      this._renderAudioSettings(payload);
+      await this.loadAudioCameras();
+    } catch (_err) {
+      this._setAudioCapabilityStatus("Audio settings unavailable");
+    }
+  }
+
+  _setAudioCapabilityStatus(message) {
+    if (!this.audioCapabilityStatus) return;
+    const unavailable = message.startsWith("Unavailable") || message.includes("unavailable");
+    this.audioCapabilityStatus.textContent = message;
+    this.audioCapabilityStatus.classList.toggle("is-error", unavailable);
+  }
+
+  _renderAudioSettings(payload) {
+    const view = audioProvisioningView(payload);
+    this._audioView = view;
+    if (this.audioCapabilityStatus) {
+      const parts = [view.available ? "Available" : "Unavailable"];
+      if (!view.available && view.reason) parts.push(`reason: ${view.reason}`);
+      if (view.classCount !== null && view.classCount !== undefined) {
+        parts.push(`${view.classCount} classes`);
+      }
+      this.audioCapabilityStatus.textContent = parts.join(" · ");
+      this.audioCapabilityStatus.classList.toggle("is-error", !view.available);
+    }
+    if (this.audioModelPathEl) {
+      this.audioModelPathEl.textContent = view.modelPath || "not configured";
+    }
+    if (this.audioClassMapPathEl) {
+      this.audioClassMapPathEl.textContent = view.classMapPath || "not configured";
+    }
+    if (this.audioLastValidationEl) {
+      if (!view.lastValidation) {
+        this.audioLastValidationEl.textContent = "No validation recorded yet";
+      } else {
+        const stamp = view.lastValidation.checkedAt || "";
+        this.audioLastValidationEl.textContent = `${stamp ? `${stamp} — ` : ""}${audioValidationMessage(
+          view.lastValidation
+        )}`;
+      }
+    }
+    if (this.audioEnabledToggle) this.audioEnabledToggle.checked = view.enabled;
+    if (this.audioThresholdInput) {
+      this.audioThresholdInput.value =
+        view.confidenceThreshold === null || view.confidenceThreshold === undefined
+          ? ""
+          : String(view.confidenceThreshold);
+    }
+    if (this.audioTaxonomyInput) {
+      try {
+        this.audioTaxonomyInput.value = JSON.stringify(view.soundLabelCategories, null, 2);
+      } catch (_err) {
+        this.audioTaxonomyInput.value = "{}";
+      }
+    }
+    return view;
+  }
+
+  _setAudioControlsStatus(message, isError) {
+    if (!this.audioControlsStatus) return;
+    this.audioControlsStatus.textContent = message || "";
+    this.audioControlsStatus.classList.toggle("is-error", Boolean(isError));
+  }
+
+  _setAudioValidationStatus(message, isError) {
+    if (!this.audioValidationStatus) return;
+    this.audioValidationStatus.textContent = message || "";
+    this.audioValidationStatus.classList.toggle("is-error", Boolean(isError));
+  }
+
+  _audioUploadForm() {
+    const modelFile = this.audioModelFileInput?.files
+      ? this.audioModelFileInput.files[0]
+      : null;
+    const classMapFile = this.audioClassMapFileInput?.files
+      ? this.audioClassMapFileInput.files[0]
+      : null;
+    try {
+      return buildAudioUploadForm({ modelFile, classMapFile });
+    } catch (err) {
+      this._setAudioValidationStatus(err && err.message ? err.message : "Choose files first", true);
+      return null;
+    }
+  }
+
+  async saveAudioControls() {
+    if (!this.audioControlsSave) return null;
+    let taxonomy = {};
+    if (this.audioTaxonomyInput && this.audioTaxonomyInput.value.trim()) {
+      try {
+        taxonomy = JSON.parse(this.audioTaxonomyInput.value);
+      } catch (_err) {
+        this._setAudioControlsStatus("Taxonomy must be valid JSON", true);
+        return null;
+      }
+    }
+    const thresholdValue = this.audioThresholdInput ? this.audioThresholdInput.value : "";
+    const payload = {
+      enabled: Boolean(this.audioEnabledToggle && this.audioEnabledToggle.checked),
+      sound_label_categories: taxonomy,
+    };
+    if (thresholdValue !== "") payload.confidence_threshold = Number(thresholdValue);
+    const result = await runMutation({
+      label: "Save audio settings",
+      path: "api/settings/audio",
+      options: {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.audioControlsSave,
+      showProgress: false,
+      successMessage: "Audio settings saved",
+    });
+    if (result.ok) {
+      this._setAudioControlsStatus("Saved", false);
+      await this.loadAudioSettings();
+    } else {
+      this._setAudioControlsStatus(
+        `Couldn't save: ${(result.error && result.error.message) || "failed"}`,
+        true
+      );
+    }
+    return result;
+  }
+
+  async validateAudioPair() {
+    const form = this._audioUploadForm();
+    if (!form) return null;
+    let response = null;
+    try {
+      response = await this.fetchImpl("api/settings/audio/model/validate", {
+        method: "POST",
+        body: form,
+      });
+    } catch (err) {
+      this._setAudioValidationStatus(
+        `Validation failed: ${(err && err.message) || "request failed"}`,
+        true
+      );
+      return null;
+    }
+    const payload = response && typeof response.json === "function" ? await response.json() : null;
+    const validation = payload && payload.validation ? payload.validation : payload;
+    if (!validation) {
+      this._setAudioValidationStatus("Validation failed: empty response", true);
+      return null;
+    }
+    this._setAudioValidationStatus(
+      audioValidationMessage(validation),
+      !validation.valid
+    );
+    return validation;
+  }
+
+  async uploadAudioModel() {
+    const form = this._audioUploadForm();
+    if (!form) return null;
+    let response = null;
+    try {
+      // Never set Content-Type manually: FormData supplies the boundary.
+      response = await this.fetchImpl("api/settings/audio/model", {
+        method: "POST",
+        body: form,
+      });
+    } catch (err) {
+      this._setAudioValidationStatus(
+        `Upload failed: ${(err && err.message) || "request failed"}`,
+        true
+      );
+      return null;
+    }
+    const payload = response && typeof response.json === "function" ? await response.json() : null;
+    if (!response || !response.ok) {
+      const validation = payload || { valid: false, reason: `http_${response ? response.status : 0}` };
+      this._setAudioValidationStatus(audioValidationMessage(validation), true);
+      return null;
+    }
+    if (payload && payload.validation) {
+      this._setAudioValidationStatus(audioValidationMessage(payload.validation), false);
+    }
+    await this.loadAudioSettings();
+    return payload;
+  }
+
+  async selectAudioPair(modelFile, classMapFile) {
+    if (!modelFile || !classMapFile) return null;
+    const result = await runMutation({
+      label: "Select audio model pair",
+      path: "api/settings/audio/model/select",
+      options: {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_file: modelFile, class_map_file: classMapFile }),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
+    if (result.ok) await this.loadAudioSettings();
+    return result;
+  }
+
+  async loadAudioCameras() {
+    if (!this.audioCameraList) return;    try {
+      const res = await this.fetchImpl("api/cameras");
+      if (!res || !res.ok) {
+        this.audioCameraList.textContent = "Camera list unavailable";
+        return;
+      }
+      const data = await res.json();
+      const cameras = Array.isArray(data.cameras) ? data.cameras : [];
+      this.audioCameraList.textContent = "";
+      if (cameras.length === 0) {
+        this.audioCameraList.textContent = "No cameras configured";
+        return;
+      }
+      cameras.forEach((cam) => {
+        const card = document.createElement("div");
+        card.className = "camera-notification-card";
+        const header = document.createElement("div");
+        header.className = "cam-notif-header";
+        const title = document.createElement("div");
+        title.className = "cam-notif-title";
+        title.textContent = cam.name || cam.id;
+        header.appendChild(title);
+        const flags = document.createElement("div");
+        flags.className = "cam-notif-flags";
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = cam.audio_classification_enabled !== false;
+        const text = document.createElement("span");
+        text.textContent = "Acoustic classification";
+        label.appendChild(checkbox);
+        label.appendChild(text);
+        flags.appendChild(label);
+        const status = document.createElement("div");
+        status.className = "cam-notif-status";
+        checkbox.addEventListener("change", () => {
+          void (async () => {
+            const result = await this.saveCameraAudioSetting(cam, checkbox.checked);
+            if (result && result.ok) {
+              status.textContent = "Saved";
+              status.classList.remove("is-error");
+            } else {
+              status.textContent = "Couldn't save";
+              status.classList.add("is-error");
+              checkbox.checked = !checkbox.checked;
+            }
+          })();
+        });
+        card.appendChild(header);
+        card.appendChild(flags);
+        card.appendChild(status);
+        this.audioCameraList.appendChild(card);
+      });
+    } catch (_err) {
+      this.audioCameraList.textContent = "Camera list unavailable";
+    }
+  }
+
+  async saveCameraAudioSetting(cam, enabled) {
+    const payload = buildCameraSettingsPayload({ audioClassificationEnabled: enabled });
+    return runMutation({
+      label: `Save audio setting for ${cam.name || cam.id}`,
+      path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
+      options: {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
   }
 
   async loadFaces() {

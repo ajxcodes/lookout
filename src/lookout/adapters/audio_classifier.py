@@ -8,8 +8,10 @@ capability reports an explicit unavailable reason and returns an empty label.
 from __future__ import annotations
 
 import csv
+import math
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +26,10 @@ __all__ = [
     "AUDIOSET_LABEL_ALIASES",
     "OnnxYamnetModel",
     "YamnetAudioClassifierAdapter",
+    "YamnetValidation",
+    "load_class_map",
     "resolve_acoustic_category",
+    "validate_yamnet_pair",
 ]
 
 # AudioSet display-name -> Lookout taxonomy. Most-specific tokens come first so
@@ -45,6 +50,8 @@ AUDIOSET_LABEL_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 _UNSUPPORTED_SUFFIXES = (".tflite",)
+_SUPPORTED_SUFFIXES = (".onnx",)
+_TFLITE_SIGNATURE = b"TFL3"
 
 
 def audioset_label(display_name: str) -> str:
@@ -56,11 +63,18 @@ def audioset_label(display_name: str) -> str:
     return "other"
 
 
-def _load_class_map(class_map_path: str) -> tuple[str, ...]:
-    """Load the YAMNet class map CSV ``display_name`` column."""
+def load_class_map(class_map_path: str) -> tuple[str, ...]:
+    """Load the YAMNet class map CSV ``display_name`` column.
+
+    A non-UTF-8 file is reported as an invalid class map rather than escaping
+    as an undecodable ``UnicodeDecodeError`` into a request handler.
+    """
     path = resolve_model_path(class_map_path)
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.reader(handle))
+    try:
+        with path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.reader(handle))
+    except UnicodeDecodeError as exc:
+        raise csv.Error("class map is not valid UTF-8") from exc
     names: list[str] = []
     for index, row in enumerate(rows):
         if not row:
@@ -70,6 +84,61 @@ def _load_class_map(class_map_path: str) -> tuple[str, ...]:
             continue
         names.append(display.strip())
     return tuple(names)
+
+
+# Compatibility alias for the previous private helper.
+_load_class_map = load_class_map
+
+
+@dataclass(frozen=True)
+class YamnetValidation:
+    """One immutable result from validating a YAMNet model/class-map pair."""
+
+    valid: bool
+    reason: str | None = None
+    detail: str = ""
+    class_count: int | None = None
+    smoke_label: str | None = None
+    smoke_confidence: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the validation result for the settings API."""
+        return {
+            "valid": self.valid,
+            "reason": self.reason,
+            "detail": self.detail,
+            "class_count": self.class_count,
+            "smoke_label": self.smoke_label,
+            "smoke_confidence": self.smoke_confidence,
+        }
+
+
+def _invalid_validation(
+    reason: str,
+    detail: str,
+    *,
+    class_count: int | None = None,
+) -> YamnetValidation:
+    return YamnetValidation(
+        valid=False,
+        reason=reason,
+        detail=detail,
+        class_count=class_count,
+    )
+
+
+def _model_class_count(model: Any) -> int | None:
+    """Return the model's declared output width without trusting the class map."""
+    output_count = getattr(model, "output_class_count", None)
+    if isinstance(output_count, int) and output_count > 0:
+        return output_count
+    class_names = getattr(model, "class_names", None)
+    if class_names:
+        try:
+            return len(class_names)
+        except TypeError:  # pragma: no cover - defensive duck typing
+            return None
+    return None
 
 
 class OnnxYamnetModel:
@@ -87,6 +156,7 @@ class OnnxYamnetModel:
         self.available = False
         self.unavailable_reason: str | None = None
         self.class_names: tuple[str, ...] = ()
+        self.output_class_count: int | None = None
         self._session: Any = None
         self._input_name: str | None = None
         self._input_shape: list[Any] = []
@@ -132,6 +202,12 @@ class OnnxYamnetModel:
             meta = self._session.get_inputs()[0]
             self._input_name = str(getattr(meta, "name", "input"))
             self._input_shape = list(getattr(meta, "shape", []) or [])
+            outputs = self._session.get_outputs()
+            output_shape = list(getattr(outputs[0], "shape", []) or []) if outputs else []
+            if output_shape:
+                last = output_shape[-1]
+                if isinstance(last, int) and last > 0:
+                    self.output_class_count = last
         except Exception:  # noqa: BLE001 - a failed load is a capability state
             self._session = None
             self.unavailable_reason = "model_load_failed"
@@ -204,6 +280,135 @@ class _SessionYamnetModel:
         return list(array.reshape(-1, len(self.class_names)).tolist())
 
 
+def validate_yamnet_pair(
+    model_path: str | Path,
+    class_map_path: str | Path,
+    *,
+    sample_rate: int = 16000,
+    model_factory: Callable[[str, str, int], Any] | None = None,
+) -> YamnetValidation:
+    """Validate one ONNX YAMNet model plus AudioSet class map before activation.
+
+    The checks deliberately run in a safe order: existence, extension, a
+    TensorFlow-Lite content signature, class-map parse/count, model load, output
+    class-count parity, and one zero-signal smoke inference. Every failure maps
+    to a named reason the settings API can report without exposing file bytes.
+    """
+    model = resolve_model_path(str(model_path))
+    if not model.is_file():
+        return _invalid_validation("model_not_found", f"Model file not found at {model}")
+    if model.suffix.lower() not in _SUPPORTED_SUFFIXES:
+        return _invalid_validation(
+            "model_format_unsupported",
+            "Only .onnx YAMNet models are supported; export the model to ONNX",
+        )
+    try:
+        with model.open("rb") as handle:
+            head = handle.read(512)
+    except OSError as exc:
+        return _invalid_validation("model_load_failed", f"Could not read the model file: {exc}")
+    if _TFLITE_SIGNATURE in head:
+        return _invalid_validation(
+            "model_format_unsupported",
+            "TensorFlow Lite models are not supported; export the model to ONNX",
+        )
+
+    class_map = resolve_model_path(str(class_map_path))
+    if not class_map.is_file():
+        return _invalid_validation(
+            "class_map_not_found", f"Class map file not found at {class_map}"
+        )
+    try:
+        class_names = load_class_map(str(class_map_path))
+    except FileNotFoundError:
+        return _invalid_validation("class_map_not_found", "Class map file not found")
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return _invalid_validation("class_map_invalid", "Class map CSV could not be parsed")
+    if not class_names:
+        return _invalid_validation("class_map_invalid", "Class map is empty")
+    class_count = len(class_names)
+
+    factory = model_factory or OnnxYamnetModel
+    try:
+        candidate = factory(str(model), str(class_map), sample_rate)
+    except FileNotFoundError:
+        return _invalid_validation(
+            "class_map_not_found", "Class map file not found", class_count=class_count
+        )
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return _invalid_validation(
+            "class_map_invalid", "Class map CSV could not be parsed", class_count=class_count
+        )
+    except Exception:  # noqa: BLE001 - a failed load is a capability state
+        return _invalid_validation(
+            "model_load_failed", "The model could not be loaded", class_count=class_count
+        )
+
+    unavailable_reason = getattr(candidate, "unavailable_reason", None)
+    if not bool(getattr(candidate, "available", True)):
+        return _invalid_validation(
+            str(unavailable_reason or "model_load_failed"),
+            "The model is not available",
+            class_count=class_count,
+        )
+
+    output_count = _model_class_count(candidate)
+    if output_count is not None and output_count != class_count:
+        return _invalid_validation(
+            "class_map_model_mismatch",
+            f"The model outputs {output_count} classes but the class map has {class_count}",
+            class_count=class_count,
+        )
+
+    try:
+        rows = candidate.infer([0.0] * int(sample_rate))
+    except Exception:  # noqa: BLE001 - inference failure is a validation result
+        return _invalid_validation(
+            "model_inference_failed",
+            "Smoke inference failed",
+            class_count=class_count,
+        )
+    if not rows:
+        return _invalid_validation(
+            "model_inference_failed",
+            "Smoke inference returned no scores",
+            class_count=class_count,
+        )
+    row = list(rows[0])
+    if len(row) != class_count:
+        return _invalid_validation(
+            "model_output_invalid",
+            f"The model returned {len(row)} scores for {class_count} classes",
+            class_count=class_count,
+        )
+    try:
+        scores = [float(value) for value in row]
+    except (TypeError, ValueError):
+        return _invalid_validation(
+            "model_output_invalid",
+            "The model returned non-numeric scores",
+            class_count=class_count,
+        )
+    if not all(math.isfinite(value) for value in scores):
+        return _invalid_validation(
+            "model_output_invalid",
+            "The model returned non-finite scores",
+            class_count=class_count,
+        )
+
+    best = max(range(len(scores)), key=scores.__getitem__)
+    label = audioset_label(class_names[best])
+    confidence = scores[best]
+    return YamnetValidation(
+        valid=True,
+        reason=None,
+        detail=f"validated {class_count} classes; smoke label {label} ({confidence:.2f})",
+        class_count=class_count,
+        smoke_label=label,
+        smoke_confidence=confidence,
+    )
+
+
 class YamnetAudioClassifierAdapter(AudioClassifierPort):
     """Egress adapter executing YAMNet acoustic event classification on waveforms."""
 
@@ -214,10 +419,12 @@ class YamnetAudioClassifierAdapter(AudioClassifierPort):
         model: Any | None = None,
         session: Any | None = None,
         class_names: Sequence[str] | None = None,
+        model_factory: Callable[[str, str, int], Any] | None = None,
     ) -> None:
         self.config = config or AudioClassifierConfig()
         self._classifier = classifier
         self._model: Any = model
+        self._model_factory = model_factory
         self._available = True
         self._unavailable_reason: str | None = None
 
@@ -229,6 +436,17 @@ class YamnetAudioClassifierAdapter(AudioClassifierPort):
             return
         if self._model is None and session is not None:
             self._model = _SessionYamnetModel(session, class_names or ())
+        if self._model is None and self._model_factory is not None:
+            try:
+                self._model = self._model_factory(
+                    self.config.model_path,
+                    self.config.class_map_path,
+                    self.config.sample_rate,
+                )
+            except Exception:  # noqa: BLE001 - a failed factory is a capability state
+                self._available = False
+                self._unavailable_reason = "model_load_failed"
+                return
         if self._model is None:
             self._model = OnnxYamnetModel(
                 self.config.model_path,
@@ -251,6 +469,7 @@ class YamnetAudioClassifierAdapter(AudioClassifierPort):
             "class_map_path": self.config.class_map_path,
             "backend": "onnx",
             "sample_rate": self.config.sample_rate,
+            "class_count": _model_class_count(self._model),
         }
 
     async def classify_audio(self, audio_bytes: bytes) -> tuple[str, float, InferenceProvenance]:

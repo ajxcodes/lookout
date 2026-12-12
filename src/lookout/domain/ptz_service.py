@@ -414,6 +414,11 @@ class PtzControlService:
             camera.detection_clip_seconds = float(raw_clip) if raw_clip is not None else None
         if "detection_ai_enabled" in settings and settings["detection_ai_enabled"] is not None:
             camera.detection_ai_enabled = bool(settings["detection_ai_enabled"])
+        if "audio_classification_enabled" in settings:
+            raw_audio_enabled = settings["audio_classification_enabled"]
+            camera.audio_classification_enabled = (
+                bool(raw_audio_enabled) if raw_audio_enabled is not None else None
+            )
         if "icon" in settings:
             raw_icon = settings["icon"]
             value = raw_icon.strip() if isinstance(raw_icon, str) else ""

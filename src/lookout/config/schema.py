@@ -347,6 +347,13 @@ class CameraConfig(BaseModel):
             "(None inherits transcode.record_audio)"
         ),
     )
+    audio_classification_enabled: bool | None = Field(
+        default=None,
+        description=(
+            "Whether acoustic classification runs for this camera; None inherits the global "
+            "audio_classifier.enabled switch. Independent of record_audio."
+        ),
+    )
     timestamp_overlay: bool | None = Field(
         default=None,
         description="Whether to render session timestamp overlay (auto-enabled for Ring)",

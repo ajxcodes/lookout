@@ -1,14 +1,30 @@
 """REST API endpoints for runtime settings, AI cascade switching, and face gallery."""
 
+import asyncio
 import logging
+import os
 import shutil
+from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from lookout.adapters.ntfy import SUPPORTED_NOTIFICATION_TARGET_TYPES, redact_destination
+from lookout.adapters.web.audio_provisioning import (
+    ALLOWED_CLASS_MAP_SUFFIXES,
+    ALLOWED_MODEL_SUFFIXES,
+    MAX_CLASS_MAP_BYTES,
+    MAX_MODEL_BYTES,
+    UPLOAD_CHUNK_SIZE,
+    AudioModelProvisioner,
+    AudioProvisioningError,
+    file_sha256,
+)
 from lookout.adapters.web.entity_catalog import (
     ENTITY_PHOTO_CHUNK_SIZE,
     ENTITY_PHOTO_EXTENSIONS,
@@ -29,6 +45,7 @@ from lookout.config.schema import (
     NotificationControlsConfig,
     NotificationTargetConfig,
 )
+from lookout.domain.models import EventCategory
 from lookout.media_paths import reference_media_url, resolve_entity_reference
 from lookout.providers.config_io import (
     ConfigWriteError,
@@ -79,6 +96,213 @@ def _media_root(request: Request) -> Path:
     return Path("./data")
 
 
+def _audio_provisioning_guard(request: Request) -> None:
+    """Apply the same optional API-key guard used by the camera settings routes."""
+    from lookout.adapters.web.routes.cameras import _require_optional_api_key
+
+    _require_optional_api_key(request)
+
+
+def _audio_provisioner(request: Request) -> AudioModelProvisioner:
+    provisioner = getattr(request.app.state, "audio_provisioner", None)
+    if not isinstance(provisioner, AudioModelProvisioner):
+        raise HTTPException(status_code=503, detail="Audio model provisioning is unavailable")
+    return provisioner
+
+
+def _audio_config(config: Any) -> AudioClassifierConfig:
+    audio_config = getattr(config, "audio_classifier", None)
+    if not isinstance(audio_config, AudioClassifierConfig):
+        audio_config = AudioClassifierConfig()
+        config.audio_classifier = audio_config
+    return audio_config
+
+
+def _audio_categories_payload(audio_config: AudioClassifierConfig) -> dict[str, str | None]:
+    return {
+        label: (category.value if category is not None else None)
+        for label, category in audio_config.sound_label_categories.items()
+    }
+
+
+def _audio_config_snapshot(audio_config: AudioClassifierConfig) -> dict[str, Any]:
+    return {
+        "enabled": audio_config.enabled,
+        "model_path": audio_config.model_path,
+        "class_map_path": audio_config.class_map_path,
+        "confidence_threshold": audio_config.confidence_threshold,
+        "sample_rate": audio_config.sample_rate,
+        "sound_label_categories": _audio_categories_payload(audio_config),
+    }
+
+
+def _audio_capability(request: Request) -> dict[str, Any]:
+    classifier = getattr(request.app.state, "audio_classifier", None)
+    status_fn = getattr(classifier, "status", None)
+    status = None
+    if callable(status_fn):
+        try:
+            status = status_fn()
+        except Exception:  # noqa: BLE001 - capability reporting is best effort
+            status = None
+    if not isinstance(status, dict):
+        status = {"available": False, "reason": "audio_classifier_missing"}
+    return status
+
+
+def _audio_provisioning_snapshot(
+    request: Request, audio_config: AudioClassifierConfig
+) -> dict[str, Any]:
+    provisioner = getattr(request.app.state, "audio_provisioner", None)
+    last_validation = getattr(request.app.state, "audio_validation", None)
+    payload: dict[str, Any] = {
+        "model_dir": None,
+        "resolved_model_path": None,
+        "resolved_class_map_path": None,
+        "model_exists": False,
+        "class_map_exists": False,
+        "allowed_model_extensions": list(ALLOWED_MODEL_SUFFIXES),
+        "allowed_class_map_extensions": list(ALLOWED_CLASS_MAP_SUFFIXES),
+        "max_model_bytes": MAX_MODEL_BYTES,
+        "max_class_map_bytes": MAX_CLASS_MAP_BYTES,
+        "last_validation": last_validation if isinstance(last_validation, dict) else None,
+    }
+    if not isinstance(provisioner, AudioModelProvisioner):
+        return payload
+    payload["model_dir"] = str(provisioner.model_dir)
+    try:
+        resolved_model = provisioner.resolved_path(audio_config.model_path)
+        resolved_class_map = provisioner.resolved_path(audio_config.class_map_path)
+        payload["resolved_model_path"] = str(resolved_model)
+        payload["resolved_class_map_path"] = str(resolved_class_map)
+        payload["model_exists"] = resolved_model.is_file()
+        payload["class_map_exists"] = resolved_class_map.is_file()
+    except (OSError, ValueError):
+        pass
+    return payload
+
+
+_TOO_LARGE_REASONS = frozenset({"model_too_large", "class_map_too_large"})
+
+
+def _audio_error(reason: str, detail: str) -> JSONResponse:
+    status_code = 413 if reason in _TOO_LARGE_REASONS else 422
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "valid": False,
+            "reason": reason,
+            "detail": detail,
+            "class_count": None,
+            "smoke_label": None,
+            "smoke_confidence": None,
+        },
+    )
+
+
+def _upload_suffix(upload: UploadFile) -> str:
+    return Path(upload.filename or "").suffix.lower()
+
+
+async def _stream_upload(
+    upload: UploadFile,
+    target: Path,
+    limit: int,
+    reason: str,
+) -> None:
+    """Stream one upload into staging with a running byte count."""
+    declared = getattr(upload, "size", None)
+    if isinstance(declared, int) and declared > limit:
+        raise AudioProvisioningError(reason, f"File exceeds the {limit}-byte limit")
+    total = 0
+    with target.open("wb") as handle:
+        while True:
+            chunk = await upload.read(UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise AudioProvisioningError(reason, f"File exceeds the {limit}-byte limit")
+            handle.write(chunk)
+    os.chmod(target, 0o600)
+
+
+async def _activate_audio_pair(
+    request: Request,
+    config: Any,
+    audio_config: AudioClassifierConfig,
+    provisioner: AudioModelProvisioner,
+    model_value: str,
+    class_map_value: str,
+    validation: Any,
+) -> Any:
+    """Persist one validated pair, rebind live, and roll back on failure."""
+    from lookout.adapters.web.app import rebind_audio_classifier
+
+    previous_model = audio_config.model_path
+    previous_class_map = audio_config.class_map_path
+    audio_config.model_path = model_value
+    audio_config.class_map_path = class_map_value
+    try:
+        await run_in_threadpool(_persist_config, request, config)
+    except HTTPException as exc:
+        audio_config.model_path = previous_model
+        audio_config.class_map_path = previous_class_map
+        return _audio_error("config_write_failed", str(exc.detail))
+
+    try:
+        await run_in_threadpool(rebind_audio_classifier, request.app)
+    except Exception as exc:  # noqa: BLE001 - activation failure rolls back
+        audio_config.model_path = previous_model
+        audio_config.class_map_path = previous_class_map
+        with suppress(Exception):
+            await run_in_threadpool(_persist_config, request, config)
+            await run_in_threadpool(rebind_audio_classifier, request.app)
+        return _audio_error("model_load_failed", f"The model could not be activated: {exc}")
+
+    status = _audio_capability(request)
+    if audio_config.enabled and not status.get("available", False):
+        audio_config.model_path = previous_model
+        audio_config.class_map_path = previous_class_map
+        with suppress(Exception):
+            await run_in_threadpool(_persist_config, request, config)
+            await run_in_threadpool(rebind_audio_classifier, request.app)
+        return _audio_error(
+            str(status.get("reason") or "model_load_failed"),
+            "The rebound classifier is unavailable",
+        )
+
+    record = validation.to_dict()
+    record["checked_at"] = datetime.now(UTC).isoformat()
+    record["model_path"] = model_value
+    record["class_map_path"] = class_map_value
+    request.app.state.audio_validation = record
+    provisioner.write_last_validation(record)
+    return {
+        "status": "ok",
+        "validation": record,
+        "config": _audio_config_snapshot(audio_config),
+        "capability": status,
+    }
+
+
+class AudioControlsRequest(BaseModel):
+    """Global acoustic controls; model paths are changed only by provisioning."""
+
+    enabled: bool | None = None
+    confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    sound_label_categories: dict[str, EventCategory | None] | None = None
+
+
+class AudioModelSelectRequest(BaseModel):
+    """Select a pair of existing basenames from the model directory."""
+
+    model_file: str = Field(..., description="Existing model basename inside the model directory")
+    class_map_file: str = Field(
+        ..., description="Existing class-map basename inside the model directory"
+    )
+
+
 @router.get("/settings/audio")
 async def get_audio_settings(request: Request) -> dict[str, Any]:
     """Report the configured acoustic classifier and its real capability state."""
@@ -86,25 +310,221 @@ async def get_audio_settings(request: Request) -> dict[str, Any]:
     audio_config = getattr(config, "audio_classifier", None)
     if not isinstance(audio_config, AudioClassifierConfig):
         audio_config = AudioClassifierConfig()
-    snapshot = {
-        "enabled": audio_config.enabled,
-        "model_path": audio_config.model_path,
-        "class_map_path": audio_config.class_map_path,
-        "confidence_threshold": audio_config.confidence_threshold,
-        "sample_rate": audio_config.sample_rate,
+    status = _audio_capability(request)
+    return {
+        "config": _audio_config_snapshot(audio_config),
+        "status": status,
+        "provisioning": _audio_provisioning_snapshot(request, audio_config),
     }
-    classifier = getattr(request.app.state, "audio_classifier", None)
-    status_fn = getattr(classifier, "status", None)
-    if callable(status_fn):
+
+
+@router.put("/settings/audio")
+async def update_audio_controls(payload: AudioControlsRequest, request: Request) -> dict[str, Any]:
+    """Persist global acoustic controls and rebind the classifier live."""
+    from lookout.adapters.web.app import rebind_audio_classifier
+
+    _audio_provisioning_guard(request)
+    config = _require_config(request)
+    audio_config = _audio_config(config)
+    previous = (
+        audio_config.enabled,
+        audio_config.confidence_threshold,
+        dict(audio_config.sound_label_categories),
+    )
+    if payload.enabled is not None:
+        audio_config.enabled = payload.enabled
+    if payload.confidence_threshold is not None:
+        audio_config.confidence_threshold = payload.confidence_threshold
+    if payload.sound_label_categories is not None:
+        audio_config.sound_label_categories = dict(payload.sound_label_categories)
+    try:
+        await run_in_threadpool(_persist_config, request, config)
+    except HTTPException:
+        (
+            audio_config.enabled,
+            audio_config.confidence_threshold,
+            previous_categories,
+        ) = previous
+        audio_config.sound_label_categories = previous_categories
+        raise
+    await run_in_threadpool(rebind_audio_classifier, request.app)
+    return {
+        "status": "ok",
+        "config": _audio_config_snapshot(audio_config),
+        "capability": _audio_capability(request),
+    }
+
+
+@router.post("/settings/audio/model/validate")
+async def validate_audio_model(
+    request: Request,
+    model: Annotated[UploadFile | None, File()] = None,
+    class_map: Annotated[UploadFile | None, File()] = None,
+) -> Any:
+    """Dry-run the pair validation; never mutates config or installed files."""
+    _audio_provisioning_guard(request)
+    config = _require_config(request)
+    audio_config = _audio_config(config)
+    provisioner = _audio_provisioner(request)
+    factory = getattr(request.app.state, "audio_model_factory", None)
+
+    if model is None and class_map is None:
+        validation = await run_in_threadpool(
+            provisioner.validate,
+            audio_config.model_path,
+            audio_config.class_map_path,
+            sample_rate=audio_config.sample_rate,
+            model_factory=factory,
+        )
+        return JSONResponse(
+            status_code=200 if validation.valid else 422,
+            content=validation.to_dict(),
+        )
+    if model is None or class_map is None:
+        return _audio_error(
+            "class_map_not_found" if model is not None else "model_not_found",
+            "Both a model and a class map are required",
+        )
+    if _upload_suffix(model) not in ALLOWED_MODEL_SUFFIXES:
+        return _audio_error("model_format_unsupported", "Only .onnx YAMNet models are supported")
+    if _upload_suffix(class_map) not in ALLOWED_CLASS_MAP_SUFFIXES:
+        return _audio_error("class_map_invalid", "Class maps must be .csv files")
+
+    staging = provisioner.new_staging()
+    try:
+        staged_model = staging / "model.onnx"
+        staged_class_map = staging / "class_map.csv"
         try:
-            status = status_fn()
-        except Exception:  # noqa: BLE001 - capability reporting is best effort
-            status = None
-    else:
-        status = None
-    if not isinstance(status, dict):
-        status = {"available": False, "reason": "audio_classifier_missing"}
-    return {"config": snapshot, "status": status}
+            await _stream_upload(model, staged_model, MAX_MODEL_BYTES, "model_too_large")
+            await _stream_upload(
+                class_map, staged_class_map, MAX_CLASS_MAP_BYTES, "class_map_too_large"
+            )
+        except AudioProvisioningError as exc:
+            return _audio_error(exc.reason, exc.detail)
+        validation = await run_in_threadpool(
+            provisioner.validate,
+            staged_model,
+            staged_class_map,
+            sample_rate=audio_config.sample_rate,
+            model_factory=factory,
+        )
+        return JSONResponse(
+            status_code=200 if validation.valid else 422,
+            content=validation.to_dict(),
+        )
+    finally:
+        provisioner.cleanup(staging)
+
+
+@router.post("/settings/audio/model")
+async def upload_audio_model(
+    request: Request,
+    model: Annotated[UploadFile, File(...)],
+    class_map: Annotated[UploadFile | None, File()] = None,
+) -> Any:
+    """Validate, install, activate, and persist one ONNX model plus class map."""
+    _audio_provisioning_guard(request)
+    config = _require_config(request)
+    audio_config = _audio_config(config)
+    provisioner = _audio_provisioner(request)
+    if _upload_suffix(model) not in ALLOWED_MODEL_SUFFIXES:
+        return _audio_error("model_format_unsupported", "Only .onnx YAMNet models are supported")
+    if class_map is None:
+        return _audio_error("class_map_not_found", "A class map CSV file is required")
+    if _upload_suffix(class_map) not in ALLOWED_CLASS_MAP_SUFFIXES:
+        return _audio_error("class_map_invalid", "Class maps must be .csv files")
+
+    lock = getattr(request.app.state, "audio_provisioning_lock", None)
+    if isinstance(lock, asyncio.Lock):
+        async with lock:
+            return await _handle_audio_upload(
+                request, config, audio_config, provisioner, model, class_map
+            )
+    return await _handle_audio_upload(request, config, audio_config, provisioner, model, class_map)
+
+
+async def _handle_audio_upload(
+    request: Request,
+    config: Any,
+    audio_config: AudioClassifierConfig,
+    provisioner: AudioModelProvisioner,
+    model: UploadFile,
+    class_map: UploadFile,
+) -> Any:
+    staging = provisioner.new_staging()
+    try:
+        staged_model = staging / "model.onnx"
+        staged_class_map = staging / "class_map.csv"
+        try:
+            await _stream_upload(model, staged_model, MAX_MODEL_BYTES, "model_too_large")
+            await _stream_upload(
+                class_map, staged_class_map, MAX_CLASS_MAP_BYTES, "class_map_too_large"
+            )
+        except AudioProvisioningError as exc:
+            return _audio_error(exc.reason, exc.detail)
+        validation = await run_in_threadpool(
+            provisioner.validate,
+            staged_model,
+            staged_class_map,
+            sample_rate=audio_config.sample_rate,
+            model_factory=getattr(request.app.state, "audio_model_factory", None),
+        )
+        if not validation.valid:
+            return JSONResponse(status_code=422, content=validation.to_dict())
+        try:
+            hashes = {
+                "model": await run_in_threadpool(file_sha256, staged_model),
+                "class_map": await run_in_threadpool(file_sha256, staged_class_map),
+            }
+            model_value, class_map_value = provisioner.install(
+                staged_model, staged_class_map, hashes
+            )
+        except AudioProvisioningError as exc:
+            return _audio_error(exc.reason, exc.detail)
+        return await _activate_audio_pair(
+            request,
+            config,
+            audio_config,
+            provisioner,
+            model_value,
+            class_map_value,
+            validation,
+        )
+    finally:
+        provisioner.cleanup(staging)
+
+
+@router.post("/settings/audio/model/select")
+async def select_audio_model(payload: AudioModelSelectRequest, request: Request) -> Any:
+    """Select an existing model/class-map pair, validating before persisting it."""
+    _audio_provisioning_guard(request)
+    config = _require_config(request)
+    audio_config = _audio_config(config)
+    provisioner = _audio_provisioner(request)
+    try:
+        model_path, class_map_path = await run_in_threadpool(
+            provisioner.select, payload.model_file, payload.class_map_file
+        )
+    except AudioProvisioningError as exc:
+        return _audio_error(exc.reason, exc.detail)
+    validation = await run_in_threadpool(
+        provisioner.validate,
+        model_path,
+        class_map_path,
+        sample_rate=audio_config.sample_rate,
+        model_factory=getattr(request.app.state, "audio_model_factory", None),
+    )
+    if not validation.valid:
+        return JSONResponse(status_code=422, content=validation.to_dict())
+    return await _activate_audio_pair(
+        request,
+        config,
+        audio_config,
+        provisioner,
+        provisioner.config_value(model_path.name),
+        provisioner.config_value(class_map_path.name),
+        validation,
+    )
 
 
 @router.get("/settings/ai-mode")
