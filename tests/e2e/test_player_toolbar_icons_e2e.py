@@ -36,6 +36,7 @@ GEOMETRY_PROBE = """() => {
     return {
       id: el.id,
       x: r.x,
+      y: r.y,
       width: r.width,
       height: r.height,
       clientWidth: el.clientWidth,
@@ -47,9 +48,56 @@ GEOMETRY_PROBE = """() => {
       justifyContent: style.justifyContent,
     };
   });
+  const barRect = bar.getBoundingClientRect();
+  const barStyle = getComputedStyle(bar);
+  const childBoxes = [...bar.children]
+    .map((el) => el.getBoundingClientRect())
+    .filter((r) => r.width > 0 && r.height > 0)
+    .sort((a, b) => a.top - b.top);
+  // Bar children lay out on flex lines; a wrapped line sits at least the
+  // 32 px target row away from the previous one, while vertically centred
+  // children on the same line differ by only a few px.
+  const lineTops = [];
+  for (const child of childBoxes) {
+    if (!lineTops.length || child.top - lineTops[lineTops.length - 1] > 16) {
+      lineTops.push(child.top);
+    }
+  }
+  const revealEl = document.querySelector('#focus-reveal-controls-btn');
+  let reveal = null;
+  if (revealEl) {
+    const rr = revealEl.getBoundingClientRect();
+    const rs = getComputedStyle(revealEl);
+    if (rr.width > 0 && rr.height > 0 && rs.display !== 'none'
+        && rs.visibility !== 'hidden' && !revealEl.closest('[hidden]')) {
+      revealEl.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      const r = revealEl.getBoundingClientRect();
+      const pseudo = getComputedStyle(revealEl, '::before');
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      reveal = {
+        id: revealEl.id,
+        width: r.width,
+        height: r.height,
+        clientWidth: revealEl.clientWidth,
+        clientHeight: revealEl.clientHeight,
+        glyphWidth: parseFloat(pseudo.width) || 0,
+        glyphHeight: parseFloat(pseudo.height) || 0,
+        centred: hit === revealEl || revealEl.contains(hit),
+      };
+    }
+  }
   return {
-    barHeight: bar.getBoundingClientRect().height,
+    barHeight: barRect.height,
+    barPaddingTop: parseFloat(barStyle.paddingTop) || 0,
+    barPaddingBottom: parseFloat(barStyle.paddingBottom) || 0,
+    barBorderBottom: parseFloat(barStyle.borderBottomWidth) || 0,
+    contentTop: childBoxes.length ? Math.min(...childBoxes.map((r) => r.top)) : barRect.top,
+    contentBottom: childBoxes.length
+      ? Math.max(...childBoxes.map((r) => r.bottom))
+      : barRect.top,
+    contentLines: lineTops.length,
     overflow: document.documentElement.scrollWidth - window.innerWidth,
+    reveal,
     rows,
   };
 }"""
@@ -170,6 +218,34 @@ def test_phone_toolbar_targets_are_44px_squares_and_centred(
     assert len({round(row["width"], 1) for row in rows}) == 1, rows
 
 
+@pytest.mark.parametrize(("width", "height"), [(390, 844), (360, 740), (1280, 900)])
+def test_reveal_control_glyph_fills_its_target_and_is_centred(
+    page: Page, configured_server: dict[str, Any], width: int, height: int
+) -> None:
+    """The overflow/reveal button owns a full-box glyph at every width.
+
+    It is always icon-only, so its pseudo box must equal its content box
+    (``clientWidth`` x ``clientHeight``) regardless of the shared icon rule's
+    ``gap``; a non-zero gap shrinks the 100%/100% pseudo and drifts the ink.
+    """
+    _open_viewer(page, str(configured_server["standalone_base_url"]), width, height)
+    _focus_live(page)
+    page.evaluate("() => window.lookoutApp.setControlsVisible(false)")
+    page.wait_for_function(
+        "() => { const el = document.querySelector('#focus-reveal-controls-btn');"
+        " return el && !el.hidden && getComputedStyle(el).display !== 'none'; }",
+        timeout=5000,
+    )
+    page.wait_for_timeout(150)
+
+    reveal = _geometry(page)["reveal"]
+    assert reveal, f"{width}x{height}: reveal control not measurable"
+    assert abs(reveal["width"] - reveal["height"]) <= 1, reveal
+    assert abs(reveal["glyphWidth"] - reveal["clientWidth"]) <= 1, reveal
+    assert abs(reveal["glyphHeight"] - reveal["clientHeight"]) <= 1, reveal
+    assert reveal["centred"], reveal
+
+
 def test_pause_state_and_maximize_do_not_shift_the_bar(
     page: Page, configured_server: dict[str, Any]
 ) -> None:
@@ -229,13 +305,36 @@ def test_desktop_toolbar_targets_are_32px_and_centred(
     rows = geometry["rows"]
     assert rows, geometry
     assert geometry["overflow"] <= 1, geometry
-    assert 32 <= geometry["barHeight"] <= 48, geometry
     assert len({round(row["height"], 1) for row in rows}) == 1, rows
 
     for row in rows:
         assert abs(row["height"] - 32) <= 0.5, row
         assert row["alignItems"] == "center", row
         assert row["justifyContent"] == "center", row
+        assert row["centred"], row
+
+    # viewer.css documents that above 960px the desktop keeps the full, wrapped
+    # bar. The action strip itself never wraps -- #control-bar-scroll is
+    # `flex-wrap: nowrap` and scrolls -- so every button shares one 32px row,
+    # while other bar children (the time readout) may wrap onto a second line.
+    # Validate that arithmetic instead of assuming a single 32-48px row: the
+    # bar is exactly its content lines (each no taller than the 32px target),
+    # the 8px line gap, its 4px vertical padding, and the 1px bottom border.
+    target = 32
+    line_gap = 8  # .focus-control-overlay `gap: var(--space-xs) var(--space-sm)`
+    padding = geometry["barPaddingTop"] + geometry["barPaddingBottom"]
+    border = geometry["barBorderBottom"]
+    lines = geometry["contentLines"]
+    assert 1 <= lines <= 2, geometry
+    assert len({round(row["y"], 1) for row in rows}) == 1, rows
+
+    content = geometry["contentBottom"] - geometry["contentTop"]
+    assert content <= lines * target + (lines - 1) * line_gap + 0.5, geometry
+    assert abs(geometry["barHeight"] - (content + padding + border)) <= 1, geometry
+    assert geometry["barHeight"] >= target + padding + border - 0.5, geometry
+    assert (
+        geometry["barHeight"] <= lines * target + (lines - 1) * line_gap + padding + border + 0.5
+    ), geometry
 
     assert page.locator("#maximize-btn").text_content().strip() == "⤢ Maximize"
 

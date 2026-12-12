@@ -435,8 +435,12 @@
 }
 
 /* Always-icon-only affordance: the glyph owns the whole target box, so the
-   flex box centres it instead of a baseline inside a line-height. */
+   flex box centres it instead of a baseline inside a line-height. `gap: 0` is
+   load-bearing here too: a non-zero gap leaves a zero-width text item beside
+   the `width: 100%` pseudo, which flex-shrinks the glyph box below the target
+   and knocks the ink off centre. */
 #focus-reveal-controls-btn {
+  gap: 0;
   padding: 0;
   font-size: 0;
 }

@@ -166,6 +166,34 @@ def test_compact_touch_targets_are_44px_squares_with_full_box_glyphs() -> None:
     assert 'data-icon="☰"' in _button_opening(html, 'id="focus-reveal-controls-btn"')
     assert 'data-icon="✕"' in _button_opening(html, 'id="player-story-close"')
 
+    # The always-icon-only reveal affordance sits outside the compact media
+    # block, so it owns its own full-box glyph at every width. `gap: 0` must
+    # override the shared `gap: var(--space-2xs)` group; otherwise the
+    # `width: 100%` pseudo shares the line with a zero-width text item, flex
+    # shrinks it below the content box, and the ink drifts off centre.
+    reveal = next(
+        body
+        for selectors, body in _all_rules(css)
+        if selectors == {"#focus-reveal-controls-btn"} and "font-size: 0" in body
+    )
+    assert "gap: 0" in reveal
+
+    reveal_glyph = next(
+        body
+        for selectors, body in _all_rules(css)
+        if selectors == {"#focus-reveal-controls-btn::before"}
+    )
+    for literal in (
+        "content: attr(data-icon)",
+        "display: inline-flex",
+        "align-items: center",
+        "justify-content: center",
+        "width: 100%",
+        "height: 100%",
+        "line-height: 1",
+    ):
+        assert literal in reveal_glyph, literal
+
 
 def test_desktop_targets_are_32_to_36px_and_state_labels_do_not_reflow() -> None:
     """TR-3 (AC1/AC3): desktop targets are 32px and labels cannot reflow."""
@@ -341,6 +369,24 @@ def test_glyph_box_matches_the_target_box_arithmetic() -> None:
         if ".focus-control-overlay .btn[data-icon]" in selectors and "gap: 0" in body
     )
     assert "gap: 0" in gap_rule
+
+    # Same arithmetic for the always-icon-only reveal button: with `gap: 0`
+    # and a 100%/100% pseudo, the glyph box equals the button's content box
+    # (`clientWidth`/`clientHeight`) at every width, not just the compact bar.
+    reveal = next(
+        body
+        for selectors, body in _all_rules(css)
+        if selectors == {"#focus-reveal-controls-btn"} and "font-size: 0" in body
+    )
+    assert "gap: 0" in reveal
+
+    reveal_glyph = next(
+        body
+        for selectors, body in _all_rules(css)
+        if selectors == {"#focus-reveal-controls-btn::before"}
+    )
+    assert "width: 100%" in reveal_glyph
+    assert "height: 100%" in reveal_glyph
 
     star = [
         body
