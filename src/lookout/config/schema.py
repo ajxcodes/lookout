@@ -233,6 +233,21 @@ class ContinuousRecordingConfig(BaseModel):
         ge=0.0,
         description="Proximity window for cross-source local/provider event dedupe",
     )
+    export_max_range_seconds: int = Field(
+        default=21600,
+        ge=60,
+        description="Maximum duration in seconds for a continuous-recording range export",
+    )
+    export_max_bytes: int = Field(
+        default=4 * 1024**3,
+        ge=1024,
+        description="Maximum source-segment byte budget for a continuous-recording export",
+    )
+    export_retention_hours: int = Field(
+        default=24,
+        ge=1,
+        description="Hours to retain finished continuous-recording exports",
+    )
 
     @model_validator(mode="after")
     def _validate_buffer_coverage(self) -> Self:

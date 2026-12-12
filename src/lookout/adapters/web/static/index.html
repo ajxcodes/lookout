@@ -296,11 +296,22 @@
     <!-- Right Drawer: Taxonomy Filters & Chronological Timeline -->
     <aside class="timeline-section">
       <div class="timeline-section-header">
-        <span class="timeline-section-title">Events</span>
+        <div class="timeline-tabs" role="tablist" aria-label="Timeline views">
+          <button id="events-tab" class="timeline-tab is-active" role="tab" type="button"
+                  aria-selected="true" aria-controls="events-panel" tabindex="0">Events</button>
+          <button id="recordings-tab" class="timeline-tab" role="tab" type="button"
+                  aria-selected="false" aria-controls="recordings-panel" tabindex="-1">Recordings</button>
+        </div>
       </div>
-      <div class="event-search-bar" id="event-search-bar"></div>
-      <div class="filter-bar" id="filter-bar"></div>
-      <div class="timeline-list" id="timeline-list"></div>
+      <div id="events-panel" class="timeline-panel" role="tabpanel" aria-labelledby="events-tab">
+        <div class="event-search-bar" id="event-search-bar"></div>
+        <div class="filter-bar" id="filter-bar"></div>
+        <div class="timeline-list" id="timeline-list"></div>
+      </div>
+      <div id="recordings-panel" class="timeline-panel" role="tabpanel"
+           aria-labelledby="recordings-tab" hidden>
+        <div id="recordings-browser" class="recordings-browser"></div>
+      </div>
     </aside>
   </main>
 

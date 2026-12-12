@@ -1,20 +1,47 @@
-"""REST API endpoints for continuous recordings browsing and attachment."""
+"""REST API endpoints for continuous recordings browsing, export, and attachment."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import inspect
+import re
 import shutil
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from datetime import time as datetime_time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
+
+from lookout.adapters.recording_export import ExportError, RecordingExporter
+from lookout.adapters.recordings_index import InvalidRecordingQuery, collect_segments
+from lookout.adapters.web.helpers import continuous_recording_support
+from lookout.domain.recordings import (
+    SegmentSpan,
+    gaps_between,
+    merge_intervals,
+    select_covering_spans,
+)
+from lookout.media_paths import resolve_relative_media_path
 
 router = APIRouter(tags=["recordings"])
 
+_EXPORT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _config(request: Request) -> Any:
+    return getattr(request.app.state, "config", None)
+
 
 def _base_path(request: Request) -> Path:
-    cfg = getattr(request.app.state, "config", None)
+    cfg = _config(request)
     if cfg is not None and getattr(cfg, "storage", None) is not None:
         return Path(cfg.storage.base_path)
     return Path("./data")
@@ -22,7 +49,7 @@ def _base_path(request: Request) -> Path:
 
 def _allowed_roots(request: Request, base: Path) -> list[Path]:
     roots = [base]
-    cfg = getattr(request.app.state, "config", None)
+    cfg = _config(request)
     if cfg is not None and getattr(cfg, "storage", None) is not None:
         ap = getattr(cfg.storage, "archive_path", None)
         if ap:
@@ -49,38 +76,104 @@ def _recorder(request: Request) -> Any:
     return getattr(request.app.state, "continuous_recorder", None)
 
 
-def _collect_segments(
-    base: Path, camera_id: str | None = None, date: str | None = None
-) -> list[dict[str, Any]]:
-    cont = base / "continuous"
-    if not cont.exists():
-        return []
-    result: list[dict[str, Any]] = []
-    roots = [cont / camera_id] if camera_id else [p for p in cont.iterdir() if p.is_dir()]
-    for root in roots:
-        if not root.exists():
-            continue
-        for seg in root.rglob("*.mp4"):
-            if not seg.is_file():
-                continue
-            rel = seg.relative_to(base).as_posix()
-            if date:
-                # date may be YYYY-MM-DD or YYYY/MM/DD
-                norm = date.replace("-", "/")
-                if norm not in rel and date not in rel:
-                    continue
-            result.append(
-                {
-                    "camera_id": seg.relative_to(cont).parts[0] if cont in seg.parents else None,
-                    "path": rel,
-                    "segment_path": str(seg),
-                    "media_uri": f"/media/{rel}",
-                    "size": seg.stat().st_size,
-                    "mtime": seg.stat().st_mtime,
-                }
-            )
-    result.sort(key=lambda x: x.get("mtime", 0))
-    return result
+def _camera(request: Request, camera_id: str | None) -> Any:
+    cfg = _config(request)
+    if cfg is None or not camera_id:
+        return None
+    for cam in getattr(cfg, "cameras", []) or []:
+        if getattr(cam, "id", None) == camera_id:
+            return cam
+    return None
+
+
+def _continuous_config(request: Request) -> Any:
+    cfg = _config(request)
+    return getattr(cfg, "continuous_recording", None) if cfg is not None else None
+
+
+def _local_midnight(day: datetime) -> datetime:
+    local = day.astimezone()
+    return datetime.combine(local.date(), datetime_time.min).astimezone()
+
+
+def _day_bounds(day: str | None) -> tuple[str | None, datetime, datetime]:
+    if day is None:
+        base = _local_midnight(datetime.now().astimezone())
+        return None, base, base + timedelta(days=1)
+    parsed = datetime.strptime(day, "%Y-%m-%d").astimezone()
+    start = _local_midnight(parsed)
+    return day, start, start + timedelta(days=1)
+
+
+def _recording_info(
+    request: Request, camera_id: str | None, spans: list[SegmentSpan]
+) -> dict[str, Any]:
+    cam = _camera(request, camera_id)
+    continuous = _continuous_config(request)
+    supported = True
+    reason: str | None = None
+    if cam is not None:
+        supported, reason = continuous_recording_support(cam)
+    if cam is not None and getattr(cam, "continuous_recording", None) is not None:
+        enabled = bool(cam.continuous_recording)
+    else:
+        enabled = bool(getattr(continuous, "enabled", False))
+
+    if not supported:
+        state = "unsupported"
+    elif any(span.in_progress for span in spans):
+        state = "recording"
+    elif spans:
+        state = "idle"
+    elif enabled:
+        state = "empty"
+    else:
+        state = "disabled"
+    return {
+        "supported": supported,
+        "enabled": enabled,
+        "state": state,
+        "reason": reason,
+    }
+
+
+def _envelope(request: Request, camera_id: str | None, day: str | None) -> dict[str, Any]:
+    base = _base_path(request)
+    continuous = _continuous_config(request)
+    segment_seconds = int(getattr(continuous, "segment_seconds", 60) or 60)
+    try:
+        spans = collect_segments(
+            base,
+            camera_id=camera_id,
+            day=day,
+            segment_seconds=segment_seconds,
+        )
+    except InvalidRecordingQuery as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    _, day_start, day_end = _day_bounds(day)
+    return {
+        "segments": [span.as_dict() for span in spans],
+        "count": len(spans),
+        "camera_id": camera_id,
+        "date": day,
+        "day_start": day_start.isoformat(),
+        "day_end": day_end.isoformat(),
+        "recording": _recording_info(request, camera_id, spans),
+        "coverage": {
+            "start": day_start.isoformat(),
+            "end": day_end.isoformat(),
+            "intervals": merge_intervals(spans),
+            "gaps": gaps_between(spans),
+            "in_progress": any(span.in_progress for span in spans),
+        },
+        "export": {
+            "max_range_seconds": int(
+                getattr(continuous, "export_max_range_seconds", 21600) or 21600
+            ),
+            "max_bytes": int(getattr(continuous, "export_max_bytes", 4 * 1024**3)),
+        },
+    }
 
 
 class AttachRequest(BaseModel):
@@ -91,6 +184,24 @@ class AttachRequest(BaseModel):
     event_id: str | None = None
     event: str | None = None
     camera_id: str | None = None
+
+
+class ExportRequest(BaseModel):
+    camera_id: str
+    start: datetime
+    end: datetime
+
+
+@dataclass
+class ExportJob:
+    export_id: str
+    camera_id: str
+    start: datetime
+    end: datetime
+    state: str = "running"
+    path: Path | None = None
+    error: str | None = None
+    updated_at: float = field(default_factory=time.time)
 
 
 def _segment_value(body: AttachRequest) -> str | None:
@@ -130,19 +241,269 @@ async def list_segments(
     camera: str | None = None,
     date: str | None = None,
 ) -> dict[str, Any]:
-    base = _base_path(request)
-    cid = camera_id or camera
-    segments = _collect_segments(base, cid, date)
-    return {"segments": segments, "count": len(segments)}
+    return _envelope(request, camera_id or camera, date)
 
 
 @router.get("/recordings/segments/{camera_id}")
 async def list_segments_by_camera(
     request: Request, camera_id: str, date: str | None = None
 ) -> dict[str, Any]:
+    return _envelope(request, camera_id, date)
+
+
+def _exports_dir(request: Request) -> Path:
+    return _base_path(request) / "exports"
+
+
+def _job_registry(request: Request) -> dict[str, ExportJob]:
+    registry = getattr(request.app.state, "recording_exports", None)
+    if registry is None:
+        registry = {}
+        request.app.state.recording_exports = registry
+    return registry
+
+
+def _task_registry(request: Request) -> set[asyncio.Task[Any]]:
+    tasks = getattr(request.app.state, "recording_export_tasks", None)
+    if tasks is None:
+        tasks = set()
+        request.app.state.recording_export_tasks = tasks
+    return tasks
+
+
+def _exporter(request: Request) -> RecordingExporter:
+    override = getattr(request.app.state, "recording_exporter", None)
+    if override is not None:
+        return cast(RecordingExporter, override)
+    cfg = _config(request)
+    continuous = _continuous_config(request)
+    transcode = getattr(cfg, "transcode", None) if cfg is not None else None
     base = _base_path(request)
-    segments = _collect_segments(base, camera_id, date)
-    return {"segments": segments, "count": len(segments)}
+    return RecordingExporter(
+        base_path=base,
+        exports_dir=base / "exports",
+        ffmpeg_path=str(getattr(transcode, "ffmpeg_path", "ffmpeg") or "ffmpeg"),
+        ffprobe_path=str(getattr(transcode, "ffprobe_path", "ffprobe") or "ffprobe"),
+        max_range_seconds=int(getattr(continuous, "export_max_range_seconds", 21600) or 21600),
+        max_bytes=int(getattr(continuous, "export_max_bytes", 4 * 1024**3)),
+        max_threads=int(getattr(transcode, "max_threads", 2) or 2),
+        temp_dir=getattr(transcode, "temp_dir", None),
+    )
+
+
+def _normalise_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.astimezone()
+    return value
+
+
+def _export_filename(camera_id: str, start: datetime) -> str:
+    safe_camera = _SAFE_FILENAME_RE.sub("_", camera_id) or "camera"
+    return f"{safe_camera}_{start.strftime('%Y%m%d_%H%M%S')}.mp4"
+
+
+def _job_payload(request: Request, job: ExportJob) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "export_id": job.export_id,
+        "state": job.state,
+        "camera_id": job.camera_id,
+        "start": job.start.isoformat(),
+        "end": job.end.isoformat(),
+        "status_url": f"/api/recordings/exports/{job.export_id}",
+        "download_url": None,
+        "media_uri": None,
+    }
+    if job.state == "ready":
+        if job.path is None or not job.path.is_file():
+            job.state = "expired"
+            payload["state"] = "expired"
+            payload["detail"] = "Export not found or expired"
+            return payload
+        payload.update(
+            {
+                "media_uri": f"/media/exports/{job.export_id}.mp4",
+                "download_url": f"/api/recordings/exports/{job.export_id}/download",
+                "filename": _export_filename(job.camera_id, job.start),
+                "size": job.path.stat().st_size,
+                "range_seconds": (job.end - job.start).total_seconds(),
+            }
+        )
+    elif job.state == "failed":
+        payload["detail"] = job.error or "Export failed"
+    return payload
+
+
+async def _run_export(
+    request: Request,
+    job: ExportJob,
+    spans: list[SegmentSpan],
+    exporter: RecordingExporter,
+) -> None:
+    try:
+        result = await exporter.export(job.camera_id, spans, job.start, job.end)
+        job.path = result.path
+        job.state = "ready"
+    except ExportError as exc:
+        job.error = exc.detail
+        job.state = "failed"
+    except asyncio.CancelledError:
+        job.error = "Export cancelled"
+        job.state = "failed"
+        raise
+    except Exception as exc:  # noqa: BLE001 - background failure is surfaced to the UI
+        job.error = f"Export failed: {exc}"
+        job.state = "failed"
+    finally:
+        job.updated_at = time.time()
+
+
+@router.post("/recordings/exports", status_code=202)
+async def create_export(request: Request, body: ExportRequest) -> dict[str, Any]:
+    camera_id = body.camera_id
+    cam = _camera(request, camera_id)
+    cfg = _config(request)
+    if cfg is None or cam is None:
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found")
+    supported, reason = continuous_recording_support(cam)
+    if not supported:
+        raise HTTPException(status_code=400, detail=reason or "Unsupported camera")
+
+    start = _normalise_datetime(body.start)
+    end = _normalise_datetime(body.end)
+    if end <= start:
+        raise HTTPException(status_code=400, detail="Export end must be after start")
+
+    continuous = _continuous_config(request)
+    max_range = int(getattr(continuous, "export_max_range_seconds", 21600) or 21600)
+    max_bytes = int(getattr(continuous, "export_max_bytes", 4 * 1024**3))
+    range_seconds = (end - start).total_seconds()
+    if range_seconds > max_range:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Export range is {range_seconds / 3600.0:.1f} h; "
+                f"the configured cap is {max_range} s"
+            ),
+        )
+
+    base = _base_path(request)
+    segment_seconds = int(getattr(continuous, "segment_seconds", 60) or 60)
+    try:
+        all_spans = collect_segments(base, camera_id=camera_id, segment_seconds=segment_seconds)
+    except InvalidRecordingQuery as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    covering = select_covering_spans(all_spans, start, end)
+    if not covering:
+        raise HTTPException(status_code=409, detail="Export range has no continuous recording")
+
+    estimated_bytes = sum(span.size for span in covering)
+    if estimated_bytes > max_bytes:
+        needed_mb = estimated_bytes / (1024 * 1024)
+        budget_mb = max_bytes / (1024 * 1024)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Export needs {estimated_bytes} bytes ({needed_mb:.1f} MB) of "
+                f"source segments; the configured budget is {max_bytes} bytes "
+                f"({budget_mb:.1f} MB)"
+            ),
+        )
+
+    exporter = _exporter(request)
+    if not exporter.available:
+        raise HTTPException(status_code=503, detail="ffmpeg is not available")
+
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None:
+        try:
+            storage_status = storage.get_storage_status()
+            if (
+                storage_status.media_total_bytes + estimated_bytes
+                > storage_status.max_storage_bytes
+            ):
+                raise HTTPException(
+                    status_code=507,
+                    detail="Export would exceed the configured storage quota",
+                )
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001 - quota telemetry is best effort
+            pass
+
+    export_id = uuid.uuid4().hex
+    job = ExportJob(export_id=export_id, camera_id=camera_id, start=start, end=end)
+    _job_registry(request)[export_id] = job
+    task = asyncio.create_task(_run_export(request, job, covering, exporter))
+    _task_registry(request).add(task)
+    task.add_done_callback(_task_registry(request).discard)
+    return _job_payload(request, job)
+
+
+@router.get("/recordings/exports/{export_id}")
+async def export_status(request: Request, export_id: str) -> Any:
+    if not _EXPORT_ID_RE.match(export_id):
+        return JSONResponse(
+            status_code=404,
+            content={"state": "expired", "detail": "Export not found or expired"},
+        )
+    job = _job_registry(request).get(export_id)
+    if job is None:
+        candidate = _exports_dir(request) / f"{export_id}.mp4"
+        if candidate.is_file():
+            return {
+                "export_id": export_id,
+                "state": "ready",
+                "camera_id": None,
+                "start": None,
+                "end": None,
+                "status_url": f"/api/recordings/exports/{export_id}",
+                "download_url": f"/api/recordings/exports/{export_id}/download",
+                "media_uri": f"/media/exports/{export_id}.mp4",
+                "filename": f"{export_id}.mp4",
+                "size": candidate.stat().st_size,
+                "range_seconds": None,
+            }
+        return JSONResponse(
+            status_code=404,
+            content={"state": "expired", "detail": "Export not found or expired"},
+        )
+    return _job_payload(request, job)
+
+
+@router.get("/recordings/exports/{export_id}/download")
+async def export_download(request: Request, export_id: str) -> Any:
+    if not _EXPORT_ID_RE.match(export_id):
+        return JSONResponse(
+            status_code=404,
+            content={"state": "expired", "detail": "Export not found or expired"},
+        )
+    job = _job_registry(request).get(export_id)
+    path = job.path if job is not None and job.path is not None else None
+    if path is None or not path.is_file():
+        path = _exports_dir(request) / f"{export_id}.mp4"
+    if not path.is_file():
+        return JSONResponse(
+            status_code=404,
+            content={"state": "expired", "detail": "Export not found or expired"},
+        )
+    camera_id = job.camera_id if job is not None else "camera"
+    start = job.start if job is not None else datetime.now().astimezone()
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        filename=_export_filename(camera_id, start),
+    )
+
+
+@router.delete("/recordings/exports/{export_id}")
+async def delete_export(request: Request, export_id: str) -> dict[str, Any]:
+    job = _job_registry(request).pop(export_id, None)
+    path = job.path if job is not None and job.path is not None else None
+    if path is None:
+        path = _exports_dir(request) / f"{export_id}.mp4"
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+    return {"state": "deleted"}
 
 
 async def _attach(request: Request, body: AttachRequest) -> Any:
@@ -150,23 +511,28 @@ async def _attach(request: Request, body: AttachRequest) -> Any:
     seg_val = _segment_value(body)
     if not seg_val:
         raise HTTPException(status_code=400, detail="segment_path required")
-    seg_path = Path(seg_val)
-    if not seg_path.is_absolute():
-        # Could be relative media path or relative to base.
-        candidates = [base / seg_val, Path(seg_val), base / seg_val.lstrip("/")]
-        for c in candidates:
-            if c.is_file():
-                seg_path = c
-                break
-    if not seg_path.is_file():
-        # Try media resolver style: strip /media/
+
+    seg_path: Path | None = resolve_relative_media_path(base, seg_val)
+    if seg_path is not None and not seg_path.is_file():
+        seg_path = None
+    if seg_path is None:
+        seg_path = Path(seg_val)
+        if not seg_path.is_absolute():
+            candidates = [base / seg_val, Path(seg_val), base / seg_val.lstrip("/")]
+            for candidate in candidates:
+                if candidate.is_file():
+                    seg_path = candidate
+                    break
+    if seg_path is None:
         cleaned = seg_val
         if cleaned.startswith("/media/"):
             cleaned = cleaned[len("/media/") :]
-        cand = base / cleaned
-        if cand.is_file():
-            seg_path = cand
-    if not seg_path.is_file():
+        candidate = base / cleaned
+        if candidate.is_file():
+            seg_path = candidate
+    if seg_path is not None and not seg_path.is_file():
+        seg_path = None
+    if seg_path is None:
         raise HTTPException(status_code=404, detail="segment not found")
 
     # Prevent directory traversal: resolved path must stay within allowed roots.
@@ -185,20 +551,17 @@ async def _attach(request: Request, body: AttachRequest) -> Any:
             except Exception:
                 event = None
 
-    # Determine destination event media path.
-    events_dir = base / "events"
-    events_dir.mkdir(parents=True, exist_ok=True)
+    event_media_dir = base / "events"
+    event_media_dir.mkdir(parents=True, exist_ok=True)
     dest_name = f"{seg_path.stem}_attached{seg_path.suffix}"
-    # avoid collision
-    i = 1
-    dest = events_dir / dest_name
+    index = 1
+    dest = event_media_dir / dest_name
     while dest.exists():
-        dest = events_dir / f"{seg_path.stem}_attached_{i}{seg_path.suffix}"
-        i += 1
+        dest = event_media_dir / f"{seg_path.stem}_attached_{index}{seg_path.suffix}"
+        index += 1
     shutil.copy2(seg_path, dest)
 
-    media_uri = str(dest)
-    # Also provide /media path? Keep filesystem path to satisfy Path.exists().
+    media_uri = f"/media/events/{dest.name}"
 
     if event is not None:
         event.media_uri = media_uri
@@ -210,7 +573,6 @@ async def _attach(request: Request, body: AttachRequest) -> Any:
                     await res
             except Exception:
                 pass
-        # Return serialized event if possible.
         try:
             from lookout.adapters.web.serialization import serialize_request_event
 
@@ -226,8 +588,7 @@ async def _attach(request: Request, body: AttachRequest) -> Any:
                 "media_uri": media_uri,
             }
 
-    # If no event, create a lightweight response.
-    return {"status": "ok", "media_uri": media_uri, "segment_path": str(seg_path)}
+    return {"status": "ok", "media_uri": media_uri}
 
 
 @router.post("/recordings/attach")

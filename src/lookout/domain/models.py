@@ -172,6 +172,7 @@ class EvictionResult:
     files_deleted: int = 0
     bytes_freed: int = 0
     events_pruned: int = 0
+    exports_deleted: int = 0
 
 
 @dataclass(frozen=True)

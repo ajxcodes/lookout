@@ -11,6 +11,7 @@ import { CategoryFilter } from "./components/filters.js";
 import { EventSearchBar } from "./components/event-search.js";
 import { TimelineList } from "./components/timeline.js";
 import { TimelineScrubber } from "./components/scrubber.js";
+import { RecordingsBrowser } from "./components/recordings-browser.js";
 import { SettingsModal } from "./components/settings-modal.js";
 import { ZoomController } from "./components/zoom-controller.js";
 import { CaptureController } from "./components/capture-controller.js";
@@ -77,6 +78,9 @@ class LookoutApp {
     this.activeCategory = "all";
     this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
     this.viewMode = "grid"; // Default primary main landing view
+    this.timelineTab = "events";
+    this._continuousCoverageCamId = null;
+    this._continuousCoverage = null;
     this.sseEventSource = null;
     this.currentSettingsCamera = null;
     this.focusPrefs = {
@@ -165,6 +169,11 @@ class LookoutApp {
     this.eventSearchBarEl = document.getElementById("event-search-bar");
     this.timelineEl = document.getElementById("timeline-list");
     this.timelineAside = document.querySelector(".timeline-section");
+    this.eventsTab = document.getElementById("events-tab");
+    this.recordingsTab = document.getElementById("recordings-tab");
+    this.eventsPanel = document.getElementById("events-panel");
+    this.recordingsPanel = document.getElementById("recordings-panel");
+    this.recordingsBrowserEl = document.getElementById("recordings-browser");
     this.jumpToEventsBtn = document.getElementById("jump-to-events-btn");
     this.eventsResizeHandle = document.getElementById("events-resize-handle");
     this.scrubberEl = document.getElementById("scrubber-container");
@@ -437,6 +446,16 @@ class LookoutApp {
           this.resolveEventNearTime(selectedTime);
         },
       });
+    }
+
+    if (this.recordingsBrowserEl) {
+      this.recordingsBrowser = new RecordingsBrowser({
+        container: this.recordingsBrowserEl,
+        fetchImpl: apiFetch,
+        onSelectSegment: (segment) => this.playRecordingSegment(segment),
+        onCoverageChange: (payload) => this.setContinuousCoverage(payload),
+      });
+      this._bindTimelineTabs();
     }
 
     this.settingsModal = new SettingsModal({
@@ -1866,6 +1885,103 @@ class LookoutApp {
     if (this.gridDensityControls) this.gridDensityControls.hidden = !isGrid;
   }
 
+  _bindTimelineTabs() {
+    const tabs = [this.eventsTab, this.recordingsTab].filter(Boolean);
+    if (tabs.length === 0) return;
+    const activate = (tab) => {
+      this._selectTimelineTab(tab === this.recordingsTab ? "recordings" : "events");
+    };
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => activate(tab));
+      tab.addEventListener("keydown", (event) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        let nextIndex = index;
+        if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+        else if (event.key === "Home") nextIndex = 0;
+        else if (event.key === "End") nextIndex = tabs.length - 1;
+        const nextTab = tabs[nextIndex];
+        if (nextTab && typeof nextTab.focus === "function") nextTab.focus();
+        activate(nextTab);
+      });
+    });
+  }
+
+  _selectTimelineTab(name) {
+    this.timelineTab = name === "recordings" ? "recordings" : "events";
+    const showRecordings = this.timelineTab === "recordings";
+    if (this.eventsTab) {
+      this.eventsTab.classList.toggle("is-active", !showRecordings);
+      this.eventsTab.setAttribute("aria-selected", String(!showRecordings));
+      this.eventsTab.tabIndex = showRecordings ? -1 : 0;
+    }
+    if (this.recordingsTab) {
+      this.recordingsTab.classList.toggle("is-active", showRecordings);
+      this.recordingsTab.setAttribute("aria-selected", String(showRecordings));
+      this.recordingsTab.tabIndex = showRecordings ? 0 : -1;
+    }
+    if (this.eventsPanel) this.eventsPanel.hidden = showRecordings;
+    if (this.recordingsPanel) this.recordingsPanel.hidden = !showRecordings;
+    if (showRecordings && this.recordingsBrowser) {
+      const cameraId = this.activeCamera ? this.activeCamera.id : null;
+      if (cameraId) {
+        this.recordingsBrowser.setCamera(cameraId);
+        this.recordingsBrowser.refreshCoverage(cameraId);
+      } else {
+        this.recordingsBrowser.render();
+      }
+    }
+  }
+
+  playRecordingSegment(segment) {
+    if (!segment) return;
+    const cameraId = segment.camera_id || (this.activeCamera ? this.activeCamera.id : null);
+    const start = segment.start || "";
+    const item = {
+      id: `continuous-${cameraId}-${String(start).replaceAll(":", "-")}`,
+      camera_id: cameraId,
+      timestamp: start,
+      media_uri: segment.media_uri,
+      media_type: "video",
+      summary: `Continuous recording · ${cameraId}`,
+      metadata: {},
+    };
+    if (this.recordingsBrowser) {
+      this.recordingsBrowser.setSelectedSegment(segment.path || segment.media_uri || null);
+    }
+    this.playEvent(item, { fromRecording: true });
+  }
+
+  setContinuousCoverage(payload) {
+    this._continuousCoverage = payload || null;
+    if (!payload) {
+      this._continuousCoverageCamId = null;
+      if (this.scrubber) this.scrubber.setCoverage(null);
+      return;
+    }
+    const cameraId = payload.camera_id || (this.activeCamera ? this.activeCamera.id : null);
+    this._continuousCoverageCamId = cameraId || null;
+    if (this.viewMode !== "focus" || !this.scrubber) return;
+    const coverage = payload.coverage || {};
+    const cam = this.cameras.find((item) => item.id === cameraId);
+    this.scrubber.onSegmentSelect = (segment) => this.playRecordingSegment(segment);
+    this.scrubber.onCoverageMiss = () => {};
+    this.scrubber.setCoverage({
+      supported: true,
+      source: "continuous",
+      cameraId,
+      cameraName: (cam && (cam.name || cam.id)) || cameraId,
+      day: payload.date,
+      start: coverage.start || payload.day_start,
+      end: coverage.end || payload.day_end,
+      intervals: coverage.intervals || [],
+      gaps: coverage.gaps || [],
+      segments: payload.segments || [],
+      inProgress: Boolean(coverage.in_progress),
+    });
+  }
+
   switchToGrid() {
     this.viewMode = "grid";
     this._syncViewModeAffordances();
@@ -1942,6 +2058,10 @@ class LookoutApp {
       if (fetchTimeline) {
         this.fetchEvents();
       }
+      if (this.recordingsBrowser) {
+        this.recordingsBrowser.setCamera(targetCam.id);
+        this.recordingsBrowser.refreshCoverage(targetCam.id);
+      }
     }
     // Coverage is a read-only snapshot for the focused camera; a null target
     // clears the lane. Switching to grid hides it again.
@@ -1962,6 +2082,7 @@ class LookoutApp {
 
   async loadSdCoverage(cam) {
     if (!this.scrubber) return;
+    if (cam && this._continuousCoverageCamId === cam.id) return;
     if (!cam || cam.sd_coverage_enabled !== true) {
       this.hideSdCoverage();
       return;
@@ -1988,7 +2109,11 @@ class LookoutApp {
         this.scrubber.setCoverage(null);
         return;
       }
-      this.scrubber.setCoverage({ ...data, cameraName: cam.name || cam.id });
+      this.scrubber.setCoverage({
+        ...data,
+        source: "sd_card",
+        cameraName: cam.name || cam.id,
+      });
     } catch (err) {
       if (this._sdCoverageSeq === seq) {
         this.hideSdCoverage();
@@ -1998,10 +2123,15 @@ class LookoutApp {
 
   hideSdCoverage() {
     this._sdCoverageSeq = (this._sdCoverageSeq || 0) + 1;
+    this._continuousCoverageCamId = null;
+    this._continuousCoverage = null;
     if (this.scrubber) this.scrubber.setCoverage(null);
   }
 
-  async playEvent(eventItem, { openStory = false } = {}) {
+  async playEvent(eventItem, { openStory = false, fromRecording = false } = {}) {
+    if (!fromRecording && this.recordingsBrowser) {
+      this.recordingsBrowser.setSelectedSegment(null);
+    }
     const cam = this.cameras.find((c) => c.id === eventItem.camera_id) || {
       id: eventItem.camera_id,
       name: eventItem.camera_id,
@@ -2035,7 +2165,12 @@ class LookoutApp {
     }
     this.eventPlayer.setMuted(this.eventMuted);
     this._applyAiDetailsVisibility();
-    this._syncAiDrawer();
+    if (fromRecording && this.aiDetailsCard) {
+      // A raw continuous segment has no AI detail payload; keeping the phone
+      // drawer scrim up would block the coverage lane it was opened from.
+      this.aiDetailsCard.classList.add("ai-details-hidden");
+      this._syncAiDrawer();
+    }
 
     if (cameraChanged || modeChanged) {
       await this.fetchEvents();
@@ -2732,6 +2867,7 @@ class LookoutApp {
       this.liveGrid.setCameras(this.cameras);
       this.timeline.setCameras(this.cameras);
       this.cameraSwitcher.setCameras(this.cameras);
+      if (this.recordingsBrowser) this.recordingsBrowser.setCameras(this.cameras);
       // Management controls are now rendered by LiveGrid.setCameras() above.
 
       if (this.cameras.length > 0) {
