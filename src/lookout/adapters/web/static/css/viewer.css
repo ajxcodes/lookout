@@ -403,14 +403,86 @@
   flex: 0 0 auto;
 }
 
-.focus-control-overlay .btn,
-.focus-control-overlay .btn-pill {
-  padding: 3px 8px;
-  font-size: 0.75rem;
+/* Shared player toolbar icon-button treatment (#285): the event player, the
+   focus/live player, and the recordings browser consume this one rule set so
+   glyph centring, padding, and target size cannot drift per surface. */
+.focus-control-overlay .btn[data-icon],
+.focus-control-overlay .btn-pill[data-icon],
+.player-story-panel .btn[data-icon],
+.recordings-toolbar .btn[data-icon],
+#focus-reveal-controls-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2xs);
+  text-align: center;
+  line-height: normal;
 }
 
-.focus-control-overlay .btn-pill {
-  padding: 0.2rem 0.5rem;
+/* The shared `display` above outranks the UA and component `[hidden]` rules,
+   so each icon button keeps an explicit hidden state. */
+.focus-control-overlay .btn[data-icon][hidden],
+.focus-control-overlay .btn-pill[data-icon][hidden],
+.player-story-panel .btn[data-icon][hidden],
+.recordings-toolbar .btn[data-icon][hidden],
+#focus-reveal-controls-btn[hidden] {
+  display: none;
+}
+
+.snapshot-action-controls {
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+/* Always-icon-only affordance: the glyph owns the whole target box, so the
+   flex box centres it instead of a baseline inside a line-height. `gap: 0` is
+   load-bearing here too: a non-zero gap leaves a zero-width text item beside
+   the `width: 100%` pseudo, which flex-shrinks the glyph box below the target
+   and knocks the ink off centre. */
+#focus-reveal-controls-btn {
+  gap: 0;
+  padding: 0;
+  font-size: 0;
+}
+
+#focus-reveal-controls-btn::before {
+  content: attr(data-icon);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+/* Desktop: one 32 px target height for every action; the two stateful
+   controls reserve their widest label so play/pause cannot reflow the bar. */
+@media (min-width: 961px) {
+  .focus-control-overlay {
+    padding-block: var(--space-2xs);
+  }
+
+  .focus-control-overlay .btn[data-icon],
+  .focus-control-overlay .btn-pill[data-icon],
+  .player-story-panel .btn[data-icon],
+  .recordings-toolbar .btn[data-icon] {
+    min-width: 32px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 var(--space-1-5);
+    font-size: 0.75rem;
+  }
+
+  #player-pause-btn,
+  #player-mute-btn {
+    min-width: 4.75rem;
+  }
+
+  .recordings-toolbar .btn:not([data-icon]),
+  .recordings-export-fields .btn:not([data-icon]) {
+    min-height: 32px;
+  }
 }
 
 /* Single 3-state acoustic control (Overlay / Below / Hidden). Exactly one
@@ -2590,7 +2662,6 @@
   align-items: center;
   justify-content: center;
   font-size: 0.875rem;
-  line-height: 1;
   border-radius: var(--radius-full);
   opacity: 0.6;
   transition: opacity var(--transition-fast);
@@ -2653,7 +2724,9 @@
     flex: 0 0 auto;
     height: 44px;
     min-height: 44px;
-    padding: 4px 6px;
+    padding: 0 6px;
+    border-bottom-width: 0;
+    box-shadow: inset 0 -1px 0 var(--border-subtle), var(--shadow-sm);
     gap: 6px;
     align-items: center;
   }
@@ -2689,18 +2762,27 @@
   }
   .focus-control-overlay .btn,
   .focus-control-overlay .btn-pill {
-    width: 32px;
-    min-width: 32px;
-    height: 32px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
     padding: 0;
     font-size: 0;
-    line-height: 1;
     justify-content: center;
+  }
+  .focus-control-overlay .btn[data-icon],
+  .focus-control-overlay .btn-pill[data-icon] {
+    gap: 0;
   }
   .focus-control-overlay .btn::before,
   .focus-control-overlay .btn-pill::before {
     content: attr(data-icon);
-    font-size: 0.875rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    font-size: 1rem;
+    line-height: 1;
   }
   .focus-control-overlay .return-live-dot {
     display: none;
@@ -2755,6 +2837,25 @@
   #global-pause-btn::before {
     content: attr(data-icon);
     font-size: 0.875rem;
+  }
+  .recordings-toolbar .btn[data-icon] {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    font-size: 1rem;
+  }
+
+  .recordings-toolbar .btn:not([data-icon]),
+  .recordings-export-fields .btn:not([data-icon]) {
+    min-height: 44px;
+  }
+
+  .player-story-panel .btn[data-icon] {
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
