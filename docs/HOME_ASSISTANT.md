@@ -170,6 +170,20 @@ Attach `lookout-strip-prefix` to the `lookout-viewer` router (`middlewares: [loo
 
 When neither `home_assistant.ingress_url` nor `home_assistant_url` is configured, both consumers fall back to `public_url` (for example `https://lookout.example.com`). Notifications and HA sync entities then link directly to the standalone Lookout browser UI instead of an HA panel — no HA chrome and no `/lookout/viewer` path is added.
 
+## Notification controls
+
+Settings → Notifications (and `GET/POST/PUT/DELETE /api/settings/notification-targets`) manages notification targets directly: add, edit, disable, remove, and send a real test push. Every enabled target receives its own disposition; `min_threat_level` is enforced per target, so one HIGH target never receives a MEDIUM event even when a LOW target does.
+
+Quiet hours, rate limits, and global filters live under `notifications` in `config.yaml` and the same Settings panel:
+
+- `quiet_hours` are local-time windows (cross-midnight supported, e.g. `23:00`–`07:00`). `timezone` defaults to `display_timezone`, then the host zone. A push inside a window is suppressed, counted, and still recorded on the stored event.
+- `max_per_hour` and `cooldown_seconds` cap real POST attempts per target (a target may override them). Suppressed pushes increment the suppressed counter and never extend the budget; delivery resumes automatically once old attempts age out.
+- `event_types` is a global allowlist (`motion`, `sound`, `person`, `ding`); a per-camera `notification_event_types` list is intersected with it and can only narrow it. `min_confidence` gates low-confidence detections while the event is still stored.
+
+`GET /health` exposes `checks.notifications.targets` with per-target last success/failure timestamps and a redacted last error, plus `checks.notifications.suppressed` counters. Suppression never degrades notification health.
+
+All links continue to use the single deep-link base described above: `home_assistant.ingress_url` still wins over `home_assistant_url`, which wins over `public_url`. Multi-target fan-out reuses that same base for every target; `public_url` behavior from #252 is unchanged.
+
 ## Status API
 
 | Endpoint | Purpose |

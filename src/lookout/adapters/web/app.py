@@ -42,6 +42,7 @@ from lookout.adapters.native_stream_manager import (
 from lookout.adapters.ntfy import (
     SUPPORTED_NOTIFICATION_TARGET_TYPES,
     NotificationRuntime,
+    NotificationTargetRuntime,
     NtfyDispatcher,
     redact_destination,
 )
@@ -413,54 +414,60 @@ def _build_notification(
 
 
 def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntime | None:
-    """Build the observable notification runtime; ``None`` only for a missing config."""
+    """Build the observable fan-out notification runtime; ``None`` only for a missing config."""
     if cfg is None:
         return None
-    selected = None
+    targets: list[NotificationTargetRuntime] = []
     unsupported: list[dict[str, Any]] = []
     for target in cfg.notification_targets:
-        if not getattr(target, "enabled", True):
-            continue
+        enabled = bool(getattr(target, "enabled", True))
         target_type = _target_type(target)
-        if target_type in SUPPORTED_NOTIFICATION_TARGET_TYPES:
-            if selected is None:
-                selected = target
-            continue
-        redacted = redact_destination(getattr(target, "destination", None))
-        unsupported.append(
-            {
-                "name": target.name,
-                "target_type": target_type,
-                "destination": redacted,
-            }
+        supported = target_type in SUPPORTED_NOTIFICATION_TARGET_TYPES
+        dispatcher = _build_dispatcher(cfg, target) if supported else None
+        if not supported and enabled:
+            redacted = redact_destination(getattr(target, "destination", None))
+            unsupported.append(
+                {
+                    "name": target.name,
+                    "target_type": target_type,
+                    "destination": redacted,
+                }
+            )
+            logger.error(
+                "Notification target %s has unsupported type %r (destination %s); "
+                "this build only dispatches ntfy",
+                target.name,
+                target_type,
+                redacted,
+            )
+        targets.append(
+            NotificationTargetRuntime(
+                name=target.name,
+                target_type=target_type,
+                destination=getattr(target, "destination", None),
+                threshold=getattr(target, "min_threat_level", ThreatLevel.LOW),
+                enabled=enabled,
+                dispatcher=dispatcher,
+                max_per_hour=getattr(target, "max_per_hour", None),
+                cooldown_seconds=getattr(target, "cooldown_seconds", None),
+            )
         )
-        logger.error(
-            "Notification target %s has unsupported type %r (destination %s); "
-            "this build only dispatches ntfy",
-            target.name,
-            target_type,
-            redacted,
-        )
-    if selected is None:
-        return NotificationRuntime(
-            dispatcher=None,
-            threshold=ThreatLevel.LOW,
-            target="default",
-            target_name=None,
-            target_type=None,
-            destination=None,
-            deep_link_base=get_deep_link_base(cfg),
-            unsupported=unsupported,
-        )
-    dispatcher = _build_dispatcher(cfg, selected)
+
+    controls = getattr(cfg, "notifications", None)
+    timezone = (
+        (getattr(controls, "timezone", None) if controls is not None else None)
+        or getattr(cfg, "display_timezone", None)
+        or None
+    )
+    enabled_thresholds = [item.threshold for item in targets if item.enabled]
+    threshold = min(enabled_thresholds) if enabled_thresholds else ThreatLevel.LOW
     return NotificationRuntime(
-        dispatcher=dispatcher,
-        threshold=selected.min_threat_level,
+        targets=targets,
+        controls=controls,
+        timezone=timezone,
+        threshold=threshold,
         target="default",
-        target_name=selected.name,
-        target_type=_target_type(selected),
-        destination=selected.destination,
-        deep_link_base=dispatcher.deep_link_base_url,
+        deep_link_base=get_deep_link_base(cfg),
         unsupported=unsupported,
     )
 
@@ -474,6 +481,19 @@ def rebind_notification(app: FastAPI) -> None:
     """
     previous = getattr(app.state, "notification_runtime", None)
     runtime = _build_notification_runtime(getattr(app.state, "config", None))
+    if previous is not None and runtime is not None:
+        for target in getattr(runtime, "targets", []):
+            prior = previous.target_for(target.name)
+            if prior is None:
+                continue
+            target.last_attempt_at = prior.last_attempt_at
+            target.last_success_at = prior.last_success_at
+            target.last_failure_at = prior.last_failure_at
+            target.last_status_code = prior.last_status_code
+            target.last_error = prior.last_error
+            target.dispatch_times = prior.dispatch_times.copy()
+            target.suppressed_total = prior.suppressed_total
+            target.suppressed_by_reason = dict(prior.suppressed_by_reason)
     app.state.notification_runtime = runtime
     service = getattr(app.state, "event_service", None)
     if service is not None:
@@ -1592,9 +1612,12 @@ def create_app(
                     )
                     if delivered is not False:
                         pass2["notified_digest"] = digest
-                        if active_repo is not None:
-                            await active_repo.save(updated)
-                    else:
+                    delivery_written = isinstance(updated.metadata, dict) and bool(
+                        updated.metadata.get("notification_delivery")
+                    )
+                    if active_repo is not None and (delivered is not False or delivery_written):
+                        await active_repo.save(updated)
+                    if delivered is False:
                         logger.debug("Notification for event %s was not delivered", updated.id)
                 except Exception as notify_err:
                     logger.warning(
@@ -2527,6 +2550,27 @@ def create_app(
         else:
             # Never mutate the cached snapshot dict.
             payload = dict(payload)
+            checks = payload.get("checks")
+            checks = dict(checks) if isinstance(checks, dict) else {}
+            runtime = getattr(app.state, "notification_runtime", None)
+            if runtime is not None:
+                # The notification snapshot changes on every dispatch, so overlay
+                # it live instead of serving the monitor's older cached copy.
+                try:
+                    notification_status = runtime.status()
+                except Exception:  # noqa: BLE001 - health telemetry is best effort
+                    notification_status = None
+                if isinstance(notification_status, dict):
+                    checks["notifications"] = notification_status
+                    payload["checks"] = checks
+                    reasons = list(payload.get("reasons") or [])
+                    for reason in notification_status.get("reasons") or []:
+                        if reason not in reasons:
+                            reasons.append(reason)
+                    if reasons:
+                        payload["reasons"] = reasons
+                        if payload.get("status") == "ok":
+                            payload["status"] = "degraded"
         payload["storage_root"] = storage_root
         if payload.get("status") == "unhealthy":
             return JSONResponse(status_code=503, content=payload)
