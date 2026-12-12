@@ -1289,7 +1289,9 @@ class ContinuousRecorderService:
     # ------------------------------------------------------------------
     def build_frame_clip_command(self, fps: float, output: Path) -> list[str]:
         """Build the FFmpeg command that encodes piped MJPEG frames to H.264 MP4."""
-        rate = max(1.0, float(fps))
+        # Keep sub-1 fps rates: sparse cameras (e.g. Wyze at ~0.5 fps) rely on
+        # ``frames / fps`` duration, and a 1 fps floor would shorten the clip.
+        rate = max(0.1, float(fps))
         return [
             str(self.ffmpeg_path),
             "-hide_banner",
@@ -1381,9 +1383,10 @@ class ContinuousRecorderService:
             span = (samples[-1].at - samples[0].at).total_seconds()
             # ``fps = frames / hint`` makes the encoded duration follow the
             # requested span (now-anchor) or the sampled media span (event
-            # anchors) instead of overshooting by one frame.
+            # anchors) instead of overshooting by one frame. Do not floor at
+            # 1 fps: sparse cameras would encode fewer seconds than requested.
             hint = target if target is not None and target > 0 else span
-            fps = min(30.0, max(1.0, len(samples) / hint)) if hint > 0 else self._buffer_fps()
+            fps = min(30.0, max(0.1, len(samples) / hint)) if hint > 0 else self._buffer_fps()
             encoded_span = len(samples) / fps
             cmd = self.build_frame_clip_command(fps, output)
             try:

@@ -587,6 +587,21 @@ def _seed_grid(recorder: ContinuousRecorderService, end: datetime, *, seconds: f
         )
 
 
+def _seed_sparse_grid(
+    recorder: ContinuousRecorderService,
+    end: datetime,
+    *,
+    frames: int,
+    span_seconds: float,
+) -> None:
+    """Seed ``frames`` samples evenly across ``span_seconds`` ending at ``end``."""
+    step = span_seconds / max(1, frames - 1)
+    for index in range(frames):
+        recorder.ingest_frame(
+            "cam1", _FRAME, at=end - timedelta(seconds=(frames - 1 - index) * step)
+        )
+
+
 def test_clip_window_info_extends_post_when_pre_roll_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -643,6 +658,28 @@ def test_clip_window_info_uses_pre_roll_when_anchor_is_now(
     assert info.partial is False
 
 
+# 0.10.4 hotfix: a 1 fps floor shortened sparse now-anchor clips.
+def test_clip_window_info_now_anchor_preserves_span_for_sparse_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ~0.5 fps stream with only 5 frames in the last 10 s still yields 10 s."""
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC)
+    # Five sparse frames spanning the requested 10 s window.
+    _seed_sparse_grid(recorder, anchor - timedelta(seconds=0.4), frames=5, span_seconds=10.0)
+    _fake_buffered_encode_by_frame_count(monkeypatch)
+
+    info = recorder.clip_window_info(
+        "cam1", anchor, duration=10.0, wait_for_post=False, anchor_is_now=True
+    )
+
+    assert info is not None
+    assert info.window.duration_seconds == pytest.approx(10.0, abs=0.5)
+    assert info.window.end <= anchor
+    assert info.partial is False
+    assert info.partial_reason is None
+
+
 # TR-9 / AC2
 def test_clip_window_info_marks_partial_when_buffer_is_short(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -659,6 +696,25 @@ def test_clip_window_info_marks_partial_when_buffer_is_short(
     assert info is not None
     assert info.window.duration_seconds < 9.5
     assert info.window.duration_seconds == pytest.approx(7.5, abs=0.5)
+    assert info.partial is True
+    assert info.partial_reason == "buffer_underflow"
+
+
+# 0.10.4 hotfix: the sparse short-buffer case reports the real encoded span.
+def test_clip_window_info_sparse_short_buffer_reports_actual_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC)
+    _seed_sparse_grid(recorder, anchor - timedelta(seconds=0.4), frames=3, span_seconds=5.0)
+    _fake_buffered_encode_by_frame_count(monkeypatch)
+
+    info = recorder.clip_window_info(
+        "cam1", anchor, duration=10.0, wait_for_post=False, anchor_is_now=True
+    )
+
+    assert info is not None
+    assert info.window.duration_seconds == pytest.approx(5.0, abs=0.5)
     assert info.partial is True
     assert info.partial_reason == "buffer_underflow"
 

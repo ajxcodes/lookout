@@ -163,19 +163,19 @@ def _install_span_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _buffered_recorder(
-    app: Any, *, seconds: float, stale: float = 0.4
+    app: Any, *, seconds: float, stale: float = 0.4, fps: float = BUFFER_FPS
 ) -> ContinuousRecorderService:
-    """Build a real recorder whose 2 fps grid ends ``stale`` seconds before now."""
+    """Build a real recorder whose ``fps`` grid ends ``stale`` seconds before now."""
     recorder = ContinuousRecorderService(
         config=app.state.config,
         cameras=app.state.config.cameras,
         storage_base_path=str(app.state.media_dir),
     )
     end = datetime.now(UTC) - timedelta(seconds=stale)
-    count = max(1, int(seconds * BUFFER_FPS))
+    count = max(1, int(seconds * fps))
     for index in range(count):
         recorder.ingest_frame(
-            "cam1", BUFFER_FRAME, at=end - timedelta(seconds=(count - 1 - index) / BUFFER_FPS)
+            "cam1", BUFFER_FRAME, at=end - timedelta(seconds=(count - 1 - index) / fps)
         )
     return recorder
 
@@ -325,6 +325,27 @@ def test_buffered_ten_second_request_anchor_at_now_matches_file_duration(
     assert body["window"]["pre"] + body["window"]["post"] == pytest.approx(duration, abs=0.05)
     assert metadata["clip_partial"] is False
     assert metadata["clip_resolved_span_seconds"] == 10.0
+
+
+# 0.10.4 hotfix: a sparse camera must still fill the requested now-anchor span.
+def test_buffered_sparse_camera_now_anchor_matches_file_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = _build(tmp_path, recorder=None, continuous_recording=True)
+    _install_span_encoder(monkeypatch)
+    recorder = _buffered_recorder(app, seconds=43.0, fps=0.5)
+    app.state.continuous_recorder = recorder
+    app.state.clip_duration_probe = _span_probe
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    metadata = body["event"]["metadata"]
+    duration = metadata["clip_duration_seconds"]
+    assert duration == pytest.approx(10.0, abs=SPAN_TOLERANCE)
+    assert metadata["clip_partial"] is False
+    assert body["window"]["pre"] + body["window"]["post"] == pytest.approx(duration, abs=0.05)
 
 
 # TR-13 / AC2, AC4
