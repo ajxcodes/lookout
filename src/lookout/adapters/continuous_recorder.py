@@ -21,6 +21,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from PIL import Image
 
+from lookout.adapters.clip_audio import ClipAudioMuxer
 from lookout.adapters.native_stream_manager import redact_error
 from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.config.schema import (
@@ -157,6 +158,9 @@ class ClipWindowInfo:
     window: TimeWindow
     partial: bool = False
     partial_reason: str | None = None
+    audio_status: str | None = None
+    audio_reason: str | None = None
+    audio_duration_seconds: float | None = None
 
 
 @dataclass
@@ -493,6 +497,14 @@ class ContinuousRecorderService:
             kwargs.get("segment_seconds")
             or getattr(self.continuous_config, "segment_seconds", 60)
             or 60
+        )
+
+        # Buffer clips are encoded from frames and carry no audio; the muxer
+        # attaches the matching continuous-segment audio when record_audio is on.
+        self._audio_muxer: Any = kwargs.get("audio_muxer") or ClipAudioMuxer(
+            ffmpeg_path=str(self.ffmpeg_path),
+            ffprobe_path=_ffprobe_for(self.ffmpeg_path),
+            segment_seconds=self.segment_seconds,
         )
 
         self.health_check_seconds = float(kwargs.get("health_check_seconds", 10.0))
@@ -1305,6 +1317,30 @@ class ContinuousRecorderService:
             str(output),
         ]
 
+    def _mux_buffer_audio(
+        self, output: Path, window: TimeWindow, camera_id: str
+    ) -> tuple[str | None, str | None, float | None]:
+        """Attach segment audio to one frame-encoded clip, never failing the clip."""
+        if not resolve_record_audio(camera_id, self.config):
+            return "audio_disabled", "record_audio_disabled", None
+        muxer = getattr(self, "_audio_muxer", None)
+        if muxer is None:
+            return "audio_unavailable", "buffer_audio_unavailable", None
+        try:
+            segments = muxer.find_segments(self.storage_base_path, camera_id, window)
+            result = muxer.mux(output, window, segments)
+        except Exception as exc:  # noqa: BLE001 - audio is additive
+            logger.debug("Buffer audio mux failed for %s: %s", camera_id, exc)
+            return "audio_unavailable", "buffer_audio_unavailable", None
+        if bool(getattr(result, "ok", False)):
+            duration = getattr(result, "duration_seconds", None)
+            return "audio_present", None, duration
+        return (
+            "audio_unavailable",
+            getattr(result, "reason", None) or "buffer_audio_unavailable",
+            None,
+        )
+
     def clip_window_info(
         self,
         camera_id: str,
@@ -1388,18 +1424,25 @@ class ContinuousRecorderService:
                 extended_after=requested.extended_after,
             )
             tolerance = _SPAN_TOLERANCE_SECONDS if target is not None else 0.75
+            audio_status, audio_reason, audio_duration = self._mux_buffer_audio(output, actual, cid)
             if media_span < requested_span - tolerance:
                 return ClipWindowInfo(
                     path=output,
                     window=actual,
                     partial=True,
                     partial_reason="buffer_underflow",
+                    audio_status=audio_status,
+                    audio_reason=audio_reason,
+                    audio_duration_seconds=audio_duration,
                 )
             return ClipWindowInfo(
                 path=output,
                 window=actual,
                 partial=partial,
                 partial_reason=partial_reason,
+                audio_status=audio_status,
+                audio_reason=audio_reason,
+                audio_duration_seconds=audio_duration,
             )
 
         if anchor_is_now:
@@ -2262,6 +2305,7 @@ class ContinuousRecorderService:
             entry = dict(st)
             entry["buffer"] = self.buffer_stats(cid)
             entry["local_detection"] = self._local_detection_stats(cid)
+            entry["record_audio"] = resolve_record_audio(cam, self.config)
             # Never expose template.
             if isinstance(entry.get("last_segment"), str) and "%" in entry["last_segment"]:
                 entry["last_segment"] = None

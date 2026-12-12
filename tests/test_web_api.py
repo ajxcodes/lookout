@@ -689,3 +689,22 @@ def test_health_marks_unsupported_notification_target_degraded() -> None:
 
     assert "notification_target_unsupported:home-assistant-webhook" in body["reasons"]
     assert body["checks"]["notifications"]["ok"] is False
+
+
+def test_settings_audio_reports_unavailable_capability(tmp_path: Path) -> None:
+    """TR-14 (AC3): the capability endpoint reports the missing model honestly."""
+    from lookout.config.schema import AudioClassifierConfig
+
+    config = LookoutConfig(
+        storage=StorageConfig(base_path=str(tmp_path / "data")),
+        audio_classifier=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    with TestClient(app) as client:
+        response = client.get("/api/settings/audio")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"]["available"] is False
+    assert payload["status"]["reason"] == "model_not_found"
+    assert payload["config"]["model_path"] == "models/yamnet.onnx"

@@ -71,3 +71,28 @@ def test_pet_elimination_summary_keeps_legacy_single_entity_name() -> None:
     payload = serialize_event(event)
 
     assert payload["summary"] == "Pet elimination detected — Mochi"
+
+
+def test_serialize_event_exposes_audio_classification() -> None:
+    """TR-12: the acoustic signal is first-class in the event API payload."""
+    block = {
+        "status": "audio_analyzed",
+        "reason": None,
+        "available": True,
+        "model": "models/yamnet.onnx",
+        "label": "dog_bark",
+        "confidence": 0.94,
+        "benign": True,
+        "pet_vocalization": True,
+    }
+    event = _event(metadata={"audio_classification": block, "audio_state": "audio_analyzed"})
+
+    payload = serialize_event(event)
+
+    assert payload["audio"] is payload["metadata"]["audio_classification"]
+    assert payload["audio_state"] == "audio_analyzed"
+    assert payload["pet_vocalization"] is True
+
+    no_audio = serialize_event(_event(metadata={}))
+    assert no_audio["audio"] is None
+    assert no_audio["pet_vocalization"] is False

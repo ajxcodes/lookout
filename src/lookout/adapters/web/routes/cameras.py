@@ -26,6 +26,7 @@ from lookout.adapters.web.helpers import (
 )
 from lookout.adapters.web.manual_capture import CaptureResult, ManualCaptureService
 from lookout.adapters.web.serialization import serialize_event
+from lookout.config.schema import resolve_record_audio
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
@@ -579,14 +580,18 @@ def _get_camera(config: Any, camera_id: str) -> Any:
 def _manual_capture_service(request: Request) -> ManualCaptureService:
     """Build the per-request manual capture orchestrator from app state."""
     state = request.app.state
+    config = getattr(state, "config", None)
+    audio_extractor = getattr(state, "media_audio_extractor", None)
     return ManualCaptureService(
-        config=getattr(state, "config", None),
+        config=config,
         repository=state.repository,
         broadcast_hub=state.broadcast_hub,
         media_dir=Path(state.media_dir),
         recorder=getattr(state, "continuous_recorder", None),
         ptz_service=getattr(state, "ptz_service", None),
         duration_probe=getattr(state, "clip_duration_probe", None),
+        audio_probe=getattr(audio_extractor, "probe_audio_duration", None),
+        record_audio=lambda cid: resolve_record_audio(cid, config),
     )
 
 

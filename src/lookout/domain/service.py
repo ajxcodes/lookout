@@ -10,6 +10,16 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
+from lookout.domain.audio import (
+    AUDIO_DISABLED,
+    AUDIO_UNAVAILABLE,
+    AudioAnalysisSpan,
+    MediaAudioSample,
+    media_bounds_from_metadata,
+    resolve_audio_span,
+    time_window_from_payload,
+    wav_duration_seconds,
+)
 from lookout.domain.copy import (
     describe_pet_elimination,
     event_subject_names,
@@ -61,6 +71,7 @@ from lookout.ports.egress import (
     EntityIdentityPort,
     EventRepositoryPort,
     FaceRecognitionPort,
+    MediaAudioPort,
     NotificationPort,
     VideoRecorderPort,
     VisionInferencePort,
@@ -68,6 +79,11 @@ from lookout.ports.egress import (
 from lookout.ports.ingress import EventIngressPort
 
 logger = logging.getLogger(__name__)
+
+
+def _round_seconds(value: float | None) -> float | None:
+    """Round an optional seconds value for stable metadata output."""
+    return None if value is None else round(float(value), 3)
 
 
 def parse_event_timestamp(raw_ts: Any) -> datetime:
@@ -137,6 +153,7 @@ class EventProcessingService(EventIngressPort):
         notification_target: str = "default",
         config: Any = None,
         audio_config: AcousticConfigLike | None = None,
+        media_audio: MediaAudioPort | None = None,
     ) -> None:
         self.repository = repository
         self.notification = notification
@@ -156,11 +173,152 @@ class EventProcessingService(EventIngressPort):
         self.audio_config = audio_config or (
             getattr(config, "audio_classifier", None) if config is not None else None
         )
+        self.media_audio = media_audio
 
     @staticmethod
     def _is_unresolved(category: EventCategory) -> bool:
         """True only while a category has not been resolved by a trusted signal."""
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
+
+    def _audio_capability(self) -> tuple[bool, str | None, dict[str, Any]]:
+        """Return ``(available, reason, status)`` for the wired audio classifier."""
+        classifier = self.audio_classifier
+        if classifier is None:
+            return False, "audio_classifier_disabled", {"available": False}
+        status_fn = getattr(classifier, "status", None)
+        if not callable(status_fn):
+            # A duck-typed test/stub classifier without a capability report is
+            # treated as available so legacy stubs keep classifying.
+            return True, None, {}
+        try:
+            status = status_fn() or {}
+        except Exception:  # noqa: BLE001 - capability is never allowed to fail ingest
+            return True, None, {}
+        if not isinstance(status, dict):
+            return True, None, {}
+        available = bool(status.get("available", True))
+        reason = None
+        if not available:
+            reason = status.get("reason") or "model_unavailable"
+        return available, reason, status
+
+    async def _apply_audio_classification(
+        self,
+        metadata: dict[str, Any],
+        *,
+        audio_bytes: bytes | None,
+        span: AudioAnalysisSpan | None,
+        window: TimeWindow | None = None,
+        media_bounds: MediaBounds | None = None,
+        record_audio: bool | None = None,
+        requested_duration_seconds: float | None = None,
+        provenance: list[InferenceProvenance] | None = None,
+    ) -> tuple[EventCategory | None, str | None]:
+        """Classify one bounded audio span and persist one honest audio block.
+
+        This is the single shared path for Stage 1 ingestion and Pass 2 media
+        enrichment. It never classifies when the capability or the media audio is
+        unavailable, and it records the exact span that was analyzed.
+        """
+        available, capability_reason, _status = self._audio_capability()
+        model_name = getattr(self.audio_config, "model_path", None)
+        media_duration: float | None = None
+        if media_bounds is not None:
+            media_duration = media_bounds.duration_seconds
+
+        if self.audio_classifier is None or capability_reason == "audio_classifier_disabled":
+            metadata["audio_classification"] = {
+                "status": AUDIO_DISABLED,
+                "reason": "audio_classifier_disabled",
+                "available": False,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": None,
+                "audio_duration_seconds": None,
+                "requested_duration_seconds": requested_duration_seconds,
+                "media_duration_seconds": media_duration,
+            }
+            metadata["audio_state"] = AUDIO_DISABLED
+            metadata["audio_reason"] = "audio_classifier_disabled"
+            return None, None
+
+        if not available:
+            reason = capability_reason or "model_unavailable"
+            metadata["audio_classification"] = {
+                "status": AUDIO_UNAVAILABLE,
+                "reason": reason,
+                "available": False,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": None,
+                "audio_duration_seconds": None,
+                "requested_duration_seconds": _round_seconds(requested_duration_seconds),
+                "media_duration_seconds": _round_seconds(media_duration),
+            }
+            metadata["audio_state"] = AUDIO_UNAVAILABLE
+            metadata["audio_reason"] = reason
+            return None, None
+
+        if span is None:
+            span = resolve_audio_span(
+                window=window,
+                media_bounds=media_bounds,
+                audio_started_at=None,
+                audio_duration_seconds=None,
+                requested_duration_seconds=requested_duration_seconds,
+                record_audio=record_audio,
+                unavailable_reason="media_unavailable",
+            )
+
+        if span.status in (AUDIO_UNAVAILABLE, AUDIO_DISABLED):
+            metadata["audio_classification"] = {
+                "status": span.status,
+                "reason": span.reason,
+                "available": True,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": span.started_at.isoformat()
+                if span.started_at is not None
+                else None,
+                "audio_duration_seconds": _round_seconds(span.duration_seconds),
+                "requested_duration_seconds": _round_seconds(span.requested_duration_seconds),
+                "media_duration_seconds": _round_seconds(media_duration),
+            }
+            metadata["audio_state"] = span.status
+            metadata["audio_reason"] = span.reason
+            return None, None
+
+        label, confidence, audio_prov = await self.audio_classifier.classify_audio(
+            audio_bytes or b""
+        )
+        if provenance is not None:
+            provenance.append(audio_prov)
+        audio_category, audio_reason = resolve_acoustic_category(
+            label, confidence, self.audio_config
+        )
+        pet_labels = getattr(
+            self.audio_config, "pet_labels", ("dog_bark", "dog_whimper", "cat_meow")
+        )
+        pet_vocalization = label in tuple(pet_labels or ())
+        metadata["audio_classification"] = {
+            "status": span.status,
+            "reason": span.reason,
+            "available": True,
+            "model": model_name,
+            "label": label,
+            "confidence": _round_seconds(confidence),
+            "benign": audio_category is None,
+            "pet_vocalization": pet_vocalization,
+            "audio_started_at": span.started_at.isoformat()
+            if span.started_at is not None
+            else None,
+            "audio_duration_seconds": _round_seconds(span.duration_seconds),
+            "requested_duration_seconds": _round_seconds(span.requested_duration_seconds),
+            "media_duration_seconds": _round_seconds(media_duration),
+        }
+        metadata["audio_state"] = span.status
+        metadata["audio_reason"] = span.reason
+        return audio_category, audio_reason
 
     @staticmethod
     def _event_pet_name(event: CameraEvent) -> str | None:
@@ -432,6 +590,11 @@ class EventProcessingService(EventIngressPort):
             and payload.get("skip_ai") is True
         )
 
+        event_ts = self._parse_event_timestamp(
+            metadata.get("timestamp")
+            or (payload.get("timestamp") if isinstance(payload, dict) else None)
+        )
+
         # Stage 1: Illumination pre-filter
         is_glare = False
         if not skip_ai and self.illumination_filter is not None and image_bytes:
@@ -592,16 +755,37 @@ class EventProcessingService(EventIngressPort):
                     matched_entities.append(display_name)
 
             if self.audio_classifier is not None and audio_bytes:
-                label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
-                provenance.append(audio_prov)
-                audio_category, audio_reason = resolve_acoustic_category(
-                    label, conf, self.audio_config
+                wav_duration = wav_duration_seconds(audio_bytes)
+                if wav_duration is not None and wav_duration > 0:
+                    audio_window = TimeWindow(
+                        start=event_ts, end=event_ts + timedelta(seconds=wav_duration)
+                    )
+                    audio_span = resolve_audio_span(
+                        window=audio_window,
+                        media_bounds=None,
+                        audio_started_at=event_ts,
+                        audio_duration_seconds=wav_duration,
+                        requested_duration_seconds=wav_duration,
+                    )
+                else:
+                    # A legacy caller blob with no readable header still
+                    # classifies, but records an unmeasured analyzed span.
+                    audio_window = None
+                    audio_span = resolve_audio_span(
+                        window=None,
+                        media_bounds=None,
+                        audio_started_at=event_ts,
+                        audio_duration_seconds=None,
+                        requested_duration_seconds=None,
+                        duration_unbounded=True,
+                    )
+                audio_category, audio_reason = await self._apply_audio_classification(
+                    metadata,
+                    audio_bytes=audio_bytes,
+                    span=audio_span,
+                    window=audio_window,
+                    provenance=provenance,
                 )
-                metadata["audio_classification"] = {
-                    "label": label,
-                    "confidence": conf,
-                    "benign": audio_category is None,
-                }
                 if audio_category is not None and self._is_unresolved(category):
                     category = audio_category
                 elif audio_reason and self._is_unresolved(category):
@@ -674,11 +858,6 @@ class EventProcessingService(EventIngressPort):
                     summary = f"Detected {subject} on camera {camera_id}"
         else:
             threat_level = ThreatLevel.INFO
-
-        event_ts = self._parse_event_timestamp(
-            metadata.get("timestamp")
-            or (payload.get("timestamp") if isinstance(payload, dict) else None)
-        )
 
         if category == EventCategory.ABSTAINED:
             reason = abstain_reason or "no_classification_signal"
@@ -914,15 +1093,111 @@ class EventProcessingService(EventIngressPort):
 
         abstain_reason: str | None = event.metadata.get("abstain_reason")
 
-        if self.audio_classifier is not None and audio_bytes:
-            label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
-            event.provenance.append(audio_prov)
-            audio_category, audio_reason = resolve_acoustic_category(label, conf, self.audio_config)
-            event.metadata["audio_classification"] = {
-                "label": label,
-                "confidence": conf,
-                "benign": audio_category is None,
-            }
+        media_bounds = media_bounds or media_bounds_from_metadata(event.metadata)
+        analysis_window = time_window_from_payload(event.metadata.get("window"))
+        if analysis_window is None and media_bounds is not None:
+            analysis_window = TimeWindow(start=media_bounds.start, end=media_bounds.end)
+        requested_seconds = (
+            analysis_window.duration_seconds if analysis_window is not None else None
+        )
+
+        capability_ok, _capability_reason, _capability = self._audio_capability()
+        if not capability_ok:
+            # Nothing could classify the bytes, so never run ffmpeg extraction.
+            await self._apply_audio_classification(
+                event.metadata,
+                audio_bytes=None,
+                span=None,
+                window=analysis_window,
+                media_bounds=media_bounds,
+                requested_duration_seconds=requested_seconds,
+            )
+        else:
+            extract_offset = 0.0
+            extract_duration = requested_seconds
+            if audio_bytes is not None:
+                measured = wav_duration_seconds(audio_bytes)
+                audio_started_at = (
+                    media_bounds.start if media_bounds is not None else event.timestamp
+                )
+                sample = MediaAudioSample(audio_bytes, measured, True)
+                audio_span = resolve_audio_span(
+                    window=analysis_window,
+                    media_bounds=media_bounds,
+                    audio_started_at=audio_started_at,
+                    audio_duration_seconds=measured,
+                    requested_duration_seconds=requested_seconds,
+                    duration_unbounded=measured is None,
+                )
+            else:
+                if self.media_audio is not None and event.media_uri:
+                    if media_bounds is not None:
+                        window_start = (
+                            analysis_window.start
+                            if analysis_window is not None
+                            else media_bounds.start
+                        )
+                        extract_offset = max(
+                            0.0, (window_start - media_bounds.start).total_seconds()
+                        )
+                        extract_duration = min(
+                            requested_seconds or media_bounds.duration_seconds,
+                            max(0.0, media_bounds.duration_seconds - extract_offset),
+                        )
+                    sample = await self.media_audio.extract(
+                        event.media_uri,
+                        camera_id=event.camera_id,
+                        start_offset=extract_offset,
+                        duration=extract_duration,
+                    )
+                else:
+                    sample = MediaAudioSample(b"", 0.0, False, "media_unavailable")
+
+                if sample.has_audio:
+                    audio_started_at = (
+                        media_bounds.start + timedelta(seconds=extract_offset)
+                        if media_bounds is not None
+                        else event.timestamp
+                    )
+                    audio_span = resolve_audio_span(
+                        window=analysis_window,
+                        media_bounds=media_bounds,
+                        audio_started_at=audio_started_at,
+                        audio_duration_seconds=sample.duration_seconds,
+                        requested_duration_seconds=requested_seconds,
+                    )
+                else:
+                    unavailable = sample.reason or "media_unavailable"
+                    if unavailable == "record_audio_disabled":
+                        audio_span = resolve_audio_span(
+                            window=analysis_window,
+                            media_bounds=media_bounds,
+                            audio_started_at=None,
+                            audio_duration_seconds=None,
+                            requested_duration_seconds=requested_seconds,
+                            record_audio=False,
+                        )
+                    else:
+                        audio_span = resolve_audio_span(
+                            window=analysis_window,
+                            media_bounds=media_bounds,
+                            audio_started_at=None,
+                            audio_duration_seconds=None,
+                            requested_duration_seconds=requested_seconds,
+                            unavailable_reason=unavailable,
+                        )
+
+            audio_category, audio_reason = await self._apply_audio_classification(
+                event.metadata,
+                audio_bytes=sample.audio_bytes if sample.has_audio else None,
+                span=audio_span,
+                window=analysis_window,
+                media_bounds=media_bounds,
+                requested_duration_seconds=requested_seconds,
+                provenance=event.provenance,
+            )
+            classification = event.metadata.get("audio_classification")
+            label = classification.get("label") if isinstance(classification, dict) else None
             if audio_category is not None and self._is_unresolved(event.category):
                 event.category = audio_category
                 event.threat_level = self._evaluate_threat_level(event.category)

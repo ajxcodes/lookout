@@ -233,7 +233,8 @@ export class SetupWizard {
         enabled: true,
       },
       audio_classifier: {
-        model_path: "models/yamnet.tflite",
+        model_path: "models/yamnet.onnx",
+        class_map_path: "models/yamnet_class_map.csv",
         confidence_threshold: 0.5,
         sample_rate: 16000,
         sound_label_categories: {

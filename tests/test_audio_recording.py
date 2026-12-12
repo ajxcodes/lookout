@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -10,6 +12,7 @@ import pytest
 import respx
 
 import lookout.adapters.native_stream_manager as nsm
+from lookout.adapters.clip_audio import AudioMuxResult, AudioStreamProbe, ClipAudioMuxer
 from lookout.adapters.continuous_recorder import ContinuousRecorderService
 from lookout.adapters.go2rtc import Go2RtcAdapter
 from lookout.adapters.memory import InMemoryEventRepository
@@ -351,3 +354,152 @@ def test_build_ffmpeg_command_audio_enabled_uses_bookworm_safe_path() -> None:
     assert ("-strftime", "1") in pairs
     assert "-strftime_mkdir" not in cmd
     assert cmd[-1].endswith("continuous/cam1/%Y-%m-%d_%H-%M-%S.mp4")
+
+
+class _FakeMuxer:
+    """Muxer double whose command result and segment lookup are observable."""
+
+    def __init__(self, result: AudioMuxResult | None = None) -> None:
+        self.result = result or AudioMuxResult(True, None, 5.0)
+        self.find_calls: list[tuple[Any, str, Any]] = []
+        self.mux_calls: list[tuple[Any, Any, Any]] = []
+
+    def find_segments(self, storage_base: Any, camera_id: str, window: Any) -> list[Any]:
+        self.find_calls.append((storage_base, camera_id, window))
+        return []
+
+    def mux(self, video_path: Any, window: Any, segments: Any, **kwargs: Any) -> AudioMuxResult:
+        self.mux_calls.append((video_path, window, segments))
+        return self.result
+
+
+def test_buffer_clip_muxes_matching_segment_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-10: the mux command copies video, encodes AAC, and trims to the window."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = type(
+        "W",
+        (),
+        {"start": start, "end": start + timedelta(seconds=5)},
+    )()
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        commands.append(cmd)
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return type("Completed", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(
+        "lookout.adapters.clip_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(True, 5.0),
+    )
+    clip = tmp_path / "silent.mp4"
+    segment = tmp_path / "segment.mp4"
+    clip.write_bytes(b"silent")
+    segment.write_bytes(b"segment")
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe", runner=fake_run)
+
+    result = muxer.mux(clip, window, [(segment, start)])
+
+    assert result.ok is True
+    assert commands
+    joined = " ".join(commands[0])
+    assert str(clip) in joined
+    assert str(segment) in joined
+    assert "-map 0:v:0" in joined
+    assert "-map [a]" in joined
+    assert "-c:v copy" in joined
+    assert "-c:a aac" in joined
+    assert "-shortest" in joined
+
+    # The recorder persists the mux outcome on the clip info.
+    def fake_subprocess_run(cmd: list[str], **_kwargs: Any) -> Any:
+        Path(cmd[-1]).write_bytes(b"fake-mp4")
+        return type("Completed", (), {"returncode": 0, "stderr": b""})()
+
+    monkeypatch.setattr("lookout.adapters.continuous_recorder.subprocess.run", fake_subprocess_run)
+    monkeypatch.setattr(
+        "lookout.adapters.continuous_recorder._probe_duration",
+        lambda *_args, **_kwargs: 10.0,
+    )
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg, cameras=cfg.cameras, storage_base_path=str(tmp_path)
+    )
+    recorder._audio_muxer = _FakeMuxer()
+    anchor = datetime.now(UTC).replace(microsecond=0)
+    for second in range(-5, 6):
+        recorder.ingest_frame("cam1", JPEG, at=anchor + timedelta(seconds=second))
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.audio_status == "audio_present"
+    assert info.audio_duration_seconds == 5.0
+
+
+def test_record_audio_resolution_is_shared_and_visible_in_status() -> None:
+    """TR-11: per-camera override wins, global applies, and status exposes it."""
+    cfg = LookoutConfig(
+        transcode=TranscodeConfig(record_audio=True),
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="C1",
+                stream_url="rtsp://x/1",
+                continuous_recording=True,
+                record_audio=False,
+            ),
+            CameraConfig(
+                id="cam2",
+                name="C2",
+                stream_url="rtsp://x/2",
+                continuous_recording=True,
+            ),
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg, cameras=cfg.cameras, storage_base_path="/tmp/audio-smoke"
+    )
+    status = recorder.status()
+
+    assert status["cam1"]["record_audio"] is False
+    assert status["cam2"]["record_audio"] is True
+    assert status["cam1"]["record_audio"] == resolve_record_audio("cam1", cfg)
+    assert resolve_record_audio("unknown", LookoutConfig()) is True
+
+    # A disabled camera never invokes the muxer.
+    class _ExplodingMuxer:
+        def find_segments(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+            raise AssertionError("disabled record_audio must not scan segments")
+
+        def mux(self, *_args: Any, **_kwargs: Any) -> AudioMuxResult:
+            raise AssertionError("disabled record_audio must not mux")
+
+    recorder._audio_muxer = _ExplodingMuxer()
+    window = type(
+        "W",
+        (),
+        {
+            "start": datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
+            "end": datetime(2026, 1, 1, 12, 0, 2, tzinfo=UTC),
+        },
+    )()
+    audio_status, audio_reason, audio_duration = recorder._mux_buffer_audio(
+        Path("/tmp/out.mp4"),
+        window,
+        "cam1",  # type: ignore[arg-type]
+    )
+    assert audio_status == "audio_disabled"
+    assert audio_reason == "record_audio_disabled"
+    assert audio_duration is None

@@ -313,6 +313,33 @@ class RuntimeHealthProbe:
             return None
         return snapshot if isinstance(snapshot, dict) else None
 
+    def _audio_health(self) -> dict[str, Any] | None:
+        """Return the acoustic classifier capability; never raise into ``/health``.
+
+        Duck-typed on the optional ``status()`` method so a mock/stub classifier
+        without a capability report is simply absent from the payload.
+        """
+        classifier = getattr(self.state, "audio_classifier", None)
+        status_fn = getattr(classifier, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            snapshot = status_fn()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        enabled = bool(snapshot.get("enabled", True))
+        available = bool(snapshot.get("available", False))
+        return {
+            "ok": bool(available or not enabled),
+            "enabled": enabled,
+            "available": available,
+            "reason": snapshot.get("reason"),
+            "model_path": snapshot.get("model_path"),
+            "class_map_path": snapshot.get("class_map_path"),
+        }
+
     def _native_required(self, cameras: list[Any]) -> bool:
         config = getattr(self.state, "config", None)
         global_local = bool(
@@ -580,6 +607,7 @@ class RuntimeHealthProbe:
                 "last_sampling_recovered_at": local.get("last_sampling_recovered_at"),
                 "sampling_status": local.get("sampling_status"),
                 "sampling_status_detail": local.get("sampling_status_detail"),
+                "record_audio": entry.get("record_audio"),
             }
             total_bytes += buffer_bytes
             total_candidates += candidates
@@ -784,6 +812,7 @@ class RuntimeHealthProbe:
         ai_health = self._ai_health()
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
+        audio_health = self._audio_health()
         notification_status = self._notification_status()
         if notification_status is not None:
             for reason in notification_status.get("reasons") or []:
@@ -860,6 +889,8 @@ class RuntimeHealthProbe:
             payload["checks"]["stream_manager"] = rtsp_diagnostics(manager)
         if isinstance(ai_health, dict):
             payload["checks"]["ai"] = ai_health
+        if isinstance(audio_health, dict):
+            payload["checks"]["audio"] = audio_health
         return payload
 
 

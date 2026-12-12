@@ -298,7 +298,8 @@ home_assistant:
   ingress_url: "http://localhost:8123/api/hassio_ingress/lookout"
 
 audio_classifier:
-  model_path: "models/yamnet.tflite"
+  model_path: "models/yamnet.onnx"
+  class_map_path: "models/yamnet_class_map.csv"
   confidence_threshold: 0.5
   sample_rate: 16000
   # YAMNet-style label -> event category. null marks a benign label that never
