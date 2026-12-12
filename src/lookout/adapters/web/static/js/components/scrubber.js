@@ -18,6 +18,7 @@ export class TimelineScrubber {
     this.histogram = null; // server-side density for the whole filtered window
     this.bucketCount = 48; // 30-minute buckets across 24h
     this.playheadPosition = 0; // 0 to 1
+    this.laneMode = "continuous"; // "continuous" | "events" (provider capability)
     this.coverage = null; // coverage snapshot for the focused camera
     this.coveragePlayhead = 0; // 0 to 1 inside the coverage lane
     this.coverageStatus = ""; // live-region text for the coverage lane
@@ -44,6 +45,18 @@ export class TimelineScrubber {
     if (opts.loading === false) {
       this.loading = false;
     }
+    this.render();
+  }
+
+  /**
+   * Provider capability drives the lane's presentation. "events" is for
+   * cameras without continuous recording (Ring): the lane is relabelled as an
+   * events timeline and the continuous coverage block is suppressed.
+   */
+  setLaneMode({ mode } = {}) {
+    const next = mode === "events" ? "events" : "continuous";
+    if (next === this.laneMode) return;
+    this.laneMode = next;
     this.render();
   }
 
@@ -179,6 +192,7 @@ export class TimelineScrubber {
 
     const scrubberWrap = document.createElement("div");
     scrubberWrap.className = "timeline-scrubber";
+    scrubberWrap.dataset.laneMode = this.laneMode;
 
     const isLoading = this.loading || !this.hasLoaded;
     const loaded = this.events.length;
@@ -208,7 +222,11 @@ export class TimelineScrubber {
     const windowMs = Math.max(1, windowEnd.getTime() - windowStart.getTime());
     const windowHours = windowMs / (60 * 60 * 1000);
     const windowLabel =
-      windowHours >= 23.5 ? "24-Hour Continuous Scrubber" : "Event Density Scrubber";
+      this.laneMode === "events"
+        ? "Events Timeline"
+        : windowHours >= 23.5
+          ? "24-Hour Continuous Scrubber"
+          : "Event Density Scrubber";
 
     const header = document.createElement("div");
     header.className = "scrubber-header";
@@ -399,9 +417,10 @@ export class TimelineScrubber {
     scrubberWrap.appendChild(trackContainer);
 
     // Coverage lane. The same element is either the local continuous-recording
-    // surface (interactive) or the read-only SD-card fallback.
+    // surface (interactive) or the read-only SD-card fallback. Cameras without
+    // continuous recording never get a continuous lane.
     let laneTrack = null;
-    if (this.coverage && this.coverage.supported) {
+    if (this.laneMode !== "events" && this.coverage && this.coverage.supported) {
       const lane = document.createElement("div");
       lane.className = "sd-coverage-lane";
       const isContinuous = this.coverage.source === "continuous";

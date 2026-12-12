@@ -24,10 +24,20 @@ export function infer_camera_icon(nameOrLocation) {
 }
 
 export class CameraSwitcher {
-  constructor({ container, onSelectCamera, onSelectionChange, menuTrigger, menuPanel }) {
+  constructor({
+    container,
+    onSelectCamera,
+    onSelectionChange,
+    menuTrigger,
+    menuPanel,
+    scrollButton = null,
+  }) {
     this.container = container;
     this.onSelectCamera = onSelectCamera;
     this.onSelectionChange = onSelectionChange;
+    // The header markup owns the `#switcher-scroll-btn` chevron and passes it
+    // in as `scrollButton`; headless callers may omit it (null).
+    this.scrollButton = scrollButton || null;
     this.cameras = [];
     this.activeCameraId = null;
     this.selectedCameraIds = new Set();
@@ -35,7 +45,14 @@ export class CameraSwitcher {
     this.eventCounts = {};
     this._resizeTimer = null;
     this._selectionInitialized = false;
+    this._renderedActiveId = null;
     this.menu = this._createMenu(menuTrigger, menuPanel);
+    if (this.scrollButton) {
+      this.scrollButton.addEventListener("click", () => this._scrollChips());
+    }
+    if (this.container) {
+      this.container.addEventListener("scroll", () => this._updateScrollable());
+    }
     window.addEventListener("resize", () => {
       if (this._resizeTimer) clearTimeout(this._resizeTimer);
       this._resizeTimer = setTimeout(() => this._updateScrollable(), 100);
@@ -66,8 +83,86 @@ export class CameraSwitcher {
   _updateScrollable() {
     if (!this.container) return;
     // Drives the CSS fade affordance only when chips actually overflow.
-    this.container.dataset.scrollable =
-      this.container.scrollWidth > this.container.clientWidth + 2 ? "true" : "false";
+    const scrollable =
+      this.container.scrollWidth > this.container.clientWidth + 2;
+    this.container.dataset.scrollable = scrollable ? "true" : "false";
+    this._updateScrollButton(scrollable);
+  }
+
+  /** Chevron affordance: shown only when the strip overflows, flips at the end. */
+  _updateScrollButton(scrollable = null) {
+    const button = this.scrollButton;
+    if (!button) return;
+    const overflows =
+      scrollable === null
+        ? this.container.scrollWidth > this.container.clientWidth + 2
+        : Boolean(scrollable);
+    const phone =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 640px)").matches;
+    const atEnd =
+      this.container.scrollLeft + this.container.clientWidth >=
+      this.container.scrollWidth - 2;
+    const direction = atEnd ? "back" : "forward";
+    // Above the phone breakpoint the strip keeps its existing layout and no
+    // chevron is rendered, even when the chips overflow.
+    button.hidden = !overflows || !phone;
+    button.dataset.direction = direction;
+    const label = atEnd ? "Scroll cameras back" : "Scroll cameras forward";
+    button.setAttribute("aria-label", label);
+    button.title = atEnd ? "Scroll cameras back" : "Scroll cameras forward";
+    const glyph =
+      typeof button.querySelector === "function"
+        ? button.querySelector("span")
+        : null;
+    if (glyph) glyph.textContent = atEnd ? "‹" : "›";
+  }
+
+  /** Scroll the strip by 80% of its visible width in the arrow's direction. */
+  _scrollChips() {
+    if (!this.container || typeof this.container.scrollBy !== "function") return;
+    const direction =
+      this.scrollButton && this.scrollButton.dataset.direction === "back"
+        ? -1
+        : 1;
+    const delta = Math.max(1, Math.round(this.container.clientWidth * 0.8));
+    this.container.scrollBy({ left: delta * direction, behavior: "smooth" });
+  }
+
+  /**
+   * Keep the active chip fully visible, leaving room for the chevron so the
+   * reveal cannot park the chip underneath the affordance.
+   */
+  _revealActiveChip() {
+    if (!this.container || typeof this.container.querySelector !== "function") {
+      return;
+    }
+    const chip = this.container.querySelector(".cam-tab.active");
+    if (!chip) return;
+    const offsetLeft = Number(chip.offsetLeft);
+    const offsetWidth = Number(chip.offsetWidth);
+    if (!Number.isFinite(offsetLeft) || !Number.isFinite(offsetWidth)) return;
+    // Use the chevron's real box rather than duplicating its CSS width.
+    const chevronWidth =
+      this.scrollButton &&
+      !this.scrollButton.hidden &&
+      typeof this.scrollButton.getBoundingClientRect === "function"
+        ? this.scrollButton.getBoundingClientRect().width || 0
+        : 0;
+    const viewport = Math.max(0, this.container.clientWidth - chevronWidth);
+    const start = this.container.scrollLeft || 0;
+    let next = start;
+    if (offsetLeft < start) {
+      next = offsetLeft;
+    } else if (offsetLeft + offsetWidth > start + viewport) {
+      next = offsetLeft + offsetWidth - viewport;
+    }
+    const maxScroll = Math.max(
+      0,
+      this.container.scrollWidth - this.container.clientWidth
+    );
+    this.container.scrollLeft = Math.max(0, Math.min(next, maxScroll));
+    this._updateScrollButton();
   }
 
   setMode(mode) {
@@ -177,6 +272,8 @@ export class CameraSwitcher {
 
   render() {
     if (!this.container) return;
+    const previousScroll = this.container.scrollLeft || 0;
+    const previousActive = this._renderedActiveId;
     this.container.innerHTML = "";
 
     if (this.cameras.length === 0) {
@@ -185,6 +282,7 @@ export class CameraSwitcher {
       emptySpan.style.fontSize = "0.75rem";
       emptySpan.textContent = "No cameras discovered";
       this.container.appendChild(emptySpan);
+      this._renderedActiveId = this.activeCameraId;
       this._syncMenu();
       this._updateScrollable();
       return;
@@ -261,5 +359,12 @@ export class CameraSwitcher {
     });
     this._syncMenu();
     this._updateScrollable();
+    if (this.activeCameraId !== previousActive) {
+      this._revealActiveChip();
+    } else if (Number.isFinite(previousScroll)) {
+      this.container.scrollLeft = previousScroll;
+      this._updateScrollButton();
+    }
+    this._renderedActiveId = this.activeCameraId;
   }
 }

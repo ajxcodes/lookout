@@ -14,7 +14,8 @@
   <header class="app-header">
     <div class="brand-section">
       <a class="brand-logo" href="#" id="brand-home-link" style="text-decoration:none;color:inherit;font-weight:700;font-size:1.125rem;">Lookout</a>
-      <span class="connection-pill" id="connection-state-pill" role="status" aria-live="polite" data-state="reconnecting">Reconnecting…</span>
+      <span class="connection-feed-label" aria-hidden="true">Events</span>
+      <span class="connection-pill" id="connection-state-pill" role="status" aria-live="polite" data-state="reconnecting" data-scope="events" aria-label="Event feed: Reconnecting…">Reconnecting…</span>
       <!-- brand-mark -->
     </div>
 
@@ -27,7 +28,7 @@
       <button class="btn btn-sm" id="global-pause-btn" type="button" data-icon="⏸" aria-label="Pause Live" aria-pressed="false" title="Pause Live"><span aria-hidden="true">⏸</span> Pause Live</button>
       <div class="grid-density-controls" id="grid-density-controls">
         <label for="grid-density-select">Grid:</label>
-        <select id="grid-density-select" class="select-density">
+        <select id="grid-density-select" class="select-density" aria-label="Grid density">
           <option value="auto">Auto-Fit</option>
           <option value="1-col">1-Col</option>
           <option value="2-col">2-Col</option>
@@ -108,7 +109,7 @@
   </div>
 
   <!-- AI Cascade Degraded Banner -->
-  <div class="ai-degraded-banner" id="ai-degraded-banner" hidden role="alert">
+  <div class="ai-degraded-banner" id="ai-degraded-banner" data-scope="ai" hidden role="alert">
     <span class="warning-icon" aria-hidden="true">⚠</span>
     <span class="warning-text" id="ai-degraded-text">AI degraded — using offline heuristics</span>
     <a class="ai-degraded-settings-link" id="ai-degraded-settings-link" href="?open=settings&amp;section=ai">AI settings</a>
@@ -116,7 +117,10 @@
   </div>
 
   <!-- Camera Switcher Toolbar -->
-  <nav class="switcher-bar" id="switcher-container" aria-label="Camera selection"></nav>
+  <div class="switcher-shell" id="switcher-shell">
+    <nav class="switcher-bar" id="switcher-container" aria-label="Camera selection"></nav>
+    <button class="switcher-scroll-btn" id="switcher-scroll-btn" type="button" aria-label="Scroll cameras forward" title="Scroll cameras" hidden><span aria-hidden="true">›</span></button>
+  </div>
 
   <!-- Main Viewer Grid (Stage on Left, Timeline Drawer on Right) -->
   <main class="viewer-main" id="viewer-main">
@@ -222,7 +226,7 @@
             <!-- Live Session Duration Overlay HUD (e.g. 🔴 LIVE 00:01:24).
                  Rightmost item in the bar, so it never overlaps a control. -->
             <div class="live-duration-badge" id="live-duration-badge" style="display:none;">
-              <span class="live-indicator-dot" aria-hidden="true">🔴</span> LIVE <span class="duration-timer" id="live-duration-timer">00:00:00</span>
+              <span class="live-indicator-dot" aria-hidden="true">🔴</span> <span class="duration-timer" id="live-duration-timer">00:00:00</span>
             </div>
 
             <!-- Pinnable time readout. Always rendered; it hides with the bar
