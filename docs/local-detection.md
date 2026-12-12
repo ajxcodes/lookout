@@ -104,6 +104,29 @@ The persisted clip is the source of truth for every story timestamp:
   `frame_count >= 2` or `max_confidence >= 0.5`; if none qualify, all tracks
   are used. Groups are ordered by frame count, then confidence, then first
   appearance, so a person is never silently dropped in favour of a pet.
+- Pass 2 derives a best-effort `exits_vehicle` relationship from bbox geometry
+  only. A salient person or pet is associated with a vehicle when its **first**
+  observation is occupied by that vehicle (at least half of the subject's box
+  overlaps it, or its centre is inside the vehicle box) and the subject then
+  separates from the vehicle for two consecutive sampled frames. The vehicle
+  must still be observed near the separation and must not have moved more than
+  0.05 between the emergence and separation samples. A person who merely walks
+  past a parked car has no first-frame occupancy and is never said to exit it;
+  a car that drives away before the people cannot prove an exit. The vehicle
+  track itself receives no motion action from the relationship.
+- Subjects associated with the same vehicle render as one grouped clause, with
+  counts or names (`2 people and a pet exited a vehicle.`,
+  `Alvin and Mochi exited a vehicle.`). Subjects associated with different
+  vehicles are never merged, and a track's other actions (for example `leaves`)
+  keep their own clause. A matcher-supplied name is used only when the matcher
+  actually supplied one; otherwise the narrative stays `A person` / `a vehicle`.
+- The detector has **no door class** and no action head, so the story never
+  emits a `door`/`door_opens` action. `exits_vehicle` is the only supported
+  vehicle-interaction action and is inferred from emergence geometry; a door
+  opening is never fabricated. The `to_dict()` payload exposes the derived
+  associations as an additive `relationships` list, and both ingest-time
+  serialization and the read-time media clamp drop associations outside the
+  story window.
 - If `ffprobe` is unavailable, captures still succeed but the affected story is
   marked partial instead of claiming a duration the media cannot prove.
 

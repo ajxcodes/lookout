@@ -38,13 +38,33 @@ can never be dropped in favour of a pet (or the other way around) and one
 object's actions can never be attributed to another. Identical unnamed
 instances collapse to an explicit count; differently acting or named instances
 get one clause each.
+
+Vehicle relationships
+---------------------
+:func:`build_story_relationships` derives a best-effort ``exits_vehicle``
+association from bbox geometry only. A person or pet is associated with a
+vehicle when its **first** observation overlaps that vehicle (at least half of
+the subject's own box, or its centre inside the vehicle box) and the subject
+then separates from it for two consecutive samples while the vehicle is still
+observed and stationary. A subject that merely walks past a parked car has no
+first-frame occupancy and never matches, and a vehicle that drives away before
+the separation cannot prove an exit.
+
+The only supported vehicle-interaction action is ``exits_vehicle``. The model
+has **no door class and no action head**, so no ``door``/``door_opens`` action
+is ever fabricated: the relationship is inferred from emergence geometry, not
+from a door observation. Subjects associated with the same vehicle render as
+one grouped clause (``2 people and a pet exited a vehicle.``); subjects
+associated with different vehicles are never merged. A matcher-supplied name is
+used only when the matcher actually supplied one, otherwise the narrative says
+``A person`` / ``a vehicle``.
 """
 
 from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -90,15 +110,33 @@ _APPROACH_MIN_DISPLACEMENT = 0.02
 # their centres stay within this many track scales of each other.
 _TRACK_ASSOCIATION_IOU = 0.1
 _TRACK_ASSOCIATION_NORM_DISTANCE = 0.6
+# A vehicle observation may stand in for the subject's first sample only within
+# this many seconds.
+_VEHICLE_ASSOCIATION_TIME_TOLERANCE_SECONDS = 1.5
+# Intersection divided by the subject's bbox area at its first observation:
+# a small person box inside a large vehicle box is almost 1.0 here while IoU
+# would be tiny.
+_VEHICLE_OCCUPANCY_OVERLAP_RATIO = 0.5
+# Below this overlap, plus a subject centre outside the vehicle bbox, the
+# subject counts as separated from the vehicle.
+_VEHICLE_SEPARATION_OVERLAP_RATIO = 0.2
+# No exit is claimed in the first second after the subject appears.
+_VEHICLE_EXIT_MIN_SECONDS = 1.0
+# The vehicle centre may move no more than this between the emergence and
+# separation samples; a vehicle that drives away cannot prove an exit.
+_VEHICLE_STATIONARY_DISPLACEMENT = 0.05
+# Serialization cap for derived relationships, matching ``_MAX_TRACKS``.
+_MAX_RELATIONSHIPS = 8
 
 _ACTION_ORDER = {
     "enters": 0,
-    "vehicle_stops": 1,
-    "package_placed": 2,
-    "pet_squats": 3,
-    "approaches": 4,
-    "pauses": 5,
-    "leaves": 6,
+    "exits_vehicle": 1,
+    "vehicle_stops": 2,
+    "package_placed": 3,
+    "pet_squats": 4,
+    "approaches": 5,
+    "pauses": 6,
+    "leaves": 7,
 }
 
 
@@ -154,6 +192,50 @@ def _bbox_iou(
     if union <= 0:
         return 0.0
     return intersection / union
+
+
+def _bbox_overlap_over_subject(
+    subject_bbox: tuple[float, float, float, float],
+    vehicle_bbox: tuple[float, float, float, float],
+) -> float:
+    """Return intersection divided by the subject bbox area (0.0 when empty)."""
+    subject_area = _bbox_area(subject_bbox)
+    if subject_area <= 0:
+        return 0.0
+    subject_x_min, subject_y_min, subject_x_max, subject_y_max = subject_bbox
+    vehicle_x_min, vehicle_y_min, vehicle_x_max, vehicle_y_max = vehicle_bbox
+    overlap_width = max(0.0, min(subject_x_max, vehicle_x_max) - max(subject_x_min, vehicle_x_min))
+    overlap_height = max(0.0, min(subject_y_max, vehicle_y_max) - max(subject_y_min, vehicle_y_min))
+    return (overlap_width * overlap_height) / subject_area
+
+
+def _bbox_contains_centre(
+    subject_bbox: tuple[float, float, float, float],
+    vehicle_bbox: tuple[float, float, float, float],
+) -> bool:
+    """Return whether the subject bbox centre lies inside the vehicle bbox."""
+    centre_x, centre_y = _bbox_centre(subject_bbox)
+    vehicle_x_min, vehicle_y_min, vehicle_x_max, vehicle_y_max = vehicle_bbox
+    return vehicle_x_min <= centre_x <= vehicle_x_max and vehicle_y_min <= centre_y <= vehicle_y_max
+
+
+def _is_salient(track: Track) -> bool:
+    """Return the documented salience rule used by relationships and summaries."""
+    return track.frame_count >= 2 or track.max_confidence >= 0.5
+
+
+def _observation_near(track: Track, moment: datetime) -> FrameObservation | None:
+    """Return the observation nearest ``moment`` within the association tolerance."""
+    tolerance = timedelta(seconds=_VEHICLE_ASSOCIATION_TIME_TOLERANCE_SECONDS)
+    target = _utc(moment)
+    best: FrameObservation | None = None
+    best_distance = tolerance
+    for observation in track.observations:
+        distance = abs(_utc(observation.at) - target)
+        if distance <= best_distance and (best is None or distance < best_distance):
+            best = observation
+            best_distance = distance
+    return best
 
 
 def _category_value(category: Any) -> str:
@@ -294,6 +376,7 @@ class StoryAction:
     zone_id: str | None = None
     confidence: float = 0.0
     track_id: str = ""
+    related_track_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe representation."""
@@ -304,6 +387,34 @@ class StoryAction:
             "zone_id": self.zone_id,
             "confidence": round(float(self.confidence), 3),
             "track_id": self.track_id,
+            "related_track_id": self.related_track_id,
+        }
+
+
+@dataclass(frozen=True)
+class StoryRelationship:
+    """A best-effort association between a subject track and a vehicle track.
+
+    Only ``exits_vehicle`` exists today. It is derived from emergence geometry:
+    the subject's first observation overlapped the vehicle and it then
+    separated while the vehicle stayed put. No door class or action head is
+    involved, so this layer never claims a door opened.
+    """
+
+    kind: str
+    subject_track_id: str
+    vehicle_track_id: str
+    at: datetime
+    confidence: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe representation."""
+        return {
+            "kind": self.kind,
+            "subject_track_id": self.subject_track_id,
+            "vehicle_track_id": self.vehicle_track_id,
+            "at": _utc(self.at).isoformat(),
+            "confidence": round(float(self.confidence), 3),
         }
 
 
@@ -317,6 +428,7 @@ class Story:
     window: TimeWindow | None
     backend: str
     frames_analyzed: int
+    relationships: tuple[StoryRelationship, ...] = ()
     scene_id: str | None = None
     version: int = STORY_VERSION
     partial: bool = False
@@ -326,8 +438,9 @@ class Story:
         """Return a JSON-safe representation with no raw frames or arrays.
 
         When the story window is known, serialization enforces the media-bound
-        invariant: actions outside the window are dropped, near-edge timestamps
-        are clamped, and track edges are clamped to the same span.
+        invariant: actions and relationships outside the window are dropped,
+        near-edge timestamps are clamped, and track edges are clamped to the
+        same span.
         """
         window: dict[str, Any] | None = None
         window_start: datetime | None = None
@@ -353,6 +466,16 @@ class Story:
                     action = replace(action, at=clamped)
             bounded_actions.append(action)
 
+        bounded_relationships: list[StoryRelationship] = []
+        for relationship in self.relationships:
+            if window_start is not None and window_end is not None:
+                clamped = _clamp_to_window(relationship.at, window_start, window_end)
+                if clamped is None:
+                    continue
+                if clamped != _utc(relationship.at):
+                    relationship = replace(relationship, at=clamped)
+            bounded_relationships.append(relationship)
+
         bounded_tracks: list[Track] = []
         for track in self.tracks:
             first_at = _utc(track.first_at)
@@ -372,6 +495,10 @@ class Story:
             "version": self.version,
             "summary": self.summary,
             "timeline": [action.to_dict() for action in bounded_actions[:_MAX_TIMELINE_ACTIONS]],
+            "relationships": [
+                relationship.to_dict()
+                for relationship in bounded_relationships[:_MAX_RELATIONSHIPS]
+            ],
             "tracks": [
                 {
                     "entity": track.entity,
@@ -572,6 +699,116 @@ def _track_from_run(run: Sequence[FrameObservation]) -> Track:
     )
 
 
+def build_story_relationships(
+    tracks: Sequence[Track],
+) -> tuple[StoryRelationship, ...]:
+    """Derive best-effort subject/vehicle relationships from track geometry.
+
+    A subject (salient person or pet) is associated with a vehicle only when its
+    first observation is inside or substantially overlapping that vehicle and
+    it then separates for two consecutive samples while the vehicle is still
+    observed and has not moved. A pass-by never qualifies because its first
+    bbox is not occupied by the car, and a car that drives away cannot prove an
+    exit. The only relationship kind is ``exits_vehicle``: no door class exists,
+    so no door action is ever invented here.
+    """
+    vehicles = [
+        track
+        for track in tracks
+        if _class_for_label(track.label) == "vehicle" and track.observations
+    ]
+    subjects = [
+        track
+        for track in tracks
+        if _class_for_label(track.label) in ("person", "pet")
+        and _is_salient(track)
+        and track.observations
+    ]
+
+    candidates: list[tuple[tuple[float, int, float, str], StoryRelationship]] = []
+    for subject in subjects:
+        ordered = sorted(subject.observations, key=lambda observation: _utc(observation.at))
+        first = ordered[0]
+        best_key: tuple[float, int, float, str] | None = None
+        best_relationship: StoryRelationship | None = None
+        for vehicle in vehicles:
+            vehicle_at_first = _observation_near(vehicle, first.at)
+            if vehicle_at_first is None:
+                continue
+            emergence_overlap = _bbox_overlap_over_subject(first.bbox, vehicle_at_first.bbox)
+            if emergence_overlap < _VEHICLE_OCCUPANCY_OVERLAP_RATIO and not _bbox_contains_centre(
+                first.bbox, vehicle_at_first.bbox
+            ):
+                continue
+            separation = _find_separation(subject, vehicle, vehicle_at_first)
+            if separation is None:
+                continue
+            separation_index, separation_at = separation
+            key = (
+                emergence_overlap,
+                -separation_index,
+                -_utc(vehicle.first_at).timestamp(),
+                vehicle.track_id,
+            )
+            if best_key is not None and key <= best_key:
+                continue
+            best_key = key
+            best_relationship = StoryRelationship(
+                kind="exits_vehicle",
+                subject_track_id=_track_identity(subject),
+                vehicle_track_id=_track_identity(vehicle),
+                at=_utc(separation_at),
+                confidence=float(subject.max_confidence),
+            )
+        if best_relationship is not None and best_key is not None:
+            candidates.append((best_key, best_relationship))
+
+    candidates.sort(key=lambda item: (_utc(item[1].at), item[1].subject_track_id))
+    return tuple(relationship for _key, relationship in candidates[:_MAX_RELATIONSHIPS])
+
+
+def _find_separation(
+    subject: Track,
+    vehicle: Track,
+    vehicle_at_first: FrameObservation,
+) -> tuple[int, datetime] | None:
+    """Return the first confirmed separation index and instant for one pair."""
+    ordered = sorted(subject.observations, key=lambda observation: _utc(observation.at))
+    first_at = _utc(ordered[0].at)
+    for index in range(len(ordered) - 1):
+        observation = ordered[index]
+        if (_utc(observation.at) - first_at).total_seconds() < _VEHICLE_EXIT_MIN_SECONDS:
+            continue
+        vehicle_observation = _observation_near(vehicle, observation.at)
+        if vehicle_observation is None:
+            continue
+        if not _is_separated(observation.bbox, vehicle_observation.bbox):
+            continue
+        following = ordered[index + 1]
+        following_vehicle = _observation_near(vehicle, following.at)
+        if following_vehicle is None:
+            continue
+        if not _is_separated(following.bbox, following_vehicle.bbox):
+            continue
+        if (
+            _bbox_centre_distance(vehicle_observation.bbox, vehicle_at_first.bbox)
+            > _VEHICLE_STATIONARY_DISPLACEMENT
+        ):
+            continue
+        return (index, observation.at)
+    return None
+
+
+def _is_separated(
+    subject_bbox: tuple[float, float, float, float],
+    vehicle_bbox: tuple[float, float, float, float],
+) -> bool:
+    """Return whether a subject bbox has left the vehicle bbox."""
+    return _bbox_overlap_over_subject(
+        subject_bbox, vehicle_bbox
+    ) < _VEHICLE_SEPARATION_OVERLAP_RATIO and not _bbox_contains_centre(subject_bbox, vehicle_bbox)
+
+
 def _pause_episodes(
     observations: Sequence[FrameObservation],
 ) -> list[datetime]:
@@ -729,13 +966,27 @@ def build_timeline(
     sample_times: Sequence[datetime] = (),
     min_absence_seconds: float = _MIN_ABSENCE_SECONDS,
     min_absent_samples: int = _MIN_ABSENT_SAMPLES,
+    relationships: Sequence[StoryRelationship] | None = None,
 ) -> tuple[StoryAction, ...]:
     """Derive a deterministic structured timeline from tracked entities.
 
     Actions are derived per track identity. Entry and departure need an
     observed sample grid; without caller-supplied ``sample_times`` neither is
     emitted because absence evidence is unavailable.
+
+    ``relationships`` defaults to :func:`build_story_relationships` so direct
+    callers get the derived ``exits_vehicle`` actions too; passing an explicit
+    sequence (including ``()``) uses exactly that. One ``exits_vehicle`` action
+    is attached to each subject track and the vehicle track receives none.
     """
+    if relationships is None:
+        derived_relationships = build_story_relationships(tracks)
+    else:
+        derived_relationships = tuple(relationships)
+    relationships_by_subject: dict[str, list[StoryRelationship]] = {}
+    for relationship in derived_relationships:
+        relationships_by_subject.setdefault(relationship.subject_track_id, []).append(relationship)
+
     anchor_utc = _utc(anchor)
     end_utc = _utc(window_end)
     if window_start is not None:
@@ -847,6 +1098,25 @@ def build_timeline(
                     )
                 )
 
+        for relationship in relationships_by_subject.get(track_id, []):
+            separation_observation = _observation_near(track, relationship.at)
+            separation_zone = (
+                separation_observation.zone_id
+                if separation_observation is not None and separation_observation.zone_id
+                else last_zone
+            )
+            track_actions.append(
+                StoryAction(
+                    at=_utc(relationship.at),
+                    action="exits_vehicle",
+                    entity=track.entity,
+                    zone_id=separation_zone,
+                    confidence=base_confidence,
+                    track_id=track_id,
+                    related_track_id=relationship.vehicle_track_id,
+                )
+            )
+
         if stop_times:
             earliest_stop = min(stop_times)
             track_actions = [
@@ -880,7 +1150,18 @@ def _subject_for_label(label: str) -> str:
     return lowered or "object"
 
 
-def _verbs_for_actions(actions: Sequence[StoryAction]) -> list[str]:
+def _vehicle_reference(track: Track | None) -> str:
+    """Return ``the <name>`` for a matcher-named vehicle, else ``a vehicle``."""
+    if track is not None:
+        name = _track_name(track)
+        if name is not None:
+            return f"the {name}"
+    return "a vehicle"
+
+
+def _verbs_for_actions(
+    actions: Sequence[StoryAction], tracks_by_id: Mapping[str, Track] | None = None
+) -> list[str]:
     """Render verbs chronologically, deduped and free of stop/approach contradictions."""
     action_names = [action.action for action in actions]
     stop_times = [
@@ -911,6 +1192,11 @@ def _verbs_for_actions(actions: Sequence[StoryAction]) -> list[str]:
             verbs.append("squatted")
         elif name == "leaves":
             verbs.append("left")
+        elif name == "exits_vehicle":
+            vehicle: Track | None = None
+            if tracks_by_id is not None and action.related_track_id is not None:
+                vehicle = tracks_by_id.get(action.related_track_id)
+            verbs.append(f"exited {_vehicle_reference(vehicle)}")
     return verbs
 
 
@@ -940,10 +1226,17 @@ def _plural_subject(subject: str) -> str:
     return f"{subject}s"
 
 
-def _describe_track(track: Track, actions: Sequence[StoryAction]) -> str:
+def _describe_track(
+    track: Track,
+    actions: Sequence[StoryAction],
+    tracks_by_id: Mapping[str, Track] | None = None,
+) -> str:
     """Render one clause using only this track's actions."""
     prefix = _subject_phrase(track)
-    verbs = _verbs_for_actions(actions)
+    name = _track_name(track)
+    if name is not None and actions and all(action.action == "exits_vehicle" for action in actions):
+        prefix = name
+    verbs = _verbs_for_actions(actions, tracks_by_id)
     zone = next((action.zone_id for action in actions if action.zone_id), None)
     zone_suffix = f" in {zone}" if zone else ""
     if verbs:
@@ -953,20 +1246,27 @@ def _describe_track(track: Track, actions: Sequence[StoryAction]) -> str:
 
 
 def _describe_group(
-    subject: str, group: Sequence[Track], per_track: dict[str, list[StoryAction]]
+    subject: str,
+    group: Sequence[Track],
+    per_track: dict[str, list[StoryAction]],
+    tracks_by_id: Mapping[str, Track] | None = None,
 ) -> str:
     """Render a group of same-subject tracks without blending their actions."""
     if len(group) == 1:
         track = group[0]
-        return _describe_track(track, per_track.get(_track_identity(track), []))
+        return _describe_track(track, per_track.get(_track_identity(track), []), tracks_by_id)
 
-    verb_lists = [_verbs_for_actions(per_track.get(_track_identity(track), [])) for track in group]
+    verb_lists = [
+        _verbs_for_actions(per_track.get(_track_identity(track), []), tracks_by_id)
+        for track in group
+    ]
     collapsed = all(_track_name(track) is None for track in group) and all(
         verbs == verb_lists[0] for verbs in verb_lists
     )
     if not collapsed:
         return " ".join(
-            _describe_track(track, per_track.get(_track_identity(track), [])) for track in group
+            _describe_track(track, per_track.get(_track_identity(track), []), tracks_by_id)
+            for track in group
         )
 
     prefix = f"{len(group)} {_plural_subject(subject)}"
@@ -982,6 +1282,49 @@ def _describe_group(
     return f"{prefix} were tracked for {round(seconds)} s."
 
 
+_SUBJECT_ORDER = {"person": 0, "pet": 1}
+
+
+def _join_parts(parts: Sequence[str]) -> str:
+    """Join subject parts with commas and a final ``and``."""
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]} and {parts[1]}"
+    return ", ".join(parts[:-1]) + f" and {parts[-1]}"
+
+
+def _group_exit_parts(members: Sequence[Track]) -> list[str]:
+    """Render the subject parts of one shared-vehicle exit clause.
+
+    Named members are never folded into an anonymous count. Unnamed members are
+    counted by subject noun; named members' names are appended after the counts.
+    """
+    names = [_track_name(track) for track in members]
+    if all(name is not None for name in names):
+        return [name for name in names if name is not None]
+    counts: dict[str, int] = {}
+    named: list[str] = []
+    for track, name in zip(members, names, strict=True):
+        if name is not None:
+            named.append(name)
+        else:
+            noun = _subject_for_label(track.label)
+            counts[noun] = counts.get(noun, 0) + 1
+    parts: list[str] = []
+    for noun in ("person", "pet"):
+        count = counts.pop(noun, 0)
+        if count == 1:
+            parts.append(f"a {noun}")
+        elif count > 1:
+            parts.append(f"{count} {_plural_subject(noun)}")
+    for noun in sorted(counts):
+        count = counts[noun]
+        parts.append(f"a {noun}" if count == 1 else f"{count} {_plural_subject(noun)}")
+    parts.extend(named)
+    return parts
+
+
 def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> str:
     """Build a short deterministic sentence naming every salient subject.
 
@@ -993,23 +1336,73 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
     noun but differ in motion get separate clauses and one object's actions are
     never attributed to another. A group of identical unnamed instances
     collapses to an explicit count instead of a shared-agent verb.
+
+    Subjects that exited the same vehicle produce one grouped clause keyed by
+    that vehicle's track id, so two people leaving different cars are never
+    counted together. Only their ``exits_vehicle`` actions are consumed by the
+    group; any residual action (such as ``leaves``) keeps its own clause.
     """
     if not tracks and not actions:
         return "No activity detected in the clip."
 
-    salient = [track for track in tracks if track.frame_count >= 2 or track.max_confidence >= 0.5]
+    salient = [track for track in tracks if _is_salient(track)]
     if not salient:
         salient = list(tracks)
     if not salient:
         return "No activity detected in the clip."
 
+    tracks_by_id = {_track_identity(track): track for track in tracks}
     per_track: dict[str, list[StoryAction]] = {}
     for action in actions:
         per_track.setdefault(action.track_id or action.entity, []).append(action)
 
-    groups: dict[tuple[str, frozenset[str]], list[Track]] = {}
+    exits_by_vehicle: dict[str, list[Track]] = {}
     for track in salient:
-        signature = frozenset(action.action for action in per_track.get(_track_identity(track), []))
+        for action in per_track.get(_track_identity(track), []):
+            if action.action == "exits_vehicle" and action.related_track_id:
+                members = exits_by_vehicle.setdefault(action.related_track_id, [])
+                if track not in members:
+                    members.append(track)
+
+    entries: list[tuple[tuple[float, float, datetime], int, int, str]] = []
+    consumed: set[str] = set()
+    for vehicle_id, members in exits_by_vehicle.items():
+        if len(members) < 2:
+            continue
+        ordered_members = sorted(
+            members,
+            key=lambda track: (
+                _SUBJECT_ORDER.get(_subject_for_label(track.label), 2),
+                _utc(track.first_at),
+                track.track_id,
+            ),
+        )
+        parts = _group_exit_parts(ordered_members)
+        if not parts:
+            continue
+        clause = f"{_join_parts(parts)} exited {_vehicle_reference(tracks_by_id.get(vehicle_id))}."
+        clause = clause[0].upper() + clause[1:]
+        key = (
+            -max(track.frame_count for track in ordered_members),
+            -max(track.max_confidence for track in ordered_members),
+            min(_utc(track.first_at) for track in ordered_members),
+        )
+        entries.append((key, 0, len(entries), clause))
+        for track in ordered_members:
+            identity = _track_identity(track)
+            consumed.add(identity)
+            per_track[identity] = [
+                action for action in per_track.get(identity, []) if action.action != "exits_vehicle"
+            ]
+
+    groups: dict[tuple[str, frozenset[tuple[str, str]]], list[Track]] = {}
+    for track in salient:
+        identity = _track_identity(track)
+        if identity in consumed and not per_track.get(identity):
+            continue
+        signature = frozenset(
+            (action.action, action.related_track_id or "") for action in per_track.get(identity, [])
+        )
         groups.setdefault((_subject_for_label(track.label), signature), []).append(track)
 
     ordered = sorted(
@@ -1021,10 +1414,17 @@ def summarize_story(actions: Sequence[StoryAction], tracks: Sequence[Track]) -> 
         ),
     )
 
-    clauses: list[str] = []
-    for (subject, _signature), group in ordered:
-        clauses.append(_describe_group(subject, group, per_track))
-    return " ".join(clauses)
+    for index, ((subject, _signature), group) in enumerate(ordered):
+        clause = _describe_group(subject, group, per_track, tracks_by_id)
+        key = (
+            -max(track.frame_count for track in group),
+            -max(track.max_confidence for track in group),
+            min(_utc(track.first_at) for track in group),
+        )
+        entries.append((key, 1, index, clause))
+
+    entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return " ".join(entry[3] for entry in entries)
 
 
 def activity_times(

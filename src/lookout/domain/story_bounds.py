@@ -9,8 +9,8 @@ Invariants
 * **Shrink only.** ``window.start`` moves forward to the media start and
   ``window.end`` moves back to the media end. A story that already fits its
   media is returned unchanged, never expanded.
-* **No synthesis.** Timeline actions and tracks are filtered or edge-clamped;
-  no action, track or window is invented.
+* **No synthesis.** Timeline actions, relationships and tracks are filtered or
+  edge-clamped; no action, relationship, track or window is invented.
 * **Pure and non-destructive.** The payload is deep-copied before any edit, so
   the stored row (``event.metadata["story"]``) is never rewritten.
 * **Evidence-based partial flag.** ``partial``/``partial_reason`` change only
@@ -105,6 +105,28 @@ def clamp_story_to_media(
             bounded_actions.append(entry)
         if len(bounded_actions) != len(timeline):
             projected["timeline"] = bounded_actions
+
+    relationships = projected.get("relationships")
+    if isinstance(relationships, list):
+        bounded_relationships: list[Any] = []
+        for entry in relationships:
+            if not isinstance(entry, dict):
+                bounded_relationships.append(entry)
+                continue
+            moment = _parse_moment(entry.get("at"))
+            if moment is None:
+                bounded_relationships.append(entry)
+                continue
+            if moment < span_start - tolerance or moment > span_end + tolerance:
+                changed = True
+                continue
+            clamped = _clamp(moment, span_start, span_end)
+            if clamped != moment:
+                entry["at"] = clamped.isoformat()
+                changed = True
+            bounded_relationships.append(entry)
+        if len(bounded_relationships) != len(relationships):
+            projected["relationships"] = bounded_relationships
 
     tracks = projected.get("tracks")
     if isinstance(tracks, list):
