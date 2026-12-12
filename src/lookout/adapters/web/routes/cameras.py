@@ -31,6 +31,7 @@ from lookout.adapters.web.helpers import (
 from lookout.adapters.web.manual_capture import CaptureResult, ManualCaptureService
 from lookout.adapters.web.serialization import serialize_event
 from lookout.config.schema import resolve_record_audio
+from lookout.domain.acoustic import resolve_audio_classification_enabled
 from lookout.domain.models import PUSH_SETTING_KEYS
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
 from lookout.providers import config_io
@@ -580,6 +581,7 @@ async def get_camera_diagnostics(camera_id: str, request: Request) -> dict[str, 
         record_audio=resolve_record_audio(cam, config),
         notification_status=notification_status,
         logs_url=f"/api/cameras/{camera_id}/diagnostics/logs",
+        audio_enabled=resolve_audio_classification_enabled(cam, config),
     )
 
 
@@ -664,6 +666,7 @@ class CameraSettingsRequest(BaseModel):
     detection_cooldown_seconds: float | None = Field(default=None, ge=0.0)
     detection_clip_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
     detection_ai_enabled: bool | None = None
+    audio_classification_enabled: bool | None = None
 
 
 class MotionTagRequest(BaseModel):
@@ -880,6 +883,10 @@ async def camera_settings(
     for field in ("detection_mode", "detection_cooldown_seconds", "detection_clip_seconds"):
         if field in payload.model_fields_set:
             settings[field] = getattr(payload, field)
+    # The acoustic opt-out is tri-state too: omitted inherits, null inherits,
+    # False disables only this camera's classification.
+    if "audio_classification_enabled" in payload.model_fields_set:
+        settings["audio_classification_enabled"] = payload.audio_classification_enabled
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:

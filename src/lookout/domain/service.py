@@ -202,6 +202,23 @@ class EventProcessingService(EventIngressPort):
             reason = status.get("reason") or "model_unavailable"
         return available, reason, status
 
+    def _camera_audio_opt_out(self, camera_id: str | None) -> bool:
+        """True only for an explicit per-camera acoustic-classification opt-out.
+
+        The global switch keeps its existing ``audio_classifier_disabled``
+        reason; only an explicit ``audio_classification_enabled is False`` on the
+        camera resolves to ``audio_disabled``.
+        """
+        if not camera_id:
+            return False
+        config = self.config
+        if config is None:
+            return False
+        for camera in getattr(config, "cameras", None) or []:
+            if str(getattr(camera, "id", "")) == str(camera_id):
+                return getattr(camera, "audio_classification_enabled", None) is False
+        return False
+
     async def _apply_audio_classification(
         self,
         metadata: dict[str, Any],
@@ -213,6 +230,7 @@ class EventProcessingService(EventIngressPort):
         record_audio: bool | None = None,
         requested_duration_seconds: float | None = None,
         provenance: list[InferenceProvenance] | None = None,
+        camera_id: str | None = None,
     ) -> tuple[EventCategory | None, str | None]:
         """Classify one bounded audio span and persist one honest audio block.
 
@@ -225,6 +243,23 @@ class EventProcessingService(EventIngressPort):
         media_duration: float | None = None
         if media_bounds is not None:
             media_duration = media_bounds.duration_seconds
+
+        if self._camera_audio_opt_out(camera_id):
+            metadata["audio_classification"] = {
+                "status": AUDIO_DISABLED,
+                "reason": "audio_disabled",
+                "source": "camera",
+                "available": False,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": None,
+                "audio_duration_seconds": None,
+                "requested_duration_seconds": _round_seconds(requested_duration_seconds),
+                "media_duration_seconds": _round_seconds(media_duration),
+            }
+            metadata["audio_state"] = AUDIO_DISABLED
+            metadata["audio_reason"] = "audio_disabled"
+            return None, None
 
         if self.audio_classifier is None or capability_reason == "audio_classifier_disabled":
             metadata["audio_classification"] = {
@@ -785,6 +820,7 @@ class EventProcessingService(EventIngressPort):
                     span=audio_span,
                     window=audio_window,
                     provenance=provenance,
+                    camera_id=camera_id,
                 )
                 if audio_category is not None and self._is_unresolved(category):
                     category = audio_category
@@ -1102,8 +1138,8 @@ class EventProcessingService(EventIngressPort):
         )
 
         capability_ok, _capability_reason, _capability = self._audio_capability()
-        if not capability_ok:
-            # Nothing could classify the bytes, so never run ffmpeg extraction.
+        if not capability_ok or self._camera_audio_opt_out(event.camera_id):
+            # Nothing may classify the bytes, so never run ffmpeg extraction.
             await self._apply_audio_classification(
                 event.metadata,
                 audio_bytes=None,
@@ -1111,6 +1147,7 @@ class EventProcessingService(EventIngressPort):
                 window=analysis_window,
                 media_bounds=media_bounds,
                 requested_duration_seconds=requested_seconds,
+                camera_id=event.camera_id,
             )
         else:
             extract_offset = 0.0
@@ -1195,6 +1232,7 @@ class EventProcessingService(EventIngressPort):
                 media_bounds=media_bounds,
                 requested_duration_seconds=requested_seconds,
                 provenance=event.provenance,
+                camera_id=event.camera_id,
             )
             classification = event.metadata.get("audio_classification")
             label = classification.get("label") if isinstance(classification, dict) else None

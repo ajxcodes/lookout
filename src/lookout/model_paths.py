@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from lookout.storage_paths import resolve_data_root
+
 
 def resolve_model_path(model_path: str) -> Path:
     """Resolve a configured model path against env dirs, cwd, and the repo root."""
@@ -25,6 +27,7 @@ def resolve_model_path(model_path: str) -> Path:
     data_dir = os.environ.get("LOOKOUT_DATA_DIR")
     if data_dir:
         candidates.append(Path(data_dir) / "models" / name)
+    candidates.append(resolve_data_root() / "models" / name)
     candidates.append(Path.cwd() / candidate)
     candidates.append(Path(__file__).resolve().parents[2] / candidate)
 

@@ -293,9 +293,13 @@ def _stream_section(stream: dict[str, Any] | None, health: dict[str, Any] | None
     }
 
 
-def _audio_section(status: dict[str, Any] | None, record_audio: bool | None) -> dict[str, Any]:
+def _audio_section(
+    status: dict[str, Any] | None,
+    record_audio: bool | None,
+    audio_enabled: bool | None = None,
+) -> dict[str, Any]:
     if status is None:
-        return {
+        section: dict[str, Any] = {
             "available": False,
             "enabled": None,
             "record_audio": record_audio,
@@ -303,14 +307,22 @@ def _audio_section(status: dict[str, Any] | None, record_audio: bool | None) -> 
             "model_path": None,
             "class_map_path": None,
         }
-    return {
+        if audio_enabled is not None:
+            section["enabled"] = audio_enabled
+        return section
+    section = {
         "available": bool(status.get("available", False)),
-        "enabled": status.get("enabled"),
+        "enabled": status.get("enabled") if audio_enabled is None else audio_enabled,
         "record_audio": record_audio,
         "reason": _redacted_optional(status.get("reason")),
         "model_path": _redacted_optional(status.get("model_path")),
         "class_map_path": _redacted_optional(status.get("class_map_path")),
     }
+    if audio_enabled is not None:
+        section["classifier_enabled"] = bool(status.get("enabled", True))
+        if audio_enabled is False:
+            section["status"] = "audio_disabled"
+    return section
 
 
 def _events_section(health: dict[str, Any] | None) -> dict[str, Any]:
@@ -446,6 +458,7 @@ def build_camera_diagnostics(
     notification_status: dict[str, Any] | None,
     logs_url: str,
     now: datetime | None = None,
+    audio_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Build the per-camera diagnostics payload from already-resolved sources."""
     moment = now or datetime.now(UTC)
@@ -471,7 +484,7 @@ def build_camera_diagnostics(
     detection = _detection_section(local_mapping)
     rtsp_section = _rtsp_section(rtsp_source)
     stream = _stream_section(stream_source, health_source)
-    audio = _audio_section(audio_source, record_audio)
+    audio = _audio_section(audio_source, record_audio, audio_enabled)
     events = _events_section(health_source)
     notifications = _notifications_section(notification_source)
 

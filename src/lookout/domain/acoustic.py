@@ -9,11 +9,19 @@ domain importing an adapter.
 from __future__ import annotations
 
 import logging
-from typing import Protocol
+from typing import Any, Protocol
 
 from lookout.domain.models import EventCategory
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "AcousticConfigLike",
+    "DEFAULT_CONFIDENCE_THRESHOLD",
+    "DEFAULT_SOUND_LABEL_CATEGORIES",
+    "resolve_acoustic_category",
+    "resolve_audio_classification_enabled",
+]
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
 
@@ -44,6 +52,35 @@ class AcousticConfigLike(Protocol):
 
     confidence_threshold: float
     sound_label_categories: dict[str, EventCategory | None]
+
+
+def _find_camera(camera: Any, config: Any | None) -> Any | None:
+    """Resolve a camera object from an object or an id without importing config."""
+    if camera is None:
+        return None
+    if not isinstance(camera, str):
+        return camera
+    for candidate in getattr(config, "cameras", None) or []:
+        if str(getattr(candidate, "id", "")) == camera:
+            return candidate
+    return None
+
+
+def resolve_audio_classification_enabled(camera: Any, config: Any | None = None) -> bool:
+    """Resolve the effective acoustic-classification switch for one camera.
+
+    A per-camera ``audio_classification_enabled is False`` is an explicit veto;
+    otherwise the global ``config.audio_classifier.enabled`` decides (default
+    ``True``). ``camera`` may be a camera object or a camera id. This helper is
+    duck-typed so the domain layer never imports the config schema, and it is
+    independent of ``record_audio``.
+    """
+    target = _find_camera(camera, config)
+    override = getattr(target, "audio_classification_enabled", None)
+    if override is False:
+        return False
+    audio_config = getattr(config, "audio_classifier", None)
+    return bool(getattr(audio_config, "enabled", True))
 
 
 def resolve_acoustic_category(

@@ -341,6 +341,7 @@
         <nav class="settings-nav" role="tablist" aria-label="Settings sections">
           <a href="#section-appearance" class="btn btn-sm settings-tab" id="tab-appearance" role="tab" aria-controls="section-appearance" aria-selected="true" tabindex="0" data-settings-tab="appearance">Appearance</a>
           <a href="#section-ai" class="btn btn-sm settings-tab" id="tab-ai-runtime" role="tab" aria-controls="section-ai" aria-selected="false" tabindex="-1" data-settings-tab="ai-runtime">AI</a>
+          <a href="#section-audio" class="btn btn-sm settings-tab" id="tab-audio" role="tab" aria-controls="section-audio" aria-selected="false" tabindex="-1" data-settings-tab="audio">Audio</a>
           <a href="#section-focus" class="btn btn-sm settings-tab" id="tab-focus-view" role="tab" aria-controls="section-focus" aria-selected="false" tabindex="-1" data-settings-tab="focus-view">Focus view</a>
           <a href="#section-catalog" class="btn btn-sm settings-tab" id="tab-entity-catalog" role="tab" aria-controls="section-catalog" aria-selected="false" tabindex="-1" data-settings-tab="entity-catalog">Catalog</a>
           <a href="#section-faces" class="btn btn-sm settings-tab" id="tab-face-gallery" role="tab" aria-controls="section-faces" aria-selected="false" tabindex="-1" data-settings-tab="face-gallery">Faces</a>
@@ -379,6 +380,59 @@
               <option value="off">Off (Zero-compute Fallback)</option>
             </select>
             <div id="ai-mode-feedback" class="setting-feedback" role="status" aria-live="polite" hidden></div>
+          </div>
+        </section>
+
+        <!-- Acoustic model provisioning and per-camera classification -->
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-audio" id="section-audio" tabindex="0" data-section="audio" data-settings-panel="audio" hidden>
+          <h3 class="settings-section-title">Audio</h3>
+          <div class="setting-group" id="audio-capability-group">
+            <label class="setting-label">Acoustic Classification</label>
+            <p class="setting-desc">YAMNet ONNX model and AudioSet class map used for barking, glass break, alarms, and sirens. Uploads are validated (type, size, CSV parse, ONNX load, class-count parity, smoke inference) before they replace the working model.</p>
+            <div class="cam-notif-status" id="audio-capability-status" role="status" aria-live="polite"></div>
+            <div style="display:grid;gap:4px;margin-top:8px;font-size:0.8125rem;">
+              <div>Model: <span id="audio-model-path" class="text-muted">not configured</span></div>
+              <div>Class map: <span id="audio-class-map-path" class="text-muted">not configured</span></div>
+              <div>Last validation: <span id="audio-last-validation" class="text-muted">No validation recorded yet</span></div>
+            </div>
+          </div>
+
+          <div class="setting-group" id="audio-controls-group">
+            <label class="setting-label" for="setting-audio-enabled">Classification enabled</label>
+            <p class="setting-desc">The global switch. Per-camera disables are independent below, and recording audio stays controlled by each camera's recording settings.</p>
+            <label style="display:flex;align-items:center;gap:8px;font-size:0.8125rem;cursor:pointer;">
+              <input type="checkbox" id="setting-audio-enabled" checked>
+              <span>Classify acoustic events</span>
+            </label>
+            <label class="setting-label" for="setting-audio-threshold" style="margin-top:10px;">Confidence threshold</label>
+            <p class="setting-desc">Labels below this score abstain with <code>low_confidence</code>.</p>
+            <input class="input-control" id="setting-audio-threshold" type="number" min="0" max="1" step="0.01">
+            <label class="setting-label" for="audio-taxonomy-json" style="margin-top:10px;">Label taxonomy (JSON)</label>
+            <p class="setting-desc">Map sound labels to event categories. Use <code>null</code> for benign labels.</p>
+            <textarea class="input-control" id="audio-taxonomy-json" rows="8" spellcheck="false"></textarea>
+            <div class="cam-notif-status" id="audio-controls-status" role="status" aria-live="polite"></div>
+            <button class="btn btn-sm" id="audio-controls-save" type="button">Save audio controls</button>
+          </div>
+
+          <div class="setting-group" id="audio-provisioning-group">
+            <label class="setting-label">Model provisioning</label>
+            <p class="setting-desc">Upload a pre-exported <code>.onnx</code> YAMNet model (max 64 MiB) and its AudioSet class map <code>.csv</code> (max 4 MiB). Model weights are never committed to git; use <code>LOOKOUT_MODEL_DIR</code> or the data-root models directory.</p>
+            <label class="setting-label" for="audio-model-file">ONNX model</label>
+            <input class="input-control" id="audio-model-file" type="file" accept=".onnx,application/octet-stream">
+            <label class="setting-label" for="audio-class-map-file" style="margin-top:8px;">Class map CSV</label>
+            <input class="input-control" id="audio-class-map-file" type="file" accept=".csv,text/csv">
+            <div style="display:flex;gap:8px;margin-top:10px;">
+              <button class="btn btn-sm" id="audio-validate-btn" type="button">Validate pair</button>
+              <button class="btn btn-sm" id="audio-upload-btn" type="button">Upload and activate</button>
+            </div>
+            <div class="cam-notif-status" id="audio-validation-status" role="status" aria-live="polite"></div>
+          </div>
+
+          <h4 class="settings-subsection-title">Per-camera classification</h4>
+          <div class="setting-group" id="audio-camera-group">
+            <label class="setting-label">Camera opt-out</label>
+            <p class="setting-desc">Disable acoustic classification for one camera without changing recording audio or other cameras.</p>
+            <div id="audio-camera-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
           </div>
         </section>
 

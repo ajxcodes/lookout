@@ -60,6 +60,7 @@ from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.storage_service import StorageService
+from lookout.adapters.web.audio_provisioning import AudioModelProvisioner
 from lookout.adapters.web.broadcast import SSEBroadcastHub
 from lookout.adapters.web.diagnostics_log import DiagnosticsLogBuffer
 from lookout.adapters.web.entity_catalog import hydrate_catalog_references
@@ -517,6 +518,30 @@ def rebind_notification(app: FastAPI) -> None:
     if previous is not None and previous is not runtime:
         with suppress(Exception):
             previous.close()
+
+
+def rebind_audio_classifier(app: FastAPI) -> YamnetAudioClassifierAdapter:
+    """Build and install a fresh acoustic classifier from the current config.
+
+    The new adapter is created before the swap so a failed construction cannot
+    leave the application without a classifier. The event service keeps sharing
+    the same config object, and any cached runtime-health snapshot is cleared so
+    the next ``api/health`` read probes the rebound adapter live.
+    """
+    config = getattr(app.state, "config", None)
+    audio_config = getattr(config, "audio_classifier", None) if config is not None else None
+    adapter = YamnetAudioClassifierAdapter(
+        config=audio_config,
+        model_factory=getattr(app.state, "audio_model_factory", None),
+    )
+    app.state.audio_classifier = adapter
+    service = getattr(app.state, "event_service", None)
+    if service is not None:
+        service.audio_classifier = adapter
+        service.audio_config = audio_config
+    if getattr(app.state, "runtime_health_snapshot", None) is not None:
+        app.state.runtime_health_snapshot = None
+    return adapter
 
 
 def rebind_native_runtime(app: FastAPI) -> None:
@@ -1058,6 +1083,11 @@ def create_app(
     active_audio = YamnetAudioClassifierAdapter(
         config=active_config.audio_classifier if active_config else None
     )
+    try:
+        audio_provisioner: AudioModelProvisioner | None = AudioModelProvisioner.from_environment()
+    except Exception as exc:  # noqa: BLE001 - provisioning degrades to unsupported
+        logger.warning("Audio model provisioning unavailable: %s", exc)
+        audio_provisioner = None
     media_audio = FfmpegMediaAudioExtractor(
         active_config.transcode if active_config else None,
         media_dir,
@@ -2203,6 +2233,12 @@ def create_app(
     app.state.vision_adapter = active_vision
     app.state.face_recognition = active_faces
     app.state.audio_classifier = active_audio
+    app.state.audio_provisioner = audio_provisioner
+    app.state.audio_validation = (
+        audio_provisioner.read_last_validation() if audio_provisioner is not None else None
+    )
+    app.state.audio_provisioning_lock = asyncio.Lock()
+    app.state.audio_model_factory = None
     app.state.media_audio_extractor = media_audio
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}

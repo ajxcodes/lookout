@@ -23,6 +23,7 @@ export function buildCameraSettingsPayload({
   detectionCooldownSeconds,
   detectionClipSeconds,
   detectionAiEnabled,
+  audioClassificationEnabled,
 } = {}) {
   const payload = {};
   if (name !== undefined) payload.name = String(name).trim();
@@ -55,6 +56,11 @@ export function buildCameraSettingsPayload({
   }
   if (detectionAiEnabled !== undefined) {
     payload.detection_ai_enabled = Boolean(detectionAiEnabled);
+  }
+  if (audioClassificationEnabled !== undefined) {
+    // Explicit null clears the override and inherits the global switch.
+    payload.audio_classification_enabled =
+      audioClassificationEnabled === null ? null : Boolean(audioClassificationEnabled);
   }
   return payload;
 }

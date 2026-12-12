@@ -166,6 +166,7 @@ def build_camera_card_data(
         "detection_cooldown_seconds": getattr(cam, "detection_cooldown_seconds", None),
         "detection_clip_seconds": getattr(cam, "detection_clip_seconds", None),
         "detection_ai_enabled": getattr(cam, "detection_ai_enabled", True),
+        "audio_classification_enabled": getattr(cam, "audio_classification_enabled", None),
         "record_duration": record_duration,
         "buffer_available": buffer_available,
         "capture_mode": "instant" if buffer_available else "on_demand",

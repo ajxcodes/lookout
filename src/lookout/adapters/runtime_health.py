@@ -331,6 +331,14 @@ class RuntimeHealthProbe:
             return None
         enabled = bool(snapshot.get("enabled", True))
         available = bool(snapshot.get("available", False))
+        validation = getattr(self.state, "audio_validation", None)
+        last_validation: dict[str, Any] | None = None
+        if isinstance(validation, dict):
+            last_validation = {
+                "checked_at": validation.get("checked_at"),
+                "valid": validation.get("valid"),
+                "reason": validation.get("reason"),
+            }
         return {
             "ok": bool(available or not enabled),
             "enabled": enabled,
@@ -338,6 +346,8 @@ class RuntimeHealthProbe:
             "reason": snapshot.get("reason"),
             "model_path": snapshot.get("model_path"),
             "class_map_path": snapshot.get("class_map_path"),
+            "class_count": snapshot.get("class_count"),
+            "last_validation": last_validation,
         }
 
     def _native_required(self, cameras: list[Any]) -> bool:
