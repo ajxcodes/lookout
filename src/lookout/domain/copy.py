@@ -40,6 +40,83 @@ def entity_type_for_label(label: str | None) -> str | None:
     return _LABEL_TYPES.get(label.strip().lower())
 
 
+_CATEGORY_SUBJECT_TYPES: dict[str, str] = {
+    EventCategory.VERIFIED_RESIDENT.value: "resident",
+    EventCategory.UNKNOWN_VISITOR.value: "resident",
+    EventCategory.KNOWN_PET.value: "pet",
+    EventCategory.PET_ELIMINATION.value: "pet",
+    EventCategory.VEHICLE.value: "vehicle",
+}
+
+_UNKNOWN_SUBJECT_PHRASES: dict[str, str] = {
+    "resident": "unknown person",
+    "pet": "unknown pet",
+    "vehicle": "unknown vehicle",
+}
+
+
+def _subject_type_for_category(category: Any) -> str | None:
+    value = getattr(category, "value", category)
+    if not isinstance(value, str):
+        return None
+    return _CATEGORY_SUBJECT_TYPES.get(value.lower())
+
+
+def _subject_type_for_boxes(boxes: list[Any]) -> str | None:
+    for candidate in ("resident", "pet", "vehicle"):
+        if any(entity_type_for_label(getattr(box, "label", None)) == candidate for box in boxes):
+            return candidate
+    return None
+
+
+def event_subject_names(boxes: list[Any], category: Any) -> list[str]:
+    """Return catalog-typed names for the event's subject class, deduped in order.
+
+    A named box of another class (for example a person in a vehicle event) is
+    never selected: the subject class comes from the category.
+    """
+    subject_type = _subject_type_for_category(category)
+    if subject_type is None:
+        return []
+    names: list[str] = []
+    for box in boxes:
+        if entity_type_for_label(getattr(box, "label", None)) != subject_type:
+            continue
+        name = getattr(box, "entity_name", None)
+        if isinstance(name, str) and name.strip() and name not in names:
+            names.append(name)
+    return names
+
+
+def unknown_subject_phrase(boxes: list[Any], category: Any) -> str | None:
+    """Return the neutral phrase for unnamed subject-class detections.
+
+    ``None`` means the event has no detection box of its subject class (for
+    example a face-only event), so the caller may keep its existing copy.
+    """
+    subject_type = _subject_type_for_category(category)
+    if subject_type is None:
+        subject_type = _subject_type_for_boxes(boxes)
+    if subject_type is None:
+        return None
+    if not any(entity_type_for_label(getattr(box, "label", None)) == subject_type for box in boxes):
+        return None
+    return _UNKNOWN_SUBJECT_PHRASES[subject_type]
+
+
+def neutral_subject_phrase_for_category(category: Any) -> str | None:
+    """Return the neutral subject phrase implied by a category alone.
+
+    Unlike :func:`unknown_subject_phrase`, this does not require a detection box
+    of the subject class. It neutralises a re-classification that has no boxes to
+    type, so an unnamed pet is never described as "known".
+    """
+    subject_type = _subject_type_for_category(category)
+    if subject_type is None:
+        return None
+    return _UNKNOWN_SUBJECT_PHRASES[subject_type]
+
+
 def _event_boxes(event: Any) -> list[Any]:
     metrics = getattr(event, "metrics", None)
     boxes = getattr(metrics, "bounding_boxes", None) if metrics is not None else None

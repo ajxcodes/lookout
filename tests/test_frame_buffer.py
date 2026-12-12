@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import struct
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -47,6 +48,10 @@ def _jpeg(seed: int = 30) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (64, 36), (seed % 255, 40, 90)).save(buf, format="JPEG")
     return buf.getvalue()
+
+
+_FRAME = _jpeg(30)
+_BUFFER_FPS = 2.0
 
 
 def _recorder(tmp_path: Path, **kwargs) -> ContinuousRecorderService:
@@ -555,6 +560,33 @@ def _fake_buffered_encode(monkeypatch: pytest.MonkeyPatch, *, probed: float | No
     )
 
 
+def _fake_buffered_encode_by_frame_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub ffmpeg so the file duration is derived from the encoded frame count."""
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        fps = float(cmd[cmd.index("-framerate") + 1])
+        frames = len(kwargs.get("input") or b"") // len(_FRAME)
+        output = Path(cmd[-1])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(struct.pack(">d", frames / fps))
+        return type("Completed", (), {"returncode": 0, "stderr": b""})()
+
+    monkeypatch.setattr("lookout.adapters.continuous_recorder.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "lookout.adapters.continuous_recorder._probe_duration",
+        lambda path, **_kwargs: struct.unpack(">d", Path(path).read_bytes())[0],
+    )
+
+
+def _seed_grid(recorder: ContinuousRecorderService, end: datetime, *, seconds: float) -> None:
+    """Seed a 2 fps frame grid ending exactly at ``end``."""
+    count = max(1, int(seconds * _BUFFER_FPS))
+    for index in range(count):
+        recorder.ingest_frame(
+            "cam1", _FRAME, at=end - timedelta(seconds=(count - 1 - index) / _BUFFER_FPS)
+        )
+
+
 def test_clip_window_info_extends_post_when_pre_roll_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -589,3 +621,80 @@ def test_clip_window_info_uses_full_buffer_and_reports_media_window(
     assert info.window.end == anchor + timedelta(seconds=5)
     assert info.window.duration_seconds == pytest.approx(10.0)
     assert info.partial is False
+
+
+# TR-8 / AC1, AC3
+def test_clip_window_info_uses_pre_roll_when_anchor_is_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC)
+    _seed_grid(recorder, anchor - timedelta(seconds=0.4), seconds=43.0)
+    _fake_buffered_encode_by_frame_count(monkeypatch)
+
+    info = recorder.clip_window_info(
+        "cam1", anchor, duration=10.0, wait_for_post=False, anchor_is_now=True
+    )
+
+    assert info is not None
+    assert info.window.duration_seconds == pytest.approx(10.0, abs=0.5)
+    assert info.window.end <= anchor
+    assert (anchor - info.window.start).total_seconds() >= 9.5
+    assert info.partial is False
+
+
+# TR-9 / AC2
+def test_clip_window_info_marks_partial_when_buffer_is_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC)
+    _seed_grid(recorder, anchor - timedelta(seconds=0.4), seconds=8.0)
+    _fake_buffered_encode_by_frame_count(monkeypatch)
+
+    info = recorder.clip_window_info(
+        "cam1", anchor, duration=10.0, wait_for_post=False, anchor_is_now=True
+    )
+
+    assert info is not None
+    assert info.window.duration_seconds < 9.5
+    assert info.window.duration_seconds == pytest.approx(7.5, abs=0.5)
+    assert info.partial is True
+    assert info.partial_reason == "buffer_underflow"
+
+
+# TR-10 / AC3
+def test_clip_window_info_event_anchor_keeps_post_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC) - timedelta(seconds=20)
+    _seed_grid(recorder, anchor + timedelta(seconds=5), seconds=40.0)
+    _fake_buffered_encode_by_frame_count(monkeypatch)
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.window.start == anchor - timedelta(seconds=5)
+    assert info.window.end == anchor + timedelta(seconds=5)
+    assert info.window.duration_seconds == pytest.approx(10.0)
+    assert info.partial is False
+
+
+# TR-11 / AC2
+def test_clip_window_info_marks_stale_buffer_when_frontier_is_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _recorder(tmp_path)
+    anchor = datetime.now(UTC)
+    _seed_grid(recorder, anchor - timedelta(seconds=8), seconds=43.0)
+    _fake_buffered_encode_by_frame_count(monkeypatch)
+
+    info = recorder.clip_window_info(
+        "cam1", anchor, duration=10.0, wait_for_post=False, anchor_is_now=True
+    )
+
+    assert info is not None
+    assert info.window.duration_seconds == pytest.approx(10.0, abs=0.5)
+    assert info.partial is True
+    assert info.partial_reason == "stale_buffer"

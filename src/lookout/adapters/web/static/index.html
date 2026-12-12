@@ -5,16 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <base href="/">
   <title>Lookout - Smart Camera Intelligence</title>
-  <link rel="stylesheet" href="static/css/tokens.css?v=0.10.2">
-  <link rel="stylesheet" href="static/css/viewer.css?v=0.10.2">
-  <script type="module" src="static/js/app.js?v=0.10.2"></script>
+  <link rel="stylesheet" href="static/css/tokens.css?v=0.10.3">
+  <link rel="stylesheet" href="static/css/viewer.css?v=0.10.3">
+  <script type="module" src="static/js/app.js?v=0.10.3"></script>
 </head>
 <body>
   <!-- Header Bar -->
   <header class="app-header">
     <div class="brand-section">
       <a class="brand-logo" href="#" id="brand-home-link" style="text-decoration:none;color:inherit;font-weight:700;font-size:1.125rem;">Lookout</a>
-      <span class="connection-pill" id="connection-state-pill" role="status" aria-live="polite" data-state="reconnecting">Reconnecting…</span>
+      <span class="connection-feed-label" aria-hidden="true">Events</span>
+      <span class="connection-pill" id="connection-state-pill" role="status" aria-live="polite" data-state="reconnecting" data-scope="events" aria-label="Event feed: Reconnecting…">Reconnecting…</span>
       <!-- brand-mark -->
     </div>
 
@@ -27,7 +28,7 @@
       <button class="btn btn-sm" id="global-pause-btn" type="button" data-icon="⏸" aria-label="Pause Live" aria-pressed="false" title="Pause Live"><span aria-hidden="true">⏸</span> Pause Live</button>
       <div class="grid-density-controls" id="grid-density-controls">
         <label for="grid-density-select">Grid:</label>
-        <select id="grid-density-select" class="select-density">
+        <select id="grid-density-select" class="select-density" aria-label="Grid density">
           <option value="auto">Auto-Fit</option>
           <option value="1-col">1-Col</option>
           <option value="2-col">2-Col</option>
@@ -108,7 +109,7 @@
   </div>
 
   <!-- AI Cascade Degraded Banner -->
-  <div class="ai-degraded-banner" id="ai-degraded-banner" hidden role="alert">
+  <div class="ai-degraded-banner" id="ai-degraded-banner" data-scope="ai" hidden role="alert">
     <span class="warning-icon" aria-hidden="true">⚠</span>
     <span class="warning-text" id="ai-degraded-text">AI degraded — using offline heuristics</span>
     <a class="ai-degraded-settings-link" id="ai-degraded-settings-link" href="?open=settings&amp;section=ai">AI settings</a>
@@ -116,7 +117,10 @@
   </div>
 
   <!-- Camera Switcher Toolbar -->
-  <nav class="switcher-bar" id="switcher-container" aria-label="Camera selection"></nav>
+  <div class="switcher-shell" id="switcher-shell">
+    <nav class="switcher-bar" id="switcher-container" aria-label="Camera selection"></nav>
+    <button class="switcher-scroll-btn" id="switcher-scroll-btn" type="button" aria-label="Scroll cameras forward" title="Scroll cameras" hidden><span aria-hidden="true">›</span></button>
+  </div>
 
   <!-- Main Viewer Grid (Stage on Left, Timeline Drawer on Right) -->
   <main class="viewer-main" id="viewer-main">
@@ -222,7 +226,7 @@
             <!-- Live Session Duration Overlay HUD (e.g. 🔴 LIVE 00:01:24).
                  Rightmost item in the bar, so it never overlaps a control. -->
             <div class="live-duration-badge" id="live-duration-badge" style="display:none;">
-              <span class="live-indicator-dot" aria-hidden="true">🔴</span> LIVE <span class="duration-timer" id="live-duration-timer">00:00:00</span>
+              <span class="live-indicator-dot" aria-hidden="true">🔴</span> <span class="duration-timer" id="live-duration-timer">00:00:00</span>
             </div>
 
             <!-- Pinnable time readout. Always rendered; it hides with the bar
@@ -296,11 +300,22 @@
     <!-- Right Drawer: Taxonomy Filters & Chronological Timeline -->
     <aside class="timeline-section">
       <div class="timeline-section-header">
-        <span class="timeline-section-title">Events</span>
+        <div class="timeline-tabs" role="tablist" aria-label="Timeline views">
+          <button id="events-tab" class="timeline-tab is-active" role="tab" type="button"
+                  aria-selected="true" aria-controls="events-panel" tabindex="0">Events</button>
+          <button id="recordings-tab" class="timeline-tab" role="tab" type="button"
+                  aria-selected="false" aria-controls="recordings-panel" tabindex="-1">Recordings</button>
+        </div>
       </div>
-      <div class="event-search-bar" id="event-search-bar"></div>
-      <div class="filter-bar" id="filter-bar"></div>
-      <div class="timeline-list" id="timeline-list"></div>
+      <div id="events-panel" class="timeline-panel" role="tabpanel" aria-labelledby="events-tab">
+        <div class="event-search-bar" id="event-search-bar"></div>
+        <div class="filter-bar" id="filter-bar"></div>
+        <div class="timeline-list" id="timeline-list"></div>
+      </div>
+      <div id="recordings-panel" class="timeline-panel" role="tabpanel"
+           aria-labelledby="recordings-tab" hidden>
+        <div id="recordings-browser" class="recordings-browser"></div>
+      </div>
     </aside>
   </main>
 
@@ -310,7 +325,10 @@
   <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden inert>
     <div class="modal-box">
       <div class="modal-header">
-        <h2 id="settings-modal-title" style="font-size:1.125rem;font-weight:600;">System Administration</h2>
+        <div class="settings-title-group">
+          <h2 id="settings-modal-title" style="font-size:1.125rem;font-weight:600;">System Administration</h2>
+          <span class="settings-version" id="settings-version" data-version-state="unknown">Version unknown</span>
+        </div>
         <button class="btn" id="modal-close-btn" type="button" aria-label="Close settings" title="Close settings" style="padding:2px 8px;"><span aria-hidden="true">✕</span></button>
       </div>
 
@@ -323,6 +341,7 @@
           <a href="#section-faces" class="btn btn-sm settings-tab" id="tab-face-gallery" role="tab" aria-controls="section-faces" aria-selected="false" tabindex="-1" data-settings-tab="face-gallery">Faces</a>
           <a href="#section-ha" class="btn btn-sm settings-tab" id="tab-home-assistant" role="tab" aria-controls="section-ha" aria-selected="false" tabindex="-1" data-settings-tab="home-assistant">HA</a>
           <a href="#section-cameras" class="btn btn-sm settings-tab" id="tab-camera-management" role="tab" aria-controls="section-cameras" aria-selected="false" tabindex="-1" data-settings-tab="camera-management">Camera Management</a>
+          <a href="#section-notifications" class="btn btn-sm settings-tab" id="tab-notifications" role="tab" aria-controls="section-notifications" aria-selected="false" tabindex="-1" data-settings-tab="notifications">Notifications</a>
           <a href="#section-integrations" class="btn btn-sm settings-tab" id="tab-integrations" role="tab" aria-controls="section-integrations" aria-selected="false" tabindex="-1" data-settings-tab="integrations">Integrations</a>
           <a href="#section-storage" class="btn btn-sm settings-tab" id="tab-storage" role="tab" aria-controls="section-storage" aria-selected="false" tabindex="-1" data-settings-tab="storage">Storage</a>
           <a href="#section-hardware" class="btn btn-sm settings-tab" id="tab-hardware" role="tab" aria-controls="section-hardware" aria-selected="false" tabindex="-1" data-settings-tab="hardware">Hardware</a>
@@ -479,6 +498,15 @@
             <p class="setting-desc">Connection settings, test, and sync status.</p>
             <div id="home-assistant-settings"></div>
           </div>
+          <div class="setting-group" id="public-url-setting-group">
+            <label class="setting-label" for="setting-public-url">Notification link base</label>
+            <p class="setting-desc">Public base URL used for links in notifications and for attached media. Leave blank to omit links entirely — Lookout never links to localhost. Home Assistant ingress takes precedence when configured.</p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input class="input-control" id="setting-public-url" type="url" inputmode="url" placeholder="https://lookout.example.com" aria-describedby="public-url-effective">
+              <button class="btn btn-primary" id="save-public-url-btn" type="button">Save</button>
+            </div>
+            <p class="setting-desc" id="public-url-effective" role="status" aria-live="polite"></p>
+          </div>
         </section>
 
         <!-- Camera Management: native discovery + per-camera notification cards -->
@@ -496,6 +524,68 @@
             <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
             <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
             <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
+          </div>
+        </section>
+
+        <!-- Notification targets, quiet hours, rate limits, and delivery status -->
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-notifications" id="section-notifications" tabindex="0" data-section="notifications" data-settings-panel="notifications" hidden>
+          <h3 class="settings-section-title">Notifications</h3>
+          <div class="setting-group" id="notification-targets-group">
+            <label class="setting-label">Notification Targets</label>
+            <p class="setting-desc">Add, edit, disable, test, or remove push targets. Last delivery shows the most recent success, failure, redacted error, and suppression count for each target.</p>
+            <div class="cam-notif-status" id="notification-targets-status" role="status" aria-live="polite"></div>
+            <div id="notification-targets-list" class="cam-notif-flags"></div>
+            <div class="camera-notification-card" id="notification-target-editor">
+              <div class="cam-notif-header">
+                <div class="cam-notif-title"><span id="notification-target-editor-title">Add target</span></div>
+              </div>
+              <div class="cam-notif-controls">
+                <label><span>Name</span><input class="input-control" id="notification-target-name" type="text" autocomplete="off"></label>
+                <label><span>Type</span><input class="input-control" id="notification-target-type" type="text" value="ntfy"></label>
+                <label><span>Destination</span><input class="input-control" id="notification-target-destination" type="text" autocomplete="off" placeholder="https://ntfy.sh/topic"></label>
+                <label><span>Min Threat</span><select class="input-control" id="notification-target-threat">
+                  <option value="INFO">INFO</option>
+                  <option value="LOW">LOW</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                </select></label>
+              </div>
+              <div class="cam-notif-flags">
+                <label><input type="checkbox" id="notification-target-enabled" checked><span>Enabled</span></label>
+                <label><span>Max/hour</span><input class="input-control" id="notification-target-max-per-hour" type="number" min="0" step="1" placeholder="Inherit"></label>
+                <label><span>Cooldown (s)</span><input class="input-control" id="notification-target-cooldown" type="number" min="0" step="0.1" placeholder="Inherit"></label>
+              </div>
+              <div class="cam-notif-flags">
+                <button class="btn btn-sm" id="notification-target-save" type="button">Save target</button>
+                <button class="btn btn-sm" id="notification-target-cancel" type="button">Cancel</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-group" id="notification-controls-form">
+            <label class="setting-label">Quiet Hours &amp; Rate Limits</label>
+            <p class="setting-desc">Quiet hours silence pushes inside a local-time window (cross-midnight supported). Rate caps suppress excess pushes without dropping the stored event. Global event types and minimum confidence filter every target; per-camera settings can only narrow them.</p>
+            <div class="cam-notif-controls">
+              <label><span>Quiet start</span><input class="input-control" id="notification-quiet-start" type="text" placeholder="23:00" autocomplete="off"></label>
+              <label><span>Quiet end</span><input class="input-control" id="notification-quiet-end" type="text" placeholder="07:00" autocomplete="off"></label>
+              <label><span>Timezone</span><input class="input-control" id="notification-quiet-timezone" type="text" placeholder="UTC" autocomplete="off"></label>
+            </div>
+            <div class="cam-notif-flags">
+              <label><span>Max per hour</span><input class="input-control" id="notification-max-per-hour" type="number" min="0" step="1" value="0"></label>
+              <label><span>Cooldown (s)</span><input class="input-control" id="notification-cooldown" type="number" min="0" step="0.1" value="0"></label>
+              <label><span>Min confidence</span><input class="input-control" id="notification-min-confidence" type="number" min="0" max="1" step="0.05" value="0"></label>
+            </div>
+            <div class="cam-notif-flags" id="notification-event-types">
+              <label><input type="checkbox" data-notification-event-type value="motion"><span>motion</span></label>
+              <label><input type="checkbox" data-notification-event-type value="sound"><span>sound</span></label>
+              <label><input type="checkbox" data-notification-event-type value="person"><span>person</span></label>
+              <label><input type="checkbox" data-notification-event-type value="ding"><span>ding</span></label>
+            </div>
+            <div class="cam-notif-flags">
+              <button class="btn btn-sm" id="notification-controls-save" type="button">Save controls</button>
+            </div>
+            <div class="cam-notif-status" id="notification-controls-status" role="status" aria-live="polite"></div>
           </div>
         </section>
 
@@ -624,6 +714,11 @@
             <button class="btn" id="run-benchmark-btn" type="button">⚡ Run Benchmark</button>
           </div>
           <div id="benchmark-feedback" style="margin-top:10px;font-size:0.75rem;display:none;background:var(--bg-subtle);padding:var(--space-sm);border-radius:var(--radius-sm);border:1px solid var(--border-subtle);"></div>
+          </div>
+          <div class="setting-group" id="settings-version-group">
+            <span class="setting-label">Version</span>
+            <p class="setting-desc">Running Lookout version reported by the health endpoint.</p>
+            <span class="settings-version-value" id="settings-version-value" data-version-state="unknown">unknown</span>
           </div>
         </section>
 

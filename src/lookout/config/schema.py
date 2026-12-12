@@ -2,9 +2,11 @@
 
 from typing import Any, Literal, Self
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from lookout.config.deep_links import normalize_public_url
 from lookout.domain.acoustic import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_SOUND_LABEL_CATEGORIES,
@@ -231,6 +233,21 @@ class ContinuousRecordingConfig(BaseModel):
         default=60.0,
         ge=0.0,
         description="Proximity window for cross-source local/provider event dedupe",
+    )
+    export_max_range_seconds: int = Field(
+        default=21600,
+        ge=60,
+        description="Maximum duration in seconds for a continuous-recording range export",
+    )
+    export_max_bytes: int = Field(
+        default=4 * 1024**3,
+        ge=1024,
+        description="Maximum source-segment byte budget for a continuous-recording export",
+    )
+    export_retention_hours: int = Field(
+        default=24,
+        ge=1,
+        description="Hours to retain finished continuous-recording exports",
     )
 
     @model_validator(mode="after")
@@ -719,6 +736,16 @@ class NotificationTargetConfig(BaseModel):
         default=ThreatLevel.LOW, description="Minimum threat level to trigger dispatch"
     )
     enabled: bool = Field(default=True, description="Whether notification target is active")
+    max_per_hour: int | None = Field(
+        default=None,
+        ge=0,
+        description="Per-target hourly push cap override (None inherits global controls)",
+    )
+    cooldown_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Per-target burst cooldown override in seconds (None inherits global controls)",
+    )
 
     @field_validator("min_threat_level", mode="before")
     @classmethod
@@ -733,6 +760,93 @@ class NotificationTargetConfig(BaseModel):
             except KeyError as err:
                 raise ValueError(f"Unknown threat level '{v}'") from err
         raise ValueError(f"Cannot parse threat level from {v}")
+
+
+NOTIFICATION_EVENT_TYPES = ("motion", "sound", "person", "ding")
+
+_TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class QuietHoursWindowConfig(BaseModel):
+    """One local-time quiet-hours window; silence pushes inside it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: str = Field(..., pattern=_TIME_PATTERN, description="Window start (HH:MM, local)")
+    end: str = Field(..., pattern=_TIME_PATTERN, description="Window end (HH:MM, local)")
+    days: list[int] = Field(
+        default_factory=list,
+        description="Weekdays the window starts on (Monday=0, Sunday=6); empty means every day",
+    )
+
+    @field_validator("days")
+    @classmethod
+    def _validate_days(cls, value: list[int]) -> list[int]:
+        invalid = [day for day in value if day < 0 or day > 6]
+        if invalid:
+            raise ValueError("quiet-hours days must be integers between 0 (Monday) and 6 (Sunday)")
+        return value
+
+
+class NotificationControlsConfig(BaseModel):
+    """Global notification controls: quiet hours, rate limits, and filters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quiet_hours: list[QuietHoursWindowConfig] = Field(default_factory=list)
+    timezone: str | None = Field(
+        default=None,
+        description=(
+            "IANA timezone for quiet hours; None uses display_timezone, then the host zone"
+        ),
+    )
+    max_per_hour: int = Field(default=0, ge=0, description="Global hourly push cap (0 = unlimited)")
+    cooldown_seconds: float = Field(
+        default=0.0, ge=0.0, description="Global minimum seconds between pushes (0 = off)"
+    )
+    event_types: list[str] | None = Field(
+        default=None,
+        description=(
+            "Global event-type allowlist (motion, sound, person, ding); None or empty "
+            "allows every type. Per-camera lists may only narrow this set."
+        ),
+    )
+    min_confidence: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Minimum detection confidence required to push (0 = no gate)",
+    )
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as err:
+            raise ValueError(f"Unknown timezone '{value}'") from err
+        return value
+
+    @field_validator("event_types")
+    @classmethod
+    def _validate_event_types(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        normalized: list[str] = []
+        for item in value:
+            key = str(item).strip().lower()
+            if not key:
+                continue
+            if key not in NOTIFICATION_EVENT_TYPES:
+                raise ValueError(
+                    f"Unknown notification event type '{item}'; expected one of "
+                    f"{', '.join(NOTIFICATION_EVENT_TYPES)}"
+                )
+            if key not in normalized:
+                normalized.append(key)
+        return normalized
 
 
 class StorageConfig(BaseModel):
@@ -894,6 +1008,43 @@ class FaceRecognitionConfig(BaseModel):
     enabled: bool = Field(default=True, description="Whether face recognition is active")
 
 
+class EntityMatchingConfig(BaseModel):
+    """Confidence and ambiguity policy for saved-entity identity evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_confidence: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Minimum evidence confidence before a box may be named",
+    )
+    ambiguity_margin: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        description=("Required confidence lead over the runner-up; a closer result stays unknown"),
+    )
+    allow_singleton_match: bool = Field(
+        default=False,
+        description=(
+            "Explicit operator opt-in that names every box of a class when exactly "
+            "one entity is enrolled. This is a prior, not recognition, and defaults off"
+        ),
+    )
+    photo_similarity_threshold: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum appearance similarity for a pet/vehicle reference-photo match. "
+            "The shipped baseline is a documented colour-layout plus average-hash "
+            "descriptor, not biometric recognition; a match is gated again by "
+            "ambiguity_margin and resolves to unknown below this floor"
+        ),
+    )
+
+
 class ImmichConfig(BaseModel):
     """Configuration for self-hosted Immich gallery synchronization."""
 
@@ -913,7 +1064,11 @@ class AudioClassifierConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model_path: str = Field(default="models/yamnet.tflite", description="YAMNet model file path")
+    model_path: str = Field(default="models/yamnet.onnx", description="YAMNet model file path")
+    class_map_path: str = Field(
+        default="models/yamnet_class_map.csv",
+        description="YAMNet AudioSet class-map CSV with a display_name column",
+    )
     confidence_threshold: float = Field(
         default=DEFAULT_CONFIDENCE_THRESHOLD,
         ge=0.0,
@@ -1121,6 +1276,10 @@ class LookoutConfig(BaseModel):
     pets: list[PetConfig] = Field(default_factory=list)
     cameras: list[CameraConfig] = Field(default_factory=list)
     notification_targets: list[NotificationTargetConfig] = Field(default_factory=list)
+    notifications: NotificationControlsConfig = Field(
+        default_factory=NotificationControlsConfig,
+        description="Global notification controls: quiet hours, rate limits, and filters",
+    )
     storage: StorageConfig = Field(default_factory=StorageConfig)
     go2rtc: Go2RtcConfig = Field(default_factory=Go2RtcConfig)
     wyze: WyzeConfig = Field(default_factory=WyzeConfig)
@@ -1131,6 +1290,7 @@ class LookoutConfig(BaseModel):
     opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     face_recognition: FaceRecognitionConfig = Field(default_factory=FaceRecognitionConfig)
+    entity_matching: EntityMatchingConfig = Field(default_factory=EntityMatchingConfig)
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
     audio_classifier: AudioClassifierConfig = Field(default_factory=AudioClassifierConfig)
     vehicles: list[VehicleConfig] = Field(default_factory=list)
@@ -1153,8 +1313,18 @@ class LookoutConfig(BaseModel):
         default_factory=NativeConfig, description="Native event polling controls"
     )
     public_url: str | None = Field(
-        default=None, description="Public base URL of Lookout (used for notification links/media)"
+        default=None,
+        description=(
+            "Absolute http(s) public base URL of Lookout, used for notification links "
+            "and attached media"
+        ),
     )
+
+    @field_validator("public_url", mode="after")
+    @classmethod
+    def _validate_public_url(cls, value: str | None) -> str | None:
+        return normalize_public_url(value)
+
     home_assistant_url: str | None = Field(
         default=None,
         description="Home Assistant base URL; when set, notification links open its Lookout panel",

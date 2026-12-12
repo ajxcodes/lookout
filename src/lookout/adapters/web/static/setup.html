@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <base href="/">
   <title>Lookout - Onboarding Setup Wizard</title>
-  <link rel="stylesheet" href="static/css/setup.css?v=0.10.2">
-  <script type="module" src="static/js/setup-wizard.js?v=0.10.2"></script>
+  <link rel="stylesheet" href="static/css/setup.css?v=0.10.3">
+  <script type="module" src="static/js/setup-wizard.js?v=0.10.3"></script>
 </head>
 <body>
   <div class="setup-container">
@@ -226,6 +226,12 @@
           <label class="form-label" for="notif-dest">ntfy Topic URL or Topic Name</label>
           <input class="form-input" id="notif-dest" type="text" placeholder="http://ntfy.local:8089/cameras" value="" aria-describedby="notif-dest-error">
           <p class="field-error" id="notif-dest-error" role="alert" hidden></p>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="notif-public-url">Public Lookout URL (optional)</label>
+          <input class="form-input" id="notif-public-url" type="url" placeholder="https://lookout.example.com" value="" aria-describedby="notif-public-url-help notif-public-url-error">
+          <p class="panel-desc" id="notif-public-url-help" style="margin-bottom:0;">Used for links in this notification; blank omits links, localhost is never used.</p>
+          <p class="field-error" id="notif-public-url-error" role="alert" hidden></p>
         </div>
 
         <div class="test-row">

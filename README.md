@@ -372,6 +372,35 @@ cloud account or network access. Provision `models/yolov8n.onnx` (or point
 model or the `ml` runtime extra is missing, the tier abstains with a stable reason
 instead of guessing `false_positive`.
 
+### Acoustic classification (barking, glass break, alarms, sirens)
+
+Acoustic events are classified by a real YAMNet-style ONNX model, never by probing
+byte contents. Provision `models/yamnet.onnx` plus the AudioSet class map
+`models/yamnet_class_map.csv` (neither is committed) and install the optional runtime
+with `pip install 'lookout[ml]'` (or the equivalent `uv` extra). Relative paths are
+resolved through `LOOKOUT_MODEL_DIR`, `LOOKOUT_DATA_DIR/models`, the working
+directory, then the repository root.
+
+```yaml
+audio_classifier:
+  enabled: true
+  model_path: "models/yamnet.onnx"
+  class_map_path: "models/yamnet_class_map.csv"
+  confidence_threshold: 0.5
+```
+
+`GET /api/settings/audio` reports the effective config and capability
+(`status.available`, `status.reason`). `/health` exposes the same snapshot under
+`checks.audio`, and every event stores an `audio_classification` block with the
+label, confidence, analyzed span, and pet-vocalization flag. A confident emergency
+label (glass break, siren, gunshot) escalates to `acoustic_anomaly`; bark and other
+pet vocalizations stay benign and never page as a sound alarm.
+
+Honest limitation: if no model is provisioned, the app still starts and events still
+process, but the capability reports `model_not_found` and no audio label is emitted.
+Clips from sources without an audio track report `audio_unavailable` with a reason
+instead of being presented as silent-and-classified.
+
 ### Storage path resolution
 
 Lookout resolves `storage.base_path` and `storage.database_path` under a single

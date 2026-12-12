@@ -9,9 +9,11 @@ import inspect
 import logging
 import os
 import threading
-from datetime import UTC, datetime
+from collections import deque
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -22,7 +24,6 @@ from lookout.ports.egress import NotificationPort
 logger = logging.getLogger(__name__)
 
 _DEFAULT_NTFY_SERVER = "https://ntfy.sh"
-_DEFAULT_DEEP_LINK_BASE = "http://localhost:8000"
 
 SUPPORTED_NOTIFICATION_TARGET_TYPES = frozenset({"ntfy"})
 
@@ -224,18 +225,15 @@ class NtfyDispatcher(NotificationPort):
             or app_base_url
             or os.environ.get("LOOKOUT_BASE_URL")
             or base_url
-            or _DEFAULT_DEEP_LINK_BASE
         )
         # Avoid using ntfy server as deep link base if base_url was ntfy server.
-        if (
-            deep_base.rstrip("/").endswith(_DEFAULT_NTFY_SERVER.rstrip("/"))
-            or "ntfy.sh" in deep_base
-        ):
-            deep_base = _DEFAULT_DEEP_LINK_BASE
-        self.deep_link_base_url = str(deep_base).rstrip("/")
-        self.media_base_url = str(
-            media_base_url or os.environ.get("LOOKOUT_BASE_URL") or ""
-        ).rstrip("/")
+        if deep_base is not None:
+            candidate = str(deep_base).rstrip("/")
+            if candidate.endswith(_DEFAULT_NTFY_SERVER.rstrip("/")) or "ntfy.sh" in candidate:
+                deep_base = None
+        self.deep_link_base_url: str | None = str(deep_base).rstrip("/") if deep_base else None
+        media_base = media_base_url or os.environ.get("LOOKOUT_BASE_URL")
+        self.media_base_url: str | None = str(media_base).rstrip("/") if media_base else None
         self.use_companion_app = bool(use_companion_app or kwargs.pop("use_companion_app", False))
         self.url = self.topic_url
         self.topic = topic if topic is not None else (channel or name or target or destination)
@@ -437,45 +435,34 @@ class NtfyDispatcher(NotificationPort):
                 headers["Filename"] = filename
 
         if self.use_companion_app:
-            ha_path = (
-                "cameras/events"
-                if "/cameras/events" in self.deep_link_base_url
-                else "lookout/viewer"
-            )
+            deep_base = self.deep_link_base_url or ""
+            ha_path = "cameras/events" if "/cameras/events" in deep_base else "lookout/viewer"
             ha_app_event = f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&event_id={event.id}"
             ha_app_live = (
                 f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&live=true"
             )
-            browser_base = self.media_base_url or self.deep_link_base_url.rstrip("/")
-            browser_url = (
-                f"{browser_base}/?camera_id={event.camera_id}&event_id={event.id}"
-                if self.media_base_url
-                else f"{self.deep_link_base_url}?camera_id={event.camera_id}&event_id={event.id}"
-            )
-            actions = (
-                f"view, View in App, {ha_app_event}; "
-                f"view, Live Stream, {ha_app_live}; "
-                f"view, Web Browser, {browser_url}"
-            )
+            actions = f"view, View in App, {ha_app_event}; view, Live Stream, {ha_app_live}"
+            if self.media_base_url:
+                browser_url = (
+                    f"{self.media_base_url}/?camera_id={event.camera_id}&event_id={event.id}"
+                )
+                actions = f"{actions}; view, Web Browser, {browser_url}"
             headers["Actions"] = actions
             headers["Click"] = ha_app_event
-        else:
-            base_clean = self.deep_link_base_url.rstrip("/")
-            if "?" in self.deep_link_base_url:
-                sep = "&" if "?" in self.deep_link_base_url else "?"
-                event_url = (
-                    f"{self.deep_link_base_url}{sep}camera_id={event.camera_id}&event_id={event.id}"
-                )
-                stream_url = f"{self.deep_link_base_url}{sep}camera_id={event.camera_id}&live=true"
+        elif self.deep_link_base_url:
+            base = self.deep_link_base_url
+            base_clean = base.rstrip("/")
+            if "?" in base:
+                sep = "&" if "?" in base else "?"
+                event_url = f"{base}{sep}camera_id={event.camera_id}&event_id={event.id}"
+                stream_url = f"{base}{sep}camera_id={event.camera_id}&live=true"
             elif base_clean.endswith(("/lookout", "/lookout/viewer", "/cameras/events")):
                 # Home Assistant panel_iframe / Lovelace view path
-                event_url = (
-                    f"{self.deep_link_base_url}?camera_id={event.camera_id}&event_id={event.id}"
-                )
-                stream_url = f"{self.deep_link_base_url}?camera_id={event.camera_id}&live=true"
+                event_url = f"{base}?camera_id={event.camera_id}&event_id={event.id}"
+                stream_url = f"{base}?camera_id={event.camera_id}&live=true"
             else:
-                event_url = f"{self.deep_link_base_url}/events/{event.id}"
-                stream_url = f"{self.deep_link_base_url}/cameras/{event.camera_id}/live"
+                event_url = f"{base}/events/{event.id}"
+                stream_url = f"{base}/cameras/{event.camera_id}/live"
             actions = f"view, View Event, {event_url}; view, Live Stream, {stream_url}"
             headers["Actions"] = actions
             headers["Click"] = event_url
@@ -508,9 +495,13 @@ class NtfyDispatcher(NotificationPort):
             elif candidate not in ("", "default"):
                 url = f"{self.server_url.rstrip('/')}/{candidate}"
         redacted = redact_destination(url)
+        headers: dict[str, str] = {"Title": "Lookout Setup Test", "Markdown": "yes"}
+        if self.deep_link_base_url:
+            headers["Click"] = self.deep_link_base_url
+            headers["Actions"] = f"view, Open Lookout, {self.deep_link_base_url}"
         try:
             client = self._get_client()
-            resp = await client.post(url, content="Lookout Setup Test Ping")
+            resp = await client.post(url, content="Lookout Setup Test Ping", headers=headers)
             status = int(resp.status_code)
             self.last_status_code = status
             if status >= 400:
@@ -541,8 +532,170 @@ class NtfyDispatcher(NotificationPort):
             }
 
 
+def _as_aware(value: datetime) -> datetime:
+    """Return a timezone-aware datetime, treating naive values as UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def _parse_window_minute(value: Any) -> int | None:
+    """Parse ``HH:MM`` into a minute-of-day, or ``None`` when malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        hours, minutes = value.strip().split(":", 1)
+        hour = int(hours)
+        minute = int(minutes)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def _resolve_timezone(value: Any) -> Any:
+    """Resolve an IANA name to a tzinfo; ``None`` means host-local time."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        candidate = value.strip()
+        if not candidate:
+            return None
+        try:
+            return ZoneInfo(candidate)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
+    return value
+
+
+def _in_quiet_hours(window: Any, now: datetime, tz: Any) -> bool:
+    """Return True when ``now`` falls inside one quiet-hours window."""
+    start = _parse_window_minute(getattr(window, "start", None))
+    end = _parse_window_minute(getattr(window, "end", None))
+    if start is None or end is None or start == end:
+        return False
+    local = _as_aware(now)
+    local = local.astimezone(tz) if tz is not None else local.astimezone()
+    minute = local.hour * 60 + local.minute
+    days = [day for day in (getattr(window, "days", None) or []) if isinstance(day, int)]
+
+    def day_allowed(weekday: int) -> bool:
+        return not days or weekday in days
+
+    if start < end:
+        return start <= minute < end and day_allowed(local.weekday())
+    # Cross-midnight: the post-midnight portion belongs to the previous day.
+    if minute >= start:
+        return day_allowed(local.weekday())
+    return minute < end and day_allowed((local.weekday() - 1) % 7)
+
+
+class NotificationTargetRuntime:
+    """One notification destination plus its delivery and suppression state."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        target_type: str | None,
+        destination: str | None,
+        threshold: ThreatLevel = ThreatLevel.LOW,
+        enabled: bool = True,
+        dispatcher: NtfyDispatcher | None = None,
+        max_per_hour: int | None = None,
+        cooldown_seconds: float | None = None,
+    ) -> None:
+        self.name = name
+        self.target_type = target_type
+        self.destination = destination
+        self.threshold = threshold
+        self.enabled = enabled
+        self.dispatcher = dispatcher
+        self.max_per_hour = max_per_hour
+        self.cooldown_seconds = cooldown_seconds
+        self.last_attempt_at: datetime | None = None
+        self.last_success_at: datetime | None = None
+        self.last_failure_at: datetime | None = None
+        self.last_status_code: int | None = None
+        self.last_error: str | None = None
+        self.dispatch_times: deque[datetime] = deque()
+        self.suppressed_total = 0
+        self.suppressed_by_reason: dict[str, int] = {}
+
+    def record_suppression(self, reason: str) -> None:
+        """Count one suppressed attempt without consuming the rate budget."""
+        self.suppressed_total += 1
+        self.suppressed_by_reason[reason] = self.suppressed_by_reason.get(reason, 0) + 1
+
+    def record_attempt(
+        self,
+        *,
+        at: datetime,
+        delivered: bool,
+        status_code: int | None,
+        error: str | None,
+    ) -> None:
+        """Record one real POST attempt and its outcome."""
+        self.last_attempt_at = at
+        self.last_status_code = status_code
+        self.dispatch_times.append(at)
+        if delivered:
+            self.last_success_at = at
+            self.last_error = None
+            return
+        self.last_failure_at = at
+        self.last_error = error
+
+    def record_test_result(self, result: dict[str, Any], now: datetime) -> None:
+        """Fold a Settings test-ping outcome into the delivery state."""
+        status_code = result.get("status_code")
+        self.last_attempt_at = now
+        self.last_status_code = int(status_code) if status_code is not None else None
+        if result.get("sent"):
+            self.last_success_at = now
+            self.last_error = None
+            return
+        self.last_failure_at = now
+        self.last_error = f"http_{status_code}" if status_code is not None else "dispatch_failed"
+
+    def status(
+        self,
+        *,
+        max_per_hour: int | None = None,
+        cooldown_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Return a secret-free snapshot of this target's delivery state."""
+        resolved_max = self.max_per_hour if max_per_hour is None else max_per_hour
+        resolved_cooldown = self.cooldown_seconds if cooldown_seconds is None else cooldown_seconds
+        return {
+            "name": self.name,
+            "target_type": self.target_type,
+            "enabled": self.enabled,
+            "destination": redact_destination(self.destination)
+            if self.destination is not None
+            else None,
+            "threshold": int(self.threshold),
+            "max_per_hour": int(resolved_max or 0),
+            "cooldown_seconds": float(resolved_cooldown or 0.0),
+            "last_attempt_at": self.last_attempt_at.isoformat()
+            if self.last_attempt_at is not None
+            else None,
+            "last_success_at": self.last_success_at.isoformat()
+            if self.last_success_at is not None
+            else None,
+            "last_failure_at": self.last_failure_at.isoformat()
+            if self.last_failure_at is not None
+            else None,
+            "last_status_code": self.last_status_code,
+            "last_error": self.last_error,
+            "suppressed_total": self.suppressed_total,
+            "suppressed_by_reason": dict(self.suppressed_by_reason),
+        }
+
+
 class NotificationRuntime:
-    """Own the selected notification target and record every dispatch attempt.
+    """Own every notification target and record each dispatch attempt.
 
     Health reads and dispatches share one object (assigned to
     ``EventProcessingService.notification``) so a failed send is visible in
@@ -552,40 +705,117 @@ class NotificationRuntime:
     def __init__(
         self,
         *,
-        dispatcher: NtfyDispatcher | None,
-        threshold: ThreatLevel = ThreatLevel.LOW,
+        dispatcher: NtfyDispatcher | None = None,
+        threshold: ThreatLevel | None = None,
         target: str = "default",
         target_name: str | None = None,
         target_type: str | None = None,
         destination: str | None = None,
+        deep_link_base: str | None = None,
         unsupported: list[dict[str, Any]] | None = None,
         clock: Any = None,
+        targets: list[NotificationTargetRuntime] | None = None,
+        controls: Any = None,
+        timezone: str | None = None,
     ) -> None:
-        self.dispatcher = dispatcher
-        self.threshold = threshold
+        if targets is not None:
+            self._targets = list(targets)
+        elif dispatcher is not None or target_name is not None or destination is not None:
+            self._targets = [
+                NotificationTargetRuntime(
+                    name=target_name or "default",
+                    target_type=target_type,
+                    destination=destination,
+                    threshold=threshold or ThreatLevel.LOW,
+                    enabled=True,
+                    dispatcher=dispatcher,
+                )
+            ]
+        else:
+            self._targets = []
+
         self.target = target
-        self.target_name = target_name
-        self.target_type = target_type
-        self.destination = destination
+        self.deep_link_base = deep_link_base
         self.unsupported_targets = [dict(item) for item in (unsupported or [])]
+        self.controls = controls
+        if timezone is None and controls is not None:
+            timezone = getattr(controls, "timezone", None)
+        self._timezone_name = timezone
+        self._tz = _resolve_timezone(timezone)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
-        self._last_attempt_at: datetime | None = None
-        self._last_success_at: datetime | None = None
-        self._last_status_code: int | None = None
-        self._last_error: str | None = None
-        self._dispatch_failed = False
+        self._dispatch_failed_names: set[str] = set()
+        for item in self._targets:
+            if item.last_failure_at is not None and (
+                item.last_success_at is None or item.last_failure_at > item.last_success_at
+            ):
+                self._dispatch_failed_names.add(item.name)
         self._unconfigured_attempted = False
+
+        enabled_thresholds = [t.threshold for t in self._targets if t.enabled]
+        if threshold is None:
+            threshold = min(enabled_thresholds) if enabled_thresholds else ThreatLevel.LOW
+        self.threshold = threshold
+
+        first = self._targets[0] if self._targets else None
+        self.target_name = (
+            target_name if target_name is not None else (first.name if first is not None else None)
+        )
+        self.target_type = (
+            target_type
+            if target_type is not None
+            else (first.target_type if first is not None else None)
+        )
+        self.destination = (
+            destination
+            if destination is not None
+            else (first.destination if first is not None else None)
+        )
+
+    @property
+    def targets(self) -> list[NotificationTargetRuntime]:
+        """Return the configured target states in configuration order."""
+        return list(self._targets)
+
+    @property
+    def dispatcher(self) -> NtfyDispatcher | None:
+        """Return the first enabled target's dispatcher for legacy callers."""
+        for item in self._targets:
+            if item.enabled and item.dispatcher is not None:
+                return item.dispatcher
+        return None
+
+    def _control_value(self, name: str, default: Any) -> Any:
+        if self.controls is None:
+            return default
+        value = getattr(self.controls, name, default)
+        return default if value is None else value
+
+    def _resolved_max_per_hour(self, target: NotificationTargetRuntime) -> int:
+        if target.max_per_hour is not None:
+            return int(target.max_per_hour)
+        try:
+            return int(self._control_value("max_per_hour", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _resolved_cooldown(self, target: NotificationTargetRuntime) -> float:
+        if target.cooldown_seconds is not None:
+            return float(target.cooldown_seconds)
+        try:
+            return float(self._control_value("cooldown_seconds", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
 
     def _now(self) -> datetime:
         try:
-            return self._clock()
+            return _as_aware(self._clock())
         except Exception:  # pragma: no cover - defensive
             return datetime.now(UTC)
 
     def _failure_reason(self) -> str | None:
-        if self._dispatch_failed:
-            name = self.target_name or "default"
+        if self._dispatch_failed_names:
+            name = sorted(self._dispatch_failed_names)[0]
             return f"{NOTIFICATION_DISPATCH_FAILED_PREFIX}:{name}"
         if self.unsupported_targets:
             name = self.unsupported_targets[0].get("name") or "default"
@@ -607,76 +837,266 @@ class NotificationRuntime:
                     reasons.append(reason)
             return reasons
 
-    def _record_failure(self, *, status_code: int | None, error: str | None) -> None:
-        self._dispatch_failed = True
-        self._last_attempt_at = self._now()
-        self._last_status_code = status_code
-        self._last_error = error
+    def target_for(self, name: str) -> NotificationTargetRuntime | None:
+        """Return the target state with ``name``, including disabled targets."""
+        for item in self._targets:
+            if item.name == name:
+                return item
+        return None
+
+    def record_test_result(self, name: str, result: dict[str, Any]) -> bool:
+        """Fold a Settings test-ping result into the named target."""
+        target = self.target_for(name)
+        if target is None:
+            return False
+        with self._lock:
+            target.record_test_result(result, self._now())
+        return True
+
+    def _selected_targets(self, target: str | None) -> list[NotificationTargetRuntime]:
+        if target in (None, "", "default"):
+            return [item for item in self._targets if item.enabled]
+        match = self.target_for(str(target))
+        return [match] if match is not None and match.enabled else []
+
+    def _record_delivery(
+        self,
+        event: CameraEvent,
+        target: NotificationTargetRuntime,
+        *,
+        status: str,
+        reason: str | None,
+        at: datetime,
+        status_code: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        metadata = event.metadata if isinstance(event.metadata, dict) else {}
+        event.metadata = metadata
+        entries = metadata.get("notification_delivery")
+        entries = list(entries) if isinstance(entries, list) else []
+        entry = {
+            "target": target.name,
+            "status": status,
+            "reason": reason,
+            "at": at.isoformat(),
+            "status_code": status_code,
+            "error": error,
+        }
+        replaced = False
+        updated: list[Any] = []
+        for item in entries:
+            if isinstance(item, dict) and item.get("target") == target.name:
+                if not replaced:
+                    updated.append(entry)
+                    replaced = True
+                continue
+            updated.append(item)
+        if not replaced:
+            updated.append(entry)
+        metadata["notification_delivery"] = updated
+
+    def _in_quiet_hours(self, now: datetime) -> bool:
+        windows = self._control_value("quiet_hours", []) or []
+        return any(_in_quiet_hours(window, now, self._tz) for window in windows)
+
+    async def _dispatch_target(
+        self,
+        target: NotificationTargetRuntime,
+        event: CameraEvent,
+        *,
+        target_arg: str | None,
+        message: str | None,
+    ) -> bool:
+        now = self._now()
+        if event.threat_level < target.threshold:
+            with self._lock:
+                self._record_delivery(
+                    event,
+                    target,
+                    status="skipped",
+                    reason="below_min_threat",
+                    at=now,
+                )
+            return False
+
+        if target.dispatcher is None:
+            target_type = str(target.target_type or "").strip().lower()
+            reason = (
+                "unsupported_target_type"
+                if target_type and target_type not in SUPPORTED_NOTIFICATION_TARGET_TYPES
+                else "unconfigured"
+            )
+            with self._lock:
+                self._record_delivery(event, target, status="skipped", reason=reason, at=now)
+            logger.warning(
+                "Notification dispatch skipped for %s (%s destination %s)",
+                target.name,
+                reason,
+                redact_destination(target.destination),
+            )
+            return False
+
+        if self._in_quiet_hours(now):
+            with self._lock:
+                target.record_suppression("quiet_hours")
+                self._record_delivery(
+                    event,
+                    target,
+                    status="suppressed",
+                    reason="quiet_hours",
+                    at=now,
+                )
+            return False
+
+        cooldown = self._resolved_cooldown(target)
+        max_per_hour = self._resolved_max_per_hour(target)
+        with self._lock:
+            cutoff = now - timedelta(seconds=3600)
+            while target.dispatch_times and target.dispatch_times[0] <= cutoff:
+                target.dispatch_times.popleft()
+            if cooldown > 0 and target.dispatch_times:
+                elapsed = (now - target.dispatch_times[-1]).total_seconds()
+                if elapsed < cooldown:
+                    target.record_suppression("cooldown")
+                    self._record_delivery(
+                        event,
+                        target,
+                        status="suppressed",
+                        reason="cooldown",
+                        at=now,
+                    )
+                    return False
+            if max_per_hour > 0 and len(target.dispatch_times) >= max_per_hour:
+                target.record_suppression("rate_limit")
+                self._record_delivery(
+                    event,
+                    target,
+                    status="suppressed",
+                    reason="rate_limit",
+                    at=now,
+                )
+                return False
+
+        dispatch_target = target_arg if _is_url(target_arg) else "default"
+        error: str | None = None
+        status_code: int | None = None
+        try:
+            delivered = await target.dispatcher.send_notification(
+                event=event, target=dispatch_target, message=message
+            )
+            status_code = target.dispatcher.last_status_code
+            if delivered is False:
+                error = target.dispatcher.last_error or (
+                    f"http_{status_code}" if status_code is not None else "dispatch_failed"
+                )
+        except Exception as exc:
+            delivered = False
+            error = type(exc).__name__
+            logger.warning(
+                "Notification dispatch failed (%s) for %s destination %s",
+                error,
+                target.name,
+                redact_destination(target.destination),
+            )
+
+        with self._lock:
+            target.record_attempt(
+                at=now,
+                delivered=delivered is not False,
+                status_code=status_code,
+                error=error,
+            )
+            if delivered is False:
+                self._dispatch_failed_names.add(target.name)
+                self._record_delivery(
+                    event,
+                    target,
+                    status="failed",
+                    reason=None,
+                    at=now,
+                    status_code=status_code,
+                    error=error,
+                )
+            else:
+                self._dispatch_failed_names.discard(target.name)
+                self._record_delivery(
+                    event,
+                    target,
+                    status="delivered",
+                    reason=None,
+                    at=now,
+                    status_code=status_code,
+                )
+        return delivered is not False
 
     async def send_notification(
         self, event: CameraEvent, target: str | None = None, message: str | None = None
     ) -> bool:
-        """Delegate once to the dispatcher and record the outcome."""
+        """Fan out one disposition per selected target and record each outcome."""
         with self._lock:
-            dispatcher = self.dispatcher
-            target_name = self.target_name
-            destination = redact_destination(self.destination)
-            unsupported = self.unsupported_targets[0] if self.unsupported_targets else None
-
-        if dispatcher is None:
-            with self._lock:
-                if unsupported is not None:
-                    reason = (
-                        f"{NOTIFICATION_TARGET_UNSUPPORTED_PREFIX}:"
-                        f"{unsupported.get('name') or 'default'}"
-                    )
-                else:
-                    self._unconfigured_attempted = True
-                    reason = NOTIFICATIONS_UNCONFIGURED_REASON
-                self._record_failure(status_code=None, error=reason)
+            selected = self._selected_targets(target)
+            if not selected:
+                self._unconfigured_attempted = True
+        if not selected:
             logger.warning(
-                "Notification dispatch skipped for %s (%s destination %s)",
-                target_name or "default",
-                reason,
-                destination,
+                "Notification dispatch skipped (%s destination %s)",
+                NOTIFICATIONS_UNCONFIGURED_REASON,
+                redact_destination(self.destination),
             )
             return False
 
-        try:
-            delivered = await dispatcher.send_notification(
-                event=event, target=target, message=message
-            )
-        except Exception as exc:
-            with self._lock:
-                self._record_failure(status_code=None, error=type(exc).__name__)
-            logger.warning(
-                "Notification dispatch failed (%s) for %s destination %s",
-                type(exc).__name__,
-                target_name or "default",
-                destination,
-            )
-            return False
+        delivered_any = False
+        for item in selected:
+            if await self._dispatch_target(item, event, target_arg=target, message=message):
+                delivered_any = True
+        return delivered_any
 
-        with self._lock:
-            self._last_attempt_at = self._now()
-            self._last_status_code = dispatcher.last_status_code
-            if delivered is False:
-                self._dispatch_failed = True
-                self._last_error = dispatcher.last_error or (
-                    f"http_{dispatcher.last_status_code}"
-                    if dispatcher.last_status_code is not None
-                    else "dispatch_failed"
-                )
-            else:
-                self._dispatch_failed = False
-                self._last_error = None
-                self._last_success_at = self._now()
-        return delivered
+    def _aggregate_target(self) -> NotificationTargetRuntime | None:
+        latest: NotificationTargetRuntime | None = None
+        latest_at: datetime | None = None
+        for item in self._targets:
+            if item.last_attempt_at is None:
+                continue
+            if latest_at is None or item.last_attempt_at > latest_at:
+                latest = item
+                latest_at = item.last_attempt_at
+        return latest
+
+    def _controls_snapshot(self) -> dict[str, Any]:
+        windows = self._control_value("quiet_hours", []) or []
+        event_types = self._control_value("event_types", []) or []
+        return {
+            "quiet_hours": [
+                {
+                    "start": getattr(window, "start", None),
+                    "end": getattr(window, "end", None),
+                    "days": list(getattr(window, "days", None) or []),
+                }
+                for window in windows
+            ],
+            "timezone": self._timezone_name,
+            "max_per_hour": int(self._control_value("max_per_hour", 0) or 0),
+            "cooldown_seconds": float(self._control_value("cooldown_seconds", 0.0) or 0.0),
+            "event_types": list(event_types),
+            "min_confidence": float(self._control_value("min_confidence", 0.0) or 0.0),
+        }
 
     def status(self) -> dict[str, Any]:
         """Return an immutable, secret-free snapshot for ``/health``."""
         with self._lock:
             reasons = self.reasons()
+            latest = self._aggregate_target()
+            targets = [
+                item.status(
+                    max_per_hour=self._resolved_max_per_hour(item),
+                    cooldown_seconds=self._resolved_cooldown(item),
+                )
+                for item in self._targets
+            ]
+            by_reason: dict[str, int] = {}
+            for item in self._targets:
+                for reason, count in item.suppressed_by_reason.items():
+                    by_reason[reason] = by_reason.get(reason, 0) + count
             return {
                 "configured": self.dispatcher is not None,
                 "ok": not reasons,
@@ -687,25 +1107,34 @@ class NotificationRuntime:
                 if self.destination is not None
                 else None,
                 "threshold": int(self.threshold),
+                "deep_link_base": self.deep_link_base,
+                "links_configured": self.deep_link_base is not None,
                 "unsupported_targets": [dict(item) for item in self.unsupported_targets],
-                "last_attempt_at": self._last_attempt_at.isoformat()
-                if self._last_attempt_at is not None
+                "last_attempt_at": latest.last_attempt_at.isoformat()
+                if latest is not None and latest.last_attempt_at is not None
                 else None,
-                "last_success_at": self._last_success_at.isoformat()
-                if self._last_success_at is not None
+                "last_success_at": latest.last_success_at.isoformat()
+                if latest is not None and latest.last_success_at is not None
                 else None,
-                "last_status_code": self._last_status_code,
-                "last_error": self._last_error,
+                "last_status_code": latest.last_status_code if latest is not None else None,
+                "last_error": latest.last_error if latest is not None else None,
                 "reasons": reasons,
+                "targets": targets,
+                "controls": self._controls_snapshot(),
+                "suppressed": {
+                    "total": sum(item.suppressed_total for item in self._targets),
+                    "by_reason": by_reason,
+                },
             }
 
     def close(self) -> None:
-        """Close the dispatcher's owned HTTP client, if any."""
-        dispatcher = self.dispatcher
-        if dispatcher is None:
-            return
-        with contextlib.suppress(Exception):
-            dispatcher.close()
+        """Close every target dispatcher's owned HTTP client, if any."""
+        for item in self._targets:
+            dispatcher = item.dispatcher
+            if dispatcher is None:
+                continue
+            with contextlib.suppress(Exception):
+                dispatcher.close()
 
 
 NtfyAdapter = NtfyDispatcher

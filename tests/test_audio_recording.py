@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -10,12 +13,13 @@ import pytest
 import respx
 
 import lookout.adapters.native_stream_manager as nsm
+from lookout.adapters.clip_audio import AudioMuxResult, AudioStreamProbe, ClipAudioMuxer
 from lookout.adapters.continuous_recorder import ContinuousRecorderService
 from lookout.adapters.go2rtc import Go2RtcAdapter
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.native_stream_manager import MediaCaptureError, NativeStreamManager
 from lookout.adapters.tempfile import TempMediaManager
-from lookout.adapters.web.app import create_app
+from lookout.adapters.web.app import _build_continuous_recorder, create_app
 from lookout.config.schema import (
     CameraConfig,
     Go2RtcConfig,
@@ -23,6 +27,8 @@ from lookout.config.schema import (
     TranscodeConfig,
     resolve_record_audio,
 )
+from lookout.domain.frame_window import TimeWindow
+from lookout.domain.recordings import SegmentSpan, parse_segment_start
 
 JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-frame" * 8
 MP4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2\x00\x00\x00\x08mdat" + b"\x00" * 64
@@ -351,3 +357,227 @@ def test_build_ffmpeg_command_audio_enabled_uses_bookworm_safe_path() -> None:
     assert ("-strftime", "1") in pairs
     assert "-strftime_mkdir" not in cmd
     assert cmd[-1].endswith("continuous/cam1/%Y-%m-%d_%H-%M-%S.mp4")
+
+
+class _FakeMuxer:
+    """Muxer double whose command result and segment lookup are observable."""
+
+    def __init__(self, result: AudioMuxResult | None = None) -> None:
+        self.result = result or AudioMuxResult(True, None, 5.0)
+        self.find_calls: list[tuple[Any, str, Any]] = []
+        self.mux_calls: list[tuple[Any, Any, Any]] = []
+
+    def find_segments(self, storage_base: Any, camera_id: str, window: Any) -> list[Any]:
+        self.find_calls.append((storage_base, camera_id, window))
+        return []
+
+    def mux(self, video_path: Any, window: Any, segments: Any, **kwargs: Any) -> AudioMuxResult:
+        self.mux_calls.append((video_path, window, segments))
+        return self.result
+
+
+class _ExplodingMuxer:
+    """Muxer double that fails loudly if a disabled camera ever reaches it."""
+
+    def find_segments(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+        raise AssertionError("disabled record_audio must not scan segments")
+
+    def mux(self, *_args: Any, **_kwargs: Any) -> AudioMuxResult:
+        raise AssertionError("disabled record_audio must not mux")
+
+
+def test_buffer_clip_muxes_matching_segment_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-10: the mux command copies video, encodes AAC, and trims to the window."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = type(
+        "W",
+        (),
+        {"start": start, "end": start + timedelta(seconds=5)},
+    )()
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        commands.append(cmd)
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return type("Completed", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(
+        "lookout.adapters.clip_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(True, 5.0),
+    )
+    clip = tmp_path / "silent.mp4"
+    segment = tmp_path / "segment.mp4"
+    clip.write_bytes(b"silent")
+    segment.write_bytes(b"segment")
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe", runner=fake_run)
+
+    result = muxer.mux(clip, window, [(segment, start)])
+
+    assert result.ok is True
+    assert commands
+    joined = " ".join(commands[0])
+    assert str(clip) in joined
+    assert str(segment) in joined
+    assert "-map 0:v:0" in joined
+    assert "-map [a]" in joined
+    assert "-c:v copy" in joined
+    assert "-c:a aac" in joined
+    assert "-shortest" in joined
+
+    # The recorder persists the mux outcome on the clip info.
+    def fake_subprocess_run(cmd: list[str], **_kwargs: Any) -> Any:
+        Path(cmd[-1]).write_bytes(b"fake-mp4")
+        return type("Completed", (), {"returncode": 0, "stderr": b""})()
+
+    monkeypatch.setattr("lookout.adapters.continuous_recorder.subprocess.run", fake_subprocess_run)
+    monkeypatch.setattr(
+        "lookout.adapters.continuous_recorder._probe_duration",
+        lambda *_args, **_kwargs: 10.0,
+    )
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path=str(tmp_path),
+        audio_muxer=_FakeMuxer(),
+    )
+    anchor = datetime.now(UTC).replace(microsecond=0)
+    for second in range(-5, 6):
+        recorder.ingest_frame("cam1", JPEG, at=anchor + timedelta(seconds=second))
+
+    info = recorder.clip_window_info("cam1", anchor, duration=10.0, wait_for_post=False)
+
+    assert info is not None
+    assert info.audio_status == "audio_present"
+    assert info.audio_duration_seconds == 5.0
+
+
+def test_record_audio_resolution_is_shared_and_visible_in_status() -> None:
+    """TR-11: per-camera override wins, global applies, and status exposes it."""
+    cfg = LookoutConfig(
+        transcode=TranscodeConfig(record_audio=True),
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="C1",
+                stream_url="rtsp://x/1",
+                continuous_recording=True,
+                record_audio=False,
+            ),
+            CameraConfig(
+                id="cam2",
+                name="C2",
+                stream_url="rtsp://x/2",
+                continuous_recording=True,
+            ),
+        ],
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/audio-smoke",
+        audio_muxer=_ExplodingMuxer(),
+    )
+    status = recorder.status()
+
+    assert status["cam1"]["record_audio"] is False
+    assert status["cam2"]["record_audio"] is True
+    assert status["cam1"]["record_audio"] == resolve_record_audio("cam1", cfg)
+    assert resolve_record_audio("unknown", LookoutConfig()) is True
+
+    # A disabled camera never invokes the muxer.
+    window = type(
+        "W",
+        (),
+        {
+            "start": datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
+            "end": datetime(2026, 1, 1, 12, 0, 2, tzinfo=UTC),
+        },
+    )()
+    audio_status, audio_reason, audio_duration = recorder._mux_buffer_audio(
+        Path("/tmp/out.mp4"),
+        window,
+        "cam1",  # type: ignore[arg-type]
+    )
+    assert audio_status == "audio_disabled"
+    assert audio_reason == "record_audio_disabled"
+    assert audio_duration is None
+
+
+def test_clip_audio_muxer_uses_injected_segment_lookup_only(tmp_path: Path) -> None:
+    """TR-278-9: the muxer discovers segments only through its injected lookup."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    span = SegmentSpan(
+        camera_id="cam1",
+        path="continuous/cam1/seg.mp4",
+        media_uri="/media/continuous/cam1/seg.mp4",
+        start=start,
+        end=start + timedelta(seconds=60),
+        duration=60.0,
+        size=3,
+        mtime=0.0,
+    )
+    base = tmp_path
+    window = TimeWindow(start=start, end=start + timedelta(seconds=5))
+
+    muxer = ClipAudioMuxer(segment_lookup=lambda *_args: [span])
+
+    assert muxer.find_segments(base, "cam1", window) == [(base / "continuous/cam1/seg.mp4", start)]
+    assert ClipAudioMuxer().find_segments(base, "cam1", window) == []
+
+
+def test_recorder_without_injected_muxer_reports_unavailable() -> None:
+    """TR-278-10: a recorder with no injected muxer keeps audio additive."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/audio-smoke",
+    )
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = TimeWindow(start=start, end=start + timedelta(seconds=2))
+
+    assert recorder._mux_buffer_audio(Path("out.mp4"), window, "cam1") == (
+        "audio_unavailable",
+        "buffer_audio_unavailable",
+        None,
+    )
+
+
+def test_composition_root_wires_clip_muxer_and_segment_index(tmp_path: Path) -> None:
+    """TR-278-11: the web composition root injects the muxer and segment lookup."""
+    recorder = _build_continuous_recorder(
+        SimpleNamespace(state=SimpleNamespace()), LookoutConfig(), tmp_path
+    )
+
+    assert isinstance(recorder._audio_muxer, ClipAudioMuxer)
+    assert recorder._audio_muxer._segment_lookup is not None
+
+    segment = tmp_path / "continuous" / "cam1" / "2026-01-01_12-00-00.mp4"
+    segment.parent.mkdir(parents=True)
+    segment.write_bytes(b"segment")
+    start = parse_segment_start(segment.name)
+    assert start is not None
+    window = TimeWindow(start=start, end=start + timedelta(seconds=5))
+
+    assert recorder._audio_muxer.find_segments(tmp_path, "cam1", window) == [(segment, start)]

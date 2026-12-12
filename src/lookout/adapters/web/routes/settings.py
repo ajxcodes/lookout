@@ -6,7 +6,22 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+from lookout.adapters.ntfy import SUPPORTED_NOTIFICATION_TARGET_TYPES, redact_destination
+from lookout.config.compat import inspect_config_document
+from lookout.config.deep_links import normalize_public_url, resolve_deep_link
+from lookout.config.schema import (
+    AudioClassifierConfig,
+    NotificationControlsConfig,
+    NotificationTargetConfig,
+)
+from lookout.providers.config_io import (
+    ConfigWriteError,
+    atomic_write_config,
+    atomic_write_document,
+    read_config_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +32,22 @@ class AiModeRequest(BaseModel):
     """Payload to dynamically mutate the runtime AI cascade mode."""
 
     mode: str = Field(..., description="Target AI mode: auto, local_only, gemini_only, off")
+
+
+class LinksSettingsRequest(BaseModel):
+    """Payload for the shared notification/media link base."""
+
+    public_url: str | None = None
+
+
+def _links_snapshot(config: Any) -> dict[str, Any]:
+    """Return the persisted public URL plus the effective base and its source."""
+    base, source = resolve_deep_link(config)
+    return {
+        "public_url": getattr(config, "public_url", None) if config is not None else None,
+        "deep_link_base": base,
+        "deep_link_source": source,
+    }
 
 
 def _get_gallery_dir(request: Request) -> Path:
@@ -33,6 +64,34 @@ def _get_gallery_dir(request: Request) -> Path:
         path = Path("./data/faces")
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+@router.get("/settings/audio")
+async def get_audio_settings(request: Request) -> dict[str, Any]:
+    """Report the configured acoustic classifier and its real capability state."""
+    config = getattr(request.app.state, "config", None)
+    audio_config = getattr(config, "audio_classifier", None)
+    if not isinstance(audio_config, AudioClassifierConfig):
+        audio_config = AudioClassifierConfig()
+    snapshot = {
+        "enabled": audio_config.enabled,
+        "model_path": audio_config.model_path,
+        "class_map_path": audio_config.class_map_path,
+        "confidence_threshold": audio_config.confidence_threshold,
+        "sample_rate": audio_config.sample_rate,
+    }
+    classifier = getattr(request.app.state, "audio_classifier", None)
+    status_fn = getattr(classifier, "status", None)
+    if callable(status_fn):
+        try:
+            status = status_fn()
+        except Exception:  # noqa: BLE001 - capability reporting is best effort
+            status = None
+    else:
+        status = None
+    if not isinstance(status, dict):
+        status = {"available": False, "reason": "audio_classifier_missing"}
+    return {"config": snapshot, "status": status}
 
 
 @router.get("/settings/ai-mode")
@@ -56,6 +115,74 @@ async def set_ai_mode(payload: AiModeRequest, request: Request) -> dict[str, Any
         except ValueError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
     return {"active_mode": payload.mode.lower(), "status": "updated"}
+
+
+@router.get("/settings/links")
+async def get_links_settings(request: Request) -> dict[str, Any]:
+    """Return the configured public URL and the effective notification link base."""
+    return _links_snapshot(getattr(request.app.state, "config", None))
+
+
+@router.put("/settings/links")
+async def update_links_settings(payload: LinksSettingsRequest, request: Request) -> dict[str, Any]:
+    """Persist only ``public_url`` and rebind the notification dispatcher."""
+    config = getattr(request.app.state, "config", None)
+    if config is None:
+        raise HTTPException(status_code=404, detail="Not configured")
+
+    try:
+        value = normalize_public_url(payload.public_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path is None:
+        raise HTTPException(status_code=409, detail="Configuration path unavailable")
+    path = Path(config_path)
+
+    preserved: list[str] = []
+    if path.exists():
+        try:
+            existing = read_config_document(path)
+        except ConfigWriteError as err:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Existing configuration at {path} could not be read; refusing to overwrite"
+                ),
+            ) from err
+        candidate = dict(existing)
+        candidate["public_url"] = value
+        compatibility = inspect_config_document(candidate)
+        if compatibility.unknown_fields:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Configuration at {path} was written by a newer Lookout "
+                    f"(unknown field(s): {', '.join(compatibility.unknown_fields)}). "
+                    "Refusing to overwrite; upgrade Lookout instead of rewriting it."
+                ),
+            )
+        if not compatibility.compatible:
+            reason = compatibility.reason or "config_invalid"
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Configuration at {path} failed validation ({reason}); refusing to overwrite"
+                ),
+            )
+        preserved = [key for key in existing if key != "public_url"]
+    else:
+        candidate = config.model_dump(mode="json")
+        candidate["public_url"] = value
+
+    atomic_write_document(candidate, path, preserved_blocks=preserved)
+    config.public_url = value
+
+    from lookout.adapters.web.app import rebind_notification
+
+    rebind_notification(request.app)
+    return {"status": "ok", **_links_snapshot(config)}
 
 
 @router.get("/settings/faces")
@@ -142,3 +269,332 @@ async def delete_face(
         raise HTTPException(status_code=404, detail=f"Face file '{filename}' not found")
 
     return {"deleted": True, "filename": safe_filename, "resident_id": resident_id}
+
+
+# ---------------------------------------------------------------------------
+# Notification targets and global controls (issue #264)
+# ---------------------------------------------------------------------------
+
+
+class NotificationTargetPayload(BaseModel):
+    """Create/edit payload for one notification target."""
+
+    name: str | None = Field(default=None, description="Target name; immutable once created")
+    target_type: str = Field(..., description="Target type (this build dispatches ntfy)")
+    destination: str | None = Field(
+        default=None, description="Destination endpoint; omit to keep the stored secret"
+    )
+    min_threat_level: str = Field(default="LOW", description="Minimum severity for this target")
+    enabled: bool = Field(default=True, description="Whether this target receives dispatches")
+    max_per_hour: int | None = Field(default=None, ge=0)
+    cooldown_seconds: float | None = Field(default=None, ge=0.0)
+
+
+class NotificationTargetUpdatePayload(BaseModel):
+    """Partial edit payload; omitted destination keeps the stored secret."""
+
+    name: str | None = Field(default=None, description="Must match the path when supplied")
+    target_type: str | None = Field(default=None, description="Target type (ntfy)")
+    destination: str | None = Field(default=None, description="Replacement destination")
+    min_threat_level: str | None = Field(default=None, description="Minimum severity")
+    enabled: bool | None = Field(default=None, description="Whether the target is active")
+    max_per_hour: int | None = Field(default=None, ge=0)
+    cooldown_seconds: float | None = Field(default=None, ge=0.0)
+
+
+def _require_config(request: Request) -> Any:
+    config = getattr(request.app.state, "config", None)
+    if config is None:
+        raise HTTPException(status_code=404, detail="Not configured")
+    return config
+
+
+def _persist_config(request: Request, config: Any) -> None:
+    config_path = getattr(request.app.state, "config_path", None)
+    if config_path is None:
+        raise HTTPException(status_code=409, detail="Configuration path unavailable")
+    try:
+        atomic_write_config(config, config_path)
+    except ConfigWriteError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+
+def _rebind(request: Request) -> None:
+    from lookout.adapters.web.app import rebind_notification
+
+    rebind_notification(request.app)
+
+
+def _sanitized_validation_detail(err: ValidationError) -> str:
+    """Render a validation error without echoing the submitted destination."""
+    parts: list[str] = []
+    for item in err.errors():
+        location = ".".join(str(part) for part in item.get("loc") or ())
+        message = str(item.get("msg") or "invalid value")
+        parts.append(f"{location}: {message}" if location else message)
+    return "; ".join(parts) or "Invalid notification settings"
+
+
+def _controls_payload(config: Any) -> dict[str, Any]:
+    controls = getattr(config, "notifications", None)
+    if isinstance(controls, NotificationControlsConfig):
+        data = controls.model_dump(mode="json")
+    else:
+        data = {
+            "quiet_hours": [],
+            "timezone": None,
+            "max_per_hour": 0,
+            "cooldown_seconds": 0.0,
+            "event_types": None,
+            "min_confidence": 0.0,
+        }
+    data["quiet_hours"] = [
+        {
+            "start": window.get("start"),
+            "end": window.get("end"),
+            "days": list(window.get("days") or []),
+        }
+        for window in (data.get("quiet_hours") or [])
+    ]
+    data["event_types"] = list(data.get("event_types") or [])
+    return data
+
+
+def _runtime_target_state(runtime: Any, name: str) -> Any:
+    target_for = getattr(runtime, "target_for", None)
+    if not callable(target_for):
+        return None
+    return target_for(name)
+
+
+def _target_payload(config: Any, target: Any, runtime: Any) -> dict[str, Any]:
+    controls = getattr(config, "notifications", None)
+    target_state = _runtime_target_state(runtime, target.name)
+    global_max = int(getattr(controls, "max_per_hour", 0) or 0)
+    global_cooldown = float(getattr(controls, "cooldown_seconds", 0.0) or 0.0)
+    max_per_hour = (
+        target.max_per_hour if getattr(target, "max_per_hour", None) is not None else global_max
+    )
+    cooldown_seconds = (
+        target.cooldown_seconds
+        if getattr(target, "cooldown_seconds", None) is not None
+        else global_cooldown
+    )
+    payload: dict[str, Any] = {
+        "name": target.name,
+        "target_type": target.target_type,
+        "destination": redact_destination(getattr(target, "destination", None)),
+        "destination_configured": bool(getattr(target, "destination", None)),
+        "min_threat_level": target.min_threat_level.name,
+        "enabled": bool(getattr(target, "enabled", True)),
+        "max_per_hour": max_per_hour,
+        "cooldown_seconds": cooldown_seconds,
+        "last_attempt_at": None,
+        "last_success_at": None,
+        "last_failure_at": None,
+        "last_status_code": None,
+        "last_error": None,
+        "suppressed_total": 0,
+        "suppressed_by_reason": {},
+    }
+    if target_state is not None:
+        payload.update(
+            {
+                "last_attempt_at": target_state.last_attempt_at.isoformat()
+                if target_state.last_attempt_at
+                else None,
+                "last_success_at": target_state.last_success_at.isoformat()
+                if target_state.last_success_at
+                else None,
+                "last_failure_at": target_state.last_failure_at.isoformat()
+                if target_state.last_failure_at
+                else None,
+                "last_status_code": target_state.last_status_code,
+                "last_error": target_state.last_error,
+                "suppressed_total": target_state.suppressed_total,
+                "suppressed_by_reason": dict(target_state.suppressed_by_reason),
+            }
+        )
+    return payload
+
+
+def _notification_targets_snapshot(request: Request) -> dict[str, Any]:
+    config = _require_config(request)
+    runtime = getattr(request.app.state, "notification_runtime", None)
+    targets = [
+        _target_payload(config, target, runtime)
+        for target in getattr(config, "notification_targets", [])
+    ]
+    return {
+        "targets": targets,
+        "controls": _controls_payload(config),
+        "status": runtime.status() if runtime is not None else None,
+    }
+
+
+@router.get("/settings/notification-targets")
+async def get_notification_targets(request: Request) -> dict[str, Any]:
+    """Return every configured target (secrets redacted) plus global controls."""
+    return _notification_targets_snapshot(request)
+
+
+@router.post("/settings/notification-targets")
+async def create_notification_target(
+    payload: NotificationTargetPayload, request: Request
+) -> dict[str, Any]:
+    """Append one notification target, persist it, and rebind the runtime."""
+    config = _require_config(request)
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Target name must not be blank")
+    if any(target.name == name for target in config.notification_targets):
+        raise HTTPException(status_code=409, detail=f"Notification target '{name}' already exists")
+    if not (payload.destination or "").strip():
+        raise HTTPException(status_code=422, detail="Target destination must not be blank")
+
+    data = payload.model_dump()
+    data["name"] = name
+    data["target_type"] = payload.target_type.strip().lower()
+    try:
+        target = NotificationTargetConfig(**data)
+    except ValidationError as err:
+        raise HTTPException(status_code=422, detail=_sanitized_validation_detail(err)) from err
+    if target.target_type not in SUPPORTED_NOTIFICATION_TARGET_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Unsupported notification target type '{target.target_type}'; "
+                "this build only dispatches ntfy."
+            ),
+        )
+
+    config.notification_targets.append(target)
+    _persist_config(request, config)
+    _rebind(request)
+    runtime = getattr(request.app.state, "notification_runtime", None)
+    return {
+        "status": "ok",
+        "target": _target_payload(config, target, runtime),
+    }
+
+
+@router.put("/settings/notification-targets/{name}")
+async def update_notification_target(
+    name: str, payload: NotificationTargetUpdatePayload, request: Request
+) -> dict[str, Any]:
+    """Edit the named target; an omitted destination keeps the stored secret."""
+    config = _require_config(request)
+    index = next(
+        (i for i, target in enumerate(config.notification_targets) if target.name == name),
+        None,
+    )
+    if index is None:
+        raise HTTPException(status_code=404, detail=f"Notification target '{name}' not found")
+    if payload.name is not None and payload.name.strip() != name:
+        raise HTTPException(status_code=422, detail="Notification target names are immutable")
+
+    current = config.notification_targets[index]
+    data = current.model_dump()
+    provided = payload.model_dump(exclude_unset=True)
+    for key in (
+        "target_type",
+        "min_threat_level",
+        "enabled",
+        "max_per_hour",
+        "cooldown_seconds",
+    ):
+        if key in provided:
+            value = provided[key]
+            if value is None and key in ("target_type", "min_threat_level", "enabled"):
+                continue
+            if key == "target_type" and value is not None:
+                value = str(value).strip().lower()
+            data[key] = value
+    if "destination" in provided and provided["destination"] is not None:
+        data["destination"] = provided["destination"]
+    data["name"] = name
+    try:
+        updated = NotificationTargetConfig(**data)
+    except ValidationError as err:
+        raise HTTPException(status_code=422, detail=_sanitized_validation_detail(err)) from err
+    if updated.target_type not in SUPPORTED_NOTIFICATION_TARGET_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Unsupported notification target type '{updated.target_type}'; "
+                "this build only dispatches ntfy."
+            ),
+        )
+
+    config.notification_targets[index] = updated
+    _persist_config(request, config)
+    _rebind(request)
+    runtime = getattr(request.app.state, "notification_runtime", None)
+    return {"status": "ok", "target": _target_payload(config, updated, runtime)}
+
+
+@router.delete("/settings/notification-targets/{name}")
+async def delete_notification_target(name: str, request: Request) -> dict[str, Any]:
+    """Remove a target unless a resident still references it."""
+    config = _require_config(request)
+    index = next(
+        (i for i, target in enumerate(config.notification_targets) if target.name == name),
+        None,
+    )
+    if index is None:
+        raise HTTPException(status_code=404, detail=f"Notification target '{name}' not found")
+    for resident in getattr(config, "residents", []) or []:
+        if name in (getattr(resident, "notification_targets", None) or []):
+            raise HTTPException(
+                status_code=409,
+                detail=(f"Resident '{resident.id}' still references notification target '{name}'"),
+            )
+
+    del config.notification_targets[index]
+    _persist_config(request, config)
+    _rebind(request)
+    return {"status": "removed", "name": name}
+
+
+@router.post("/settings/notification-targets/{name}/test")
+async def test_notification_target(name: str, request: Request) -> dict[str, Any]:
+    """Send one real test notification through the target and record the result."""
+    runtime = getattr(request.app.state, "notification_runtime", None)
+    target = runtime.target_for(name) if runtime is not None else None
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Notification target '{name}' not found")
+    if runtime is None:  # pragma: no cover - target implies a runtime
+        raise HTTPException(status_code=404, detail="Notification runtime unavailable")
+    target_type = str(target.target_type or "").strip().lower()
+    if target_type not in SUPPORTED_NOTIFICATION_TARGET_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Notification target type '{target_type or 'unknown'}' is unsupported",
+        )
+    if target.dispatcher is None:
+        raise HTTPException(status_code=422, detail="Notification target is not configured")
+
+    result = await target.dispatcher.ping()
+    runtime.record_test_result(name, result)
+    return {
+        "sent": bool(result.get("sent")),
+        "status_code": result.get("status_code"),
+        "destination": redact_destination(target.destination),
+        "message": result.get("message"),
+        "last_attempt_at": target.last_attempt_at.isoformat() if target.last_attempt_at else None,
+        "last_success_at": target.last_success_at.isoformat() if target.last_success_at else None,
+        "last_failure_at": target.last_failure_at.isoformat() if target.last_failure_at else None,
+        "last_error": target.last_error,
+    }
+
+
+@router.put("/settings/notification-controls")
+async def update_notification_controls(
+    payload: NotificationControlsConfig, request: Request
+) -> dict[str, Any]:
+    """Replace the global quiet-hours, rate, and filter controls."""
+    config = _require_config(request)
+    config.notifications = payload
+    _persist_config(request, config)
+    _rebind(request)
+    return _controls_payload(config)

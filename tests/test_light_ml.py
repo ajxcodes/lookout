@@ -1,5 +1,7 @@
 """Unit tests for Light ML micro-footprint object detection and illumination pre-filter."""
 
+from datetime import UTC, datetime
+
 import pytest
 
 from lookout.adapters.light_ml import (
@@ -12,8 +14,9 @@ from lookout.adapters.light_ml import (
 )
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.config.schema import LightMLConfig
-from lookout.domain.models import DetectionMetrics, EventCategory
+from lookout.domain.models import BoundingBox, DetectionMetrics, EventCategory
 from lookout.domain.service import EventProcessingService
+from lookout.domain.story import TimedFrame
 
 
 def test_light_ml_cpu_detection_latency_under_40ms() -> None:
@@ -317,3 +320,51 @@ def test_yolo_onnx_detector_detects_person_with_real_model() -> None:
     boxes, latency_ms = detector.detect(image.read_bytes())
     assert any(b.label == "person" and b.confidence >= 0.45 for b in boxes)
     assert latency_ms > 0.0
+
+
+def test_timed_frames_use_matcher_names_without_singleton_fallback() -> None:
+    """TR-17 (AC3): the timed path forwards per-box matcher names only."""
+    calls: list[dict[str, object]] = []
+
+    class StubOnnx:
+        available = True
+        unavailable_reason = None
+
+        def detect(self, frame: bytes) -> tuple[list[BoundingBox], float]:
+            return (
+                [
+                    BoundingBox("vehicle", 0.9, 0.1, 0.3, 0.3, 0.6),
+                    BoundingBox("vehicle", 0.8, 0.6, 0.3, 0.8, 0.6),
+                ],
+                1.0,
+            )
+
+    class StubMatcher:
+        def match_entities_for_boxes(
+            self, boxes: list[BoundingBox], frame_bytes: bytes | None = None, **kwargs: object
+        ) -> tuple[list[BoundingBox], list[str], None, None, str]:
+            calls.append(kwargs)
+            annotated = [
+                BoundingBox(
+                    box.label,
+                    box.confidence,
+                    box.x_min,
+                    box.y_min,
+                    box.x_max,
+                    box.y_max,
+                    entity_name="Blue Honda" if index == 0 else None,
+                )
+                for index, box in enumerate(boxes)
+            ]
+            return annotated, ["Blue Honda"], None, None, "vehicle-1"
+
+    detector = LightMLObjectDetector(onnx=StubOnnx(), entity_matcher=StubMatcher())
+    result = detector.analyze_timed_frames(
+        [TimedFrame(datetime(2026, 1, 1, tzinfo=UTC), b"jpeg-bytes")]
+    )
+
+    assert [observation.entity for observation in result.observations] == [
+        "Blue Honda",
+        "vehicle",
+    ]
+    assert calls and calls[0].get("allow_singleton_match") is False

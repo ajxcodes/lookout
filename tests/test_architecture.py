@@ -517,6 +517,18 @@ def test_architecture_guide_register_counts_match() -> None:
     assert f"the {edge_count} edges are intra-vendor composition" in guide
 
 
+def test_audio_pipeline_sibling_edges_are_not_registered() -> None:
+    """TR-278-8: the audio pipeline composes from the root, not between siblings."""
+    edges = _sibling_adapter_edges()
+    assert len(_tracked_sibling_edges()) == 46
+    assert ("media_audio", "ffmpeg") not in edges
+    assert ("media_audio", "clip_audio") not in edges
+    assert ("continuous_recorder", "clip_audio") not in edges
+    assert ("clip_audio", "recordings_index") not in edges
+    assert "clip_audio" not in TRACKED_SIBLING_ADAPTER_IMPORTS
+    assert "recordings_index" not in TRACKED_SIBLING_ADAPTER_IMPORTS
+
+
 def test_provider_adapter_imports_are_tracked() -> None:
     """TR-206: the providers <-> adapters cycle is frozen to the documented edges."""
     actual = _provider_adapter_edges()

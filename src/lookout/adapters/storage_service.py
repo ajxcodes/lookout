@@ -60,10 +60,11 @@ class StorageService(StorageServicePort):
             "events": 0,
             "hls": 0,
             "continuous": 0,
+            "exports": 0,
         }
         media_total = 0
         if base_path.exists():
-            for sub in ("recordings", "snapshots", "events", "hls", "continuous"):
+            for sub in ("recordings", "snapshots", "events", "hls", "continuous", "exports"):
                 sub_dir = base_path / sub
                 if sub_dir.is_dir():
                     size = sum(f.stat().st_size for f in sub_dir.rglob("*") if f.is_file())
@@ -223,6 +224,7 @@ class StorageService(StorageServicePort):
 
     async def execute_fifo_eviction(self, target_bytes: int | None = None) -> EvictionResult:
         """Execute two-tier FIFO eviction down to safe buffer across local and archive storage."""
+        export_result = await self.sweep_exports()
         status = self.get_storage_status()
 
         files_migrated = 0
@@ -479,6 +481,7 @@ class StorageService(StorageServicePort):
             files_deleted=files_deleted,
             bytes_freed=bytes_freed,
             events_pruned=events_pruned,
+            exports_deleted=export_result.exports_deleted,
         )
 
     def _continuous_retention_cutoff(self) -> float:
@@ -574,6 +577,42 @@ class StorageService(StorageServicePort):
 
         return result
 
+    async def sweep_exports(self) -> Any:
+        """Delete expired finished exports and stale partial/temp artifacts."""
+        import time
+
+        from lookout.domain.models import EvictionResult
+
+        result = EvictionResult()
+        exports = Path(self.config.base_path) / "exports"
+        if not exports.is_dir():
+            return result
+        retention_hours = float(getattr(self.continuous_config, "export_retention_hours", 24) or 24)
+        now = time.time()
+        retention_cutoff = now - retention_hours * 3600.0
+        orphan_cutoff = now - 3600.0
+        try:
+            entries = [entry for entry in exports.iterdir() if entry.is_file()]
+        except OSError:
+            return result
+        for entry in entries:
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            name = entry.name
+            is_orphan = name.endswith(".part") or name.endswith(".tmp")
+            if is_orphan and mtime >= orphan_cutoff:
+                continue
+            if not is_orphan and (entry.suffix != ".mp4" or mtime >= retention_cutoff):
+                continue
+            try:
+                entry.unlink(missing_ok=True)
+                result.exports_deleted += 1
+            except OSError:
+                pass
+        return result
+
     async def execute_continuous_sweep(self, target_bytes: Any = None) -> Any:
         return await self.sweep_continuous(target_bytes)
 
@@ -590,6 +629,10 @@ class StorageService(StorageServicePort):
                 await self.execute_fifo_eviction()
             except Exception as exc:
                 logger.warning("Error during periodic storage eviction: %s", exc)
+            try:
+                await self.sweep_exports()
+            except Exception as exc:
+                logger.warning("Error during periodic export retention sweep: %s", exc)
             try:
                 await asyncio.sleep(self.config.cleanup_interval_seconds)
             except asyncio.CancelledError:

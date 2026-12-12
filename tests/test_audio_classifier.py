@@ -1,6 +1,8 @@
-"""Unit tests for YAMNet acoustic classifier and distress detection."""
+"""Unit tests for model-backed YAMNet acoustic classification."""
 
-from datetime import UTC, datetime
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -9,7 +11,10 @@ from lookout.adapters.audio_classifier import (
     resolve_acoustic_category,
 )
 from lookout.adapters.memory import InMemoryEventRepository
+from lookout.adapters.memory.notification import MockNotificationAdapter
 from lookout.config.schema import AudioClassifierConfig
+from lookout.domain.audio import MediaAudioSample
+from lookout.domain.frame_window import MediaBounds
 from lookout.domain.models import (
     CameraEvent,
     DetectionMetrics,
@@ -19,124 +24,259 @@ from lookout.domain.models import (
 )
 from lookout.domain.service import EventProcessingService
 from lookout.ports.egress import AudioClassifierPort
+from tests.fixtures.audio_samples import (
+    FakeMediaAudioPort,
+    FakeYamnetModel,
+    ScoreByClassYamnetModel,
+    wav_bytes,
+)
 from tests.fixtures.inference_samples import (
     BARK_SOUND_ALARM_SAMPLE,
-    CAR_ALARM_AUDIO,
-    DOG_BARK_AUDIO,
-    DOORBELL_AUDIO,
-    GLASS_BREAK_AUDIO,
     LOW_CONFIDENCE_GLASS_BREAK_AUDIO,
-    SILENCE_AUDIO,
-    SMOKE_ALARM_AUDIO,
-    SPEECH_AUDIO,
 )
+
+
+def _bark_adapter() -> YamnetAudioClassifierAdapter:
+    return YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+        model=FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]),
+    )
+
+
+def _service(
+    model: object,
+    *,
+    media_audio: object | None = None,
+    notification: MockNotificationAdapter | None = None,
+) -> EventProcessingService:
+    return EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=notification,
+        audio_classifier=YamnetAudioClassifierAdapter(
+            config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+            model=model,
+        ),
+        media_audio=media_audio,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.asyncio
+async def test_yamnet_adapter_classifies_from_model_scores() -> None:
+    """TR-1: model scores produce the taxonomy label, confidence, and provenance."""
+    adapter = _bark_adapter()
+    label, confidence, provenance = await adapter.classify_audio(wav_bytes())
+
+    assert label == "dog_bark"
+    assert confidence >= 0.90
+    assert provenance.provider == "yamnet"
+    assert provenance.model_name == "models/yamnet.onnx"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_model_never_emits_a_label() -> None:
+    """TR-2: ASCII tokens in the payload never produce a label without a model."""
+    adapter = YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="/nonexistent/yamnet.onnx")
+    )
+    status = adapter.status()
+    assert status["available"] is False
+    assert status["reason"] == "model_not_found"
+
+    label, confidence, provenance = await adapter.classify_audio(b"dog_bark glass_break siren")
+    assert label == ""
+    assert confidence == 0.0
+    assert provenance.abstain_reason == "model_not_found"
+
+    # The service still processes the event, but persists capability, not a label.
+    service = EventProcessingService(repository=InMemoryEventRepository(), audio_classifier=adapter)
+    event = await service.ingest_raw_event(
+        "wyze_cam",
+        {
+            "audio": b"dog_bark glass_break siren",
+            "metadata": {"alarm_type": "Sound", "trigger": "sound"},
+        },
+    )
+    classification = event.metadata["audio_classification"]
+    assert event.category == EventCategory.ABSTAINED
+    assert "label" not in classification
+    assert classification["status"] == "audio_unavailable"
+    assert classification["reason"] == "model_not_found"
+    assert event.metadata["abstain_reason"] == "sound_trigger_without_confident_audio"
+
+
+@pytest.mark.asyncio
+async def test_bark_is_benign_persisted_and_not_a_sound_notification() -> None:
+    """TR-3 (AC1/AC4): a bark is a benign pet signal, never a sound alarm."""
+    notifier = MockNotificationAdapter()
+    service = _service(FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]), notification=notifier)
+    event = await service.ingest_raw_event(
+        "wyze_cam",
+        {
+            "audio": wav_bytes(),
+            "metadata": {"alarm_type": "Sound", "trigger": "sound"},
+        },
+    )
+
+    assert event.category == EventCategory.ABSTAINED
+    classification = event.metadata["audio_classification"]
+    assert classification["label"] == "dog_bark"
+    assert classification["benign"] is True
+    assert classification["pet_vocalization"] is True
+    assert "sound" not in service.classify_event_types(event)
+    assert len(notifier.sent_notifications) == 0
+
+
+@pytest.mark.asyncio
+async def test_emergency_labels_escalate_and_low_confidence_abstains() -> None:
+    """TR-4 (AC2): confident emergencies escalate; a weak score abstains by name."""
+    for class_name in ("Glass shatter", "Siren", "Gunshot, gunfire"):
+        service = _service(ScoreByClassYamnetModel(class_name, 0.95))
+        event = await service.ingest_raw_event(
+            "wyze_cam",
+            {
+                "audio": wav_bytes(),
+                "metadata": {"alarm_type": "Sound", "trigger": "sound"},
+            },
+        )
+        assert event.category == EventCategory.ACOUSTIC_ANOMALY, class_name
+        assert event.threat_level == ThreatLevel.HIGH
+        assert "sound" in service.classify_event_types(event)
+
+    low_service = _service(ScoreByClassYamnetModel("Glass shatter", 0.20))
+    low = await low_service.ingest_raw_event(
+        "wyze_cam",
+        {
+            "audio": wav_bytes(),
+            "metadata": {"alarm_type": "Sound", "trigger": "sound"},
+        },
+    )
+    assert low.category == EventCategory.ABSTAINED
+    assert low.metadata["abstain_reason"] == "low_confidence"
+    assert "sound" not in low_service.classify_event_types(low)
+
+
+@pytest.mark.asyncio
+async def test_stage1_and_pass2_share_one_label_for_the_same_clip() -> None:
+    """TR-5 (AC5): ingestion and media enrichment classify through one path."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    port = FakeMediaAudioPort(MediaAudioSample(wav_bytes(1.0), 1.0, True))
+    service = _service(FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]), media_audio=port)
+
+    ingested = await service.ingest_raw_event("cam", {"audio": wav_bytes(1.0)})
+    stage1 = ingested.metadata["audio_classification"]
+
+    event = CameraEvent(
+        id="parity-1",
+        camera_id="cam",
+        timestamp=start,
+        category=EventCategory.ABSTAINED,
+        threat_level=ThreatLevel.INFO,
+        summary="Unclassified activity on camera cam",
+        media_uri="/media/events/parity.mp4",
+    )
+    await service.repository.save(event)
+    enriched = await service.enrich_event_from_media(
+        event.id,
+        frame_samples=[],
+        media_bounds=MediaBounds(start=start, end=start + timedelta(seconds=1.0)),
+    )
+    assert enriched is not None
+    pass2 = enriched.metadata["audio_classification"]
+
+    assert (stage1["label"], round(stage1["confidence"], 2)) == (
+        pass2["label"],
+        round(pass2["confidence"], 2),
+    )
+    assert pass2["status"] == "audio_analyzed"
+    assert port.calls[0]["media_uri"] == "/media/events/parity.mp4"
+
+
+@pytest.mark.asyncio
+async def test_pass2_extracts_audio_from_media_and_clamps_to_bounds() -> None:
+    """TR-6 (AC7): a long window is clamped to the real 4 s media and reported partial."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    bounds = MediaBounds(start=start, end=start.replace(second=4))
+    port = FakeMediaAudioPort(MediaAudioSample(wav_bytes(4.0), 4.0, True))
+    service = _service(FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]), media_audio=port)
+    event = CameraEvent(
+        id="partial-1",
+        camera_id="cam",
+        timestamp=start,
+        category=EventCategory.ABSTAINED,
+        threat_level=ThreatLevel.INFO,
+        summary="Unclassified activity on camera cam",
+        media_uri="/media/events/partial.mp4",
+        metadata={
+            "window": {
+                "start": start.isoformat(),
+                "end": start.replace(second=10).isoformat(),
+            }
+        },
+    )
+    await service.repository.save(event)
+
+    enriched = await service.enrich_event_from_media(
+        event.id, frame_samples=[], media_bounds=bounds
+    )
+
+    assert enriched is not None
+    classification = enriched.metadata["audio_classification"]
+    assert classification["status"] == "audio_partial"
+    assert classification["reason"] == "audio_shorter_than_window"
+    assert classification["audio_duration_seconds"] == 4.0
+    assert classification["audio_started_at"] == bounds.start.isoformat()
+    assert port.calls[0]["start_offset"] == 0.0
+    assert port.calls[0]["duration"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_unavailable_media_and_disabled_record_audio_report_named_states() -> None:
+    """TR-7 (AC8/AC9): missing media and disabled audio never fabricate a label."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    for reason, expected_status in (
+        ("media_unavailable", "audio_unavailable"),
+        ("record_audio_disabled", "audio_disabled"),
+    ):
+        port = FakeMediaAudioPort(MediaAudioSample(b"", 0.0, False, reason))
+        service = _service(FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]), media_audio=port)
+        event = CameraEvent(
+            id=f"state-{reason}",
+            camera_id="cam",
+            timestamp=start,
+            category=EventCategory.ABSTAINED,
+            threat_level=ThreatLevel.INFO,
+            summary="Unclassified activity on camera cam",
+            media_uri="/media/events/silent.mp4",
+        )
+        await service.repository.save(event)
+
+        enriched = await service.enrich_event_from_media(event.id, frame_samples=[])
+
+        assert enriched is not None
+        classification = enriched.metadata["audio_classification"]
+        assert classification["status"] == expected_status
+        assert classification["reason"] == reason
+        assert "label" not in classification
 
 
 @pytest.mark.asyncio
 async def test_event_processing_service_acoustic_anomaly_escalation() -> None:
-    """TR-5: Audio emergency event escalates category to ACOUSTIC_ANOMALY and threat to HIGH."""
-    repo = InMemoryEventRepository()
-    classifier = YamnetAudioClassifierAdapter()
+    """A confident emergency audio stub escalates to ACOUSTIC_ANOMALY/HIGH."""
     service = EventProcessingService(
-        repository=repo,
-        audio_classifier=classifier,
+        repository=InMemoryEventRepository(),
+        audio_classifier=_StubAudio("glass_break", 0.95),
     )
-
-    payload = {
-        "image": b"camera snapshot",
-        "audio": b"emergency glass_break sound sample",
-    }
-    processed = await service.ingest_raw_event("cam-living-room", payload)
-
+    processed = await service.ingest_raw_event(
+        "cam-living-room", {"image": b"camera snapshot", "audio": b"glass breaks"}
+    )
     assert processed.category == EventCategory.ACOUSTIC_ANOMALY
     assert processed.threat_level == ThreatLevel.HIGH
 
 
-@pytest.mark.asyncio
-async def test_audio_classifier_emergency_event() -> None:
-    """TR-26: Classifies acoustic emergency (glass break) with high confidence."""
-    adapter = YamnetAudioClassifierAdapter()
-    label, confidence, provenance = await adapter.classify_audio(b"sample audio glass_break noise")
-
-    assert label == "glass_break"
-    assert confidence >= 0.85
-    assert provenance.provider == "yamnet"
-
-
-@pytest.mark.asyncio
-async def test_audio_classifier_pet_distress() -> None:
-    """TR-27: Classifies pet distress (dog barking / whimpering)."""
-    adapter = YamnetAudioClassifierAdapter()
-    label, confidence, provenance = await adapter.classify_audio(b"audio recording with dog_bark")
-
-    assert label == "dog_bark"
-    assert confidence >= 0.85
-    assert provenance.provider == "yamnet"
-
-
-@pytest.mark.asyncio
-async def test_audio_classifier_profiling_provenance() -> None:
-    """TR-28: Acoustic inference records provenance with provider, model, latency, and output."""
-    adapter = YamnetAudioClassifierAdapter(
-        config=AudioClassifierConfig(model_path="models/yamnet.tflite")
-    )
-    label, confidence, provenance = await adapter.classify_audio(b"ambient sound bytes")
-
-    assert provenance.provider == "yamnet"
-    assert provenance.model_name == "models/yamnet.tflite"
-    assert provenance.latency_ms > 0.0
-    assert provenance.confidence == confidence
-    assert provenance.raw_output is not None
-
-
 def test_audio_classifier_implements_audio_classifier_port() -> None:
-    """TR-29: YamnetAudioClassifierAdapter implements AudioClassifierPort protocol."""
+    """The adapter still satisfies the runtime-checked classifier port."""
     adapter = YamnetAudioClassifierAdapter()
     assert isinstance(adapter, AudioClassifierPort)
-
-
-@pytest.mark.asyncio
-async def test_audio_classifier_silence_handling() -> None:
-    """Verify empty or silent audio returns silence label."""
-    adapter = YamnetAudioClassifierAdapter()
-    label, confidence, _ = await adapter.classify_audio(b"")
-
-    assert label == "silence"
-    assert confidence >= 0.9
-
-
-async def test_enrich_event_from_media_yamnet_audio_classification() -> None:
-    """TR-12: Verify Pass 2 YAMNet audio enrichment in enrich_event_from_media."""
-    from datetime import UTC, datetime
-
-    from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
-    from lookout.adapters.memory.repository import InMemoryEventRepository
-    from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
-    from lookout.domain.service import EventProcessingService
-
-    repo = InMemoryEventRepository()
-    classifier = YamnetAudioClassifierAdapter()
-    service = EventProcessingService(repository=repo, audio_classifier=classifier)
-
-    event = CameraEvent(
-        id="evt-yamnet-1",
-        camera_id="living_room",
-        timestamp=datetime.now(UTC),
-        category=EventCategory.UNKNOWN_VISITOR,
-        threat_level=ThreatLevel.LOW,
-        summary="Motion on living_room",
-    )
-    await repo.save(event)
-
-    enriched = await service.enrich_event_from_media(
-        event.id,
-        frame_samples=[],
-        audio_bytes=b"sample audio glass_break noise",
-    )
-    assert enriched is not None
-    assert enriched.category == EventCategory.ACOUSTIC_ANOMALY
-    assert enriched.threat_level == ThreatLevel.HIGH
-    assert any(p.provider == "yamnet" for p in enriched.provenance)
 
 
 class _StubVision:
@@ -174,7 +314,7 @@ class _StubAudio:
             self.confidence,
             InferenceProvenance(
                 provider="yamnet",
-                model_name="models/yamnet.tflite",
+                model_name="models/yamnet.onnx",
                 latency_ms=1.0,
                 confidence=self.confidence,
                 raw_output=f"{self.label}:{self.confidence:.2f}",
@@ -195,6 +335,7 @@ async def test_bark_sound_alarm_sample_is_not_acoustic_anomaly() -> None:
     assert "Sound alarm" not in event.summary
     assert event.metadata["audio_classification"]["label"] == "dog_bark"
     assert event.metadata["audio_classification"]["benign"] is True
+    assert event.metadata["audio_classification"]["pet_vocalization"] is True
 
 
 @pytest.mark.asyncio
@@ -256,24 +397,3 @@ def test_sound_taxonomy_uses_configurable_label_category_table() -> None:
         EventCategory.SECURITY_INTRUSION,
         None,
     )
-
-
-@pytest.mark.asyncio
-async def test_classifier_emits_distinct_taxonomy_labels() -> None:
-    """TR-18 (AC5): compound labels win over the generic 'alarm' substring."""
-    adapter = YamnetAudioClassifierAdapter()
-    for payload, expected in (
-        (SMOKE_ALARM_AUDIO, "smoke_alarm"),
-        (CAR_ALARM_AUDIO, "car_alarm"),
-        (DOORBELL_AUDIO, "doorbell"),
-        (SPEECH_AUDIO, "speech"),
-    ):
-        label, _, _ = await adapter.classify_audio(payload)
-        assert label == expected, f"{payload!r} classified as {label}"
-
-    label, confidence, _ = await adapter.classify_audio(SILENCE_AUDIO)
-    assert label == "silence" and confidence >= 0.95
-    label, confidence, _ = await adapter.classify_audio(GLASS_BREAK_AUDIO)
-    assert label == "glass_break" and confidence >= 0.85
-    label, confidence, _ = await adapter.classify_audio(DOG_BARK_AUDIO)
-    assert label == "dog_bark" and confidence >= 0.85

@@ -37,8 +37,14 @@ export class ConnectionState {
     this.state = state;
     if (this.pill) {
       this.pill.dataset.state = state;
-      this.pill.textContent =
+      const text =
         CONNECTION_LABELS[state] || CONNECTION_LABELS.reconnecting;
+      this.pill.textContent = text;
+      // The header pill reports the event-feed health, not the camera stream:
+      // scope it explicitly so its "Live/Reconnecting" words can never be read
+      // as a per-card stream claim next to a tile's own state badge.
+      this.pill.dataset.scope = "events";
+      this.pill.setAttribute("aria-label", `Event feed: ${text}`);
       this.pill.hidden = state === "idle";
     }
     if (typeof this.onStateChange === "function") {

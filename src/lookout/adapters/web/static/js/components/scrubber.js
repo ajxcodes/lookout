@@ -7,6 +7,7 @@ import {
   coverageSeconds,
   formatCoverageDuration,
 } from "../utils/coverage.js";
+import { normalizeSegments } from "../utils/recordings.js";
 
 export class TimelineScrubber {
   constructor({ container, onTimeSelect }) {
@@ -17,7 +18,12 @@ export class TimelineScrubber {
     this.histogram = null; // server-side density for the whole filtered window
     this.bucketCount = 48; // 30-minute buckets across 24h
     this.playheadPosition = 0; // 0 to 1
-    this.coverage = null; // read-only SD coverage snapshot for the focused camera
+    this.laneMode = "continuous"; // "continuous" | "events" (provider capability)
+    this.coverage = null; // coverage snapshot for the focused camera
+    this.coveragePlayhead = 0; // 0 to 1 inside the coverage lane
+    this.coverageStatus = ""; // live-region text for the coverage lane
+    this.onSegmentSelect = null;
+    this.onCoverageMiss = null;
     this.loading = false; // first-page request is in flight
     this.hasLoaded = false; // at least one settled data response has been applied
     this.loadError = null; // first-page failure; takes priority over an empty label
@@ -42,11 +48,95 @@ export class TimelineScrubber {
     this.render();
   }
 
+  /**
+   * Provider capability drives the lane's presentation. "events" is for
+   * cameras without continuous recording (Ring): the lane is relabelled as an
+   * events timeline and the continuous coverage block is suppressed.
+   */
+  setLaneMode({ mode } = {}) {
+    const next = mode === "events" ? "events" : "continuous";
+    if (next === this.laneMode) return;
+    this.laneMode = next;
+    this.render();
+  }
+
   setCoverage(coverage) {
     const next = coverage && coverage.supported ? coverage : null;
     if (next === this.coverage) return;
+    if (
+      next &&
+      next.source === "sd_card" &&
+      this.coverage &&
+      this.coverage.source === "continuous"
+    ) {
+      return;
+    }
     this.coverage = next;
+    this.coveragePlayhead = 0;
+    this.coverageStatus = "";
     this.render();
+  }
+
+  /** Update the coverage lane playhead and optionally open the containing span. */
+  setCoverageFraction(fraction, { open = false } = {}) {
+    if (!this.coverage) return null;
+    const numeric = Number.isFinite(fraction) ? fraction : 0;
+    const clamped = Math.max(0, Math.min(1, numeric));
+    this.coveragePlayhead = clamped;
+
+    const startMs = new Date(this.coverage.start).getTime();
+    const endMs = new Date(this.coverage.end).getTime();
+    const span = Math.max(1, endMs - startMs);
+    const instant = new Date(startMs + clamped * span);
+    const label = instant.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    const track =
+      this.container && typeof this.container.querySelector === "function"
+        ? this.container.querySelector(".sd-coverage-track")
+        : null;
+    const statusEl =
+      this.container && typeof this.container.querySelector === "function"
+        ? this.container.querySelector(".sd-coverage-status")
+        : null;
+    const playhead =
+      this.container && typeof this.container.querySelector === "function"
+        ? this.container.querySelector(".sd-coverage-track .scrubber-playhead")
+        : null;
+    if (playhead) playhead.style.setProperty("--lane-playhead", `${clamped * 100}%`);
+    if (track) {
+      track.setAttribute("aria-valuenow", String(Math.round(clamped * 100)));
+    }
+
+    if (this.coverage.source === "sd_card") {
+      this.coverageStatus =
+        "This coverage is on the camera's SD card; continuous recording is required to browse it here.";
+      if (track) track.setAttribute("aria-valuetext", `${label} — SD card coverage`);
+      if (statusEl) statusEl.textContent = this.coverageStatus;
+      return null;
+    }
+
+    const spans = normalizeSegments(this.coverage.segments || []);
+    const match =
+      spans.find(
+        (candidate) =>
+          candidate.startMs <= instant.getTime() && instant.getTime() < candidate.endMs,
+      ) || null;
+    if (match) {
+      this.coverageStatus = `Recording at ${label}`;
+      if (track) track.setAttribute("aria-valuetext", `${label} — recording`);
+      if (statusEl) statusEl.textContent = this.coverageStatus;
+      if (open && this.onSegmentSelect) this.onSegmentSelect(match);
+    } else {
+      this.coverageStatus = `No recording at ${label}`;
+      if (track) track.setAttribute("aria-valuetext", `${label} — no recording`);
+      if (statusEl) statusEl.textContent = this.coverageStatus;
+      if (open && this.onCoverageMiss) this.onCoverageMiss(instant);
+    }
+    return match;
   }
 
   /** State-only loading exit: the caller renders through setEvents next. */
@@ -87,14 +177,22 @@ export class TimelineScrubber {
 
   render() {
     if (!this.container) return;
-    const hadFocus =
-      typeof document !== "undefined" &&
-      Boolean(document.activeElement) &&
-      this.container.contains(document.activeElement);
+    const activeElement =
+      typeof document !== "undefined" ? document.activeElement : null;
+    const hadLaneFocus = Boolean(
+      activeElement &&
+        typeof activeElement.classList?.contains === "function" &&
+        activeElement.classList.contains("sd-coverage-track") &&
+        this.container.contains(activeElement),
+    );
+    const hadFocus = Boolean(
+      activeElement && this.container.contains(activeElement),
+    );
     this.container.innerHTML = "";
 
     const scrubberWrap = document.createElement("div");
     scrubberWrap.className = "timeline-scrubber";
+    scrubberWrap.dataset.laneMode = this.laneMode;
 
     const isLoading = this.loading || !this.hasLoaded;
     const loaded = this.events.length;
@@ -124,7 +222,11 @@ export class TimelineScrubber {
     const windowMs = Math.max(1, windowEnd.getTime() - windowStart.getTime());
     const windowHours = windowMs / (60 * 60 * 1000);
     const windowLabel =
-      windowHours >= 23.5 ? "24-Hour Continuous Scrubber" : "Event Density Scrubber";
+      this.laneMode === "events"
+        ? "Events Timeline"
+        : windowHours >= 23.5
+          ? "24-Hour Continuous Scrubber"
+          : "Event Density Scrubber";
 
     const header = document.createElement("div");
     header.className = "scrubber-header";
@@ -314,12 +416,14 @@ export class TimelineScrubber {
 
     scrubberWrap.appendChild(trackContainer);
 
-    // Read-only SD coverage lane. It is derived state: no click handler and
-    // no media control lives here, so the scrubber's interactions are
-    // untouched (segments are pointer-events: none in CSS).
-    if (this.coverage && this.coverage.supported) {
+    // Coverage lane. The same element is either the local continuous-recording
+    // surface (interactive) or the read-only SD-card fallback. Cameras without
+    // continuous recording never get a continuous lane.
+    let laneTrack = null;
+    if (this.laneMode !== "events" && this.coverage && this.coverage.supported) {
       const lane = document.createElement("div");
       lane.className = "sd-coverage-lane";
+      const isContinuous = this.coverage.source === "continuous";
 
       const laneStart = new Date(this.coverage.start).getTime();
       const laneEnd = new Date(this.coverage.end).getTime();
@@ -329,15 +433,34 @@ export class TimelineScrubber {
 
       const laneHeader = document.createElement("div");
       laneHeader.className = "sd-coverage-header";
-      laneHeader.innerHTML = `
-        <span>SD coverage · ${cameraName}</span>
-        <span>${summary}</span>
-      `;
-      lane.setAttribute("aria-label", `SD coverage for ${cameraName}: ${summary}`);
+      const heading = document.createElement("span");
+      heading.textContent = `${isContinuous ? "Continuous coverage" : "SD coverage"} · ${cameraName}`;
+      const summaryEl = document.createElement("span");
+      summaryEl.textContent = summary;
+      laneHeader.appendChild(heading);
+      laneHeader.appendChild(summaryEl);
       lane.appendChild(laneHeader);
 
-      const laneTrack = document.createElement("div");
+      laneTrack = document.createElement("div");
       laneTrack.className = "sd-coverage-track";
+      laneTrack.tabIndex = 0;
+      laneTrack.setAttribute("role", "slider");
+      laneTrack.setAttribute("aria-valuemin", "0");
+      laneTrack.setAttribute("aria-valuemax", "100");
+      laneTrack.setAttribute(
+        "aria-valuenow",
+        String(Math.round(this.coveragePlayhead * 100)),
+      );
+      laneTrack.setAttribute(
+        "aria-valuetext",
+        isContinuous
+          ? `${cameraName} continuous coverage, ${summary}`
+          : `${cameraName} SD coverage, ${summary}`,
+      );
+      laneTrack.setAttribute(
+        "aria-label",
+        `${isContinuous ? "Continuous" : "SD"} coverage for ${cameraName} on ${this.coverage.day || "the selected day"}: ${summary}`,
+      );
       coverageBuckets(
         this.coverage.intervals,
         laneStart,
@@ -353,12 +476,62 @@ export class TimelineScrubber {
             : "No recording";
         laneTrack.appendChild(segment);
       });
+      const lanePlayhead = document.createElement("div");
+      lanePlayhead.className = "scrubber-playhead";
+      lanePlayhead.style.setProperty("--lane-playhead", `${this.coveragePlayhead * 100}%`);
+      laneTrack.appendChild(lanePlayhead);
       lane.appendChild(laneTrack);
+
+      const laneStatus = document.createElement("p");
+      laneStatus.className = "sd-coverage-status";
+      laneStatus.setAttribute("role", "status");
+      laneStatus.setAttribute("aria-live", "polite");
+      laneStatus.textContent = this.coverageStatus;
+      lane.appendChild(laneStatus);
+
+      const fractionFromEvent = (event) => {
+        const rect = laneTrack.getBoundingClientRect();
+        const width = rect.width || 1;
+        const x = Math.max(0, Math.min(width, event.clientX - rect.left));
+        return x / width;
+      };
+
+      laneTrack.addEventListener("click", (event) => {
+        this.setCoverageFraction(fractionFromEvent(event), { open: true });
+      });
+      laneTrack.addEventListener("keydown", (event) => {
+        const step = 1 / this.bucketCount;
+        let next = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+          next = this.coveragePlayhead + step;
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+          next = this.coveragePlayhead - step;
+        } else if (event.key === "PageUp") {
+          next = this.coveragePlayhead + step * (this.bucketCount / 8);
+        } else if (event.key === "PageDown") {
+          next = this.coveragePlayhead - step * (this.bucketCount / 8);
+        } else if (event.key === "Home") {
+          next = 0;
+        } else if (event.key === "End") {
+          next = 1;
+        } else if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          this.setCoverageFraction(this.coveragePlayhead, { open: true });
+          return;
+        } else {
+          return;
+        }
+        event.preventDefault();
+        this.setCoverageFraction(next);
+      });
+
       scrubberWrap.appendChild(lane);
     }
 
     this.container.appendChild(scrubberWrap);
-    if (hadFocus && typeof trackContainer.focus === "function") {
+    if (hadLaneFocus && laneTrack && typeof laneTrack.focus === "function") {
+      laneTrack.focus();
+    } else if (hadFocus && typeof trackContainer.focus === "function") {
       trackContainer.focus();
     }
   }

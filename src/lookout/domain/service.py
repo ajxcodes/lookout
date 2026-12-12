@@ -10,10 +10,23 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from lookout.domain.acoustic import AcousticConfigLike, resolve_acoustic_category
+from lookout.domain.audio import (
+    AUDIO_DISABLED,
+    AUDIO_UNAVAILABLE,
+    AudioAnalysisSpan,
+    MediaAudioSample,
+    media_bounds_from_metadata,
+    resolve_audio_span,
+    time_window_from_payload,
+    wav_duration_seconds,
+)
 from lookout.domain.copy import (
     describe_pet_elimination,
+    event_subject_names,
+    neutral_subject_phrase_for_category,
     pet_name_for_event,
     resolve_zone_name,
+    unknown_subject_phrase,
 )
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
@@ -27,6 +40,10 @@ from lookout.domain.frame_window import (
     fit_window_to_media,
     resolve_window,
 )
+from lookout.domain.identity import (
+    EntityIdentityEvidence,
+    resident_evidence_from_matches,
+)
 from lookout.domain.models import (
     CameraEvent,
     DetectionMetrics,
@@ -39,6 +56,7 @@ from lookout.domain.story import (
     FrameObservation,
     Story,
     TimedFrame,
+    build_story_relationships,
     build_timeline,
     build_tracks,
     decide_correction,
@@ -50,8 +68,10 @@ from lookout.domain.story import (
 )
 from lookout.ports.egress import (
     AudioClassifierPort,
+    EntityIdentityPort,
     EventRepositoryPort,
     FaceRecognitionPort,
+    MediaAudioPort,
     NotificationPort,
     VideoRecorderPort,
     VisionInferencePort,
@@ -59,6 +79,11 @@ from lookout.ports.egress import (
 from lookout.ports.ingress import EventIngressPort
 
 logger = logging.getLogger(__name__)
+
+
+def _round_seconds(value: float | None) -> float | None:
+    """Round an optional seconds value for stable metadata output."""
+    return None if value is None else round(float(value), 3)
 
 
 def parse_event_timestamp(raw_ts: Any) -> datetime:
@@ -123,10 +148,12 @@ class EventProcessingService(EventIngressPort):
         pet_classifier: Any = None,
         zone_evaluator: Any = None,
         entity_matcher: Any = None,
+        identity_provider: EntityIdentityPort | None = None,
         notification_threshold: ThreatLevel = ThreatLevel.LOW,
         notification_target: str = "default",
         config: Any = None,
         audio_config: AcousticConfigLike | None = None,
+        media_audio: MediaAudioPort | None = None,
     ) -> None:
         self.repository = repository
         self.notification = notification
@@ -139,22 +166,236 @@ class EventProcessingService(EventIngressPort):
         self.pet_classifier = pet_classifier
         self.zone_evaluator = zone_evaluator
         self.entity_matcher = entity_matcher
+        self.identity_provider = identity_provider
         self.notification_threshold = notification_threshold
         self.notification_target = notification_target
         self.config = config
         self.audio_config = audio_config or (
             getattr(config, "audio_classifier", None) if config is not None else None
         )
+        self.media_audio = media_audio
 
     @staticmethod
     def _is_unresolved(category: EventCategory) -> bool:
         """True only while a category has not been resolved by a trusted signal."""
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
 
+    def _audio_capability(self) -> tuple[bool, str | None, dict[str, Any]]:
+        """Return ``(available, reason, status)`` for the wired audio classifier."""
+        classifier = self.audio_classifier
+        if classifier is None:
+            return False, "audio_classifier_disabled", {"available": False}
+        status_fn = getattr(classifier, "status", None)
+        if not callable(status_fn):
+            # A duck-typed test/stub classifier without a capability report is
+            # treated as available so legacy stubs keep classifying.
+            return True, None, {}
+        try:
+            status = status_fn() or {}
+        except Exception:  # noqa: BLE001 - capability is never allowed to fail ingest
+            return True, None, {}
+        if not isinstance(status, dict):
+            return True, None, {}
+        available = bool(status.get("available", True))
+        reason = None
+        if not available:
+            reason = status.get("reason") or "model_unavailable"
+        return available, reason, status
+
+    async def _apply_audio_classification(
+        self,
+        metadata: dict[str, Any],
+        *,
+        audio_bytes: bytes | None,
+        span: AudioAnalysisSpan | None,
+        window: TimeWindow | None = None,
+        media_bounds: MediaBounds | None = None,
+        record_audio: bool | None = None,
+        requested_duration_seconds: float | None = None,
+        provenance: list[InferenceProvenance] | None = None,
+    ) -> tuple[EventCategory | None, str | None]:
+        """Classify one bounded audio span and persist one honest audio block.
+
+        This is the single shared path for Stage 1 ingestion and Pass 2 media
+        enrichment. It never classifies when the capability or the media audio is
+        unavailable, and it records the exact span that was analyzed.
+        """
+        available, capability_reason, _status = self._audio_capability()
+        model_name = getattr(self.audio_config, "model_path", None)
+        media_duration: float | None = None
+        if media_bounds is not None:
+            media_duration = media_bounds.duration_seconds
+
+        if self.audio_classifier is None or capability_reason == "audio_classifier_disabled":
+            metadata["audio_classification"] = {
+                "status": AUDIO_DISABLED,
+                "reason": "audio_classifier_disabled",
+                "available": False,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": None,
+                "audio_duration_seconds": None,
+                "requested_duration_seconds": requested_duration_seconds,
+                "media_duration_seconds": media_duration,
+            }
+            metadata["audio_state"] = AUDIO_DISABLED
+            metadata["audio_reason"] = "audio_classifier_disabled"
+            return None, None
+
+        if not available:
+            reason = capability_reason or "model_unavailable"
+            metadata["audio_classification"] = {
+                "status": AUDIO_UNAVAILABLE,
+                "reason": reason,
+                "available": False,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": None,
+                "audio_duration_seconds": None,
+                "requested_duration_seconds": _round_seconds(requested_duration_seconds),
+                "media_duration_seconds": _round_seconds(media_duration),
+            }
+            metadata["audio_state"] = AUDIO_UNAVAILABLE
+            metadata["audio_reason"] = reason
+            return None, None
+
+        if span is None:
+            span = resolve_audio_span(
+                window=window,
+                media_bounds=media_bounds,
+                audio_started_at=None,
+                audio_duration_seconds=None,
+                requested_duration_seconds=requested_duration_seconds,
+                record_audio=record_audio,
+                unavailable_reason="media_unavailable",
+            )
+
+        if span.status in (AUDIO_UNAVAILABLE, AUDIO_DISABLED):
+            metadata["audio_classification"] = {
+                "status": span.status,
+                "reason": span.reason,
+                "available": True,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": span.started_at.isoformat()
+                if span.started_at is not None
+                else None,
+                "audio_duration_seconds": _round_seconds(span.duration_seconds),
+                "requested_duration_seconds": _round_seconds(span.requested_duration_seconds),
+                "media_duration_seconds": _round_seconds(media_duration),
+            }
+            metadata["audio_state"] = span.status
+            metadata["audio_reason"] = span.reason
+            return None, None
+
+        label, confidence, audio_prov = await self.audio_classifier.classify_audio(
+            audio_bytes or b""
+        )
+        if provenance is not None:
+            provenance.append(audio_prov)
+        audio_category, audio_reason = resolve_acoustic_category(
+            label, confidence, self.audio_config
+        )
+        pet_labels = getattr(
+            self.audio_config, "pet_labels", ("dog_bark", "dog_whimper", "cat_meow")
+        )
+        pet_vocalization = label in tuple(pet_labels or ())
+        metadata["audio_classification"] = {
+            "status": span.status,
+            "reason": span.reason,
+            "available": True,
+            "model": model_name,
+            "label": label,
+            "confidence": _round_seconds(confidence),
+            "benign": audio_category is None,
+            "pet_vocalization": pet_vocalization,
+            "audio_started_at": span.started_at.isoformat()
+            if span.started_at is not None
+            else None,
+            "audio_duration_seconds": _round_seconds(span.duration_seconds),
+            "requested_duration_seconds": _round_seconds(span.requested_duration_seconds),
+            "media_duration_seconds": _round_seconds(media_duration),
+        }
+        metadata["audio_state"] = span.status
+        metadata["audio_reason"] = span.reason
+        return audio_category, audio_reason
+
     @staticmethod
     def _event_pet_name(event: CameraEvent) -> str | None:
         """Return the best available pet display name, never a synthesized one."""
         return pet_name_for_event(event)
+
+    @staticmethod
+    def _merge_identity_evidence(
+        evidence: list[EntityIdentityEvidence],
+    ) -> list[EntityIdentityEvidence]:
+        """Dedupe evidence by target, keeping the strongest claim for each."""
+        merged: dict[tuple[str, str, int | None], EntityIdentityEvidence] = {}
+        for item in evidence:
+            key = (item.entity_type, item.entity_id, item.box_index)
+            existing = merged.get(key)
+            if existing is None or item.confidence > existing.confidence:
+                merged[key] = item
+        return list(merged.values())
+
+    async def _identify_faces(self, image_bytes: bytes) -> list[tuple[str, float]]:
+        """Return best-effort face matches; recognition failure degrades to none."""
+        if self.face_recognition is None:
+            return []
+        try:
+            result: Any = self.face_recognition.identify_faces(image_bytes)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - recognition is best effort
+            logger.debug("Face recognition failed during ingest", exc_info=True)
+            return []
+        return list(result or [])
+
+    async def _provider_evidence(self, image_bytes: bytes) -> list[EntityIdentityEvidence]:
+        """Return best-effort evidence from the configured identity provider."""
+        if self.identity_provider is None:
+            return []
+        try:
+            result: Any = self.identity_provider.identify_entities(image_bytes)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - recognition is best effort
+            logger.debug("Identity provider failed during ingest", exc_info=True)
+            return []
+        return list(result or [])
+
+    async def _identity_evidence(
+        self,
+        image_bytes: bytes,
+        *,
+        face_matches: list[tuple[str, float]] | None = None,
+    ) -> list[EntityIdentityEvidence]:
+        """Combine provider evidence with resident face evidence, deduped."""
+        evidence = await self._provider_evidence(image_bytes)
+        matches = (
+            face_matches if face_matches is not None else await self._identify_faces(image_bytes)
+        )
+        evidence.extend(resident_evidence_from_matches(matches))
+        return self._merge_identity_evidence(evidence)
+
+    def _resident_display_name(self, resident_id: str) -> str | None:
+        """Return the catalog/config display name for a resident id, never the id."""
+        catalogs: list[Any] = []
+        residents = getattr(self.entity_matcher, "residents", None)
+        if residents:
+            catalogs.append(residents)
+        configured = getattr(self.config, "residents", None)
+        if configured:
+            catalogs.append(configured)
+        for catalog in catalogs:
+            for resident in catalog:
+                if getattr(resident, "id", None) != resident_id:
+                    continue
+                name = getattr(resident, "name", None)
+                if isinstance(name, str) and name.strip():
+                    return name
+                return None
+        return None
 
     def _posture_min_frames(self) -> int:
         """Resolve the configured consecutive-evidence requirement."""
@@ -349,6 +590,11 @@ class EventProcessingService(EventIngressPort):
             and payload.get("skip_ai") is True
         )
 
+        event_ts = self._parse_event_timestamp(
+            metadata.get("timestamp")
+            or (payload.get("timestamp") if isinstance(payload, dict) else None)
+        )
+
         # Stage 1: Illumination pre-filter
         is_glare = False
         if not skip_ai and self.illumination_filter is not None and image_bytes:
@@ -366,6 +612,17 @@ class EventProcessingService(EventIngressPort):
             summary = f"Unclassified activity on camera {camera_id}"
             threat_level = self._evaluate_threat_level(category)
         elif not is_glare:
+            # Identity evidence is computed once per ingest and reused by the
+            # matcher, the face block, and the Pass 2 story path. Recognition is
+            # best effort: failure degrades to unknown, never a blocked ingest.
+            face_matches: list[tuple[str, float]] = []
+            identity_evidence: list[EntityIdentityEvidence] = []
+            if image_bytes:
+                face_matches = await self._identify_faces(image_bytes)
+                identity_evidence = await self._identity_evidence(
+                    image_bytes, face_matches=face_matches
+                )
+
             # Stage 1: Light ML Object Detector
             if self.light_ml_detector is not None and image_bytes:
                 boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
@@ -439,7 +696,11 @@ class EventProcessingService(EventIngressPort):
                         r_id,
                         p_id,
                         v_id,
-                    ) = self.entity_matcher.match_entities_for_boxes(boxes, frame_bytes=image_bytes)
+                    ) = self.entity_matcher.match_entities_for_boxes(
+                        boxes,
+                        frame_bytes=image_bytes,
+                        evidence=identity_evidence,
+                    )
                     metrics.bounding_boxes = ann_boxes
                     matched_entities = list(m_names)
                     metrics.tracked_entities = list(m_names)
@@ -480,26 +741,51 @@ class EventProcessingService(EventIngressPort):
                     category = EventCategory.ABSTAINED
                     abstain_reason = getattr(vis_prov, "abstain_reason", None) or "no_detections"
 
-            if self.face_recognition is not None and image_bytes and not resident_id:
-                faces = await self.face_recognition.identify_faces(image_bytes)
-                if faces:
-                    best_face, _ = faces[0]
-                    resident_id = best_face
-                    category = EventCategory.VERIFIED_RESIDENT
-                    if best_face not in matched_entities:
-                        matched_entities.append(best_face)
+            if (
+                self.face_recognition is not None
+                and image_bytes
+                and not resident_id
+                and face_matches
+            ):
+                best_face, _ = face_matches[0]
+                resident_id = best_face
+                category = EventCategory.VERIFIED_RESIDENT
+                display_name = self._resident_display_name(best_face)
+                if display_name is not None and display_name not in matched_entities:
+                    matched_entities.append(display_name)
 
             if self.audio_classifier is not None and audio_bytes:
-                label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
-                provenance.append(audio_prov)
-                audio_category, audio_reason = resolve_acoustic_category(
-                    label, conf, self.audio_config
+                wav_duration = wav_duration_seconds(audio_bytes)
+                if wav_duration is not None and wav_duration > 0:
+                    audio_window = TimeWindow(
+                        start=event_ts, end=event_ts + timedelta(seconds=wav_duration)
+                    )
+                    audio_span = resolve_audio_span(
+                        window=audio_window,
+                        media_bounds=None,
+                        audio_started_at=event_ts,
+                        audio_duration_seconds=wav_duration,
+                        requested_duration_seconds=wav_duration,
+                    )
+                else:
+                    # A legacy caller blob with no readable header still
+                    # classifies, but records an unmeasured analyzed span.
+                    audio_window = None
+                    audio_span = resolve_audio_span(
+                        window=None,
+                        media_bounds=None,
+                        audio_started_at=event_ts,
+                        audio_duration_seconds=None,
+                        requested_duration_seconds=None,
+                        duration_unbounded=True,
+                    )
+                audio_category, audio_reason = await self._apply_audio_classification(
+                    metadata,
+                    audio_bytes=audio_bytes,
+                    span=audio_span,
+                    window=audio_window,
+                    provenance=provenance,
                 )
-                metadata["audio_classification"] = {
-                    "label": label,
-                    "confidence": conf,
-                    "benign": audio_category is None,
-                }
                 if audio_category is not None and self._is_unresolved(category):
                     category = audio_category
                 elif audio_reason and self._is_unresolved(category):
@@ -556,17 +842,22 @@ class EventProcessingService(EventIngressPort):
                 summary = describe_pet_elimination(pet_display_name, zone_name)
             elif category == EventCategory.ABSTAINED:
                 summary = f"Unclassified activity on camera {camera_id}"
-            elif matched_entities:
-                summary = f"Detected {', '.join(matched_entities)} on camera {camera_id}"
             else:
-                summary = f"Detected {category.value.replace('_', ' ')} on camera {camera_id}"
+                subject_names = event_subject_names(metrics.bounding_boxes, category)
+                subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
+                if subject_names:
+                    summary = f"Detected {', '.join(subject_names)} on camera {camera_id}"
+                elif subject_phrase is not None:
+                    summary = f"Detected {subject_phrase} on camera {camera_id}"
+                elif matched_entities:
+                    summary = f"Detected {', '.join(matched_entities)} on camera {camera_id}"
+                else:
+                    subject = neutral_subject_phrase_for_category(
+                        category
+                    ) or category.value.replace("_", " ")
+                    summary = f"Detected {subject} on camera {camera_id}"
         else:
             threat_level = ThreatLevel.INFO
-
-        event_ts = self._parse_event_timestamp(
-            metadata.get("timestamp")
-            or (payload.get("timestamp") if isinstance(payload, dict) else None)
-        )
 
         if category == EventCategory.ABSTAINED:
             reason = abstain_reason or "no_classification_signal"
@@ -692,6 +983,25 @@ class EventProcessingService(EventIngressPort):
             self.config, "pet_elimination_notifications", False
         ):
             return False
+
+        # Global filters run before per-camera checks: the per-camera settings may
+        # only narrow this allowlist, never add a type the global list rejects.
+        controls = getattr(self.config, "notifications", None)
+        global_types = getattr(controls, "event_types", None) if controls is not None else None
+        detected_types: set[str] | None = None
+        if global_types:
+            detected_types = self.classify_event_types(event)
+            if not (detected_types & set(global_types)):
+                return False
+        min_confidence = (
+            float(getattr(controls, "min_confidence", 0.0) or 0.0) if controls is not None else 0.0
+        )
+        if min_confidence > 0:
+            metrics = getattr(event, "metrics", None)
+            confidence = float(getattr(metrics, "confidence", 0.0) or 0.0)
+            if confidence < min_confidence:
+                return False
+
         cam = self.get_camera(event.camera_id)
         if cam is None:
             return event.threat_level >= self.notification_threshold
@@ -714,8 +1024,12 @@ class EventProcessingService(EventIngressPort):
 
         allowed_types = getattr(cam, "notification_event_types", None)
         if allowed_types is not None:
-            detected_types = self.classify_event_types(event)
-            if not (detected_types & set(allowed_types)):
+            allowed = set(allowed_types)
+            if global_types:
+                allowed &= set(global_types)
+            if detected_types is None:
+                detected_types = self.classify_event_types(event)
+            if not (detected_types & allowed):
                 return False
 
         return True
@@ -732,6 +1046,12 @@ class EventProcessingService(EventIngressPort):
             )
             if delivered is False:
                 logger.debug("Notification for event %s was not delivered", event.id)
+            # Persist the per-target disposition (delivered/failed/suppressed) so
+            # suppressed alerts stay visible in event history rather than being
+            # silently dropped.
+            metadata = event.metadata if isinstance(event.metadata, dict) else {}
+            if metadata.get("notification_delivery"):
+                await self.repository.save(event)
 
         return event
 
@@ -773,15 +1093,111 @@ class EventProcessingService(EventIngressPort):
 
         abstain_reason: str | None = event.metadata.get("abstain_reason")
 
-        if self.audio_classifier is not None and audio_bytes:
-            label, conf, audio_prov = await self.audio_classifier.classify_audio(audio_bytes)
-            event.provenance.append(audio_prov)
-            audio_category, audio_reason = resolve_acoustic_category(label, conf, self.audio_config)
-            event.metadata["audio_classification"] = {
-                "label": label,
-                "confidence": conf,
-                "benign": audio_category is None,
-            }
+        media_bounds = media_bounds or media_bounds_from_metadata(event.metadata)
+        analysis_window = time_window_from_payload(event.metadata.get("window"))
+        if analysis_window is None and media_bounds is not None:
+            analysis_window = TimeWindow(start=media_bounds.start, end=media_bounds.end)
+        requested_seconds = (
+            analysis_window.duration_seconds if analysis_window is not None else None
+        )
+
+        capability_ok, _capability_reason, _capability = self._audio_capability()
+        if not capability_ok:
+            # Nothing could classify the bytes, so never run ffmpeg extraction.
+            await self._apply_audio_classification(
+                event.metadata,
+                audio_bytes=None,
+                span=None,
+                window=analysis_window,
+                media_bounds=media_bounds,
+                requested_duration_seconds=requested_seconds,
+            )
+        else:
+            extract_offset = 0.0
+            extract_duration = requested_seconds
+            if audio_bytes is not None:
+                measured = wav_duration_seconds(audio_bytes)
+                audio_started_at = (
+                    media_bounds.start if media_bounds is not None else event.timestamp
+                )
+                sample = MediaAudioSample(audio_bytes, measured, True)
+                audio_span = resolve_audio_span(
+                    window=analysis_window,
+                    media_bounds=media_bounds,
+                    audio_started_at=audio_started_at,
+                    audio_duration_seconds=measured,
+                    requested_duration_seconds=requested_seconds,
+                    duration_unbounded=measured is None,
+                )
+            else:
+                if self.media_audio is not None and event.media_uri:
+                    if media_bounds is not None:
+                        window_start = (
+                            analysis_window.start
+                            if analysis_window is not None
+                            else media_bounds.start
+                        )
+                        extract_offset = max(
+                            0.0, (window_start - media_bounds.start).total_seconds()
+                        )
+                        extract_duration = min(
+                            requested_seconds or media_bounds.duration_seconds,
+                            max(0.0, media_bounds.duration_seconds - extract_offset),
+                        )
+                    sample = await self.media_audio.extract(
+                        event.media_uri,
+                        camera_id=event.camera_id,
+                        start_offset=extract_offset,
+                        duration=extract_duration,
+                    )
+                else:
+                    sample = MediaAudioSample(b"", 0.0, False, "media_unavailable")
+
+                if sample.has_audio:
+                    audio_started_at = (
+                        media_bounds.start + timedelta(seconds=extract_offset)
+                        if media_bounds is not None
+                        else event.timestamp
+                    )
+                    audio_span = resolve_audio_span(
+                        window=analysis_window,
+                        media_bounds=media_bounds,
+                        audio_started_at=audio_started_at,
+                        audio_duration_seconds=sample.duration_seconds,
+                        requested_duration_seconds=requested_seconds,
+                    )
+                else:
+                    unavailable = sample.reason or "media_unavailable"
+                    if unavailable == "record_audio_disabled":
+                        audio_span = resolve_audio_span(
+                            window=analysis_window,
+                            media_bounds=media_bounds,
+                            audio_started_at=None,
+                            audio_duration_seconds=None,
+                            requested_duration_seconds=requested_seconds,
+                            record_audio=False,
+                        )
+                    else:
+                        audio_span = resolve_audio_span(
+                            window=analysis_window,
+                            media_bounds=media_bounds,
+                            audio_started_at=None,
+                            audio_duration_seconds=None,
+                            requested_duration_seconds=requested_seconds,
+                            unavailable_reason=unavailable,
+                        )
+
+            audio_category, audio_reason = await self._apply_audio_classification(
+                event.metadata,
+                audio_bytes=sample.audio_bytes if sample.has_audio else None,
+                span=audio_span,
+                window=analysis_window,
+                media_bounds=media_bounds,
+                requested_duration_seconds=requested_seconds,
+                provenance=event.provenance,
+            )
+            classification = event.metadata.get("audio_classification")
+            label = classification.get("label") if isinstance(classification, dict) else None
             if audio_category is not None and self._is_unresolved(event.category):
                 event.category = audio_category
                 event.threat_level = self._evaluate_threat_level(event.category)
@@ -879,7 +1295,7 @@ class EventProcessingService(EventIngressPort):
                     if pet_name:
                         event.summary = f"Detected {pet_name} on camera {event.camera_id}"
                     else:
-                        event.summary = f"Detected known pet on camera {event.camera_id}"
+                        event.summary = f"Detected unknown pet on camera {event.camera_id}"
 
                 max_consecutive = int(
                     analysis.telemetry.get("max_consecutive_elimination_frames", 0)
@@ -939,6 +1355,13 @@ class EventProcessingService(EventIngressPort):
 
         timed_result: Any = None
         if effective_timed and story_enabled:
+            # Story identity evidence is bounded by the sampled frame count and is
+            # best effort: no provider/face gallery means class-noun-only prose.
+            story_frame_limit = int(getattr(story_cfg, "frames_per_clip", 12) or 12)
+            evidence_by_frame: list[list[EntityIdentityEvidence]] = [
+                await self._identity_evidence(frame.data)
+                for frame in effective_timed[:story_frame_limit]
+            ]
             timed_fn = getattr(detector, "analyze_timed_frames", None)
             if callable(timed_fn):
                 try:
@@ -948,6 +1371,7 @@ class EventProcessingService(EventIngressPort):
                         pet_classifier=self.pet_classifier,
                         zone_evaluator=self.zone_evaluator,
                         entity_matcher=self.entity_matcher,
+                        evidence_by_frame=evidence_by_frame,
                     )
                     if inspect.isawaitable(timed_result):
                         timed_result = await timed_result
@@ -994,12 +1418,14 @@ class EventProcessingService(EventIngressPort):
         scene_id: str | None = None
         if skip_reason is None and timed_result is not None:
             tracks = build_tracks(observations, bounds=media_bounds)
+            relationships = build_story_relationships(tracks)
             actions = build_timeline(
                 tracks,
                 anchor=event.timestamp,
                 window_start=story_window.start,
                 window_end=story_window.end,
                 sample_times=[frame.at for frame in effective_timed],
+                relationships=relationships,
             )
             summary = summarize_story(actions, tracks)
             merge_seconds = float(getattr(story_cfg, "scene_merge_seconds", 120.0) or 120.0)
@@ -1008,6 +1434,7 @@ class EventProcessingService(EventIngressPort):
                 summary=summary,
                 timeline=actions,
                 tracks=tuple(tracks),
+                relationships=relationships,
                 window=story_window,
                 backend=backend,
                 frames_analyzed=frames_analyzed,
@@ -1085,7 +1512,12 @@ class EventProcessingService(EventIngressPort):
         # The enrolled catalog is authoritative in Pass 2 as well: annotate the event
         # from sampled frames and resolve its category before any VLM re-classification.
         if self.entity_matcher is not None and frame_samples:
-            self.entity_matcher.annotate_event(event, frame_bytes=frame_samples[0])
+            pass2_evidence = await self._identity_evidence(frame_samples[0])
+            self.entity_matcher.annotate_event(
+                event,
+                frame_bytes=frame_samples[0],
+                evidence=pass2_evidence,
+            )
             if self._is_unresolved(event.category):
                 if event.resident_id:
                     event.category = EventCategory.VERIFIED_RESIDENT
@@ -1152,10 +1584,21 @@ class EventProcessingService(EventIngressPort):
                             f"on camera {event.camera_id}"
                         )
                     else:
-                        event.summary = (
-                            f"Detected {event.category.value.replace('_', ' ')} "
-                            f"on camera {event.camera_id}"
-                        )
+                        # The VLM supplies a class, not an identity. Reuse the
+                        # same subject-aware copy as Stage 1 so re-classifying an
+                        # unnamed detection never claims it is "known".
+                        boxes = event.metrics.bounding_boxes if event.metrics is not None else []
+                        subject_names = event_subject_names(boxes, event.category)
+                        subject_phrase = unknown_subject_phrase(boxes, event.category)
+                        if subject_names:
+                            subject = ", ".join(subject_names)
+                        elif subject_phrase is not None:
+                            subject = subject_phrase
+                        else:
+                            subject = neutral_subject_phrase_for_category(
+                                event.category
+                            ) or event.category.value.replace("_", " ")
+                        event.summary = f"Detected {subject} on camera {event.camera_id}"
 
         # An ignored row gets an additive review record: corrected when the
         # story supplied sustained evidence, retained (still hidden) otherwise.

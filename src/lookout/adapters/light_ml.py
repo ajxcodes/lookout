@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,8 +12,10 @@ from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
 from lookout.config.schema import LightMLConfig, PolygonZoneConfig
+from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import BoundingBox
 from lookout.domain.story import FrameObservation, TimedFrame
+from lookout.model_paths import resolve_model_path as resolve_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -80,29 +81,6 @@ class ObjectDetectorProtocol(Protocol):
     """Structural contract consumed by the cascade's local edge tier."""
 
     def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome: ...
-
-
-def resolve_model_path(model_path: str) -> Path:
-    """Resolve a configured model path against env dirs, cwd, and the repo root."""
-    candidate = Path(model_path)
-    if candidate.is_absolute():
-        return candidate
-
-    name = candidate.name
-    candidates: list[Path] = []
-    model_dir = os.environ.get("LOOKOUT_MODEL_DIR")
-    if model_dir:
-        candidates.append(Path(model_dir) / name)
-    data_dir = os.environ.get("LOOKOUT_DATA_DIR")
-    if data_dir:
-        candidates.append(Path(data_dir) / "models" / name)
-    candidates.append(Path.cwd() / candidate)
-    candidates.append(Path(__file__).resolve().parents[3] / candidate)
-
-    for option in candidates:
-        if option.exists():
-            return option
-    return candidates[0]
 
 
 def _letterbox_image(
@@ -590,6 +568,8 @@ class LightMLObjectDetector:
         pet_classifier: PetPostureClassifier | None = None,
         zone_evaluator: SpatialZoneEvaluator | None = None,
         entity_matcher: Any = None,
+        *,
+        evidence_by_frame: Sequence[Sequence[EntityIdentityEvidence]] | None = None,
         **_kwargs: Any,
     ) -> ClipAnalysisResult:
         """Analyze timestamped frames with the *real* backend and record observations.
@@ -610,6 +590,7 @@ class LightMLObjectDetector:
 
         classifier = pet_classifier or self.pet_classifier
         z_evaluator = zone_evaluator or self.zone_evaluator
+        matcher = entity_matcher or self.entity_matcher
         observations: list[FrameObservation] = []
         tracked_entities: list[str] = []
         traversed_zones: list[str] = []
@@ -621,7 +602,7 @@ class LightMLObjectDetector:
         consecutive_elimination = 0
         max_consecutive_elimination = 0
 
-        for frame in frames:
+        for index, frame in enumerate(frames):
             outcome = self.detect_outcome(frame.data)
             if outcome.backend == "unavailable":
                 unavailable_reason = outcome.unavailable_reason
@@ -629,8 +610,27 @@ class LightMLObjectDetector:
             backend = outcome.backend
             provider = self._active_provider_label()
             analyzed += 1
+            boxes = list(outcome.boxes)
+            if matcher is not None and boxes:
+                frame_evidence = (
+                    evidence_by_frame[index]
+                    if evidence_by_frame and index < len(evidence_by_frame)
+                    else None
+                )
+                try:
+                    boxes, _names, _resident_id, _pet_id, _vehicle_id = (
+                        matcher.match_entities_for_boxes(
+                            boxes,
+                            frame_bytes=frame.data,
+                            evidence=frame_evidence,
+                            allow_singleton_match=False,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - matcher names are best effort
+                    logger.debug("Entity matcher failed for timed story frame", exc_info=True)
+                    boxes = list(outcome.boxes)
             frame_elimination = False
-            for box in outcome.boxes:
+            for box in boxes:
                 label = str(box.label)
                 entity = str(box.entity_name or label)
                 confidence = float(box.confidence)

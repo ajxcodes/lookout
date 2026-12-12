@@ -33,7 +33,23 @@ _JPEG_MAGIC = b"\xff\xd8"
 _DEFAULT_DURATION = 10.0
 _MIN_DURATION = 1.0
 _MAX_DURATION = 60.0
+_SPAN_TOLERANCE_SECONDS = 0.5
 _RECENT_EVENT_LIMIT = 50
+
+
+def _now_anchor_kwargs(function: Any) -> dict[str, Any]:
+    """Opt a recorder into now-anchor mode only when it advertises the keyword.
+
+    Signature inspection keeps the legacy double/third-party call single-shot
+    and deterministic instead of relying on a ``TypeError`` retry.
+    """
+    if function is None:
+        return {}
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"anchor_is_now": True} if "anchor_is_now" in parameters else {}
 
 
 @dataclass
@@ -59,6 +75,8 @@ class ManualCaptureService:
         recorder: Any = None,
         ptz_service: Any = None,
         duration_probe: Callable[[Path], float | None] | None = None,
+        audio_probe: Callable[[Path], float | None] | None = None,
+        record_audio: Callable[[str], bool] | None = None,
     ) -> None:
         self.config = config
         self.repository = repository
@@ -67,6 +85,8 @@ class ManualCaptureService:
         self.recorder = recorder
         self.ptz_service = ptz_service
         self.duration_probe = duration_probe
+        self.audio_probe = audio_probe
+        self.record_audio = record_audio
 
     # ------------------------------------------------------------------
     # Public captures
@@ -124,12 +144,14 @@ class ManualCaptureService:
         policy = self._window_policy(self.recorder, requested)
         activity = await self._recent_activity(camera_id, anchor, policy.max_side_seconds)
         window = resolve_window(anchor, activity, policy)
+        resolved_span = window.duration_seconds
 
         source = "buffer"
         clip_path: Path | None = None
         information: Any = None
         if self.recorder is not None:
             info_fn = getattr(self.recorder, "clip_window_info", None)
+            legacy_fn = getattr(self.recorder, "clip_window", None)
             if callable(info_fn):
                 try:
                     result = info_fn(
@@ -138,6 +160,7 @@ class ManualCaptureService:
                         duration=requested,
                         activity=activity,
                         wait_for_post=True,
+                        **_now_anchor_kwargs(info_fn),
                     )
                     if inspect.isawaitable(result):
                         result = await result
@@ -147,14 +170,15 @@ class ManualCaptureService:
                         information = result
                 except Exception as exc:  # noqa: BLE001 - fall through to legacy
                     logger.debug("Buffered clip window unavailable for %s: %s", camera_id, exc)
-            if clip_path is None:
+            if clip_path is None and callable(legacy_fn):
                 try:
-                    result = self.recorder.clip_window(
+                    result = legacy_fn(
                         camera_id,
                         anchor,
                         duration=requested,
                         activity=activity,
                         wait_for_post=True,
+                        **_now_anchor_kwargs(legacy_fn),
                     )
                     if inspect.isawaitable(result):
                         result = await result
@@ -186,11 +210,16 @@ class ManualCaptureService:
         # and derive the window from it instead of the requested span.
         probed = await self._probe_duration(dest)
         duration_seconds = window.duration_seconds
+        window_is_actual = isinstance(getattr(information, "window", None), TimeWindow)
         actual_start = window.start
         actual_end = window.end
         if probed is not None and probed > 0:
             duration_seconds = probed
-            if source == "buffer" and probed < window.duration_seconds - 0.05:
+            if (
+                not window_is_actual
+                and source == "buffer"
+                and probed < window.duration_seconds - 0.05
+            ):
                 # A shortened encode is the tail of the requested window.
                 actual_start = window.end - timedelta(seconds=probed)
             else:
@@ -200,6 +229,11 @@ class ManualCaptureService:
         if source == "on_demand":
             # The request time is the start; report the probed span directly.
             window_payload = {"pre": 0.0, "post": duration_seconds}
+        elif probed is not None:
+            # ``pre + post`` is authoritative and always sums to the persisted
+            # duration; a now-anchor clip never claims future media.
+            pre = min(duration_seconds, max(0.0, (anchor - actual_start).total_seconds()))
+            window_payload = {"pre": pre, "post": duration_seconds - pre}
         else:
             window_payload = {
                 "pre": max(0.0, (anchor - actual_start).total_seconds()),
@@ -211,9 +245,34 @@ class ManualCaptureService:
         if probed is None and self.duration_probe is not None and dest.is_file():
             clip_partial = True
             clip_partial_reason = "media_duration_unavailable"
-        elif probed is not None and probed < window.duration_seconds - 0.75:
+        elif (
+            probed is not None
+            and source == "buffer"
+            and probed < resolved_span - _SPAN_TOLERANCE_SECONDS
+        ):
             clip_partial = True
-            clip_partial_reason = "buffer_underflow"
+            clip_partial_reason = clip_partial_reason or "buffer_underflow"
+
+        audio_enabled = self._record_audio_enabled(camera_id)
+        audio_state: str
+        audio_reason: str | None
+        audio_duration: float | None
+        if not audio_enabled:
+            audio_state, audio_reason, audio_duration = (
+                "audio_disabled",
+                "record_audio_disabled",
+                None,
+            )
+        else:
+            audio_duration = await self._probe_audio(dest)
+            if audio_duration is not None and audio_duration > 0:
+                audio_state, audio_reason = "audio_present", None
+            else:
+                audio_state, audio_reason, audio_duration = (
+                    "audio_unavailable",
+                    "no_audio_track",
+                    None,
+                )
 
         snapshot_uri: str | None = None
         if self.recorder is not None:
@@ -250,8 +309,13 @@ class ManualCaptureService:
                 "clip_started_at": actual_start.isoformat(),
                 "clip_duration_seconds": duration_seconds,
                 "clip_requested_duration_seconds": requested,
+                "clip_resolved_span_seconds": resolved_span,
                 "clip_partial": clip_partial,
                 "clip_partial_reason": clip_partial_reason,
+                "record_audio": audio_enabled,
+                "audio_state": audio_state,
+                "audio_reason": audio_reason,
+                "audio_duration_seconds": audio_duration,
             },
         )
         await self._save_and_broadcast(event)
@@ -309,6 +373,32 @@ class ManualCaptureService:
                 f"Manual clip failed for camera '{camera_id}': capture file missing or invalid"
             )
         return source
+
+    def _record_audio_enabled(self, camera_id: str) -> bool:
+        resolver = self.record_audio
+        if resolver is None:
+            return True
+        try:
+            return bool(resolver(camera_id))
+        except Exception:  # noqa: BLE001 - resolver failure defaults to enabled
+            logger.debug("record_audio resolver failed for %s", camera_id)
+            return True
+
+    async def _probe_audio(self, path: Path) -> float | None:
+        """Probe the persisted clip's audio track, or ``None`` when absent."""
+        probe = self.audio_probe
+        if probe is None:
+            return None
+        try:
+            value = await asyncio.to_thread(probe, path)
+        except Exception as exc:  # noqa: BLE001 - probing is best effort
+            logger.debug("Clip audio probe failed for %s: %s", path, exc)
+            return None
+        try:
+            duration = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+        return duration if duration > 0 else None
 
     async def _probe_duration(self, path: Path) -> float | None:
         """Probe the persisted media duration, or ``None`` when unavailable."""

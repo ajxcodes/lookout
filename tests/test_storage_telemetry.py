@@ -1,5 +1,6 @@
 """Unit and integration tests for storage telemetry and volume metrics calculation."""
 
+import asyncio
 from pathlib import Path
 
 from lookout.adapters.memory import InMemoryEventRepository
@@ -133,3 +134,42 @@ def test_warning_flag_when_exceeding_threshold(tmp_path: Path) -> None:
     status = service.get_storage_status()
 
     assert status.is_warning is True
+
+
+def test_exports_count_toward_breakdown_and_sweep(tmp_path: Path) -> None:
+    """Finished exports are retained, counted, and swept without touching sources."""
+    import os
+    import time as time_module
+
+    from lookout.config.schema import ContinuousRecordingConfig
+
+    base_dir = tmp_path / "data"
+    exports = base_dir / "exports"
+    sources = base_dir / "continuous" / "cam1"
+    exports.mkdir(parents=True, exist_ok=True)
+    sources.mkdir(parents=True, exist_ok=True)
+    (sources / "segment.mp4").write_bytes(b"s" * 100)
+    stale = exports / "stale.mp4"
+    stale.write_bytes(b"e" * 512)
+    fresh = exports / "fresh.mp4"
+    fresh.write_bytes(b"f" * 256)
+    old_part = exports / "orphan.part"
+    old_part.write_bytes(b"p" * 10)
+    old_time = time_module.time() - 2 * 3600
+    os.utime(stale, (old_time, old_time))
+    os.utime(old_part, (old_time, old_time))
+
+    config = StorageConfig(base_path=str(base_dir))
+    service = StorageService(
+        config=config,
+        repository=InMemoryEventRepository(),
+        continuous_config=ContinuousRecordingConfig(export_retention_hours=1),
+    )
+    status = service.get_storage_status()
+    assert status.media_breakdown["exports"] == 512 + 256 + 10
+    assert status.media_total_bytes >= 512 + 256 + 10
+
+    result = asyncio.run(service.sweep_exports())
+    assert result.exports_deleted == 2
+    assert not stale.exists() and not old_part.exists()
+    assert fresh.exists() and (sources / "segment.mp4").exists()

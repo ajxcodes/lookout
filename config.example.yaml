@@ -16,6 +16,11 @@ display_timezone: ""
 # The LOOKOUT_API_KEY environment variable overrides this value.
 # api_key: "change-me"
 
+# Public base URL of this Lookout instance (absolute http/https), used for
+# notification links and attached media when Home Assistant ingress is not set.
+# Leave unset to omit links from notifications (Lookout never links to localhost).
+# public_url: "https://lookout.example.com"
+
 residents:
   - id: "resident-alice"
     name: "Alice"
@@ -54,6 +59,27 @@ notification_targets:
     destination: "http://ntfy.local:8089/cameras"
     min_threat_level: "low"
     enabled: true
+    # Optional per-target overrides; null inherits the global notifications caps.
+    # max_per_hour: 30
+    # cooldown_seconds: 5
+
+# Global notification controls (editable in Settings -> Notifications).
+# quiet_hours silence pushes inside local-time windows; cross-midnight windows
+# are supported (e.g. 23:00-07:00). timezone null uses display_timezone, then
+# the host zone. max_per_hour=0 and cooldown_seconds=0 disable the caps.
+# event_types null/empty allows every type; per-camera lists can only narrow it.
+# min_confidence=0 disables the confidence gate. Suppressed events are still
+# stored with a notification_delivery record and counted in /health.
+notifications:
+  quiet_hours:
+    - start: "23:00"
+      end: "07:00"
+      days: []
+  timezone: null
+  max_per_hour: 0
+  cooldown_seconds: 0.0
+  event_types: null
+  min_confidence: 0.0
 
 storage:
   # Relative paths are anchored to the persistent data root: LOOKOUT_DATA_DIR
@@ -111,6 +137,10 @@ continuous_recording:
   motion_min_frames: 2
   candidate_cooldown_seconds: 30.0
   dedupe_window_seconds: 60.0
+  # Range exports are read-only derivations written under <base_path>/exports.
+  export_max_range_seconds: 21600
+  export_max_bytes: 4294967296
+  export_retention_hours: 24
 
 # Per-camera opt-in example:
 # cameras:
@@ -239,6 +269,20 @@ face_recognition:
   gallery_dir: "./data/faces"
   enabled: true
 
+entity_matching:
+  # Identity is evidence-only: a box is named only when recognition evidence
+  # clears min_confidence and beats the runner-up by ambiguity_margin.
+  min_confidence: 0.6
+  ambiguity_margin: 0.1
+  # Explicit prior for deployments with no recognition model: when exactly one
+  # entity of a class is enrolled, name every box of that class. This is NOT
+  # recognition and defaults off; leave it off unless you accept false names.
+  allow_singleton_match: false
+  # Minimum appearance similarity for an enrolled pet/vehicle reference photo.
+  # The bundled baseline is a documented colour-layout + average-hash descriptor,
+  # not a trained embedding model; low or ambiguous scores stay "unknown".
+  photo_similarity_threshold: 0.85
+
 immich:
   url: "http://localhost:2283"
   api_key: "immich-api-token"
@@ -254,7 +298,8 @@ home_assistant:
   ingress_url: "http://localhost:8123/api/hassio_ingress/lookout"
 
 audio_classifier:
-  model_path: "models/yamnet.tflite"
+  model_path: "models/yamnet.onnx"
+  class_map_path: "models/yamnet_class_map.csv"
   confidence_threshold: 0.5
   sample_rate: 16000
   # YAMNet-style label -> event category. null marks a benign label that never

@@ -105,3 +105,37 @@ def test_coverage_bucket_math_matches_timeline() -> None:
 def test_camera_card_exposes_sd_coverage_flag() -> None:
     assert build_camera_card_data(_camera(sd_coverage_enabled=True))["sd_coverage_enabled"] is True
     assert build_camera_card_data(_camera())["sd_coverage_enabled"] is False
+
+
+_LANE_HARNESS = Path(__file__).parent / "js" / "sd_coverage_lane_check.mjs"
+
+
+def _run_lane_harness() -> subprocess.CompletedProcess[str]:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the coverage lane interaction harness")
+    return subprocess.run(
+        [node, str(_LANE_HARNESS), str(_JS_DIR)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_continuous_coverage_lane_is_keyboard_operable() -> None:
+    proc = _run_lane_harness()
+    assert proc.returncode == 0, proc.stderr
+    assert "PASS:" in proc.stdout
+    source = _SCRUBBER.read_text(encoding="utf-8")
+    assert "setCoverageFraction(fraction, { open = false } = {})" in source
+    assert 'laneTrack.setAttribute("role", "slider")' in source
+    assert "onSegmentSelect" in source
+
+
+def test_uncovered_lane_time_announces_no_recording() -> None:
+    proc = _run_lane_harness()
+    assert proc.returncode == 0, proc.stderr
+    source = _SCRUBBER.read_text(encoding="utf-8")
+    assert "No recording at " in source
+    assert "no recording" in source
+    assert "sd-coverage-status" in source

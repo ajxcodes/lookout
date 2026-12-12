@@ -35,6 +35,21 @@ export function tileStateBadge(state) {
   return TILE_STATE_BADGES[state] || TILE_STATE_BADGES[TileState.CONNECTING];
 }
 
+/**
+ * The three *public* stream states a card may expose. They are a projection of
+ * the four internal reducer states, never a fifth reducer state: one card owns
+ * exactly one authoritative state at a time, and `Live` is only ever paired
+ * with `live`.
+ */
+export const STREAM_STATES = Object.freeze(["live", "reconnecting", "offline"]);
+
+/** Map a reducer state onto its single public stream state. */
+export function streamStateForTileState(state) {
+  if (state === TileState.LIVE) return "live";
+  if (state === TileState.UNAVAILABLE) return "offline";
+  return "reconnecting";
+}
+
 /** The single surface-invariant: live shows video, every other state shows the overlay. */
 export function surfacesForState(state) {
   const live = state === TileState.LIVE;

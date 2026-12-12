@@ -52,6 +52,11 @@ _DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
 _DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
 _DEFAULT_CAMERA_SENSITIVITY = 0.5
 
+# Slack within which a now-anchored clip is re-timed to the requested span. The
+# discrete sample grid costs up to one sampling interval, so an exact span
+# comparison would mark a healthy clip partial.
+_SPAN_TOLERANCE_SECONDS = 0.5
+
 # Age formatting bounds for the sampling-health wording. Seconds are shown
 # below ``90``, minutes below ``90`` minutes, hours below ``48`` hours, and
 # whole days above that so a stale camera reads at a glance.
@@ -152,6 +157,9 @@ class ClipWindowInfo:
     window: TimeWindow
     partial: bool = False
     partial_reason: str | None = None
+    audio_status: str | None = None
+    audio_reason: str | None = None
+    audio_duration_seconds: float | None = None
 
 
 @dataclass
@@ -489,6 +497,11 @@ class ContinuousRecorderService:
             or getattr(self.continuous_config, "segment_seconds", 60)
             or 60
         )
+
+        # Buffer clips are encoded from frames and carry no audio. The
+        # composition root injects the matching muxer; ``None`` disables muxing
+        # without coupling this adapter to a sibling adapter.
+        self._audio_muxer: Any = kwargs.get("audio_muxer")
 
         self.health_check_seconds = float(kwargs.get("health_check_seconds", 10.0))
         self.stderr_drain_timeout = max(
@@ -1300,6 +1313,30 @@ class ContinuousRecorderService:
             str(output),
         ]
 
+    def _mux_buffer_audio(
+        self, output: Path, window: TimeWindow, camera_id: str
+    ) -> tuple[str | None, str | None, float | None]:
+        """Attach segment audio to one frame-encoded clip, never failing the clip."""
+        if not resolve_record_audio(camera_id, self.config):
+            return "audio_disabled", "record_audio_disabled", None
+        muxer = getattr(self, "_audio_muxer", None)
+        if muxer is None:
+            return "audio_unavailable", "buffer_audio_unavailable", None
+        try:
+            segments = muxer.find_segments(self.storage_base_path, camera_id, window)
+            result = muxer.mux(output, window, segments)
+        except Exception as exc:  # noqa: BLE001 - audio is additive
+            logger.debug("Buffer audio mux failed for %s: %s", camera_id, exc)
+            return "audio_unavailable", "buffer_audio_unavailable", None
+        if bool(getattr(result, "ok", False)):
+            duration = getattr(result, "duration_seconds", None)
+            return "audio_present", None, duration
+        return (
+            "audio_unavailable",
+            getattr(result, "reason", None) or "buffer_audio_unavailable",
+            None,
+        )
+
     def clip_window_info(
         self,
         camera_id: str,
@@ -1308,12 +1345,18 @@ class ContinuousRecorderService:
         duration: float | None = None,
         activity: Sequence[datetime] = (),
         wait_for_post: bool = True,
+        anchor_is_now: bool = False,
     ) -> Any:
         """Encode the buffered pre/post window and report the actual media span.
 
         Returns a :class:`ClipWindowInfo` when the window can be encoded
         immediately, ``None`` when there is not enough buffered media, or an
         awaitable that waits for the future post window before encoding.
+
+        ``anchor_is_now`` opts a manual clip into now-anchor mode: the requested
+        span is filled from pre-roll ending at the last delivered frame instead
+        of straddling the anchor, so the clip never waits for post media that
+        cannot exist. Event-timestamp anchors keep the pre/post policy.
         """
         cid = str(camera_id)
         ring = self._rings.get(cid)
@@ -1325,32 +1368,9 @@ class ContinuousRecorderService:
         requested_span = requested.duration_seconds
         partial = False
         partial_reason: str | None = None
-
-        # The ring cannot provide frames before its earliest sample. Preserve
-        # the requested span by extending the post side instead of silently
-        # shortening the clip.
-        effective_start = requested.start
-        effective_end = requested.end
-        bounds = ring.bounds()
-        if bounds is not None:
-            earliest = bounds[0]
-            if earliest > effective_start:
-                effective_start = earliest
-                effective_end = max(
-                    effective_end, effective_start + timedelta(seconds=requested_span)
-                )
-            if effective_start > requested.start + timedelta(seconds=0.5):
-                partial = True
-                partial_reason = "pre_roll_unavailable"
-        window = TimeWindow(
-            start=effective_start,
-            end=effective_end,
-            extended_before=requested.extended_before,
-            extended_after=requested.extended_after,
-        )
         timeout = max(10.0, 3.0 * max(1.0, float(duration or requested_span)))
 
-        def _encode() -> ClipWindowInfo | None:
+        def _encode(target: float | None = None) -> ClipWindowInfo | None:
             samples = ring.between(window.start, window.end)
             if len(samples) < 2:
                 return None
@@ -1359,9 +1379,12 @@ class ContinuousRecorderService:
             stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
             output = output_dir / f"{cid}_buffered_{stamp}.mp4"
             span = (samples[-1].at - samples[0].at).total_seconds()
-            # ``fps = frames / span`` makes the encoded duration follow the
-            # sampled media span instead of overshooting by one frame.
-            fps = min(30.0, max(1.0, len(samples) / span)) if span > 0 else self._buffer_fps()
+            # ``fps = frames / hint`` makes the encoded duration follow the
+            # requested span (now-anchor) or the sampled media span (event
+            # anchors) instead of overshooting by one frame.
+            hint = target if target is not None and target > 0 else span
+            fps = min(30.0, max(1.0, len(samples) / hint)) if hint > 0 else self._buffer_fps()
+            encoded_span = len(samples) / fps
             cmd = self.build_frame_clip_command(fps, output)
             try:
                 completed = subprocess.run(
@@ -1389,30 +1412,79 @@ class ContinuousRecorderService:
             if not output.is_file() or output.stat().st_size == 0:
                 return None
             probed = _probe_duration(output, ffmpeg_path=str(self.ffmpeg_path))
-            actual_end = (
-                samples[0].at + timedelta(seconds=probed)
-                if probed is not None and probed > 0
-                else samples[-1].at
-            )
+            media_span = probed if probed is not None and probed > 0 else encoded_span
             actual = TimeWindow(
                 start=samples[0].at,
-                end=actual_end,
+                end=samples[0].at + timedelta(seconds=media_span),
                 extended_before=requested.extended_before,
                 extended_after=requested.extended_after,
             )
-            if actual.duration_seconds < requested_span - 0.75:
+            tolerance = _SPAN_TOLERANCE_SECONDS if target is not None else 0.75
+            audio_status, audio_reason, audio_duration = self._mux_buffer_audio(output, actual, cid)
+            if media_span < requested_span - tolerance:
                 return ClipWindowInfo(
                     path=output,
                     window=actual,
                     partial=True,
                     partial_reason="buffer_underflow",
+                    audio_status=audio_status,
+                    audio_reason=audio_reason,
+                    audio_duration_seconds=audio_duration,
                 )
             return ClipWindowInfo(
                 path=output,
                 window=actual,
                 partial=partial,
                 partial_reason=partial_reason,
+                audio_status=audio_status,
+                audio_reason=audio_reason,
+                audio_duration_seconds=audio_duration,
             )
+
+        if anchor_is_now:
+            bounds = ring.bounds()
+            if bounds is None:
+                return None
+            end = min(anchor_utc, bounds[1])  # last delivered frame, never the future
+            history = (end - bounds[0]).total_seconds()
+            target_span: float | None = None
+            if history >= requested_span - _SPAN_TOLERANCE_SECONDS:
+                target_span = requested_span  # buffer can serve the span: fill from pre-roll
+            else:
+                partial, partial_reason = True, "buffer_underflow"
+            staleness = (anchor_utc - bounds[1]).total_seconds()
+            if not partial and staleness > float(self._cfg("buffer_max_staleness_seconds", 5.0)):
+                partial, partial_reason = True, "stale_buffer"
+            window = TimeWindow(
+                start=max(bounds[0], end - timedelta(seconds=requested_span)),
+                end=end,
+                extended_before=requested.extended_before,
+                extended_after=requested.extended_after,
+            )
+            return _encode(target_span)  # immediate; post media cannot exist yet
+
+        # The ring cannot provide frames before its earliest sample. Preserve
+        # the requested span by extending the post side instead of silently
+        # shortening the clip.
+        effective_start = requested.start
+        effective_end = requested.end
+        bounds = ring.bounds()
+        if bounds is not None:
+            earliest = bounds[0]
+            if earliest > effective_start:
+                effective_start = earliest
+                effective_end = max(
+                    effective_end, effective_start + timedelta(seconds=requested_span)
+                )
+            if effective_start > requested.start + timedelta(seconds=0.5):
+                partial = True
+                partial_reason = "pre_roll_unavailable"
+        window = TimeWindow(
+            start=effective_start,
+            end=effective_end,
+            extended_before=requested.extended_before,
+            extended_after=requested.extended_after,
+        )
 
         now = datetime.now(UTC)
         delay = (window.end - now).total_seconds()
@@ -1435,13 +1507,15 @@ class ContinuousRecorderService:
         duration: float | None = None,
         activity: Sequence[datetime] = (),
         wait_for_post: bool = True,
+        anchor_is_now: bool = False,
     ) -> Any:
         """Encode the buffered pre/post window into an MP4 (best effort).
 
         Returns a ``Path`` when the window can be encoded immediately, ``None``
         when there is not enough buffered media, or an awaitable that waits for
         the future post window before encoding. Callers reconcile the two with
-        ``inspect.isawaitable``.
+        ``inspect.isawaitable``. ``anchor_is_now`` forwards to
+        :meth:`clip_window_info` so a legacy path can opt into pre-roll fill.
         """
         result = self.clip_window_info(
             camera_id,
@@ -1449,6 +1523,7 @@ class ContinuousRecorderService:
             duration=duration,
             activity=activity,
             wait_for_post=wait_for_post,
+            anchor_is_now=anchor_is_now,
         )
         if inspect.isawaitable(result):
 
@@ -2226,6 +2301,7 @@ class ContinuousRecorderService:
             entry = dict(st)
             entry["buffer"] = self.buffer_stats(cid)
             entry["local_detection"] = self._local_detection_stats(cid)
+            entry["record_audio"] = resolve_record_audio(cam, self.config)
             # Never expose template.
             if isinstance(entry.get("last_segment"), str) and "%" in entry["last_segment"]:
                 entry["last_segment"] = None

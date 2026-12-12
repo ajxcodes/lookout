@@ -78,7 +78,8 @@ src/lookout/
 - **`EventRepositoryPort`**: Persistence, querying, filtering, and deletion of camera events.
 - **`VisionInferencePort`**: Scene analysis, bounding boxes, category classification, and confidence scoring.
 - **`FaceRecognitionPort`**: Known face matching against enrolled resident gallery.
-- **`AudioClassifierPort`**: YAMNet acoustic anomaly detection (glass break, scream, alarm).
+- **`AudioClassifierPort`**: model-backed acoustic classification with an explicit unavailable state (glass break, siren, alarm, pet vocalization).
+- **`MediaAudioPort`**: bounded audio extraction from stored event media; returns the real audio extent or a named unavailable reason.
 - **`VideoRecorderPort`**: Snapshot capture and clip recording.
 - **`MediaTranscoderPort`**: Video transcoding (e.g. RTSP to MP4 H.264/AAC).
 - **`NotificationPort`**: Alert dispatch to external endpoints (ntfy, Home Assistant, Pushover).
@@ -232,7 +233,9 @@ fails until the register and this document are updated.
   `home_assistant_egress` -> `home_assistant`). The `ai_cascade` -> `light_ml`
   edge is the cascade's local tier composing the ONNX YOLOv8 detector.
   Splitting the adapter families into separate packages is a dedicated
-  follow-up.
+  follow-up. The audio pipeline now shares `lookout/audio_probe.py` and receives
+  the muxer and segment lookup from `adapters/web/app.py`, so the four 0.10.3
+  audio edges are gone (#278).
 
 ### Adding a new adapter
 
@@ -335,3 +338,33 @@ the remaining rows. The stream (`/api/events/stream?filter=<token>`) reconnects
 per filter and drops events that do not match the active predicate, including
 false positives on the default stream; it also accepts `camera_id` and repeated
 `camera_ids` and drops events outside that camera scope.
+
+## 9. Reference-Photo Re-identification (Issue #259)
+
+Saved pets and vehicles can carry reference photos through
+`lookout.adapters.photo_recognition.PhotoRecognitionAdapter`. The Settings entity
+row uploads a file to `POST /api/entities/{id}/photos`, which
+stores it under `data/entities/<id>/`, appends `/media/entities/<id>/<file>` to
+the members repository, the runtime catalog, the in-memory config entry, and the
+live matcher, and serves it from the normal `/media/{path}` route. Delete removes
+both the file and every catalog reference. Startup hydration re-registers
+persisted pet/vehicle members into the matcher; resident rows are skipped.
+
+The evidence flow is the #258 contract, unchanged: the adapter crops each
+detection box, scores the crop against the enrolled references of that box's
+class, and emits `{entity_id: score}` only when the best score clears
+`entity_matching.photo_similarity_threshold`. The matcher merges those scores
+with any other `EntityIdentityEvidence` and still requires `min_confidence` and
+an `ambiguity_margin` lead over the runner-up. A miss, an ambiguous pair, an
+unreadable frame/reference, a flat image, or an unavailable backend leaves the
+box unnamed, so event copy says `unknown vehicle` / `unknown pet`. The
+`allow_singleton_match` prior is never consulted by photo matching.
+
+No trained image encoder is bundled. The shipped baseline is a documented
+colour-layout (saturation-weighted soft-binned chromaticity) plus 12x12 average
+hash descriptor behind an injectable `PhotoDescriptorBackend`; it is an
+appearance heuristic, not biometric recognition, and a real CLIP/ONNX encoder can
+replace the backend without changing the matcher contract. Resident face
+recognition stays separate, and `FaceRecognitionAdapter`'s deterministic
+pseudo-embedding remains a placeholder: it is not evidence for pets or vehicles
+until a real face extractor is configured.

@@ -868,3 +868,37 @@ async def test_poll_events_paginates_full_windows_within_lookback() -> None:
         "e2",
         "e3",
     }
+
+
+async def test_wyze_benign_bark_stays_a_pet_signal() -> None:
+    """TR-15 (AC4): a Wyze Sound trigger with bark audio stays benign and silent."""
+    from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
+    from lookout.adapters.memory.notification import MockNotificationAdapter
+    from lookout.adapters.memory.repository import InMemoryEventRepository
+    from lookout.config.schema import AudioClassifierConfig
+    from lookout.domain.models import EventCategory
+    from lookout.domain.service import EventProcessingService
+    from tests.fixtures.audio_samples import FakeYamnetModel, wav_bytes
+
+    notifier = MockNotificationAdapter()
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=notifier,
+        audio_classifier=YamnetAudioClassifierAdapter(
+            config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+            model=FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]),
+        ),
+    )
+
+    event = await service.ingest_raw_event(
+        "wyze_cam",
+        {
+            "audio": wav_bytes(),
+            "metadata": {"alarm_type": "Sound", "trigger": "sound"},
+        },
+    )
+
+    assert event.category == EventCategory.ABSTAINED
+    assert event.metadata["abstain_reason"] == "benign_label"
+    assert event.metadata["audio_classification"]["pet_vocalization"] is True
+    assert len(notifier.sent_notifications) == 0

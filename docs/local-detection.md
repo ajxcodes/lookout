@@ -77,20 +77,56 @@ The persisted clip is the source of truth for every story timestamp:
   `ClipFrameExtractor.probe_duration`) and store the actual payload as
   `clip_started_at`, `clip_duration_seconds`, `clip_partial`, and
   `clip_partial_reason`; the requested span is retained separately as
-  `clip_requested_duration_seconds`. A provider clip's timeline starts at the
-  event timestamp because that is the only start time the provider API exposes.
+  `clip_requested_duration_seconds` and the resolved span (which activity may
+  widen) as `clip_resolved_span_seconds`. A provider clip's timeline starts at
+  the event timestamp because that is the only start time the provider API
+  exposes.
+- A manual clip anchored at "now" fills its requested span from pre-roll and
+  ends at the last buffered frame, so it never waits for post media that cannot
+  exist. Its reported `window.pre + window.post` equals `clip_duration_seconds`
+  exactly. A short buffer is marked `partial` with `buffer_underflow`, and a
+  frontier older than `buffer_max_staleness_seconds` with `stale_buffer`;
+  event-timestamp anchors keep the pre/post policy and `pre_roll_unavailable`.
 - The analysis window is clamped to the media span. A story is `partial` with
   one of `clamped_to_media`, `analysis_window_subset`, `media_bounds_invalid`,
   or `media_duration_unavailable` when it does not cover the full known media.
   Serialization drops timeline actions outside the window and clamps track
   edges, so no story timestamp can lie outside the saved media.
-- A `leaves` action requires observed absence: at least one sampled frame after
-  the track's last observation, reaching the clip end, for a minimum of one
-  second. An entity still visible at the clip end never "leaves".
+- A `leaves` action requires sustained absence: at least two consecutive
+  sampled frames after the track's last observation, spanning at least two
+  seconds from the absence onset. The entity must not be detected in the final
+  sampled frame, and the action is timestamped at the absence onset rather than
+  at the last sighting. An entity still visible at the clip end never "leaves".
+- A parked object that is present from the first sampled frame produces no
+  entry, stop, approach, or departure action; the story falls back to a neutral
+  presence summary such as "A vehicle was tracked for 11 s."
 - The summary names every salient entity. A track is salient when
   `frame_count >= 2` or `max_confidence >= 0.5`; if none qualify, all tracks
   are used. Groups are ordered by frame count, then confidence, then first
   appearance, so a person is never silently dropped in favour of a pet.
+- Pass 2 derives a best-effort `exits_vehicle` relationship from bbox geometry
+  only. A salient person or pet is associated with a vehicle when its **first**
+  observation is occupied by that vehicle (at least half of the subject's box
+  overlaps it, or its centre is inside the vehicle box) and the subject then
+  separates from the vehicle for two consecutive sampled frames. The vehicle
+  must still be observed near the separation and must not have moved more than
+  0.05 between the emergence and separation samples. A person who merely walks
+  past a parked car has no first-frame occupancy and is never said to exit it;
+  a car that drives away before the people cannot prove an exit. The vehicle
+  track itself receives no motion action from the relationship.
+- Subjects associated with the same vehicle render as one grouped clause, with
+  counts or names (`2 people and a pet exited a vehicle.`,
+  `Alvin and Mochi exited a vehicle.`). Subjects associated with different
+  vehicles are never merged, and a track's other actions (for example `leaves`)
+  keep their own clause. A matcher-supplied name is used only when the matcher
+  actually supplied one; otherwise the narrative stays `A person` / `a vehicle`.
+- The detector has **no door class** and no action head, so the story never
+  emits a `door`/`door_opens` action. `exits_vehicle` is the only supported
+  vehicle-interaction action and is inferred from emergence geometry; a door
+  opening is never fabricated. The `to_dict()` payload exposes the derived
+  associations as an additive `relationships` list, and both ingest-time
+  serialization and the read-time media clamp drop associations outside the
+  story window.
 - If `ffprobe` is unavailable, captures still succeed but the affected story is
   marked partial instead of claiming a duration the media cannot prove.
 
