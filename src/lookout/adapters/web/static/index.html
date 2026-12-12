@@ -321,7 +321,10 @@
   <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden inert>
     <div class="modal-box">
       <div class="modal-header">
-        <h2 id="settings-modal-title" style="font-size:1.125rem;font-weight:600;">System Administration</h2>
+        <div class="settings-title-group">
+          <h2 id="settings-modal-title" style="font-size:1.125rem;font-weight:600;">System Administration</h2>
+          <span class="settings-version" id="settings-version" data-version-state="unknown">Version unknown</span>
+        </div>
         <button class="btn" id="modal-close-btn" type="button" aria-label="Close settings" title="Close settings" style="padding:2px 8px;"><span aria-hidden="true">✕</span></button>
       </div>
 
@@ -707,6 +710,11 @@
             <button class="btn" id="run-benchmark-btn" type="button">⚡ Run Benchmark</button>
           </div>
           <div id="benchmark-feedback" style="margin-top:10px;font-size:0.75rem;display:none;background:var(--bg-subtle);padding:var(--space-sm);border-radius:var(--radius-sm);border:1px solid var(--border-subtle);"></div>
+          </div>
+          <div class="setting-group" id="settings-version-group">
+            <span class="setting-label">Version</span>
+            <p class="setting-desc">Running Lookout version reported by the health endpoint.</p>
+            <span class="settings-version-value" id="settings-version-value" data-version-state="unknown">unknown</span>
           </div>
         </section>
 

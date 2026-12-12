@@ -140,6 +140,8 @@ export class SettingsModal {
       ? this.modal.querySelector("#public-url-effective")
       : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
+    this.versionLabel = this.modal ? this.modal.querySelector("#settings-version") : null;
+    this.versionValue = this.modal ? this.modal.querySelector("#settings-version-value") : null;
     this.currentResetScope = null;
     this._lastFocused = null;
     this.activeSection = "appearance";
@@ -659,6 +661,7 @@ export class SettingsModal {
     this.modal.inert = false;
     this.modal.removeAttribute("inert");
     this._focusFirst();
+    void this.loadVersion();
     this._loadedSections = new Set();
     this._loadingSections = new Set();
     await this.activateSection(this._initialSection());
@@ -1153,6 +1156,35 @@ export class SettingsModal {
       this.entityCreateError.textContent = "";
     }
     this._syncEntityCreateFields();
+  }
+
+  _setVersionLabel(version) {
+    const known = typeof version === "string" && version.trim() !== "";
+    const label = known ? version.trim() : "unknown";
+    const state = known ? "known" : "unknown";
+    if (this.versionLabel) {
+      this.versionLabel.textContent = known ? `Version ${label}` : "Version unknown";
+      this.versionLabel.dataset.versionState = state;
+    }
+    if (this.versionValue) {
+      this.versionValue.textContent = label;
+      this.versionValue.dataset.versionState = state;
+    }
+  }
+
+  async loadVersion() {
+    if (!this.versionLabel && !this.versionValue) return;
+    this._setVersionLabel("");
+    try {
+      const res = await this.fetchImpl("api/health");
+      if (!res || typeof res.json !== "function") return;
+      // A hard runtime failure still returns 503 with a body carrying `version`.
+      const data = await res.json();
+      const version = data && typeof data.version === "string" ? data.version : "";
+      this._setVersionLabel(version);
+    } catch (_err) {
+      // Health is optional telemetry; the fallback text already rendered.
+    }
   }
 
   async loadSettings() {
