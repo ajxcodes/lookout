@@ -535,6 +535,14 @@
             <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
             <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
           </div>
+
+          <h4 class="settings-subsection-title">Camera Diagnostics</h4>
+          <div class="setting-group" id="camera-diagnostics-setting-group">
+            <label class="setting-label">Per-camera health &amp; read-only checks</label>
+            <p class="setting-desc">Recorder, buffer, sampling, RTSP, detection, audio, and last-event state reported by the API. Each check is read-only: fetch a snapshot, probe the live stream, re-check audio capability, or send one notification test. No check changes camera settings.</p>
+            <div class="cam-notif-status" id="camera-diagnostics-status" role="status" aria-live="polite"></div>
+            <div id="camera-diagnostics-list" class="camera-diagnostics-list"></div>
+          </div>
         </section>
 
         <!-- Notification targets, quiet hours, rate limits, and delivery status -->

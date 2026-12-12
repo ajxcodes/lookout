@@ -61,6 +61,7 @@ from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.broadcast import SSEBroadcastHub
+from lookout.adapters.web.diagnostics_log import DiagnosticsLogBuffer
 from lookout.adapters.web.entity_catalog import hydrate_catalog_references
 from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
@@ -998,8 +999,16 @@ def create_app(
         ):
             runtime_monitor.start()
 
+        diagnostics_log = DiagnosticsLogBuffer()
+        logging.getLogger("lookout").addHandler(diagnostics_log)
+        app.state.diagnostics_log = diagnostics_log
+
         yield
         logger.info("Lookout web application shutting down")
+        shutdown_log = getattr(app.state, "diagnostics_log", None)
+        if shutdown_log is not None:
+            logging.getLogger("lookout").removeHandler(shutdown_log)
+        app.state.diagnostics_log = None
         shutdown_monitor = getattr(app.state, "runtime_health_monitor", None)
         if shutdown_monitor is not None:
             with suppress(Exception):
