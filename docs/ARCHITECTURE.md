@@ -78,7 +78,8 @@ src/lookout/
 - **`EventRepositoryPort`**: Persistence, querying, filtering, and deletion of camera events.
 - **`VisionInferencePort`**: Scene analysis, bounding boxes, category classification, and confidence scoring.
 - **`FaceRecognitionPort`**: Known face matching against enrolled resident gallery.
-- **`AudioClassifierPort`**: YAMNet acoustic anomaly detection (glass break, scream, alarm).
+- **`AudioClassifierPort`**: model-backed acoustic classification with an explicit unavailable state (glass break, siren, alarm, pet vocalization).
+- **`MediaAudioPort`**: bounded audio extraction from stored event media; returns the real audio extent or a named unavailable reason.
 - **`VideoRecorderPort`**: Snapshot capture and clip recording.
 - **`MediaTranscoderPort`**: Video transcoding (e.g. RTSP to MP4 H.264/AAC).
 - **`NotificationPort`**: Alert dispatch to external endpoints (ntfy, Home Assistant, Pushover).
@@ -209,7 +210,7 @@ layer.
 | V3 | Domain performs config-file I/O: `import yaml` + `Path(...).write_text(...)` | `src/lookout/domain/ptz_service.py` | **Fixed**: persistence goes through `ConfigStorePort`; `lookout.adapters.config_store.AtomicConfigStore` implements it |
 | V4 | A port depends on the config schema: `from lookout.config.schema import CameraConfig, LookoutConfig` | `src/lookout/ports/sidecar_provider.py` | **Fixed**: the provider SPI moved to `lookout.providers.base` |
 | V5 | Package cycle `providers` <-> `adapters` (8 provider->adapter edges) | `providers/auth_service.py`, `providers/credential_probe.py`, `providers/ring/authenticator.py`, `providers/ring/device_settings.py` | **Tracked** (see below) |
-| V6 | 46 top-level adapter sibling imports | `src/lookout/adapters/*.py` | **Tracked** (see below) |
+| V6 | 50 top-level adapter sibling imports | `src/lookout/adapters/*.py` | **Tracked** (see below) |
 
 ### Tracked exceptions
 
@@ -225,7 +226,7 @@ fails until the register and this document are updated.
   provider drivers. Breaking the cycle means relocating the vendor transport
   modules into `providers/<vendor>/` - a dedicated follow-up. The ratchet
   freezes the exact 8 edges so no new cycle edge can appear.
-- **V6 (adapter sibling imports):** the 46 edges are intra-vendor composition
+- **V6 (adapter sibling imports):** the 50 edges are intra-vendor composition
   (Ring transport family, Wyze transport family, native stream family), shared
   utility leaves (`tempfile`, `subprocess_utils`), and thin alias modules
   (`fastapi` -> `fastapi_ingress`, `ntfy_dispatcher` -> `ntfy`,

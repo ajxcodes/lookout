@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from lookout.domain.identity import EntityIdentityEvidence
 
 if TYPE_CHECKING:
+    from lookout.domain.audio import MediaAudioSample
     from lookout.domain.event_filters import EventCountSummary
     from lookout.domain.histogram import EventHistogram
     from lookout.domain.models import (
@@ -66,6 +67,22 @@ class AudioClassifierPort(Protocol):
 
     async def classify_audio(self, audio_bytes: bytes) -> tuple[str, float, InferenceProvenance]:
         """Classify audio sample returning label, confidence, and provenance."""
+        ...
+
+
+@runtime_checkable
+class MediaAudioPort(Protocol):
+    """Port for extracting the audio track that exists inside event media."""
+
+    async def extract(
+        self,
+        media_uri: str,
+        *,
+        camera_id: str | None = None,
+        start_offset: float = 0.0,
+        duration: float | None = None,
+    ) -> MediaAudioSample:
+        """Return bounded audio bytes plus the real audio extent, never padded."""
         ...
 
 

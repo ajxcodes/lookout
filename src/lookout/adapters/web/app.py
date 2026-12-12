@@ -30,6 +30,7 @@ from lookout.adapters.light_ml import (
     PetPostureClassifier,
     SpatialZoneEvaluator,
 )
+from lookout.adapters.media_audio import FfmpegMediaAudioExtractor
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.native_event_poller import NativeEventPoller
 from lookout.adapters.native_stream_manager import (
@@ -88,7 +89,14 @@ from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.compat import describe_load_error
 from lookout.config.deep_links import get_deep_link_base
 from lookout.config.loader import load_config
-from lookout.config.schema import LookoutConfig, NativeConfig, RingConfig, StorageConfig, WyzeConfig
+from lookout.config.schema import (
+    LookoutConfig,
+    NativeConfig,
+    RingConfig,
+    StorageConfig,
+    WyzeConfig,
+    resolve_record_audio,
+)
 from lookout.domain.evidence import should_persist_local_candidate
 from lookout.domain.frame_window import MediaBounds, TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.local_detection import choose_dedupe_target, resolve_detection_mode
@@ -1006,10 +1014,13 @@ def create_app(
     notify_threshold = notification.threshold if notification is not None else ThreatLevel.LOW
     notify_target = notification.target if notification is not None else "default"
 
-    active_audio = (
-        YamnetAudioClassifierAdapter(config=active_config.audio_classifier)
-        if (active_config and active_config.audio_classifier.enabled)
-        else YamnetAudioClassifierAdapter()
+    active_audio = YamnetAudioClassifierAdapter(
+        config=active_config.audio_classifier if active_config else None
+    )
+    media_audio = FfmpegMediaAudioExtractor(
+        active_config.transcode if active_config else None,
+        media_dir,
+        record_audio_resolver=lambda camera_id: resolve_record_audio(camera_id, active_config),
     )
     active_faces = (
         FaceRecognitionAdapter(
@@ -1038,6 +1049,7 @@ def create_app(
             vision_inference=active_vision,
             face_recognition=active_faces,
             audio_classifier=active_audio,
+            media_audio=media_audio,
             notification_threshold=notify_threshold,
             notification_target=notify_target,
             light_ml_detector=LightMLObjectDetector(
@@ -1340,29 +1352,32 @@ def create_app(
         *,
         has_buffer: bool,
         source_extent: tuple[datetime, datetime] | None,
-    ) -> TimeWindow | None:
+    ) -> tuple[TimeWindow | None, Any]:
         """Re-encode a buffer-backed clip when the resolved window needs it.
 
         The extension is not limited to ``frames_source == "buffer"``: a
         provider clip backed by a rolling buffer can still be widened. It is
         skipped only when the stored clip already covers the resolved window
-        and the camera owns no buffer. Returns the actual encoded span.
+        and the camera owns no buffer. Returns the actual encoded span plus the
+        encoder's ``ClipWindowInfo`` (or ``None``) so the caller can persist the
+        clip's real audio state.
         """
         exceeds = _window_exceeds(window, source_extent)
         if not has_buffer and not exceeds:
-            return None
+            return None, None
         if source_extent is not None and not exceeds:
-            return None
+            return None, None
         recorder = getattr(app.state, "continuous_recorder", None)
         info_fn = getattr(recorder, "clip_window_info", None) if recorder is not None else None
         legacy_fn = getattr(recorder, "clip_window", None) if recorder is not None else None
         if not callable(info_fn) and not callable(legacy_fn):
-            return None
+            return None, None
         camera_id = str(getattr(evt, "camera_id", "") or "")
         anchor = getattr(evt, "timestamp", None)
         if not camera_id or not isinstance(anchor, datetime):
-            return None
+            return None, None
         actual_window: TimeWindow = window
+        info: Any = None
         try:
             if callable(info_fn):
                 info = info_fn(
@@ -1374,7 +1389,7 @@ def create_app(
                 if inspect.isawaitable(info):
                     info = await info
                 if info is None:
-                    return None
+                    return None, None
                 clip = getattr(info, "path", None)
                 info_window = getattr(info, "window", None)
                 if isinstance(info_window, TimeWindow):
@@ -1391,18 +1406,18 @@ def create_app(
                     clip = await clip
         except Exception as clip_err:  # noqa: BLE001 - clip extension is best effort
             logger.debug("Story clip extension failed for %s: %s", camera_id, clip_err)
-            return None
+            return None, None
         if clip is None:
-            return None
+            return None, None
         media_uri = getattr(evt, "media_uri", None)
         if not media_uri:
-            return None
+            return None, None
         target = next(
             (path for path in media_path_candidates(media_uri, media_dir) if path.parent.exists()),
             None,
         )
         if target is None:
-            return None
+            return None, None
         try:
             if isinstance(clip, (bytes, bytearray)):
                 target.write_bytes(bytes(clip))
@@ -1410,8 +1425,8 @@ def create_app(
                 await asyncio.to_thread(os.replace, Path(clip), target)
         except OSError as clip_err:
             logger.debug("Story clip adoption failed for %s: %s", camera_id, clip_err)
-            return None
-        return actual_window
+            return None, None
+        return actual_window, info
 
     def _mark_story_partial(metadata: dict[str, Any], *, reason: str) -> None:
         """Mark the serialized story and pass2 audit block as partial."""
@@ -1541,7 +1556,7 @@ def create_app(
                         if isinstance(getattr(enriched, "metadata", None), dict):
                             enriched.metadata.pop("clip_frame_samples", None)
                             enriched.metadata.pop("clip_frame_times", None)
-                        extended_window = await _extend_stored_buffer_clip(
+                        extended_window, extended_info = await _extend_stored_buffer_clip(
                             enriched,
                             window,
                             activity,
@@ -1554,6 +1569,21 @@ def create_app(
                                 extended_window.duration_seconds
                             )
                             enriched.metadata["clip_source"] = "buffer"
+                            audio_status = getattr(extended_info, "audio_status", None)
+                            if audio_status:
+                                enriched.metadata["audio_state"] = audio_status
+                                enriched.metadata["audio_reason"] = getattr(
+                                    extended_info, "audio_reason", None
+                                )
+                                enriched.metadata["audio_duration_seconds"] = getattr(
+                                    extended_info, "audio_duration_seconds", None
+                                )
+                                classification = enriched.metadata.get("audio_classification")
+                                if isinstance(classification, dict) and classification.get("label"):
+                                    # The media changed after analysis: the label is
+                                    # retained only for the span that was analyzed.
+                                    classification["status"] = "audio_partial"
+                                    classification["reason"] = "media_extended_after_analysis"
                             if (
                                 abs(extended_window.duration_seconds - window.duration_seconds)
                                 > 0.5
@@ -2112,6 +2142,8 @@ def create_app(
     )
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
+    app.state.audio_classifier = active_audio
+    app.state.media_audio_extractor = media_audio
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
     app.state.sd_coverage = None

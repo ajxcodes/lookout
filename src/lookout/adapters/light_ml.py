@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -16,6 +15,7 @@ from lookout.config.schema import LightMLConfig, PolygonZoneConfig
 from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import BoundingBox
 from lookout.domain.story import FrameObservation, TimedFrame
+from lookout.model_paths import resolve_model_path as resolve_model_path
 
 logger = logging.getLogger(__name__)
 
@@ -81,29 +81,6 @@ class ObjectDetectorProtocol(Protocol):
     """Structural contract consumed by the cascade's local edge tier."""
 
     def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome: ...
-
-
-def resolve_model_path(model_path: str) -> Path:
-    """Resolve a configured model path against env dirs, cwd, and the repo root."""
-    candidate = Path(model_path)
-    if candidate.is_absolute():
-        return candidate
-
-    name = candidate.name
-    candidates: list[Path] = []
-    model_dir = os.environ.get("LOOKOUT_MODEL_DIR")
-    if model_dir:
-        candidates.append(Path(model_dir) / name)
-    data_dir = os.environ.get("LOOKOUT_DATA_DIR")
-    if data_dir:
-        candidates.append(Path(data_dir) / "models" / name)
-    candidates.append(Path.cwd() / candidate)
-    candidates.append(Path(__file__).resolve().parents[3] / candidate)
-
-    for option in candidates:
-        if option.exists():
-            return option
-    return candidates[0]
 
 
 def _letterbox_image(

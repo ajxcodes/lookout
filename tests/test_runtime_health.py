@@ -1096,3 +1096,30 @@ async def test_health_maps_recorder_port_conflict_reason() -> None:
     assert (
         payload["checks"]["recording"]["cameras"]["cam1"]["failure_reason"] == "rtsp_port_conflict"
     )
+
+
+async def test_health_exposes_audio_capability() -> None:
+    """TR-13 (AC3): an unavailable acoustic model is visible without a hard reason."""
+    now = datetime.now(UTC)
+
+    class _FakeAudio:
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "available": False,
+                "reason": "model_not_found",
+                "model_path": "models/yamnet.onnx",
+                "class_map_path": "models/yamnet_class_map.csv",
+            }
+
+    state = _state(
+        poller=_running_poller(last_poll=now, last_success=now),
+        now=now,
+    )
+    state.audio_classifier = _FakeAudio()
+
+    payload = await _collect(state, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
+
+    assert payload["checks"]["audio"]["ok"] is False
+    assert payload["checks"]["audio"]["reason"] == "model_not_found"
+    assert "model_not_found" not in payload["reasons"]

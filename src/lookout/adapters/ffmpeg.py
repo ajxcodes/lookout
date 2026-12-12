@@ -406,24 +406,40 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
 
         return [str(p) for p in generated[:count]]
 
-    async def extract_audio(self, input_path: str) -> bytes:
-        """Extract 16kHz mono PCM WAV audio waveform from a video clip."""
-        cmd = [
-            self.config.ffmpeg_path,
-            "-y",
-            "-i",
-            input_path,
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-f",
-            "wav",
-            "pipe:1",
-        ]
+    async def extract_audio(
+        self,
+        input_path: str,
+        *,
+        start_offset: float | None = None,
+        duration: float | None = None,
+    ) -> bytes:
+        """Extract 16kHz mono PCM WAV audio waveform from a video clip.
+
+        ``start_offset``/``duration`` bound the extraction to the real audio span
+        that exists inside the media. When both are omitted the command is
+        byte-identical to the legacy whole-file extraction.
+        """
+        cmd = [self.config.ffmpeg_path, "-y"]
+        if start_offset is not None:
+            cmd.extend(["-ss", f"{float(start_offset):.3f}"])
+        if duration is not None:
+            cmd.extend(["-t", f"{float(duration):.3f}"])
+        cmd.extend(
+            [
+                "-i",
+                input_path,
+                "-vn",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "wav",
+                "pipe:1",
+            ]
+        )
         try:
             code, stdout, _ = await self._run_command(cmd)
         except Exception:

@@ -1064,7 +1064,11 @@ class AudioClassifierConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model_path: str = Field(default="models/yamnet.tflite", description="YAMNet model file path")
+    model_path: str = Field(default="models/yamnet.onnx", description="YAMNet model file path")
+    class_map_path: str = Field(
+        default="models/yamnet_class_map.csv",
+        description="YAMNet AudioSet class-map CSV with a display_name column",
+    )
     confidence_threshold: float = Field(
         default=DEFAULT_CONFIDENCE_THRESHOLD,
         ge=0.0,

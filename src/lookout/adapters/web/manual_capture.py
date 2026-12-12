@@ -75,6 +75,8 @@ class ManualCaptureService:
         recorder: Any = None,
         ptz_service: Any = None,
         duration_probe: Callable[[Path], float | None] | None = None,
+        audio_probe: Callable[[Path], float | None] | None = None,
+        record_audio: Callable[[str], bool] | None = None,
     ) -> None:
         self.config = config
         self.repository = repository
@@ -83,6 +85,8 @@ class ManualCaptureService:
         self.recorder = recorder
         self.ptz_service = ptz_service
         self.duration_probe = duration_probe
+        self.audio_probe = audio_probe
+        self.record_audio = record_audio
 
     # ------------------------------------------------------------------
     # Public captures
@@ -249,6 +253,27 @@ class ManualCaptureService:
             clip_partial = True
             clip_partial_reason = clip_partial_reason or "buffer_underflow"
 
+        audio_enabled = self._record_audio_enabled(camera_id)
+        audio_state: str
+        audio_reason: str | None
+        audio_duration: float | None
+        if not audio_enabled:
+            audio_state, audio_reason, audio_duration = (
+                "audio_disabled",
+                "record_audio_disabled",
+                None,
+            )
+        else:
+            audio_duration = await self._probe_audio(dest)
+            if audio_duration is not None and audio_duration > 0:
+                audio_state, audio_reason = "audio_present", None
+            else:
+                audio_state, audio_reason, audio_duration = (
+                    "audio_unavailable",
+                    "no_audio_track",
+                    None,
+                )
+
         snapshot_uri: str | None = None
         if self.recorder is not None:
             try:
@@ -287,6 +312,10 @@ class ManualCaptureService:
                 "clip_resolved_span_seconds": resolved_span,
                 "clip_partial": clip_partial,
                 "clip_partial_reason": clip_partial_reason,
+                "record_audio": audio_enabled,
+                "audio_state": audio_state,
+                "audio_reason": audio_reason,
+                "audio_duration_seconds": audio_duration,
             },
         )
         await self._save_and_broadcast(event)
@@ -344,6 +373,32 @@ class ManualCaptureService:
                 f"Manual clip failed for camera '{camera_id}': capture file missing or invalid"
             )
         return source
+
+    def _record_audio_enabled(self, camera_id: str) -> bool:
+        resolver = self.record_audio
+        if resolver is None:
+            return True
+        try:
+            return bool(resolver(camera_id))
+        except Exception:  # noqa: BLE001 - resolver failure defaults to enabled
+            logger.debug("record_audio resolver failed for %s", camera_id)
+            return True
+
+    async def _probe_audio(self, path: Path) -> float | None:
+        """Probe the persisted clip's audio track, or ``None`` when absent."""
+        probe = self.audio_probe
+        if probe is None:
+            return None
+        try:
+            value = await asyncio.to_thread(probe, path)
+        except Exception as exc:  # noqa: BLE001 - probing is best effort
+            logger.debug("Clip audio probe failed for %s: %s", path, exc)
+            return None
+        try:
+            duration = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+        return duration if duration > 0 else None
 
     async def _probe_duration(self, path: Path) -> float | None:
         """Probe the persisted media duration, or ``None`` when unavailable."""

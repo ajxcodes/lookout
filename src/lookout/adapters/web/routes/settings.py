@@ -12,6 +12,7 @@ from lookout.adapters.ntfy import SUPPORTED_NOTIFICATION_TARGET_TYPES, redact_de
 from lookout.config.compat import inspect_config_document
 from lookout.config.deep_links import normalize_public_url, resolve_deep_link
 from lookout.config.schema import (
+    AudioClassifierConfig,
     NotificationControlsConfig,
     NotificationTargetConfig,
 )
@@ -63,6 +64,34 @@ def _get_gallery_dir(request: Request) -> Path:
         path = Path("./data/faces")
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+@router.get("/settings/audio")
+async def get_audio_settings(request: Request) -> dict[str, Any]:
+    """Report the configured acoustic classifier and its real capability state."""
+    config = getattr(request.app.state, "config", None)
+    audio_config = getattr(config, "audio_classifier", None)
+    if not isinstance(audio_config, AudioClassifierConfig):
+        audio_config = AudioClassifierConfig()
+    snapshot = {
+        "enabled": audio_config.enabled,
+        "model_path": audio_config.model_path,
+        "class_map_path": audio_config.class_map_path,
+        "confidence_threshold": audio_config.confidence_threshold,
+        "sample_rate": audio_config.sample_rate,
+    }
+    classifier = getattr(request.app.state, "audio_classifier", None)
+    status_fn = getattr(classifier, "status", None)
+    if callable(status_fn):
+        try:
+            status = status_fn()
+        except Exception:  # noqa: BLE001 - capability reporting is best effort
+            status = None
+    else:
+        status = None
+    if not isinstance(status, dict):
+        status = {"available": False, "reason": "audio_classifier_missing"}
+    return {"config": snapshot, "status": status}
 
 
 @router.get("/settings/ai-mode")
