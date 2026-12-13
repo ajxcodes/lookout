@@ -210,6 +210,7 @@ export class EventSearchBar {
 
     const dates = this._element("div");
     dates.className = "event-search-dates";
+    this.dates = dates;
     this.presetButtons = DATE_PRESET_OPTIONS.map((option) => {
       const button = this._element("button");
       button.className = "event-date-btn";
@@ -226,6 +227,7 @@ export class EventSearchBar {
 
     const selects = this._element("div");
     selects.className = "event-search-selects";
+    this.selects = selects;
     this.threatSelect = this._select(THREAT_OPTIONS, "Minimum threat");
     this.zoneSelect = this._select([{ value: "", label: "All zones" }], "Filter by zone");
     this.entitySelect = this._select(

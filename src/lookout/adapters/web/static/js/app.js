@@ -462,6 +462,13 @@ class LookoutApp {
       },
     });
 
+    // Keep the saved-search controls inside the search bar's date-preset row
+    // (rather than a stacked row above it) so the timeline's vertical offset
+    // stays unchanged.
+    if (this.savedSearchBarEl && this.eventSearch.dates) {
+      this.eventSearch.dates.appendChild(this.savedSearchBarEl);
+    }
+
     this.savedSearchesBar = new SavedSearchesBar({
       container: this.savedSearchBarEl,
       fetchImpl: apiFetch,
