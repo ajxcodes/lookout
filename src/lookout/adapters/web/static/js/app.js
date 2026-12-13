@@ -78,6 +78,7 @@ class LookoutApp {
     this._sseLoadBuffer = null; // stream rows captured during a first-page load
     this.activeCamera = null;
     this.activeCategory = "all";
+    this.correctedOnly = false; // viewer "Corrected only" story-correction filter
     this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
     this.viewMode = "grid"; // Default primary main landing view
     this.timelineTab = "events";
@@ -171,6 +172,7 @@ class LookoutApp {
     this.vuBarEl = document.getElementById("vu-bar");
     this.vuTextEl = document.getElementById("vu-db-text");
     this.filterBarEl = document.getElementById("filter-bar");
+    this.correctedOnlyToggle = document.getElementById("corrected-only-toggle");
     this.eventSearchBarEl = document.getElementById("event-search-bar");
     this.timelineEl = document.getElementById("timeline-list");
     this.timelineAside = document.querySelector(".timeline-section");
@@ -1515,6 +1517,15 @@ class LookoutApp {
     this.bindTimeReadout();
     this._bindNarrowAcousticDefault();
     this._syncViewModeAffordances();
+
+    if (this.correctedOnlyToggle) {
+      this.correctedOnlyToggle.checked = this.correctedOnly;
+      this.correctedOnlyToggle.addEventListener("change", () => {
+        this.correctedOnly = Boolean(this.correctedOnlyToggle.checked);
+        this.connectSse();
+        this.fetchEvents();
+      });
+    }
 
     if (this.viewGridBtn) {
       this.viewGridBtn.addEventListener("click", () => this.switchToGrid());
@@ -3098,6 +3109,7 @@ class LookoutApp {
     }
     if (filters.zoneId) params.append("zone_id", filters.zoneId);
     if (filters.entity) params.append("entity", filters.entity);
+    if (this.correctedOnly) params.append("corrected_only", "true");
     return params;
   }
 
@@ -3260,6 +3272,26 @@ class LookoutApp {
     } finally {
       if (this._sseLoadBuffer === sseLoadBuffer) this._sseLoadBuffer = null;
     }
+  }
+
+  /**
+   * Keep the correction-aware story when an SSE payload for the open event
+   * arrives. A live push is raw and would otherwise drop the overlay the
+   * operator just applied.
+   */
+  _preserveCorrectionOverlay(eventData) {
+    const current = this.currentEventItem;
+    if (!current || !eventData || current.id !== eventData.id) return eventData;
+    const records = Array.isArray(current.story_corrections)
+      ? current.story_corrections
+      : [];
+    if (!records.length) return eventData;
+    if (current.story) eventData.story = current.story;
+    if (current.metadata && current.metadata.story) {
+      eventData.metadata = { ...(eventData.metadata || {}), story: current.metadata.story };
+    }
+    eventData.story_corrections = records;
+    return eventData;
   }
 
   /** Re-apply rows the stream delivered while a first-page replace was in flight. */
@@ -3497,7 +3529,7 @@ class LookoutApp {
 
     this.sseEventSource.addEventListener("camera_event", async (e) => {
       try {
-        const eventData = JSON.parse(e.data);
+        const eventData = this._preserveCorrectionOverlay(JSON.parse(e.data));
         if (this.eventActions && this.eventActions.isSuppressed(eventData.id)) {
           return;
         }

@@ -25,6 +25,11 @@ import {
 } from "./camera-diagnostics.js";
 import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
 import { readThemePreference, setThemePreference } from "../utils/theme.js";
+import {
+  CORRECTION_ACTIONS,
+  renderCorrectionList,
+  renderCorrectionSummary,
+} from "../utils/story-corrections.js";
 
 export class SettingsModal {
   constructor({
@@ -87,6 +92,28 @@ export class SettingsModal {
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
     this.cameraDiagnosticsContainer = this.modal ? this.modal.querySelector("#camera-diagnostics-list") : null;
     this.cameraDiagnosticsStatus = this.modal ? this.modal.querySelector("#camera-diagnostics-status") : null;
+    this.storyCorrectionsList = this.modal
+      ? this.modal.querySelector("#story-corrections-list")
+      : null;
+    this.storyCorrectionsSummary = this.modal
+      ? this.modal.querySelector("#story-corrections-summary")
+      : null;
+    this.storyCorrectionsEmpty = this.modal
+      ? this.modal.querySelector("#story-corrections-empty")
+      : null;
+    this.storyCorrectionsStatus = this.modal
+      ? this.modal.querySelector("#story-corrections-status")
+      : null;
+    this.storyCorrectionsCameraFilter = this.modal
+      ? this.modal.querySelector("#story-corrections-camera-filter")
+      : null;
+    this.storyCorrectionsActionFilter = this.modal
+      ? this.modal.querySelector("#story-corrections-action-filter")
+      : null;
+    this.storyCorrectionsKindFilter = this.modal
+      ? this.modal.querySelector("#story-corrections-kind-filter")
+      : null;
+    this._storyCorrectionFiltersBound = false;
     this.audioCapabilityStatus = this.modal ? this.modal.querySelector("#audio-capability-status") : null;
     this.audioModelPathEl = this.modal ? this.modal.querySelector("#audio-model-path") : null;
     this.audioClassMapPathEl = this.modal ? this.modal.querySelector("#audio-class-map-path") : null;
@@ -1762,6 +1789,122 @@ export class SettingsModal {
     await this.loadNativeDiscovery();
     await this.loadCameraNotifications();
     await this.loadCameraDiagnostics();
+    await this.loadStoryCorrections();
+  }
+
+  _bindStoryCorrectionFilters() {
+    if (this._storyCorrectionFiltersBound) return;
+    this._storyCorrectionFiltersBound = true;
+    CORRECTION_ACTIONS.forEach((action) => {
+      if (!this.storyCorrectionsActionFilter) return;
+      const option = document.createElement("option");
+      option.value = action;
+      option.textContent = action;
+      this.storyCorrectionsActionFilter.appendChild(option);
+    });
+    [this.storyCorrectionsCameraFilter, this.storyCorrectionsActionFilter, this.storyCorrectionsKindFilter]
+      .filter(Boolean)
+      .forEach((control) => {
+        control.addEventListener("change", () => {
+          void this.loadStoryCorrections();
+        });
+      });
+  }
+
+  _setStoryCorrectionStatus(message) {
+    if (this.storyCorrectionsStatus) this.storyCorrectionsStatus.textContent = message;
+  }
+
+  _storyCorrectionSummaryParams() {
+    const params = new URLSearchParams();
+    if (this.storyCorrectionsCameraFilter?.value) {
+      params.append("camera_id", this.storyCorrectionsCameraFilter.value);
+    }
+    if (this.storyCorrectionsActionFilter?.value) {
+      params.append("action", this.storyCorrectionsActionFilter.value);
+    }
+    return params;
+  }
+
+  _storyCorrectionListParams() {
+    const params = this._storyCorrectionSummaryParams();
+    if (this.storyCorrectionsKindFilter?.value) {
+      params.append("kind", this.storyCorrectionsKindFilter.value);
+    }
+    return params;
+  }
+
+  _syncStoryCorrectionCameraOptions(corrections) {
+    if (!this.storyCorrectionsCameraFilter) return;
+    const selected = this.storyCorrectionsCameraFilter.value;
+    const cameras = Array.from(
+      new Set((corrections || []).map((record) => String(record.camera_id || "")).filter(Boolean))
+    ).sort();
+    if (selected && !cameras.includes(selected)) cameras.unshift(selected);
+    this.storyCorrectionsCameraFilter.innerHTML = "";
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = "All cameras";
+    this.storyCorrectionsCameraFilter.appendChild(all);
+    cameras.forEach((cameraId) => {
+      const option = document.createElement("option");
+      option.value = cameraId;
+      option.textContent = cameraId;
+      this.storyCorrectionsCameraFilter.appendChild(option);
+    });
+    if (selected && cameras.includes(selected)) {
+      this.storyCorrectionsCameraFilter.value = selected;
+    }
+  }
+
+  async loadStoryCorrections() {
+    if (!this.storyCorrectionsList) return;
+    this._bindStoryCorrectionFilters();
+    const summaryParams = this._storyCorrectionSummaryParams();
+    const listParams = this._storyCorrectionListParams();
+    try {
+      const [summaryRes, listRes] = await Promise.all([
+        apiFetch(`/api/story-corrections/summary?${summaryParams.toString()}`),
+        apiFetch(`/api/story-corrections?${listParams.toString()}`),
+      ]);
+      const summary = summaryRes.ok ? await summaryRes.json() : { counts: [] };
+      const listing = listRes.ok ? await listRes.json() : { corrections: [], total: 0 };
+      const corrections = Array.isArray(listing.corrections) ? listing.corrections : [];
+      renderCorrectionSummary(this.storyCorrectionsSummary, summary.counts || []);
+      renderCorrectionList(this.storyCorrectionsList, corrections, {
+        onUndo: (correctionId) => this.undoStoryCorrection(correctionId),
+      });
+      this._syncStoryCorrectionCameraOptions(corrections);
+      if (this.storyCorrectionsEmpty) this.storyCorrectionsEmpty.hidden = corrections.length > 0;
+      this._setStoryCorrectionStatus(
+        `${Number(listing.total || corrections.length)} correction${
+          Number(listing.total || corrections.length) === 1 ? "" : "s"
+        } recorded.`
+      );
+    } catch (error) {
+      this._setStoryCorrectionStatus("Could not load story corrections.");
+    }
+  }
+
+  async undoStoryCorrection(correctionId) {
+    if (!correctionId) return null;
+    try {
+      const response = await apiFetch(
+        `/api/story-corrections/${encodeURIComponent(correctionId)}`,
+        { method: "DELETE" }
+      );
+      if (!response.ok) {
+        this._setStoryCorrectionStatus("Could not undo the correction.");
+        return null;
+      }
+      const data = await response.json();
+      await this.loadStoryCorrections();
+      this._setStoryCorrectionStatus("Correction undone. The action is no longer marked.");
+      return data;
+    } catch (error) {
+      this._setStoryCorrectionStatus("Could not undo the correction.");
+      return null;
+    }
   }
 
   async loadStorage() {

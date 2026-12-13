@@ -10,6 +10,7 @@ from lookout.adapters.web.routes.recordings import router as recordings_router
 from lookout.adapters.web.routes.settings import router as settings_router
 from lookout.adapters.web.routes.setup import router as setup_router
 from lookout.adapters.web.routes.storage import router as storage_router
+from lookout.adapters.web.routes.story_corrections import router as story_corrections_router
 from lookout.adapters.web.routes.system import reset_router, system_router
 from lookout.adapters.web.routes.zones import router as zones_router
 
@@ -27,6 +28,7 @@ __all__ = [
     "settings_router",
     "setup_router",
     "storage_router",
+    "story_corrections_router",
     "system_router",
     "zones_router",
 ]

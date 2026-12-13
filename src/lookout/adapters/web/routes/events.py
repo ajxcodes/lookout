@@ -95,6 +95,9 @@ async def list_events(
     limit: int = Query(50, ge=1, le=500, description="Page size limit"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
     cursor: str | None = Query(None, description="Opaque keyset cursor from a previous page"),
+    corrected_only: bool = Query(
+        False, description="Only events carrying an operator story correction"
+    ),
 ) -> dict[str, Any]:
     """Retrieve filtered, paginated camera events."""
     repo: EventRepositoryPort = request.app.state.repository
@@ -129,6 +132,7 @@ async def list_events(
         zone_id=zone_id,
         entity=entity,
         cursor=decoded_cursor,
+        corrected_only=corrected_only,
     )
     has_more = len(fetched) > limit
     events = fetched[:limit]
@@ -149,6 +153,7 @@ async def list_events(
         query=query,
         zone_id=zone_id,
         entity=entity,
+        corrected_only=corrected_only,
     )
     return {
         "events": await serialize_request_events(request, events),
@@ -173,6 +178,9 @@ async def count_events(
     query: str | None = Query(None, description="Full text search query"),
     zone_id: str | None = Query(None, description="Spatial zone identifier"),
     entity: str | None = Query(None, description="Entity name or identifier"),
+    corrected_only: bool = Query(
+        False, description="Only events carrying an operator story correction"
+    ),
 ) -> dict[str, Any]:
     """Return per-chip membership counts for the current scope.
 
@@ -192,6 +200,7 @@ async def count_events(
         query=query,
         zone_id=zone_id,
         entity=entity,
+        corrected_only=corrected_only,
     )
     return {"counts": counts_by_chip(summary), "scope_total": summary.total}
 
@@ -211,6 +220,9 @@ async def count_events_by_camera(
     query: str | None = Query(None, description="Full text search query"),
     zone_id: str | None = Query(None, description="Spatial zone identifier"),
     entity: str | None = Query(None, description="Entity name or identifier"),
+    corrected_only: bool = Query(
+        False, description="Only events carrying an operator story correction"
+    ),
 ) -> dict[str, Any]:
     """Return per-camera counts for the active predicate, not the loaded page.
 
@@ -233,6 +245,7 @@ async def count_events_by_camera(
         query=query,
         zone_id=zone_id,
         entity=entity,
+        corrected_only=corrected_only,
     )
     return {"counts": counts, "total": sum(counts.values())}
 
@@ -253,6 +266,9 @@ async def event_histogram(
     query: str | None = Query(None, description="Full text search query"),
     zone_id: str | None = Query(None, description="Spatial zone identifier"),
     entity: str | None = Query(None, description="Entity name or identifier"),
+    corrected_only: bool = Query(
+        False, description="Only events carrying an operator story correction"
+    ),
 ) -> dict[str, Any]:
     """Return bucketed density for the filtered window behind the scrubber.
 
@@ -289,6 +305,7 @@ async def event_histogram(
         query=query,
         zone_id=zone_id,
         entity=entity,
+        corrected_only=corrected_only,
     )
     return {
         "start": histogram.start.isoformat(),
@@ -321,6 +338,9 @@ async def stream_events(
     entity: str | None = Query(None, description="Entity name or identifier"),
     start_time: str | None = Query(None, description="ISO format start datetime"),
     end_time: str | None = Query(None, description="ISO format end datetime"),
+    corrected_only: bool = Query(
+        False, description="Only stream events carrying an operator story correction"
+    ),
 ) -> StreamingResponse:
     """Server-Sent Events endpoint streaming real-time live events to web clients."""
     hub: SSEBroadcastHub = request.app.state.broadcast_hub
@@ -332,6 +352,10 @@ async def stream_events(
     scope_end = _parse_end_time(end_time)
 
     def _matches(payload: dict[str, Any]) -> bool:
+        # A live push carries the raw event and never the correction overlay, so
+        # corrected-only mode waits for the operator's next refetch.
+        if corrected_only and not payload.get("story_corrections"):
+            return False
         if not spec.matches_payload(payload):
             return False
         if not matches_scope_payload(
