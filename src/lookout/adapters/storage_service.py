@@ -5,16 +5,34 @@ import contextlib
 import logging
 import os
 import shutil
+import time
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.config.schema import ContinuousRecordingConfig, StorageConfig
 from lookout.domain.models import CameraEvent, EvictionResult, StorageStatus
-from lookout.media_paths import media_path_candidates
+from lookout.domain.storage import (
+    GIB_BYTES,
+    CameraStorageLimits,
+    CameraStorageUsage,
+    MediaClassUsage,
+    summarize_usage,
+)
+from lookout.media_inventory import (
+    iter_export_records,
+    scan_continuous,
+    scan_event_refs,
+    scan_exports,
+)
+from lookout.media_paths import media_path_candidates, unlink_contained
 from lookout.ports.egress import MediaArchivalPort, StorageServicePort
 
 logger = logging.getLogger(__name__)
+
+_USAGE_CACHE_SECONDS = 5.0
 
 
 class NoOpMediaArchivalAdapter(MediaArchivalPort):
@@ -35,6 +53,7 @@ class StorageService(StorageServicePort):
         audit_logger: AuditLogger | None = None,
         archival_adapter: MediaArchivalPort | None = None,
         continuous_config: Any | None = None,
+        cameras: Sequence[Any] = (),
         **kwargs: Any,
     ) -> None:
         self.config = config
@@ -46,8 +65,337 @@ class StorageService(StorageServicePort):
         if continuous_config is None:
             continuous_config = ContinuousRecordingConfig()
         self.continuous_config = continuous_config
+        self.cameras: list[Any] = list(cameras)
         self._task: asyncio.Task[None] | None = None
         self._running: bool = False
+        self._camera_states: dict[str, dict[str, Any]] = {}
+        self._usage_cache: dict[str, tuple[float, CameraStorageUsage]] = {}
+
+    def refresh_cameras(self, cameras: Sequence[Any]) -> None:
+        """Replace the configured camera list used for per-camera limits."""
+        self.cameras = list(cameras or [])
+        self.invalidate_camera_usage()
+
+    def invalidate_camera_usage(self, camera_id: str | None = None) -> None:
+        """Drop cached usage for one camera (or all cameras)."""
+        if camera_id is None:
+            self._usage_cache.clear()
+        else:
+            self._usage_cache.pop(camera_id, None)
+
+    def camera_quota_state(self, camera_id: str) -> dict[str, Any]:
+        """Return the last cached quota-enforcement state for one camera."""
+        return dict(self._camera_states.get(camera_id) or {})
+
+    def _camera_config(self, camera_id: str) -> Any | None:
+        for camera in self.cameras:
+            if str(getattr(camera, "id", "")) == camera_id:
+                return camera
+        return None
+
+    def effective_camera_limits(self, camera_id: str) -> CameraStorageLimits:
+        """Merge a camera's retention override with the global values."""
+        retention = getattr(self._camera_config(camera_id), "retention", None)
+        global_days = int(getattr(self.continuous_config, "retention_days", 1) or 1)
+        global_hours = int(getattr(self.continuous_config, "export_retention_hours", 24) or 24)
+        overridden: list[str] = []
+        days = global_days
+        hours = global_hours
+        max_gb: float | None = None
+        max_segments: int | None = None
+        max_exports: int | None = None
+        max_event_clips: int | None = None
+        if retention is not None:
+            if retention.continuous_retention_days is not None:
+                days = int(retention.continuous_retention_days)
+                overridden.append("continuous_retention_days")
+            if retention.export_retention_hours is not None:
+                hours = int(retention.export_retention_hours)
+                overridden.append("export_retention_hours")
+            if retention.max_storage_gb is not None:
+                max_gb = float(retention.max_storage_gb)
+                overridden.append("max_storage_gb")
+            if retention.max_segments is not None:
+                max_segments = int(retention.max_segments)
+                overridden.append("max_segments")
+            if retention.max_exports is not None:
+                max_exports = int(retention.max_exports)
+                overridden.append("max_exports")
+            if retention.max_event_clips is not None:
+                max_event_clips = int(retention.max_event_clips)
+                overridden.append("max_event_clips")
+        return CameraStorageLimits(
+            continuous_retention_days=days,
+            export_retention_hours=hours,
+            max_storage_gb=max_gb,
+            max_segments=max_segments,
+            max_exports=max_exports,
+            max_event_clips=max_event_clips,
+            overridden=tuple(overridden),
+        )
+
+    def _camera_ids(self) -> list[str]:
+        ids: list[str] = []
+        for camera in self.cameras:
+            camera_id = str(getattr(camera, "id", "") or "")
+            if camera_id and camera_id not in ids:
+                ids.append(camera_id)
+        continuous = Path(self.config.base_path) / "continuous"
+        if continuous.is_dir():
+            try:
+                for entry in sorted(continuous.iterdir()):
+                    if entry.is_dir() and entry.name not in ids:
+                        ids.append(entry.name)
+            except OSError:
+                pass
+        return ids
+
+    def _camera_name(self, camera_id: str) -> str:
+        camera = self._camera_config(camera_id)
+        name = getattr(camera, "name", None) if camera is not None else None
+        return str(name or camera_id)
+
+    async def _build_camera_usage(
+        self,
+        camera_id: str,
+        now: datetime,
+        exports: dict[str, MediaClassUsage],
+    ) -> CameraStorageUsage:
+        base = Path(self.config.base_path)
+        try:
+            continuous = scan_continuous(base, camera_id, now=now)
+        except Exception as exc:  # noqa: BLE001 - one camera must not break the endpoint
+            logger.warning("Continuous storage scan failed for %s: %s", camera_id, exc)
+            continuous = MediaClassUsage()
+        event_usage = MediaClassUsage()
+        repository = self.repository
+        lister = getattr(repository, "list_camera_media_references", None)
+        if callable(lister):
+            try:
+                references = lister(camera_id)
+                if hasattr(references, "__await__"):
+                    references = await references
+                event_usage = scan_event_refs(base, references)
+            except Exception as exc:  # noqa: BLE001 - event media is best effort
+                logger.warning("Event media scan failed for %s: %s", camera_id, exc)
+        classes = {
+            "continuous": continuous,
+            "exports": exports.get(camera_id, MediaClassUsage()),
+            "event_clips": event_usage,
+        }
+        limits = self.effective_camera_limits(camera_id)
+        quota_bytes = (
+            int(limits.max_storage_gb * GIB_BYTES) if limits.max_storage_gb is not None else None
+        )
+        state = self._camera_states.get(camera_id, {})
+        extra = tuple(state.get("over_quota_classes") or ()) if state.get("over_quota") else ()
+        usage = summarize_usage(
+            classes,
+            limits,
+            camera_id=camera_id,
+            camera_name=self._camera_name(camera_id),
+            now=now,
+            quota_bytes=quota_bytes,
+            extra_over_quota_classes=extra,
+        )
+        return usage
+
+    def get_unattributed_exports(self) -> dict[str, int]:
+        """Return legacy export count/bytes without a durable manifest."""
+        _exports, unattributed = scan_exports(Path(self.config.base_path))
+        return unattributed
+
+    async def get_camera_usage(
+        self, camera_id: str, now: datetime | None = None
+    ) -> CameraStorageUsage | None:
+        """Return one camera's inventory, or ``None`` when it has never existed."""
+        moment = now or datetime.now(UTC)
+        cached = self._usage_cache.get(camera_id)
+        if cached is not None and time.time() - cached[0] < _USAGE_CACHE_SECONDS:
+            return cached[1]
+        if camera_id not in self._camera_ids():
+            return None
+        exports, _unattributed = scan_exports(Path(self.config.base_path))
+        usage = await self._build_camera_usage(camera_id, moment, exports)
+        self._usage_cache[camera_id] = (time.time(), usage)
+        return usage
+
+    async def get_camera_usages(self, now: datetime | None = None) -> list[CameraStorageUsage]:
+        """Return every configured/observed camera's inventory."""
+        moment = now or datetime.now(UTC)
+        exports, _unattributed = scan_exports(Path(self.config.base_path))
+        usages: list[CameraStorageUsage] = []
+        for camera_id in self._camera_ids():
+            cached = self._usage_cache.get(camera_id)
+            if cached is not None and time.time() - cached[0] < _USAGE_CACHE_SECONDS:
+                usages.append(cached[1])
+                continue
+            usage = await self._build_camera_usage(camera_id, moment, exports)
+            self._usage_cache[camera_id] = (time.time(), usage)
+            usages.append(usage)
+        return usages
+
+    def _quota_files(self, root: Path) -> list[Path]:
+        if not root.is_dir():
+            return []
+        try:
+            return [path for path in root.rglob("*") if path.is_file()]
+        except OSError:
+            return []
+
+    def _delete_quota_path(self, base: Path, path: Path) -> tuple[int, bool]:
+        try:
+            relative = path.relative_to(base).as_posix()
+        except ValueError:
+            return 0, False
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return 0, False
+        removed, _reason = unlink_contained(base, relative)
+        return (size, True) if removed else (0, False)
+
+    def enforce_camera_quota(self, camera_id: str, now: datetime | None = None) -> dict[str, Any]:
+        """Filesystem-only per-camera quota enforcement; never touches event media."""
+        moment = now or datetime.now(UTC)
+        timestamp = moment.timestamp()
+        base = Path(self.config.base_path)
+        camera_root = base / "continuous" / camera_id
+        limits = self.effective_camera_limits(camera_id)
+        segment_seconds = max(1, int(getattr(self.continuous_config, "segment_seconds", 60) or 60))
+        deleted_files = 0
+        bytes_freed = 0
+
+        files = self._quota_files(camera_root)
+        protected: set[Path] = set()
+        if files:
+            newest = max(files, key=lambda path: self._mtime(path))
+            protected.add(newest)
+            for path in files:
+                if timestamp - self._mtime(path) < 2 * segment_seconds:
+                    protected.add(path)
+
+        expired_cutoff = timestamp - float(limits.continuous_retention_days) * 86400.0
+        for path in sorted(files, key=self._mtime):
+            if path in protected:
+                continue
+            if self._mtime(path) >= expired_cutoff:
+                continue
+            size, removed = self._delete_quota_path(base, path)
+            if removed:
+                deleted_files += 1
+                bytes_freed += size
+        files = self._quota_files(camera_root)
+
+        if limits.max_segments is not None:
+            while len(files) > limits.max_segments:
+                eligible = [path for path in files if path not in protected]
+                if not eligible:
+                    break
+                victim = min(eligible, key=self._mtime)
+                size, removed = self._delete_quota_path(base, victim)
+                if not removed:
+                    break
+                deleted_files += 1
+                bytes_freed += size
+                files.remove(victim)
+
+        exports_root = base / "exports"
+        export_records = [
+            record for record in iter_export_records(exports_root) if record.camera_id == camera_id
+        ]
+        export_records.sort(key=lambda record: (record.start, record.export_id))
+        export_bytes = 0
+        for record in export_records:
+            try:
+                export_bytes += record.path.stat().st_size
+            except OSError:
+                continue
+
+        def _delete_export(record: Any) -> bool:
+            nonlocal deleted_files, bytes_freed, export_bytes
+            try:
+                size = record.path.stat().st_size
+            except OSError:
+                return False
+            removed, _reason = unlink_contained(base, f"exports/{record.export_id}.mp4")
+            if not removed:
+                return False
+            unlink_contained(base, f"exports/{record.export_id}.json")
+            deleted_files += 1
+            bytes_freed += size
+            export_bytes = max(0, export_bytes - size)
+            return True
+
+        if limits.max_exports is not None:
+            while len(export_records) > limits.max_exports:
+                if not _delete_export(export_records.pop(0)):
+                    break
+
+        if limits.max_storage_gb is not None:
+            cap_bytes = int(limits.max_storage_gb * GIB_BYTES)
+            continuous_bytes = sum(self._file_size(path) for path in files)
+            while export_records and continuous_bytes + export_bytes > cap_bytes:
+                if not _delete_export(export_records.pop(0)):
+                    break
+            while continuous_bytes + export_bytes > cap_bytes:
+                eligible = [path for path in files if path not in protected]
+                if not eligible:
+                    break
+                victim = min(eligible, key=self._mtime)
+                size, removed = self._delete_quota_path(base, victim)
+                if not removed:
+                    break
+                deleted_files += 1
+                bytes_freed += size
+                continuous_bytes = max(0, continuous_bytes - size)
+                files.remove(victim)
+
+        continuous_count = len(files)
+        continuous_bytes = sum(self._file_size(path) for path in files)
+        over_quota_classes: list[str] = []
+        if limits.max_segments is not None and continuous_count > limits.max_segments:
+            over_quota_classes.append("continuous")
+        if limits.max_exports is not None and len(export_records) > limits.max_exports:
+            over_quota_classes.append("exports")
+        if limits.max_storage_gb is not None and continuous_bytes + export_bytes > int(
+            limits.max_storage_gb * GIB_BYTES
+        ):
+            if continuous_bytes > 0:
+                over_quota_classes.append("continuous")
+            if export_bytes > 0:
+                over_quota_classes.append("exports")
+        over_quota = bool(over_quota_classes)
+        protected_only = bool(protected) and any(cls == "continuous" for cls in over_quota_classes)
+        if over_quota:
+            reason = "protected_only" if protected_only else "quota_met"
+        else:
+            reason = "quota_met"
+        state = {
+            "over_quota": over_quota,
+            "over_quota_classes": over_quota_classes,
+            "deleted_files": deleted_files,
+            "bytes_freed": bytes_freed,
+            "reason": reason,
+            "checked_at": moment.isoformat(),
+        }
+        self._camera_states[camera_id] = state
+        self.invalidate_camera_usage(camera_id)
+        return state
+
+    @staticmethod
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime_ns / 1_000_000_000
+        except OSError:
+            return 0.0
+
+    @staticmethod
+    def _file_size(path: Path) -> int:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
 
     def get_storage_status(self) -> StorageStatus:
         """Calculate and return formatted storage metrics, quota limits, and dual-tier telemetry."""
@@ -527,11 +875,30 @@ class StorageService(StorageServicePort):
         if not cont.exists():
             return result
 
+        configured = {
+            str(getattr(camera, "id", "") or "")
+            for camera in self.cameras
+            if getattr(camera, "id", None)
+        }
+        for camera_id in sorted(configured):
+            state = self.enforce_camera_quota(camera_id)
+            result.files_deleted += int(state.get("deleted_files") or 0)
+            result.bytes_freed += int(state.get("bytes_freed") or 0)
+
         cutoff = self._continuous_retention_cutoff()
 
-        files = [p for p in cont.rglob("*") if p.is_file()]
-        # 1. Delete expired by retention.
+        files = [p for p in cont.rglob("*") if p.is_file() and not p.is_symlink()]
+        # 1. Delete expired by retention for camera directories without a
+        #    configured override (configured cameras are handled above).
         for p in list(files):
+            try:
+                relative = p.relative_to(cont).parts
+            except ValueError:
+                continue
+            if relative and relative[0] in configured:
+                continue
+            if p.is_symlink():
+                continue
             try:
                 if p.stat().st_mtime < cutoff:
                     sz = p.stat().st_size
@@ -544,11 +911,11 @@ class StorageService(StorageServicePort):
 
         with contextlib.suppress(Exception):
             for d in sorted(cont.rglob("*"), reverse=True):
-                if d.is_dir():
+                if d.is_dir() and not d.is_symlink():
                     with contextlib.suppress(OSError):
                         d.rmdir()
 
-        files = [p for p in cont.rglob("*") if p.is_file()]
+        files = [p for p in cont.rglob("*") if p.is_file() and not p.is_symlink()]
 
         status = self.get_storage_status()
         effective_quota = status.max_storage_bytes
@@ -556,7 +923,7 @@ class StorageService(StorageServicePort):
 
         files_sorted = sorted(files, key=lambda p: p.stat().st_mtime if p.exists() else 0)
         for p in files_sorted:
-            if not p.exists():
+            if not p.exists() or p.is_symlink():
                 continue
             current_total = self.get_storage_status().media_total_bytes
             if current_total <= low_watermark:
@@ -571,7 +938,7 @@ class StorageService(StorageServicePort):
 
         with contextlib.suppress(Exception):
             for d in sorted(cont.rglob("*"), reverse=True):
-                if d.is_dir():
+                if d.is_dir() and not d.is_symlink():
                     with contextlib.suppress(OSError):
                         d.rmdir()
 
@@ -584,34 +951,111 @@ class StorageService(StorageServicePort):
         from lookout.domain.models import EvictionResult
 
         result = EvictionResult()
-        exports = Path(self.config.base_path) / "exports"
+        base = Path(self.config.base_path)
+        exports = base / "exports"
         if not exports.is_dir():
             return result
-        retention_hours = float(getattr(self.continuous_config, "export_retention_hours", 24) or 24)
         now = time.time()
-        retention_cutoff = now - retention_hours * 3600.0
         orphan_cutoff = now - 3600.0
         try:
             entries = [entry for entry in exports.iterdir() if entry.is_file()]
         except OSError:
             return result
+
+        records = iter_export_records(exports)
+        known = {record.export_id for record in records}
         for entry in entries:
+            name = entry.name
+            is_orphan = name.endswith(".part") or name.endswith(".tmp")
+            if is_orphan:
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= orphan_cutoff:
+                    continue
+                removed, _ = unlink_contained(base, f"exports/{name}")
+                if removed:
+                    result.exports_deleted += 1
+                continue
+            if name.endswith(".json"):
+                export_id = entry.stem
+                if export_id not in known:
+                    unlink_contained(base, f"exports/{name}")
+                continue
+            if entry.suffix != ".mp4":
+                continue
+            export_id = entry.stem
+            if export_id in known:
+                # Manifest-backed exports are handled per camera below.
+                continue
             try:
                 mtime = entry.stat().st_mtime
             except OSError:
                 continue
-            name = entry.name
-            is_orphan = name.endswith(".part") or name.endswith(".tmp")
-            if is_orphan and mtime >= orphan_cutoff:
+            # Legacy unattributed exports fall back to the global mtime rule.
+            retention_hours = float(
+                getattr(self.continuous_config, "export_retention_hours", 24) or 24
+            )
+            if mtime >= now - retention_hours * 3600.0:
                 continue
-            if not is_orphan and (entry.suffix != ".mp4" or mtime >= retention_cutoff):
-                continue
-            try:
-                entry.unlink(missing_ok=True)
+            removed, _ = unlink_contained(base, f"exports/{name}")
+            if removed:
                 result.exports_deleted += 1
-            except OSError:
-                pass
+
+        by_camera: dict[str, list[Any]] = {}
+        for record in records:
+            by_camera.setdefault(record.camera_id, []).append(record)
+        for camera_id, camera_records in by_camera.items():
+            limits = self.effective_camera_limits(camera_id)
+            camera_records.sort(key=lambda record: (record.start, record.export_id))
+            cutoff = now - float(limits.export_retention_hours) * 3600.0
+            survivors: list[Any] = []
+            for record in camera_records:
+                try:
+                    mtime = record.path.stat().st_mtime
+                except OSError:
+                    unlink_contained(base, f"exports/{record.export_id}.json")
+                    continue
+                if mtime >= cutoff:
+                    survivors.append(record)
+                    continue
+                if self._remove_export(base, record):
+                    result.exports_deleted += 1
+
+            if limits.max_exports is not None:
+                while len(survivors) > limits.max_exports:
+                    record = survivors.pop(0)
+                    if self._remove_export(base, record):
+                        result.exports_deleted += 1
+                    else:
+                        break
+
+            if limits.max_storage_gb is not None:
+                cap_bytes = int(limits.max_storage_gb * GIB_BYTES)
+                continuous = Path(base) / "continuous" / camera_id
+                continuous_bytes = sum(
+                    self._file_size(path) for path in self._quota_files(continuous)
+                )
+                export_bytes = sum(self._file_size(record.path) for record in survivors)
+                while survivors and continuous_bytes + export_bytes > cap_bytes:
+                    record = survivors.pop(0)
+                    size = self._file_size(record.path)
+                    if self._remove_export(base, record):
+                        result.exports_deleted += 1
+                        export_bytes = max(0, export_bytes - size)
+                    else:
+                        break
+
+        self.invalidate_camera_usage()
         return result
+
+    @staticmethod
+    def _remove_export(base: Path, record: Any) -> bool:
+        removed, _ = unlink_contained(base, f"exports/{record.export_id}.mp4")
+        if removed:
+            unlink_contained(base, f"exports/{record.export_id}.json")
+        return removed
 
     async def execute_continuous_sweep(self, target_bytes: Any = None) -> Any:
         return await self.sweep_continuous(target_bytes)
@@ -633,6 +1077,10 @@ class StorageService(StorageServicePort):
                 await self.sweep_exports()
             except Exception as exc:
                 logger.warning("Error during periodic export retention sweep: %s", exc)
+            try:
+                await self.sweep_continuous()
+            except Exception as exc:
+                logger.warning("Error during periodic continuous retention sweep: %s", exc)
             try:
                 await asyncio.sleep(self.config.cleanup_interval_seconds)
             except asyncio.CancelledError:

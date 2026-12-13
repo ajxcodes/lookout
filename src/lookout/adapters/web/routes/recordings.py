@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
+import os
 import re
 import shutil
 import time
@@ -23,12 +23,24 @@ from lookout.adapters.recording_export import ExportError, RecordingExporter
 from lookout.adapters.recordings_index import InvalidRecordingQuery, collect_segments
 from lookout.adapters.web.helpers import continuous_recording_support
 from lookout.domain.recordings import (
+    SAFE_CAMERA_ID_RE,
     SegmentSpan,
     gaps_between,
     merge_intervals,
     select_covering_spans,
 )
-from lookout.media_paths import resolve_relative_media_path
+from lookout.media_deletion import (
+    DeletePlan,
+    InvalidDeleteRequest,
+    build_delete_plan,
+    execute_delete_plan,
+)
+from lookout.media_inventory import (
+    iter_export_records,
+    read_export_manifest,
+    write_export_manifest,
+)
+from lookout.media_paths import resolve_relative_media_path, unlink_contained
 
 router = APIRouter(tags=["recordings"])
 
@@ -204,6 +216,41 @@ class ExportJob:
     updated_at: float = field(default_factory=time.time)
 
 
+class DeleteRequest(BaseModel):
+    camera_id: str
+    start: datetime
+    end: datetime
+    mode: str = "delete"
+    include_exports: bool = True
+    confirm: bool = False
+    expected_digest: str | None = None
+
+
+@dataclass
+class DeleteJob:
+    delete_id: str
+    camera_id: str
+    start: datetime
+    end: datetime
+    mode: str = "delete"
+    state: str = "running"
+    processed: int = 0
+    total: int = 0
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    updated_at: float = field(default_factory=time.time)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "delete_id": self.delete_id,
+            "state": self.state,
+            "processed": self.processed,
+            "total": self.total,
+            "result": self.result,
+            "error": self.error,
+        }
+
+
 def _segment_value(body: AttachRequest) -> str | None:
     return body.segment_path or body.segment or body.file_path or body.path
 
@@ -219,6 +266,31 @@ async def _recorder_status(request: Request) -> Any:
     status = rec.status()
     if inspect.isawaitable(status):
         status = await status
+    storage = getattr(request.app.state, "storage_service", None)
+    collector = getattr(storage, "get_camera_usages", None)
+    if callable(collector) and isinstance(status, dict):
+        try:
+            usages = collector()
+            if inspect.isawaitable(usages):
+                usages = await usages
+            for usage in usages or []:
+                entry = status.get(usage.camera_id)
+                if not isinstance(entry, dict):
+                    continue
+                usage_dict = usage.to_dict()
+                entry["over_quota"] = bool(usage_dict.get("over_quota"))
+                entry["storage"] = {
+                    "used_bytes": usage_dict.get("total_bytes"),
+                    "quota_bytes": ((usage_dict.get("forecast") or {}).get("quota_bytes")),
+                    "over_quota": usage_dict.get("over_quota"),
+                    "over_quota_classes": usage_dict.get("over_quota_classes"),
+                    "forecast_state": ((usage_dict.get("forecast") or {}).get("state")),
+                    "retention_days": (
+                        (usage_dict.get("limits") or {}).get("continuous_retention_days")
+                    ),
+                }
+        except Exception:  # noqa: BLE001 - usage telemetry is best effort
+            pass
     return status
 
 
@@ -341,8 +413,34 @@ async def _run_export(
 ) -> None:
     try:
         result = await exporter.export(job.camera_id, spans, job.start, job.end)
-        job.path = result.path
+        exports_dir = _exports_dir(request)
+        path = result.path
+        same_dir = False
+        try:
+            same_dir = path.parent.resolve() == exports_dir.resolve()
+        except (OSError, RuntimeError, ValueError):
+            same_dir = False
+        if same_dir and path.stem != job.export_id and path.suffix == ".mp4":
+            target = exports_dir / f"{job.export_id}.mp4"
+            try:
+                os.replace(path, target)
+                path = target
+            except OSError:
+                pass
+        job.path = path
         job.state = "ready"
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = int(getattr(result, "size", 0) or 0)
+        write_export_manifest(
+            exports_dir,
+            job.export_id,
+            job.camera_id,
+            job.start,
+            job.end,
+            size,
+        )
     except ExportError as exc:
         job.error = exc.detail
         job.state = "failed"
@@ -450,18 +548,21 @@ async def export_status(request: Request, export_id: str) -> Any:
     if job is None:
         candidate = _exports_dir(request) / f"{export_id}.mp4"
         if candidate.is_file():
+            record = read_export_manifest(_exports_dir(request), export_id)
             return {
                 "export_id": export_id,
                 "state": "ready",
-                "camera_id": None,
-                "start": None,
-                "end": None,
+                "camera_id": record.camera_id if record is not None else None,
+                "start": record.start.isoformat() if record is not None else None,
+                "end": record.end.isoformat() if record is not None else None,
                 "status_url": f"/api/recordings/exports/{export_id}",
                 "download_url": f"/api/recordings/exports/{export_id}/download",
                 "media_uri": f"/media/exports/{export_id}.mp4",
                 "filename": f"{export_id}.mp4",
                 "size": candidate.stat().st_size,
-                "range_seconds": None,
+                "range_seconds": (
+                    (record.end - record.start).total_seconds() if record is not None else None
+                ),
             }
         return JSONResponse(
             status_code=404,
@@ -496,14 +597,171 @@ async def export_download(request: Request, export_id: str) -> Any:
 
 
 @router.delete("/recordings/exports/{export_id}")
-async def delete_export(request: Request, export_id: str) -> dict[str, Any]:
-    job = _job_registry(request).pop(export_id, None)
-    path = job.path if job is not None and job.path is not None else None
-    if path is None:
-        path = _exports_dir(request) / f"{export_id}.mp4"
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
+async def delete_export(request: Request, export_id: str) -> Any:
+    if not _EXPORT_ID_RE.match(export_id):
+        return JSONResponse(
+            status_code=404,
+            content={"state": "expired", "detail": "Export not found or expired"},
+        )
+    _job_registry(request).pop(export_id, None)
+    base = _base_path(request)
+    unlink_contained(base, f"exports/{export_id}.mp4")
+    unlink_contained(base, f"exports/{export_id}.json")
+    storage = getattr(request.app.state, "storage_service", None)
+    invalidate = getattr(storage, "invalidate_camera_usage", None)
+    if callable(invalidate):
+        invalidate()
     return {"state": "deleted"}
+
+
+def _delete_jobs(request: Request) -> dict[str, DeleteJob]:
+    registry = getattr(request.app.state, "recording_delete_jobs", None)
+    if registry is None:
+        registry = {}
+        request.app.state.recording_delete_jobs = registry
+    return registry
+
+
+def _delete_tasks(request: Request) -> set[asyncio.Task[Any]]:
+    tasks = getattr(request.app.state, "recording_delete_tasks", None)
+    if tasks is None:
+        tasks = set()
+        request.app.state.recording_delete_tasks = tasks
+    return tasks
+
+
+async def _camera_media_references(request: Request, camera_id: str) -> list[Any]:
+    repository = getattr(request.app.state, "repository", None)
+    lister = getattr(repository, "list_camera_media_references", None)
+    if not callable(lister):
+        return []
+    try:
+        result = lister(camera_id)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception:  # noqa: BLE001 - event media is best-effort context only
+        return []
+    return list(result or [])
+
+
+async def _build_plan(
+    request: Request,
+    camera_id: str,
+    start: datetime,
+    end: datetime,
+    include_exports: bool,
+) -> DeletePlan:
+    if not SAFE_CAMERA_ID_RE.match(str(camera_id or "")):
+        raise HTTPException(status_code=400, detail="camera_id contains an unsafe path segment")
+    base = _base_path(request)
+    continuous = _continuous_config(request)
+    segment_seconds = int(getattr(continuous, "segment_seconds", 60) or 60)
+    try:
+        spans = collect_segments(base, camera_id=camera_id, segment_seconds=segment_seconds)
+    except InvalidRecordingQuery as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    records = iter_export_records(base / "exports")
+    references = await _camera_media_references(request, camera_id)
+    try:
+        return build_delete_plan(
+            base,
+            camera_id,
+            _normalise_datetime(start),
+            _normalise_datetime(end),
+            spans,
+            records,
+            event_references=references,
+            include_exports=include_exports,
+            segment_seconds=segment_seconds,
+        )
+    except InvalidDeleteRequest as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/recordings/delete/preview")
+async def preview_delete(
+    request: Request,
+    camera_id: str,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    include_exports: bool = True,
+) -> dict[str, Any]:
+    if not SAFE_CAMERA_ID_RE.match(str(camera_id or "")):
+        raise HTTPException(status_code=400, detail="camera_id contains an unsafe path segment")
+    if start is None or end is None:
+        raise HTTPException(status_code=400, detail="start and end are required")
+    plan = await _build_plan(request, camera_id, start, end, include_exports)
+    return plan.as_dict()
+
+
+async def _run_delete(request: Request, job: DeleteJob, plan: DeletePlan) -> None:
+    def _progress(processed: int, total: int) -> None:
+        job.processed = processed
+        job.total = total
+
+    try:
+        report = await asyncio.to_thread(
+            execute_delete_plan,
+            _base_path(request),
+            plan,
+            mode=cast(Any, job.mode),
+            progress=_progress,
+        )
+        job.result = report.as_dict()
+        job.state = "completed"
+    except asyncio.CancelledError:
+        job.error = "Delete cancelled"
+        job.state = "failed"
+        raise
+    except Exception as exc:  # noqa: BLE001 - background failure is surfaced to the UI
+        job.error = f"Delete failed: {exc}"
+        job.state = "failed"
+    finally:
+        job.updated_at = time.time()
+        job.processed = job.total or job.processed
+        storage = getattr(request.app.state, "storage_service", None)
+        invalidate = getattr(storage, "invalidate_camera_usage", None)
+        if callable(invalidate):
+            invalidate()
+
+
+@router.post("/recordings/delete", status_code=202)
+async def create_delete(request: Request, body: DeleteRequest) -> dict[str, Any]:
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Delete must be confirmed")
+    if body.mode not in ("delete", "archive"):
+        raise HTTPException(status_code=400, detail="mode must be 'delete' or 'archive'")
+    plan = await _build_plan(request, body.camera_id, body.start, body.end, body.include_exports)
+    if not body.expected_digest or body.expected_digest != plan.digest:
+        raise HTTPException(status_code=409, detail="recordings changed; preview again")
+    job = DeleteJob(
+        delete_id=uuid.uuid4().hex,
+        camera_id=body.camera_id,
+        start=_normalise_datetime(body.start),
+        end=_normalise_datetime(body.end),
+        mode=body.mode,
+        total=len(plan.candidates),
+    )
+    _delete_jobs(request)[job.delete_id] = job
+    task = asyncio.create_task(_run_delete(request, job, plan))
+    _delete_tasks(request).add(task)
+    task.add_done_callback(_delete_tasks(request).discard)
+    return {
+        "delete_id": job.delete_id,
+        "state": job.state,
+        "total": job.total,
+        "status_url": f"/api/recordings/delete/{job.delete_id}",
+    }
+
+
+@router.get("/recordings/delete/{delete_id}")
+async def delete_status(request: Request, delete_id: str) -> Any:
+    if not _EXPORT_ID_RE.match(delete_id):
+        return JSONResponse(status_code=404, content={"detail": "Delete job not found"})
+    job = _delete_jobs(request).get(delete_id)
+    if job is None:
+        return JSONResponse(status_code=404, content={"detail": "Delete job not found"})
+    return job.payload()
 
 
 async def _attach(request: Request, body: AttachRequest) -> Any:

@@ -525,6 +525,9 @@ class ContinuousRecorderService:
         self.on_local_candidate: Callable[[LocalCandidate], Awaitable[None]] | None = kwargs.get(
             "on_local_candidate"
         )
+        self.camera_storage_hook: Callable[[str], dict[str, Any] | None] | None = kwargs.get(
+            "camera_storage_hook"
+        )
         self.pressure_provider: Callable[[], bool] | None = kwargs.get("pressure_provider")
 
         # Optional config path for persistence (not required here).
@@ -543,6 +546,7 @@ class ContinuousRecorderService:
         self._motion_gate_signatures: dict[str, tuple[float, int, float]] = {}
         self._local_metrics: dict[str, _LocalDetectionMetrics] = {}
         self._motion_scorer = MotionScorer()
+        self._last_hook_segment: dict[str, str] = {}
         self.restart_count: int = 0
         self.backoff_seconds: int = 1
 
@@ -771,6 +775,10 @@ class ContinuousRecorderService:
             "failure_reason": None,
             "restart_count": 0,
             "backoff_seconds": 1,
+            "over_quota": False,
+            "storage": None,
+            "storage_reason": None,
+            "storage_checked_at": None,
         }
 
     def _is_ring_id(self, camera_id: str) -> bool:
@@ -852,6 +860,26 @@ class ContinuousRecorderService:
         state["last_segment_at"] = last_at
         state["segments_written"] = len(segments)
         state["bytes_written"] = total_bytes
+        self._invoke_storage_hook(camera_id, latest_str, state)
+
+    def _invoke_storage_hook(self, camera_id: str, latest_path: str, state: dict[str, Any]) -> None:
+        """Run the quota hook once when a new segment rolls for a camera."""
+        if self.camera_storage_hook is None:
+            return
+        if self._last_hook_segment.get(camera_id) == latest_path:
+            return
+        self._last_hook_segment[camera_id] = latest_path
+        try:
+            result = self.camera_storage_hook(camera_id)
+        except Exception as exc:  # noqa: BLE001 - quota telemetry is best effort
+            logger.warning("Camera storage hook failed for %s: %s", camera_id, exc)
+            return
+        if not isinstance(result, dict):
+            return
+        state["over_quota"] = bool(result.get("over_quota", False))
+        state["storage"] = result
+        state["storage_reason"] = result.get("reason")
+        state["storage_checked_at"] = result.get("checked_at")
 
     # ------------------------------------------------------------------
     # Rolling frame buffer

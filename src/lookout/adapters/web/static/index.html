@@ -829,6 +829,60 @@
             </div>
           </div>
 
+          <!-- Per-camera usage, forecast, and retention overrides -->
+          <div class="setting-group" id="storage-camera-group" style="margin-top:12px;">
+            <label class="setting-label">Per-Camera Usage &amp; Retention</label>
+            <p class="setting-desc">Continuous segments, finished exports, and protected event clips per camera.</p>
+            <p class="storage-forecast" id="storage-forecast">Retention forecast unavailable</p>
+            <table class="storage-camera-table" id="storage-camera-usage">
+              <thead>
+                <tr>
+                  <th scope="col">Camera</th>
+                  <th scope="col">Continuous</th>
+                  <th scope="col">Exports</th>
+                  <th scope="col">Event clips</th>
+                  <th scope="col">Oldest / newest</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+            <div class="storage-override-grid">
+              <div>
+                <label class="setting-desc" for="storage-override-camera">Camera</label>
+                <select class="select-control" id="storage-override-camera"></select>
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-continuous-days">Continuous days</label>
+                <input class="input-control" type="number" min="1" id="storage-override-continuous-days" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-export-hours">Export hours</label>
+                <input class="input-control" type="number" min="1" id="storage-override-export-hours" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-gb">Max GB</label>
+                <input class="input-control" type="number" min="0" step="0.1" id="storage-override-max-gb" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-segments">Max segments</label>
+                <input class="input-control" type="number" min="1" id="storage-override-max-segments" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-exports">Max exports</label>
+                <input class="input-control" type="number" min="1" id="storage-override-max-exports" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-event-clips">Max event clips</label>
+                <input class="input-control" type="number" min="1" id="storage-override-max-event-clips" placeholder="Inherit">
+              </div>
+              <div>
+                <button class="btn" id="save-camera-retention-btn" type="button">Save camera retention</button>
+              </div>
+            </div>
+            <div id="camera-retention-feedback" role="status" aria-live="polite"></div>
+          </div>
+
           <!-- Action Buttons -->
           <div style="display:flex;gap:8px;margin-top:12px;">
             <button class="btn btn-primary" id="save-storage-config-btn" type="button">Save Storage Settings</button>

@@ -1,5 +1,6 @@
 """REST API endpoints for camera discovery, snapshot serving, and WebRTC metadata."""
 
+import contextlib
 import inspect
 import logging
 import os
@@ -179,6 +180,8 @@ async def remove_camera(camera_id: str, request: Request) -> dict[str, Any]:
     if config_path:
         atomic_write_config(config, config_path)
 
+    _refresh_storage_cameras(request, config)
+
     ha_sync = getattr(request.app.state, "ha_sync", None)
     if ha_sync is not None:
         remover = getattr(ha_sync, "remove_camera", None)
@@ -303,6 +306,7 @@ async def add_camera(request: Request) -> dict[str, Any]:
         config_path = getattr(request.app.state, "config_path", None)
         if config_path:
             atomic_write_config(config, config_path)
+        _refresh_storage_cameras(request, config)
     except Exception as exc:  # noqa: BLE001 - rollback on any failure
         # Roll back streams.
         if manager is not None and isinstance(getattr(manager, "streams", None), dict):
@@ -721,6 +725,15 @@ def _get_camera(config: Any, camera_id: str) -> Any:
     return None
 
 
+def _refresh_storage_cameras(request: Request, config: Any) -> None:
+    """Keep the storage service's per-camera limits in sync with config."""
+    storage = getattr(request.app.state, "storage_service", None)
+    refresher = getattr(storage, "refresh_cameras", None)
+    if callable(refresher):
+        with contextlib.suppress(Exception):
+            refresher(getattr(config, "cameras", []) or [])
+
+
 def _manual_capture_service(request: Request) -> ManualCaptureService:
     """Build the per-request manual capture orchestrator from app state."""
     state = request.app.state
@@ -945,6 +958,8 @@ async def camera_settings(
             atomic_write_config(config, config_path)
         except Exception:  # noqa: BLE001
             pass
+
+    _refresh_storage_cameras(request, config)
 
     # Best-effort HA sync
     ha_sync = getattr(request.app.state, "ha_sync", None)

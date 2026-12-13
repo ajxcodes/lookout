@@ -9,6 +9,7 @@ from lookout.domain.histogram import EventHistogram, build_histogram
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
 from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
+from lookout.domain.storage import CameraMediaReference
 from lookout.domain.story_corrections import (
     StoryCorrectionConflict,
     StoryCorrectionCount,
@@ -62,6 +63,24 @@ class InMemoryEventRepository(EventRepositoryPort, StoryCorrectionPort):
     async def get_by_id(self, event_id: str) -> CameraEvent | None:
         """Retrieve event by ID if present."""
         return self._events.get(event_id)
+
+    async def list_camera_media_references(self, camera_id: str) -> list[CameraMediaReference]:
+        """Return this camera's media/snapshot references in timestamp order."""
+        rows = [
+            event
+            for event in self._events.values()
+            if event.camera_id == camera_id
+            and (event.media_uri is not None or event.snapshot_uri is not None)
+        ]
+        rows.sort(key=lambda event: event.timestamp)
+        return [
+            CameraMediaReference(
+                media_uri=event.media_uri,
+                snapshot_uri=event.snapshot_uri,
+                at=event.timestamp,
+            )
+            for event in rows
+        ]
 
     def _corrected_event_ids(self) -> set[str]:
         """Return the event IDs carrying at least one operator correction."""

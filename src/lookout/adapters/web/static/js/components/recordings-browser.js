@@ -12,6 +12,7 @@ import {
   formatDuration,
   gapsBetween,
   normalizeSegments,
+  summarizeDeletePlan,
   timeToIso,
   validateExportRange,
 } from "../utils/recordings.js";
@@ -39,6 +40,13 @@ function clockLabel(iso) {
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function clockValue(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export class RecordingsBrowser {
   constructor({
     container,
@@ -61,10 +69,15 @@ export class RecordingsBrowser {
     this.selectedSegmentId = null;
     this.exportJob = null;
     this.exportError = null;
+    this.deletePlan = null;
+    this.deleteJob = null;
+    this.deleteError = null;
     this._cache = new Map();
     this._seq = 0;
     this._pollTimer = null;
     this._pollCount = 0;
+    this._deletePollTimer = null;
+    this._deletePollCount = 0;
     this._submitDisabled = false;
   }
 
@@ -89,6 +102,7 @@ export class RecordingsBrowser {
     this.exportJob = null;
     this.exportError = null;
     this._stopPolling();
+    this._clearDeleteState();
     // Clear the lane synchronously so the previous camera's footage never lingers.
     if (this.onCoverageChange) this.onCoverageChange(null);
     this.reload();
@@ -102,6 +116,7 @@ export class RecordingsBrowser {
     this.exportJob = null;
     this.exportError = null;
     this._stopPolling();
+    this._clearDeleteState();
     this.reload();
   }
 
@@ -130,6 +145,7 @@ export class RecordingsBrowser {
     this.exportJob = null;
     this.exportError = null;
     this._stopPolling();
+    this._clearDeleteState();
     await this.reload();
   }
 
@@ -151,12 +167,42 @@ export class RecordingsBrowser {
     this.render();
   }
 
+  applyDeletePreview(plan) {
+    this.deletePlan = plan || null;
+    this.deleteJob = null;
+    this.deleteError = null;
+    this.render();
+  }
+
+  applyDeleteStatus(job) {
+    this.deleteJob = job || null;
+    this.render();
+  }
+
   _stopPolling() {
     if (this._pollTimer !== null && typeof globalThis.clearTimeout === "function") {
       globalThis.clearTimeout(this._pollTimer);
     }
     this._pollTimer = null;
     this._pollCount = 0;
+  }
+
+  _stopDeletePolling() {
+    if (
+      this._deletePollTimer !== null &&
+      typeof globalThis.clearTimeout === "function"
+    ) {
+      globalThis.clearTimeout(this._deletePollTimer);
+    }
+    this._deletePollTimer = null;
+    this._deletePollCount = 0;
+  }
+
+  _clearDeleteState() {
+    this._stopDeletePolling();
+    this.deletePlan = null;
+    this.deleteJob = null;
+    this.deleteError = null;
   }
 
   async reload() {
@@ -362,14 +408,14 @@ export class RecordingsBrowser {
     startInput.id = "recordings-export-start";
     startInput.className = "input-control";
     startInput.setAttribute("aria-label", "Export start time");
-    startInput.value = clockLabel(segments[0].start);
+    startInput.value = clockValue(segments[0].start);
     const endInput = document.createElement("input");
     endInput.type = "time";
     endInput.step = "1";
     endInput.id = "recordings-export-end";
     endInput.className = "input-control";
     endInput.setAttribute("aria-label", "Export end time");
-    endInput.value = clockLabel(segments[segments.length - 1].end);
+    endInput.value = clockValue(segments[segments.length - 1].end);
     const button = this._newElement("button", "btn btn-sm", "Export");
     button.type = "button";
     button.id = "recordings-export-btn";
@@ -421,6 +467,238 @@ export class RecordingsBrowser {
     return form;
   }
 
+  _renderDelete(segments) {
+    if (!this.payload || !this.cameraId) return null;
+    const block = this._newElement("div");
+    block.classList.add("recordings-delete");
+    const heading = this._newElement("p", "", "Manage media");
+    block.appendChild(heading);
+
+    const fields = this._newElement("div");
+    fields.classList.add("recordings-delete-fields");
+    const startInput = document.createElement("input");
+    startInput.type = "time";
+    startInput.step = "1";
+    startInput.id = "recordings-delete-start";
+    startInput.className = "input-control";
+    startInput.setAttribute("aria-label", "Delete range start time");
+    startInput.value = segments.length ? clockValue(segments[0].start) : "00:00:00";
+    const endInput = document.createElement("input");
+    endInput.type = "time";
+    endInput.step = "1";
+    endInput.id = "recordings-delete-end";
+    endInput.className = "input-control";
+    endInput.setAttribute("aria-label", "Delete range end time");
+    endInput.value = segments.length
+      ? clockValue(segments[segments.length - 1].end)
+      : "23:59:59";
+
+    const include = document.createElement("input");
+    include.type = "checkbox";
+    include.id = "recordings-delete-include-exports";
+    include.checked = true;
+    const includeLabel = this._newElement("label", "", "Include finished exports");
+    includeLabel.appendChild(include);
+
+    const mode = document.createElement("select");
+    mode.id = "recordings-delete-mode";
+    mode.className = "input-control";
+    mode.setAttribute("aria-label", "Delete or archive mode");
+    const deleteOption = document.createElement("option");
+    deleteOption.value = "delete";
+    deleteOption.textContent = "Delete permanently";
+    const archiveOption = document.createElement("option");
+    archiveOption.value = "archive";
+    archiveOption.textContent = "Move to trash";
+    mode.appendChild(deleteOption);
+    mode.appendChild(archiveOption);
+
+    const preview = this._newElement("button", "btn btn-sm", "Preview");
+    preview.type = "button";
+    preview.id = "recordings-delete-preview-btn";
+    preview.addEventListener("click", () =>
+      this._previewDelete(startInput.value, endInput.value, include.checked),
+    );
+    const confirm = this._newElement("button", "btn btn-sm", "Confirm");
+    confirm.type = "button";
+    confirm.id = "recordings-delete-confirm-btn";
+    confirm.disabled = !this.deletePlan || Boolean(
+      this.deleteJob && this.deleteJob.state === "running",
+    );
+    confirm.addEventListener("click", () =>
+      this._confirmDelete(mode.value),
+    );
+
+    fields.appendChild(startInput);
+    fields.appendChild(endInput);
+    fields.appendChild(includeLabel);
+    fields.appendChild(mode);
+    fields.appendChild(preview);
+    fields.appendChild(confirm);
+    block.appendChild(fields);
+
+    const summary = this._newElement("p");
+    summary.classList.add("recordings-delete-summary");
+    summary.textContent = this.deletePlan
+      ? `${this._cameraName(this.cameraId)} · ${this.day || ""} ` +
+        `${clockLabel(this.deletePlan.start)} – ${clockLabel(this.deletePlan.end)} — ` +
+        summarizeDeletePlan(this.deletePlan).text
+      : "Preview a range to see exactly what will be removed.";
+    block.appendChild(summary);
+
+    const status = this._newElement("p");
+    status.classList.add("recordings-delete-status");
+    // The status region is exposed with id="recordings-delete-status" and aria-live="polite".
+    status.id = "recordings-delete-status";
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    let message = "";
+    const job = this.deleteJob;
+    if (this.deleteError) {
+      message = this.deleteError;
+      status.classList.add("is-error");
+    } else if (job) {
+      if (job.state === "running") {
+        const verb = job.mode === "archive" ? "Moving to trash" : "Deleting";
+        message = `${verb} ${job.processed || 0} of ${job.total || 0}…`;
+      } else if (job.state === "completed") {
+        const result = job.result || {};
+        const deleted = result.deleted || {};
+        const archived = result.archived || {};
+        const skipped = (result.skipped || []).length;
+        const segmentsDone = Number(deleted.segments || archived.segments || 0);
+        const exportsDone = Number(deleted.exports || archived.exports || 0);
+        const bytes = Number(deleted.bytes || archived.bytes || 0);
+        const verb = job.mode === "archive" ? "Moved to trash" : "Deleted";
+        message =
+          `${verb} ${segmentsDone} segment(s) and ${exportsDone} export(s) ` +
+          `(${formatBytes(bytes)}), skipped ${skipped}. ` +
+          "Event clips were not touched.";
+      } else if (job.state === "failed") {
+        message = job.error || "Delete failed";
+        status.classList.add("is-error");
+      }
+    } else if (this.deletePlan) {
+      message = "Ready to confirm; press Confirm to start.";
+    }
+    status.textContent = message;
+    block.appendChild(status);
+    return block;
+  }
+
+  _deleteRangeIso(startValue, endValue) {
+    const dayStart = (this.payload && this.payload.day_start) || `${this.day}T00:00:00`;
+    const startIso = timeToIso(dayStart, startValue);
+    const endIso = timeToIso(dayStart, endValue);
+    return { startIso, endIso };
+  }
+
+  async _previewDelete(startValue, endValue, includeExports) {
+    if (!this.cameraId) return;
+    const { startIso, endIso } = this._deleteRangeIso(startValue, endValue);
+    if (!startIso || !endIso || new Date(endIso) <= new Date(startIso)) {
+      this.deleteError = "Choose a valid start and end time";
+      this.deletePlan = null;
+      this.render();
+      return;
+    }
+    this.deleteError = null;
+    this.deleteJob = null;
+    const params = new URLSearchParams({
+      camera_id: this.cameraId,
+      start: startIso,
+      end: endIso,
+      include_exports: includeExports ? "true" : "false",
+    });
+    try {
+      const response = await this.fetchImpl(
+        `/api/recordings/delete/preview?${params.toString()}`,
+      );
+      if (!response || !response.ok) {
+        this.deleteError =
+          (response ? await readErrorDetail(response) : "") ||
+          "Couldn't preview delete";
+        this.deletePlan = null;
+        this.render();
+        return;
+      }
+      this.applyDeletePreview(await response.json());
+    } catch (_error) {
+      this.deleteError = "Couldn't preview delete";
+      this.deletePlan = null;
+      this.render();
+    }
+  }
+
+  async _confirmDelete(mode) {
+    if (!this.deletePlan || !this.cameraId) return;
+    this.deleteError = null;
+    this.deleteJob = { state: "running", mode, processed: 0, total: this.deletePlan.totals ? this.deletePlan.totals.files : 0 };
+    this.render();
+    try {
+      const response = await this.fetchImpl("/api/recordings/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          camera_id: this.cameraId,
+          start: this.deletePlan.start,
+          end: this.deletePlan.end,
+          mode,
+          include_exports: Boolean(this.deletePlan.include_exports),
+          confirm: true,
+          expected_digest: this.deletePlan.digest,
+        }),
+      });
+      if (!response || !response.ok) {
+        this.deleteError =
+          (response ? await readErrorDetail(response) : "") ||
+          "Delete failed";
+        this.deleteJob = null;
+        this.render();
+        return;
+      }
+      const job = await response.json();
+      this.deleteJob = { ...job, mode };
+      this._deletePollCount = 0;
+      this.render();
+      if (job.status_url) this._scheduleDeletePoll(job.status_url);
+    } catch (_error) {
+      this.deleteError = "Delete failed";
+      this.deleteJob = null;
+      this.render();
+    }
+  }
+
+  _scheduleDeletePoll(statusUrl) {
+    if (this._deletePollCount >= 600) return;
+    if (typeof globalThis.setTimeout !== "function") return;
+    this._deletePollTimer = globalThis.setTimeout(async () => {
+      this._deletePollCount += 1;
+      try {
+        const response = await this.fetchImpl(statusUrl);
+        if (response && response.ok) {
+          const job = await response.json();
+          const mode = this.deleteJob ? this.deleteJob.mode : "delete";
+          this.deleteJob = { ...job, mode };
+          if (job && job.state === "running") {
+            this.render();
+            this._scheduleDeletePoll(statusUrl);
+            return;
+          }
+          this.render();
+          if (job && job.state === "completed") {
+            if (this.onCoverageChange) this.onCoverageChange(null);
+            await this.reload();
+          }
+          return;
+        }
+      } catch (_error) {
+        this.deleteError = "Delete failed";
+      }
+      this.render();
+    }, 1000);
+  }
+
   render() {
     if (!this.container) return;
     this.container.innerHTML = "";
@@ -437,6 +715,8 @@ export class RecordingsBrowser {
     if (segments.length > 0) wrap.appendChild(this._renderList(segments));
     const exportForm = this._renderExport(segments);
     if (exportForm) wrap.appendChild(exportForm);
+    const deleteBlock = this._renderDelete(segments);
+    if (deleteBlock) wrap.appendChild(deleteBlock);
 
     this.container.appendChild(wrap);
   }

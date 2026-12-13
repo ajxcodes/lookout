@@ -187,3 +187,49 @@ export function validateExportRange({ startMs, endMs, maxRangeSeconds }) {
   }
   return { ok: true, reason: "", seconds };
 }
+
+/** Summarize a delete preview plan with protected event-clip copy. */
+export function summarizeDeletePlan(plan) {
+  if (!plan || typeof plan !== "object") {
+    return { text: "Nothing selected", segments: 0, exports: 0, eventClips: 0 };
+  }
+  const segments = plan.segments && typeof plan.segments === "object" ? plan.segments : {};
+  const exports = plan.exports && typeof plan.exports === "object" ? plan.exports : {};
+  const eventClips = plan.event_clips && typeof plan.event_clips === "object" ? plan.event_clips : {};
+  const segmentCount = Number(segments.count) || 0;
+  const exportCount = Number(exports.count) || 0;
+  const eventCount = Number(eventClips.count) || 0;
+  const totalBytes = Number((plan.totals && plan.totals.bytes) || 0);
+  const text = `${segmentCount} segment(s) · ${formatBytes(
+    Number(segments.bytes) || 0,
+  )}, ${exportCount} export(s) · ${formatBytes(
+    Number(exports.bytes) || 0,
+  )} — ${eventCount} Event clip(s) protected`;
+  return {
+    text,
+    segments: segmentCount,
+    exports: exportCount,
+    eventClips: eventCount,
+    bytes: totalBytes,
+  };
+}
+
+/** Describe a retention forecast in operator-facing copy. */
+export function formatRetentionForecast(forecast) {
+  if (!forecast || typeof forecast !== "object") {
+    return "Retention forecast unavailable";
+  }
+  const days = Number(forecast.retention_days);
+  const state = typeof forecast.state === "string" ? forecast.state : "insufficient_data";
+  if (state === "insufficient_data") {
+    return `Retention ${Number.isFinite(days) ? `${days} day(s)` : "unknown"} · needs more media to forecast`;
+  }
+  const projected = formatBytes(Number(forecast.projected_bytes) || 0);
+  if (state === "over_quota") {
+    return `Retention ${days} day(s) · currently over quota (projected ${projected})`;
+  }
+  if (state === "quota_limited") {
+    return `Retention ${days} day(s) · quota-limited (projected ${projected})`;
+  }
+  return `Retention ${days} day(s) · projected ${projected}`;
+}
