@@ -1088,6 +1088,46 @@
     </div>
   </div>
 
+  <!-- Synchronized Multi-Camera Review Modal -->
+  <div class="modal-backdrop" id="multi-camera-modal" role="dialog" aria-modal="true" aria-labelledby="multi-camera-modal-title" hidden inert>
+    <div class="modal-box multi-camera-box">
+      <div class="modal-header">
+        <h2 id="multi-camera-modal-title">Synchronized review</h2>
+        <button class="btn" id="multi-camera-close" type="button" aria-label="Close synchronized review" title="Close synchronized review"><span aria-hidden="true">✕</span></button>
+      </div>
+      <div class="modal-body multi-camera-body">
+        <section class="multi-camera-setup" id="multi-camera-setup" aria-label="Synchronized review setup">
+          <div class="multi-camera-picker" id="multi-camera-picker" role="group" aria-label="Cameras to review"></div>
+          <div class="multi-camera-setup-row">
+            <label for="multi-camera-at">Review from</label>
+            <input class="input-control" id="multi-camera-at" type="datetime-local" step="60" aria-label="Review start time" />
+            <button class="btn btn-primary" id="multi-camera-start" type="button">Start review</button>
+          </div>
+          <p class="multi-camera-setup-status" id="multi-camera-setup-status" role="status" aria-live="polite"></p>
+        </section>
+        <section class="multi-camera-review" id="multi-camera-review" aria-label="Synchronized review" hidden>
+          <div class="multi-camera-toolbar">
+            <button class="btn btn-sm" id="multi-camera-play" type="button" aria-label="Play synchronized review">▶</button>
+            <button class="btn btn-sm" id="multi-camera-prev" type="button" aria-label="Step back 5 seconds">‹</button>
+            <button class="btn btn-sm" id="multi-camera-next" type="button" aria-label="Step forward 5 seconds">›</button>
+            <span class="multi-camera-clock" id="multi-camera-clock" aria-live="off">--:--:--</span>
+            <label for="multi-camera-audio">Audio</label>
+            <select class="input-control" id="multi-camera-audio" aria-label="Synchronized review audio source">
+              <option value="">Muted</option>
+            </select>
+          </div>
+          <div class="multi-camera-scrub" id="multi-camera-scrub" role="slider" tabindex="0" aria-label="Synchronized review position" aria-valuemin="0" aria-valuemax="1000" aria-valuenow="0" aria-valuetext="0:00">
+            <div class="multi-camera-scrub-track"></div>
+            <div class="multi-camera-scrub-playhead"></div>
+          </div>
+          <div class="multi-camera-lanes" id="multi-camera-lanes" aria-label="Camera coverage"></div>
+          <div class="multi-camera-tabs" id="multi-camera-tabs" role="tablist" aria-label="Camera panes"></div>
+          <div class="multi-camera-panes" id="multi-camera-panes" data-layout="grid" data-count="0"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
   <!-- Add Camera Modal -->
   <div class="modal-backdrop" id="add-camera-modal" role="dialog" aria-modal="true" aria-labelledby="add-camera-modal-title" hidden inert style="display:none;">
     <div class="modal-box" style="max-width:520px;">

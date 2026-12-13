@@ -53,12 +53,14 @@ export class RecordingsBrowser {
     fetchImpl = apiFetch,
     onSelectSegment = null,
     onCoverageChange = null,
+    onMultiCamera = null,
     now = () => new Date(),
   }) {
     this.container = container;
     this.fetchImpl = fetchImpl;
     this.onSelectSegment = onSelectSegment;
     this.onCoverageChange = onCoverageChange;
+    this.onMultiCamera = onMultiCamera;
     this.now = now;
     this.cameras = [];
     this.cameraId = null;
@@ -310,6 +312,16 @@ export class RecordingsBrowser {
 
     toolbar.appendChild(select);
     toolbar.appendChild(dayRow);
+
+    const multiCamera = this._newElement("button", "btn btn-sm", "Sync review");
+    multiCamera.type = "button";
+    // Stable entry-point hook for the review dialog: id="recordings-multicam-btn".
+    multiCamera.id = "recordings-multicam-btn";
+    multiCamera.setAttribute("aria-label", "Open synchronized multi-camera review");
+    multiCamera.addEventListener("click", () => {
+      if (this.onMultiCamera) this.onMultiCamera();
+    });
+    toolbar.appendChild(multiCamera);
     return toolbar;
   }
 
