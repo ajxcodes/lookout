@@ -121,17 +121,24 @@ assert.equal(mutations[1].path, "api/entities/vehicle-1/photos/ref.png");
 assert.equal(mutations[1].options.method, "DELETE");
 assert.equal(refreshCount, 2, "a successful remove must refresh the catalog");
 
-// --- Pets get the same surface; residents and things never do ------------
-const petRow = documentShim.createElement("div");
-settings._renderEntityPhotos(petRow, {
-  id: "pet-1",
-  name: "Mochi",
-  entity_type: "pet",
-  enrolled_photos: [],
+// --- Residents get the same surface; things and unknown types never do -----
+const residentRow = documentShim.createElement("div");
+settings._renderEntityPhotos(residentRow, {
+  id: "resident-1",
+  name: "Alice",
+  entity_type: "resident",
+  enrolled_photos: ["/media/entities/resident-1/face.png"],
 });
-assert.ok(petRow.querySelector(".entity-photos"), "a pet row must render the surface");
+assert.ok(residentRow.querySelector(".entity-photos"), "a resident row must render the surface");
+assert.ok(residentRow.querySelector(".face-img"), "a resident row must render its thumbnail");
+assert.ok(residentRow.querySelector(".face-img-link"), "a resident thumbnail must offer View");
+assert.ok(residentRow.querySelector(".face-card-del"), "a resident thumbnail must offer remove");
+assert.ok(
+  residentRow.querySelector("[data-entity-photo-add]"),
+  "a resident row must render an add-photo control"
+);
 
-for (const entityType of ["resident", "thing", "courier"]) {
+for (const entityType of ["thing", "courier"]) {
   const otherRow = documentShim.createElement("div");
   settings._renderEntityPhotos(otherRow, {
     id: `${entityType}-1`,

@@ -185,7 +185,7 @@ def token_violations(name: str) -> list[tuple[str, str]]:
 # (none -> flex/block), so they are frozen per file rather than blindly moved to
 # a `hidden` attribute, which would change behaviour.
 INLINE_LAYOUT_DEBT: dict[tuple[str, str], int] = {
-    ("app.js", "display"): 46,
+    ("app.js", "display"): 44,
     ("components/event-player.js", "display"): 17,
     ("components/live-player.js", "display"): 4,
     ("components/provider-auth-card.js", "display"): 8,

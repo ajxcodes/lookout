@@ -21,6 +21,7 @@
   - [Sidebar Ingress Panel](#sidebar-ingress-panel)
   - [Camera Motion Automation Blueprint](#camera-motion-automation-blueprint)
 - [Configuration Reference](#configuration-reference)
+  - [Backup & restore](#backup--restore)
 - [Troubleshooting & FAQs](#troubleshooting--faqs)
 - [Contributing & Developer Guide](#contributing--developer-guide)
 
@@ -378,8 +379,16 @@ Acoustic events are classified by a real YAMNet-style ONNX model, never by probi
 byte contents. Provision `models/yamnet.onnx` plus the AudioSet class map
 `models/yamnet_class_map.csv` (neither is committed) and install the optional runtime
 with `pip install 'lookout[ml]'` (or the equivalent `uv` extra). Relative paths are
-resolved through `LOOKOUT_MODEL_DIR`, `LOOKOUT_DATA_DIR/models`, the working
-directory, then the repository root.
+resolved through `LOOKOUT_MODEL_DIR`, `LOOKOUT_DATA_DIR/models`, the data-root
+`models` directory, the working directory, then the repository root.
+
+Operators can also provision both files from **Settings → Audio**: choose an
+`.onnx` model and its `.csv` class map, validate the pair, and upload it. The
+classifier is rebound live (no restart) and the same panel shows the active paths,
+effective capability, and last validation. Uploads are content-addressed inside
+`LOOKOUT_MODEL_DIR` (or `<data root>/models`); model weights are never committed
+to git. See [docs/audio-provisioning.md](docs/audio-provisioning.md) for the full
+validation reasons, API examples, and per-camera opt-out.
 
 ```yaml
 audio_classifier:
@@ -419,6 +428,16 @@ are preserved unchanged, and `database_path: ":memory:"` stays in memory.
 > Never use `/app/data` for storage. It is the container writable layer: a
 > `docker compose down/up`, image update, or container recreate wipes the SQLite
 > database, event clips, snapshots, and sidecar env files.
+
+### Backup & restore
+
+Lookout exports `config.yaml` and a consistent SQLite snapshot into one versioned
+archive, with secrets redacted by default. Export, inspect, and offline restore
+are CLI maintenance commands; the web UI offers export plus archive validation in
+**Settings → Storage**. Restore validates the whole archive before writing,
+creates a `backups/pre-restore-<UTC>/` backup first, and rolls back on failure.
+See [Backup & restore](docs/BACKUP_RESTORE.md) for the archive layout, the
+`INCLUDE-SECRETS` confirmation, and the supported version window.
 
 ### Upgrading from 0.8.5: move data onto `/data`
 

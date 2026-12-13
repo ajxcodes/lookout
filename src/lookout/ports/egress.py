@@ -35,6 +35,9 @@ if TYPE_CHECKING:
         ThreatLevel,
     )
     from lookout.domain.pagination import EventCursor
+    from lookout.domain.saved_searches import SavedEventSearch
+    from lookout.domain.storage import CameraMediaReference, CameraStorageUsage
+    from lookout.domain.story_corrections import StoryCorrectionCount, StoryCorrectionRecord
 
 
 @runtime_checkable
@@ -138,6 +141,7 @@ class EventRepositoryPort(Protocol):
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
         cursor: EventCursor | None = None,
+        corrected_only: bool = False,
     ) -> list[CameraEvent]:
         """Find events matching search criteria.
 
@@ -148,7 +152,8 @@ class EventRepositoryPort(Protocol):
 
         ``cursor`` selects rows strictly older than that position in the total
         ``(timestamp DESC, id DESC)`` order, so a concurrent insert at the head
-        cannot shift the page.
+        cannot shift the page. ``corrected_only`` selects events carrying at
+        least one operator story correction.
         """
         ...
 
@@ -166,6 +171,7 @@ class EventRepositoryPort(Protocol):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> int:
         """Return the number of events matching the supplied filters.
 
@@ -189,6 +195,7 @@ class EventRepositoryPort(Protocol):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> dict[str, int]:
         """Return ``camera_id -> count`` for the list predicate.
 
@@ -215,6 +222,7 @@ class EventRepositoryPort(Protocol):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> EventHistogram:
         """Return bucketed density for the list predicate inside the window.
 
@@ -234,6 +242,7 @@ class EventRepositoryPort(Protocol):
         zone_id: str | None = None,
         entity: str | None = None,
         min_threat: ThreatLevel | None = None,
+        corrected_only: bool = False,
     ) -> EventCountSummary:
         """Return one scope aggregate for the per-chip counts contract.
 
@@ -247,6 +256,96 @@ class EventRepositoryPort(Protocol):
 
     async def delete(self, event_id: str) -> bool:
         """Delete an event by ID; returns True if deleted, False if not found."""
+        ...
+
+    async def list_camera_media_references(self, camera_id: str) -> list[CameraMediaReference]:
+        """Return this camera's persisted media/snapshot references, oldest first."""
+        ...
+
+
+@runtime_checkable
+class StoryCorrectionPort(Protocol):
+    """Port for storing the operator overlay over rule-derived story actions.
+
+    Corrections are audit data keyed by event ID but deliberately independent of
+    the event row: deleting or pruning an event keeps its corrections so
+    per-camera/action tuning history survives retention.
+    """
+
+    async def save_story_correction(self, record: StoryCorrectionRecord) -> None:
+        """Persist one correction; a duplicate false mark raises a conflict."""
+        ...
+
+    async def get_story_correction(self, correction_id: str) -> StoryCorrectionRecord | None:
+        """Retrieve one correction by ID."""
+        ...
+
+    async def list_story_corrections(
+        self,
+        *,
+        event_id: str | None = None,
+        event_ids: Sequence[str] | None = None,
+        camera_id: str | None = None,
+        action: str | None = None,
+        kind: str | None = None,
+        limit: int | None = 100,
+        offset: int = 0,
+    ) -> list[StoryCorrectionRecord]:
+        """Return matching corrections, oldest first, with optional paging."""
+        ...
+
+    async def count_story_corrections(
+        self,
+        *,
+        event_id: str | None = None,
+        camera_id: str | None = None,
+        action: str | None = None,
+        kind: str | None = None,
+    ) -> int:
+        """Return the total number of corrections matching the same filters."""
+        ...
+
+    async def delete_story_correction(self, correction_id: str) -> bool:
+        """Delete a correction (undo); returns False when it never existed."""
+        ...
+
+    async def story_correction_counts(
+        self,
+        *,
+        camera_id: str | None = None,
+        action: str | None = None,
+    ) -> list[StoryCorrectionCount]:
+        """Aggregate false/missed counts per ``(camera_id, action)``."""
+        ...
+
+
+@runtime_checkable
+class SavedSearchRepositoryPort(Protocol):
+    """Port for installation-scoped named event searches.
+
+    Saved searches are viewer state, not event data: no method reads or writes
+    an event row, so diagnostics, bookmarks and retention are unaffected by
+    renaming, duplicating or deleting a search.
+    """
+
+    async def list_saved_searches(self) -> list[SavedEventSearch]:
+        """Return every saved search in case-insensitive name order."""
+        ...
+
+    async def get_saved_search(self, search_id: str) -> SavedEventSearch | None:
+        """Retrieve one saved search by ID."""
+        ...
+
+    async def create_saved_search(self, search: SavedEventSearch) -> SavedEventSearch:
+        """Persist a new search; a duplicate name raises ``DuplicateSavedSearchNameError``."""
+        ...
+
+    async def update_saved_search(self, search: SavedEventSearch) -> SavedEventSearch | None:
+        """Replace an existing search; ``None`` when the ID is unknown."""
+        ...
+
+    async def delete_saved_search(self, search_id: str) -> bool:
+        """Delete one saved search; ``False`` when it never existed."""
         ...
 
 
@@ -320,6 +419,14 @@ class StorageServicePort(Protocol):
 
     async def stop(self) -> None:
         """Stop background cleaner daemon."""
+        ...
+
+    async def get_camera_usage(self, camera_id: str, now: Any = None) -> CameraStorageUsage | None:
+        """Return one camera's storage inventory, or ``None`` when unknown."""
+        ...
+
+    async def get_camera_usages(self, now: Any = None) -> list[CameraStorageUsage]:
+        """Return every configured/observed camera's storage inventory."""
         ...
 
 

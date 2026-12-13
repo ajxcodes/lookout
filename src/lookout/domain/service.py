@@ -44,7 +44,13 @@ from lookout.domain.identity import (
     EntityIdentityEvidence,
     resident_evidence_from_matches,
 )
+from lookout.domain.match_explanation import (
+    MatchExplanation,
+    frame_match_explanation,
+    record_explanation,
+)
 from lookout.domain.models import (
+    BoundingBox,
     CameraEvent,
     DetectionMetrics,
     EventCategory,
@@ -202,6 +208,23 @@ class EventProcessingService(EventIngressPort):
             reason = status.get("reason") or "model_unavailable"
         return available, reason, status
 
+    def _camera_audio_opt_out(self, camera_id: str | None) -> bool:
+        """True only for an explicit per-camera acoustic-classification opt-out.
+
+        The global switch keeps its existing ``audio_classifier_disabled``
+        reason; only an explicit ``audio_classification_enabled is False`` on the
+        camera resolves to ``audio_disabled``.
+        """
+        if not camera_id:
+            return False
+        config = self.config
+        if config is None:
+            return False
+        for camera in getattr(config, "cameras", None) or []:
+            if str(getattr(camera, "id", "")) == str(camera_id):
+                return getattr(camera, "audio_classification_enabled", None) is False
+        return False
+
     async def _apply_audio_classification(
         self,
         metadata: dict[str, Any],
@@ -213,6 +236,7 @@ class EventProcessingService(EventIngressPort):
         record_audio: bool | None = None,
         requested_duration_seconds: float | None = None,
         provenance: list[InferenceProvenance] | None = None,
+        camera_id: str | None = None,
     ) -> tuple[EventCategory | None, str | None]:
         """Classify one bounded audio span and persist one honest audio block.
 
@@ -225,6 +249,23 @@ class EventProcessingService(EventIngressPort):
         media_duration: float | None = None
         if media_bounds is not None:
             media_duration = media_bounds.duration_seconds
+
+        if self._camera_audio_opt_out(camera_id):
+            metadata["audio_classification"] = {
+                "status": AUDIO_DISABLED,
+                "reason": "audio_disabled",
+                "source": "camera",
+                "available": False,
+                "model": model_name,
+                "pet_vocalization": False,
+                "audio_started_at": None,
+                "audio_duration_seconds": None,
+                "requested_duration_seconds": _round_seconds(requested_duration_seconds),
+                "media_duration_seconds": _round_seconds(media_duration),
+            }
+            metadata["audio_state"] = AUDIO_DISABLED
+            metadata["audio_reason"] = "audio_disabled"
+            return None, None
 
         if self.audio_classifier is None or capability_reason == "audio_classifier_disabled":
             metadata["audio_classification"] = {
@@ -416,6 +457,64 @@ class EventProcessingService(EventIngressPort):
             return float(configured)
         except (TypeError, ValueError):
             return 0.5
+
+    def _matcher_policy(self) -> tuple[float, float, float | None]:
+        """Return the matcher's (min_confidence, ambiguity_margin, photo floor)."""
+        matcher = self.entity_matcher
+        raw_min = getattr(matcher, "min_confidence", 0.6)
+        raw_margin = getattr(matcher, "ambiguity_margin", 0.1)
+        photo_matcher = getattr(matcher, "photo_matcher", None)
+        raw_photo = getattr(photo_matcher, "min_similarity", None)
+        try:
+            min_confidence = float(raw_min)
+        except (TypeError, ValueError):
+            min_confidence = 0.6
+        try:
+            ambiguity_margin = float(raw_margin)
+        except (TypeError, ValueError):
+            ambiguity_margin = 0.1
+        try:
+            photo_threshold = float(raw_photo) if raw_photo is not None else None
+        except (TypeError, ValueError):
+            photo_threshold = None
+        return min_confidence, ambiguity_margin, photo_threshold
+
+    def _match_entities(
+        self,
+        boxes: list[BoundingBox],
+        frame_bytes: bytes,
+        evidence: list[EntityIdentityEvidence],
+    ) -> tuple[
+        list[BoundingBox],
+        list[str],
+        str | None,
+        str | None,
+        str | None,
+        MatchExplanation | None,
+    ]:
+        """Match boxes through the detailed entry point when the matcher has it.
+
+        Duck-typed/stub matchers that only expose the legacy tuple method keep
+        working unchanged; their decision is simply not explained.
+        """
+        matcher = self.entity_matcher
+        detailed = getattr(matcher, "match_entities_detailed", None)
+        if callable(detailed):
+            result = detailed(boxes, frame_bytes=frame_bytes, evidence=evidence)
+            return (
+                result.annotated_boxes,
+                result.matched_names,
+                result.resident_id,
+                result.pet_id,
+                result.vehicle_id,
+                result.explanation,
+            )
+        annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
+            boxes,
+            frame_bytes=frame_bytes,
+            evidence=evidence,
+        )
+        return annotated, names, resident_id, pet_id, vehicle_id, None
 
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
@@ -696,14 +795,13 @@ class EventProcessingService(EventIngressPort):
                         r_id,
                         p_id,
                         v_id,
-                    ) = self.entity_matcher.match_entities_for_boxes(
-                        boxes,
-                        frame_bytes=image_bytes,
-                        evidence=identity_evidence,
-                    )
+                        explanation,
+                    ) = self._match_entities(boxes, image_bytes, identity_evidence)
                     metrics.bounding_boxes = ann_boxes
                     matched_entities = list(m_names)
                     metrics.tracked_entities = list(m_names)
+                    if explanation is not None:
+                        record_explanation(metadata, explanation)
                     if r_id:
                         resident_id = r_id
                     if p_id:
@@ -754,6 +852,30 @@ class EventProcessingService(EventIngressPort):
                 if display_name is not None and display_name not in matched_entities:
                     matched_entities.append(display_name)
 
+                # The face-only fallback applies a name with no detection box.
+                # Explain that decision from the same evidence and policy without
+                # fabricating a box.
+                frame_evidence = any(
+                    item.entity_type == "resident" and item.entity_id == best_face
+                    for item in identity_evidence
+                )
+                boxed = any(box.entity_id == best_face for box in (metrics.bounding_boxes or []))
+                if frame_evidence and not boxed:
+                    policy_min, policy_margin, photo_floor = self._matcher_policy()
+                    record_explanation(
+                        metadata,
+                        frame_match_explanation(
+                            identity_evidence,
+                            entity_type="resident",
+                            entity_id=best_face,
+                            entity_name=display_name,
+                            label="person",
+                            min_confidence=policy_min,
+                            ambiguity_margin=policy_margin,
+                            photo_threshold=photo_floor,
+                        ),
+                    )
+
             if self.audio_classifier is not None and audio_bytes:
                 wav_duration = wav_duration_seconds(audio_bytes)
                 if wav_duration is not None and wav_duration > 0:
@@ -785,6 +907,7 @@ class EventProcessingService(EventIngressPort):
                     span=audio_span,
                     window=audio_window,
                     provenance=provenance,
+                    camera_id=camera_id,
                 )
                 if audio_category is not None and self._is_unresolved(category):
                     category = audio_category
@@ -1102,8 +1225,8 @@ class EventProcessingService(EventIngressPort):
         )
 
         capability_ok, _capability_reason, _capability = self._audio_capability()
-        if not capability_ok:
-            # Nothing could classify the bytes, so never run ffmpeg extraction.
+        if not capability_ok or self._camera_audio_opt_out(event.camera_id):
+            # Nothing may classify the bytes, so never run ffmpeg extraction.
             await self._apply_audio_classification(
                 event.metadata,
                 audio_bytes=None,
@@ -1111,6 +1234,7 @@ class EventProcessingService(EventIngressPort):
                 window=analysis_window,
                 media_bounds=media_bounds,
                 requested_duration_seconds=requested_seconds,
+                camera_id=event.camera_id,
             )
         else:
             extract_offset = 0.0
@@ -1195,6 +1319,7 @@ class EventProcessingService(EventIngressPort):
                 media_bounds=media_bounds,
                 requested_duration_seconds=requested_seconds,
                 provenance=event.provenance,
+                camera_id=event.camera_id,
             )
             classification = event.metadata.get("audio_classification")
             label = classification.get("label") if isinstance(classification, dict) else None

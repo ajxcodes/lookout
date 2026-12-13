@@ -139,6 +139,9 @@ _ACTION_ORDER = {
     "leaves": 7,
 }
 
+#: Public action vocabulary shared with the operator-correction overlay and UI.
+STORY_ACTION_KEYS: tuple[str, ...] = tuple(_ACTION_ORDER)
+
 
 def _utc(value: datetime) -> datetime:
     if value.tzinfo is None:

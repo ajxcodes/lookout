@@ -2,6 +2,7 @@
  * Recorded event video player and dedicated snapshot card presentation component.
  */
 import { resolveUrl } from "../utils/url.js";
+import { apiFetch } from "../utils/api.js";
 import {
   eventTimeWithLocalHint,
   formatInDisplayZone,
@@ -16,6 +17,22 @@ import {
   syncStoryPlayback,
 } from "./story.js";
 import { humanizeCategory } from "./categories.js";
+import { downloadFilename } from "../utils/playback-source.js";
+import {
+  CORRECTION_ACTIONS,
+  buildFalseCorrectionPayload,
+  buildMissedCorrectionPayload,
+  offsetToIso,
+  renderCorrectionList,
+} from "../utils/story-corrections.js";
+import {
+  matchedReferenceState,
+  renderMatchedReferences,
+} from "../utils/matched-reference.js";
+import {
+  matchExplanationState,
+  renderMatchExplanation,
+} from "../utils/match-explanation.js";
 
 export class EventPlayer {
   constructor({
@@ -26,10 +43,13 @@ export class EventPlayer {
     snapshotMetaElement,
     videoControlsElement,
     snapshotControlsElement,
+    controller = null,
     onTimeUpdate,
     onEnded,
+    onOpenCatalog = null,
   }) {
     this.video = videoElement;
+    this.controller = controller;
     this.videoContainer = this.video
       ? this.video.closest(".video-container")
       : document.querySelector(".video-container");
@@ -41,6 +61,7 @@ export class EventPlayer {
     this.snapshotControls = snapshotControlsElement || document.getElementById("snapshot-playback-controls");
     this.onTimeUpdate = onTimeUpdate;
     this.onEnded = onEnded;
+    this.onOpenCatalog = onOpenCatalog;
     this.currentSpeed = 1.0;
     this.isLooping = false;
     this.currentEvent = null;
@@ -51,8 +72,22 @@ export class EventPlayer {
     this.storyStatus = document.getElementById("player-story-status");
     this.storyEmpty = document.getElementById("player-story-empty");
     this.storyClose = document.getElementById("player-story-close");
+    this.storyReference = document.getElementById("player-story-reference");
+    this.storyCorrectionsList = document.getElementById("player-story-corrections-list");
+    this.storyCorrectionForm = document.getElementById("player-story-correction-form");
+    this.storyExpectedAction = document.getElementById("player-story-expected-action");
+    this.storyOffset = document.getElementById("player-story-offset");
+    this.storyNoteInput = document.getElementById("player-story-note");
+    this.storyReviewerInput = document.getElementById("player-story-reviewer");
+    this.storyCorrectionStatus = document.getElementById("player-story-correction-status");
+    this.aiDetailsReference = document.getElementById("ai-details-reference");
+    this.aiDetailsExplanation = document.getElementById("ai-details-match-explanation");
+    this.storyExplanation = document.getElementById("player-story-match-explanation");
     this.storyModel = null;
     this._storyOpen = false;
+    this._lastCorrectionId = null;
+    this._populateCorrectionActions();
+    this._restoreReviewer();
 
     this.bindEvents();
     this.initLightbox();
@@ -114,6 +149,233 @@ export class EventPlayer {
         this.setStoryOpen(false, { focus: true });
       });
     }
+    if (this.storyCorrectionForm) {
+      this.storyCorrectionForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void this.reportMissedAction();
+      });
+    }
+    if (this.storyReviewerInput) {
+      this.storyReviewerInput.addEventListener("change", () => this._rememberReviewer());
+    }
+  }
+
+  /** Fill the missed-action select from the shared story action vocabulary. */
+  _populateCorrectionActions() {
+    if (!this.storyExpectedAction || typeof document.createElement !== "function") return;
+    this.storyExpectedAction.innerHTML = "";
+    CORRECTION_ACTIONS.forEach((action) => {
+      const option = document.createElement("option");
+      option.value = action;
+      option.textContent = action;
+      this.storyExpectedAction.appendChild(option);
+    });
+  }
+
+  _restoreReviewer() {
+    if (!this.storyReviewerInput) return;
+    let stored = "";
+    try {
+      stored = localStorage?.getItem("lookout_story_correction_reviewer") || "";
+    } catch (_error) {
+      stored = "";
+    }
+    if (stored) this.storyReviewerInput.value = stored;
+  }
+
+  _rememberReviewer() {
+    if (!this.storyReviewerInput) return;
+    try {
+      localStorage?.setItem(
+        "lookout_story_correction_reviewer",
+        String(this.storyReviewerInput.value || "")
+      );
+    } catch (_error) {
+      // Storage can be disabled; the in-memory field still works.
+    }
+  }
+
+  _reviewerValue() {
+    return this.storyReviewerInput ? String(this.storyReviewerInput.value || "") : "";
+  }
+
+  _noteValue() {
+    return this.storyNoteInput ? String(this.storyNoteInput.value || "") : "";
+  }
+
+  _clearNote() {
+    if (this.storyNoteInput) this.storyNoteInput.value = "";
+  }
+
+  /** Announce a disposition through the panel's polite live region. */
+  _announceCorrection(message) {
+    if (this.storyCorrectionStatus) this.storyCorrectionStatus.textContent = message;
+  }
+
+  _correctionEndpoint(eventId) {
+    // apiFetch resolves the relative path once, so ingress base paths are not
+    // applied twice.
+    return `/api/events/${encodeURIComponent(eventId)}/story-corrections`;
+  }
+
+  /** Replace the in-memory event with the server's corrected overlay. */
+  _applyCorrectionOverlay(payload) {
+    if (!this.currentEvent || !payload) return;
+    if (payload.story) {
+      this.currentEvent.story = payload.story;
+      if (this.currentEvent.metadata && typeof this.currentEvent.metadata === "object") {
+        this.currentEvent.metadata.story = payload.story;
+      }
+    }
+    if (Array.isArray(payload.story_corrections)) {
+      this.currentEvent.story_corrections = payload.story_corrections;
+    }
+    this.renderStory(this.currentEvent);
+  }
+
+  _focusCorrectionControl(selector) {
+    if (!this.storyTimeline || typeof this.storyTimeline.querySelector !== "function") return;
+    const target = selector ? this.storyTimeline.querySelector(selector) : null;
+    if (target && typeof target.focus === "function") target.focus();
+  }
+
+  /** Mark one stored action false (AC1); undo is offered on the same row. */
+  async markActionFalse(index) {
+    if (!this.currentEvent || !this.storyModel) return null;
+    const action = this.storyModel.actions[index];
+    if (!action) return null;
+    const payload = buildFalseCorrectionPayload(action, {
+      note: this._noteValue(),
+      reviewer: this._reviewerValue(),
+    });
+    this._rememberReviewer();
+    try {
+      const response = await apiFetch(this._correctionEndpoint(this.currentEvent.id), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        this._announceCorrection(`Could not mark ${action.action} false.`);
+        return null;
+      }
+      const data = await response.json();
+      this._lastCorrectionId = data.correction ? String(data.correction.id || "") : null;
+      this._applyCorrectionOverlay(data);
+      this._clearNote();
+      this._focusCorrectionControl(
+        this._lastCorrectionId
+          ? `.player-story-undo[data-correction-id="${this._lastCorrectionId}"]`
+          : null
+      );
+      this._announceCorrection(
+        `Marked ${action.action} false. Undo is available on the same row.`
+      );
+      return data;
+    } catch (error) {
+      this._announceCorrection(`Could not mark ${action.action} false.`);
+      return null;
+    }
+  }
+
+  /** Report an action the model missed (AC2) without inventing a track. */
+  async reportMissedAction() {
+    if (!this.currentEvent || !this.storyModel) return null;
+    const expectedAction = this.storyExpectedAction
+      ? String(this.storyExpectedAction.value || "")
+      : "";
+    const origin =
+      this.storyModel.originSeconds !== null
+        ? this.storyModel.originSeconds * 1000
+        : this.currentEvent.timestamp;
+    const offset = this.storyOffset ? Number(this.storyOffset.value) : NaN;
+    const at =
+      Number.isFinite(offset) && offset >= 0
+        ? offsetToIso(origin, offset)
+        : this.currentEvent.timestamp
+        ? new Date(this.currentEvent.timestamp).toISOString()
+        : null;
+    if (!expectedAction || !at) {
+      this._announceCorrection("Choose an expected action and a clip offset first.");
+      return null;
+    }
+    const payload = buildMissedCorrectionPayload({
+      expectedAction,
+      at,
+      note: this._noteValue(),
+      reviewer: this._reviewerValue(),
+    });
+    this._rememberReviewer();
+    try {
+      const response = await apiFetch(this._correctionEndpoint(this.currentEvent.id), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        this._announceCorrection(`Could not record the missed ${expectedAction} action.`);
+        return null;
+      }
+      const data = await response.json();
+      this._lastCorrectionId = data.correction ? String(data.correction.id || "") : null;
+      this._applyCorrectionOverlay(data);
+      this._clearNote();
+      this._focusCorrectionControl(
+        this._lastCorrectionId
+          ? `.player-story-undo[data-correction-id="${this._lastCorrectionId}"]`
+          : null
+      );
+      this._announceCorrection(
+        `Recorded a missed ${expectedAction} action. No track was created.`
+      );
+      return data;
+    } catch (error) {
+      this._announceCorrection(`Could not record the missed ${expectedAction} action.`);
+      return null;
+    }
+  }
+
+  /** Undo one correction and restore the unmarked row. */
+  async undoStoryCorrection(correctionId, index = null) {
+    if (!this.currentEvent || !correctionId) return null;
+    try {
+      const response = await apiFetch(
+        `/api/story-corrections/${encodeURIComponent(correctionId)}`,
+        { method: "DELETE" }
+      );
+      if (!response.ok) {
+        this._announceCorrection("Could not undo the correction.");
+        return null;
+      }
+      const data = await response.json();
+      this._applyCorrectionOverlay(data);
+      if (Number.isInteger(index) && index >= 0) {
+        this._focusCorrectionControl(`.player-story-false[data-story-index="${index}"]`);
+      }
+      this._announceCorrection("Correction undone. The action is no longer marked.");
+      return data;
+    } catch (error) {
+      this._announceCorrection("Could not undo the correction.");
+      return null;
+    }
+  }
+
+  /**
+   * Map an audit-list correction to its projected story row so focus lands on
+   * the restored row, not on the audit list's own index (which can differ).
+   * A missed row is removed on undo, so it has no restored row to focus.
+   */
+  _storyRowIndexForCorrection(correctionId) {
+    if (!this.storyModel || !Array.isArray(this.storyModel.actions)) return null;
+    const index = this.storyModel.actions.findIndex(
+      (action) =>
+        action &&
+        action.correction &&
+        String(action.correction.id || "") === String(correctionId)
+    );
+    if (index < 0) return null;
+    const correction = this.storyModel.actions[index].correction;
+    return correction && correction.kind === "missed" ? null : index;
   }
 
   /** Render the player-owned story panel for the loaded event. */
@@ -124,12 +386,21 @@ export class EventPlayer {
     if (!story) {
       if (this.storyButton) this.storyButton.hidden = true;
       if (this.storySummary) this.storySummary.textContent = "";
+      if (this.storyReference) {
+        this.storyReference.innerHTML = "";
+      }
+      if (this.storyExplanation) {
+        this.storyExplanation.innerHTML = "";
+        this.storyExplanation.hidden = true;
+      }
       if (this.storyTimeline) {
         this.storyTimeline.innerHTML = "";
         delete this.storyTimeline.dataset.storyActiveIndex;
       }
+      if (this.storyCorrectionsList) this.storyCorrectionsList.innerHTML = "";
       if (this.storyEmpty) this.storyEmpty.hidden = true;
       if (this.storyStatus) this.storyStatus.textContent = "";
+      if (this.storyCorrectionStatus) this.storyCorrectionStatus.textContent = "";
       this.setStoryOpen(false);
       return;
     }
@@ -139,11 +410,53 @@ export class EventPlayer {
       this.storySummary.textContent = this.storyModel.summary || "What happened";
     }
     const rowCount = this.storyTimeline
-      ? renderStoryPlaybackInto(this.storyTimeline, this.storyModel)
+      ? renderStoryPlaybackInto(this.storyTimeline, this.storyModel, {
+          eventId: eventItem.id,
+          onFalse: (index) => this.markActionFalse(index),
+          onUndo: (correctionId, index) => this.undoStoryCorrection(correctionId, index),
+        })
       : 0;
+    if (this.storyCorrectionsList) {
+      renderCorrectionList(this.storyCorrectionsList, eventItem.story_corrections || [], {
+        onUndo: (correctionId) =>
+          this.undoStoryCorrection(
+            correctionId,
+            this._storyRowIndexForCorrection(correctionId)
+          ),
+      });
+    }
     if (this.storyEmpty) this.storyEmpty.hidden = rowCount > 0;
     if (this.storyStatus) this.storyStatus.textContent = "";
+    if (this.storyReference) {
+      renderMatchedReferences(this.storyReference, eventItem);
+    }
+    if (this.storyExplanation) {
+      renderMatchExplanation(
+        this.storyExplanation,
+        eventItem,
+        this._explanationOptions(eventItem)
+      );
+    }
     this.updateStoryPlayback(this.isSnapshotOnly() ? null : this.video?.currentTime ?? 0);
+  }
+
+  /** First un-corrected story action whose entity equals the matched name. */
+  _matchedActionIndex(entityName) {
+    if (!entityName || !this.storyModel || !Array.isArray(this.storyModel.actions)) {
+      return null;
+    }
+    const index = this.storyModel.actions.findIndex(
+      (action) => action && action.entity === entityName && !action.correction
+    );
+    return index >= 0 ? index : null;
+  }
+
+  _explanationOptions(eventItem) {
+    return {
+      correctionIndexFor: (entityName) => this._matchedActionIndex(entityName),
+      onCorrectMatch: (index) => this.markActionFalse(index),
+      onOpenCatalog: this.onOpenCatalog || undefined,
+    };
   }
 
   /** Open/close the story panel; focus moves in on open and back on close. */
@@ -180,10 +493,16 @@ export class EventPlayer {
       this.videoContainer.classList.remove("snapshot-only");
     }
     if (this.video) {
-      this.video.pause();
-      this.video.style.display = "none";
-      this.video.removeAttribute("src");
-      this.video.load();
+      if (this.controller) {
+        this.controller.clearRecorded();
+      } else {
+        this.video.pause();
+        this.video.removeAttribute("src");
+        this.video.load();
+      }
+      if (!this.controller || !this.controller.isLive()) {
+        this.video.style.display = "none";
+      }
     }
     if (this.snapshotCard) {
       this.snapshotCard.style.display = "none";
@@ -200,8 +519,14 @@ export class EventPlayer {
       this.storyTimeline.innerHTML = "";
       delete this.storyTimeline.dataset.storyActiveIndex;
     }
+    if (this.storyCorrectionsList) this.storyCorrectionsList.innerHTML = "";
     if (this.storyEmpty) this.storyEmpty.hidden = true;
     if (this.storyStatus) this.storyStatus.textContent = "";
+    if (this.storyCorrectionStatus) this.storyCorrectionStatus.textContent = "";
+    if (this.storyExplanation) {
+      this.storyExplanation.innerHTML = "";
+      this.storyExplanation.hidden = true;
+    }
     this.currentEvent = null;
   }
 
@@ -334,6 +659,10 @@ export class EventPlayer {
     this.video.src = resolveUrl(videoUrl);
     this.video.playbackRate = this.currentSpeed;
     this.video.loop = this.isLooping;
+    if (this.controller) {
+      this.controller.setDownloadTarget(resolveUrl(videoUrl), downloadFilename(eventItem));
+      this.controller.bindRecorded({ durationSeconds: eventItem.duration_seconds });
+    }
 
     this.video.onerror = () => {
       console.warn("Video failed to load/decode, falling back to snapshot card");
@@ -352,22 +681,15 @@ export class EventPlayer {
 
   setSpeed(speed) {
     this.currentSpeed = speed;
-    if (this.video) {
-      this.video.playbackRate = speed;
-    }
+    this.controller.setSpeed(speed);
   }
 
   setPaused(paused) {
-    if (!this.video) return;
-    if (paused) {
-      this.video.pause();
-    } else if (this.video.src) {
-      this.video.play().catch(() => {});
-    }
+    this.controller.setPaused(paused);
   }
 
   setMuted(muted) {
-    if (this.video) this.video.muted = Boolean(muted);
+    this.controller.setMuted(muted);
   }
 
   isSnapshotOnly() {
@@ -384,23 +706,12 @@ export class EventPlayer {
   }
 
   toggleLoop() {
-    this.isLooping = !this.isLooping;
-    if (this.video) {
-      this.video.loop = this.isLooping;
-    }
+    this.isLooping = this.controller.toggleLoop() || false;
     return this.isLooping;
   }
 
   downloadCurrent() {
-    if (!this.currentEvent) return;
-    const url = this.video ? this.video.src : null;
-    if (!url) return;
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${this.currentEvent.camera_id}_${this.currentEvent.id}.mp4`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    this.controller.download();
   }
 
   downloadSnapshot() {
@@ -516,11 +827,52 @@ export class EventPlayer {
   }
 
   updateAiDetailsCard(eventItem) {
-    updateAiDetailsCard(eventItem);
+    updateAiDetailsCard(eventItem, this._explanationOptions(eventItem));
   }
 }
 
-export function updateAiDetailsCard(eventItem) {
+/**
+ * Lazily fetch a computed detail payload when the event item came from SSE or
+ * manual capture and therefore lacks ``matched_references``/``match_explanation``.
+ * A computed empty array/value never triggers a fetch, so this cannot loop.
+ */
+export function refreshMatchedReferences(eventItem, options = {}) {
+  if (!eventItem) {
+    return Promise.resolve(eventItem);
+  }
+  const needsReferences = matchedReferenceState(eventItem) === "unknown";
+  const needsExplanation = matchExplanationState(eventItem) === "absent";
+  if (!needsReferences && !needsExplanation) {
+    return Promise.resolve(eventItem);
+  }
+  if (typeof fetch !== "function" || !eventItem.id) {
+    return Promise.resolve(eventItem);
+  }
+  const url = resolveUrl(`/api/events/${encodeURIComponent(eventItem.id)}`);
+  return fetch(url)
+    .then((response) => (response && response.ok ? response.json() : null))
+    .then((detail) => {
+      if (!detail) return eventItem;
+      if (Array.isArray(detail.matched_references)) {
+        eventItem.matched_references = detail.matched_references;
+      }
+      if ("match_explanation" in detail) {
+        eventItem.match_explanation = detail.match_explanation;
+      }
+      const aiReference = document.getElementById("ai-details-reference");
+      if (aiReference) renderMatchedReferences(aiReference, eventItem);
+      const storyReference = document.getElementById("player-story-reference");
+      if (storyReference) renderMatchedReferences(storyReference, eventItem);
+      const aiExplanation = document.getElementById("ai-details-match-explanation");
+      if (aiExplanation) renderMatchExplanation(aiExplanation, eventItem, options);
+      const storyExplanation = document.getElementById("player-story-match-explanation");
+      if (storyExplanation) renderMatchExplanation(storyExplanation, eventItem, options);
+      return eventItem;
+    })
+    .catch(() => eventItem);
+}
+
+export function updateAiDetailsCard(eventItem, options = {}) {
   const card = document.getElementById("focus-ai-details-card");
   if (!card) return;
   if (!eventItem) {
@@ -713,4 +1065,17 @@ export function updateAiDetailsCard(eventItem) {
   // 6. Structured Pass 2 story ("What happened")
   const storyBlock = document.getElementById("ai-story-block");
   renderStoryInto(storyBlock, storyFromEvent(eventItem));
+
+  // 7. Matched reference photo (or an explicit unknown/no-reference state)
+  const referenceEl = document.getElementById("ai-details-reference");
+  if (referenceEl) {
+    renderMatchedReferences(referenceEl, eventItem);
+  }
+
+  // 8. Read-only match explanation ("Why this match")
+  const explanationEl = document.getElementById("ai-details-match-explanation");
+  if (explanationEl) {
+    renderMatchExplanation(explanationEl, eventItem, options);
+  }
+  void refreshMatchedReferences(eventItem, options);
 }

@@ -1,7 +1,7 @@
 """In-memory event repository implementation."""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from lookout.domain.event_filters import EventCountSummary
@@ -9,7 +9,21 @@ from lookout.domain.histogram import EventHistogram, build_histogram
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
 from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
-from lookout.ports.egress import EventRepositoryPort
+from lookout.domain.storage import CameraMediaReference
+from lookout.domain.story_corrections import (
+    StoryCorrectionConflict,
+    StoryCorrectionCount,
+    StoryCorrectionRecord,
+    summarize_correction_counts,
+)
+from lookout.ports.egress import EventRepositoryPort, StoryCorrectionPort
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Return a datetime as an aware UTC instant."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _metadata_matches(event: CameraEvent, metadata_kinds: Sequence[str]) -> bool:
@@ -21,11 +35,12 @@ def _metadata_matches(event: CameraEvent, metadata_kinds: Sequence[str]) -> bool
     return kind in kinds or trigger in kinds
 
 
-class InMemoryEventRepository(EventRepositoryPort):
+class InMemoryEventRepository(EventRepositoryPort, StoryCorrectionPort):
     """In-memory dictionary-backed event repository for testing."""
 
     def __init__(self) -> None:
         self._events: dict[str, CameraEvent] = {}
+        self._story_corrections: dict[str, StoryCorrectionRecord] = {}
 
     async def save(self, event: CameraEvent) -> None:
         """Persist event in memory dictionary, canonicalizing native replays."""
@@ -49,6 +64,28 @@ class InMemoryEventRepository(EventRepositoryPort):
         """Retrieve event by ID if present."""
         return self._events.get(event_id)
 
+    async def list_camera_media_references(self, camera_id: str) -> list[CameraMediaReference]:
+        """Return this camera's media/snapshot references in timestamp order."""
+        rows = [
+            event
+            for event in self._events.values()
+            if event.camera_id == camera_id
+            and (event.media_uri is not None or event.snapshot_uri is not None)
+        ]
+        rows.sort(key=lambda event: event.timestamp)
+        return [
+            CameraMediaReference(
+                media_uri=event.media_uri,
+                snapshot_uri=event.snapshot_uri,
+                at=event.timestamp,
+            )
+            for event in rows
+        ]
+
+    def _corrected_event_ids(self) -> set[str]:
+        """Return the event IDs carrying at least one operator correction."""
+        return {record.event_id for record in self._story_corrections.values()}
+
     def _matches(
         self,
         event: CameraEvent,
@@ -65,8 +102,11 @@ class InMemoryEventRepository(EventRepositoryPort):
         zone_id: str | None = None,
         entity: str | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> bool:
         """Shared matcher so ``find`` and ``count`` cannot drift."""
+        if corrected_only and event.id not in self._corrected_event_ids():
+            return False
         if camera_id is not None and event.camera_id != camera_id:
             return False
         if camera_ids and event.camera_id not in camera_ids:
@@ -132,6 +172,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
         cursor: EventCursor | None = None,
+        corrected_only: bool = False,
     ) -> list[CameraEvent]:
         """Find matching events with filtering and pagination."""
         results = [
@@ -151,6 +192,7 @@ class InMemoryEventRepository(EventRepositoryPort):
                 zone_id=zone_id,
                 entity=entity,
                 metadata_kinds=metadata_kinds,
+                corrected_only=corrected_only,
             )
         ]
 
@@ -180,6 +222,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> int:
         """Return the number of stored events matching the supplied filters."""
         return sum(
@@ -199,6 +242,7 @@ class InMemoryEventRepository(EventRepositoryPort):
                 zone_id=zone_id,
                 entity=entity,
                 metadata_kinds=metadata_kinds,
+                corrected_only=corrected_only,
             )
         )
 
@@ -216,6 +260,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> dict[str, int]:
         """Return ``camera_id -> count`` for the same predicate as ``find``/``count``."""
         counts: dict[str, int] = {}
@@ -234,6 +279,7 @@ class InMemoryEventRepository(EventRepositoryPort):
                 zone_id=zone_id,
                 entity=entity,
                 metadata_kinds=metadata_kinds,
+                corrected_only=corrected_only,
             ):
                 continue
             counts[event.camera_id] = counts.get(event.camera_id, 0) + 1
@@ -255,6 +301,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> EventHistogram:
         """Bucket the matched window's timestamps through the shared helper."""
         timestamps = [
@@ -274,6 +321,7 @@ class InMemoryEventRepository(EventRepositoryPort):
                 zone_id=zone_id,
                 entity=entity,
                 metadata_kinds=metadata_kinds,
+                corrected_only=corrected_only,
             )
         ]
         return build_histogram(timestamps, start_time, end_time, bucket_count)
@@ -288,6 +336,7 @@ class InMemoryEventRepository(EventRepositoryPort):
         zone_id: str | None = None,
         entity: str | None = None,
         min_threat: ThreatLevel | None = None,
+        corrected_only: bool = False,
     ) -> EventCountSummary:
         """Tally the same scope matcher into the per-chip counts contract."""
         by_category: dict[EventCategory, int] = {}
@@ -305,6 +354,7 @@ class InMemoryEventRepository(EventRepositoryPort):
                 zone_id=zone_id,
                 entity=entity,
                 min_threat=min_threat,
+                corrected_only=corrected_only,
             ):
                 continue
             total += 1
@@ -328,6 +378,89 @@ class InMemoryEventRepository(EventRepositoryPort):
             del self._events[event_id]
             return True
         return False
+
+    # StoryCorrectionPort implementation
+    async def save_story_correction(self, record: StoryCorrectionRecord) -> None:
+        """Persist one correction; a duplicate false mark raises a conflict."""
+        if record.kind == "false":
+            for stored in self._story_corrections.values():
+                if (
+                    stored.kind == "false"
+                    and stored.event_id == record.event_id
+                    and stored.action == record.action
+                    and stored.track_id == record.track_id
+                    and _as_utc(stored.at) == _as_utc(record.at)
+                ):
+                    raise StoryCorrectionConflict("That action is already marked false")
+        self._story_corrections[record.id] = record
+
+    async def get_story_correction(self, correction_id: str) -> StoryCorrectionRecord | None:
+        """Retrieve one correction by ID."""
+        return self._story_corrections.get(correction_id)
+
+    async def list_story_corrections(
+        self,
+        *,
+        event_id: str | None = None,
+        event_ids: Sequence[str] | None = None,
+        camera_id: str | None = None,
+        action: str | None = None,
+        kind: str | None = None,
+        limit: int | None = 100,
+        offset: int = 0,
+    ) -> list[StoryCorrectionRecord]:
+        """Return matching corrections oldest first."""
+        wanted_ids = set(event_ids) if event_ids is not None else None
+        records = [
+            record
+            for record in self._story_corrections.values()
+            if (event_id is None or record.event_id == event_id)
+            and (wanted_ids is None or record.event_id in wanted_ids)
+            and (camera_id is None or record.camera_id == camera_id)
+            and (action is None or record.action == action)
+            and (kind is None or record.kind == kind)
+        ]
+        records.sort(key=lambda record: (_as_utc(record.created_at), record.id))
+        if limit is not None:
+            return records[offset : offset + limit]
+        return records[offset:]
+
+    async def count_story_corrections(
+        self,
+        *,
+        event_id: str | None = None,
+        camera_id: str | None = None,
+        action: str | None = None,
+        kind: str | None = None,
+    ) -> int:
+        """Return the total number of corrections matching the same filters."""
+        return sum(
+            1
+            for record in self._story_corrections.values()
+            if (event_id is None or record.event_id == event_id)
+            and (camera_id is None or record.camera_id == camera_id)
+            and (action is None or record.action == action)
+            and (kind is None or record.kind == kind)
+        )
+
+    async def delete_story_correction(self, correction_id: str) -> bool:
+        """Delete a correction (undo); returns False when it never existed."""
+        return self._story_corrections.pop(correction_id, None) is not None
+
+    async def story_correction_counts(
+        self,
+        *,
+        camera_id: str | None = None,
+        action: str | None = None,
+    ) -> list[StoryCorrectionCount]:
+        """Aggregate false/missed counts per ``(camera_id, action)``."""
+        records = [
+            record
+            for record in self._story_corrections.values()
+            if (camera_id is None or record.camera_id == camera_id)
+            and (action is None or record.action == action)
+        ]
+        return summarize_correction_counts(records)
 
     async def migrate_event_media(
         self,

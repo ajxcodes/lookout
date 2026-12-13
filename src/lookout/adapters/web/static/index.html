@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <base href="/">
   <title>Lookout - Smart Camera Intelligence</title>
-  <link rel="stylesheet" href="static/css/tokens.css?v=0.10.4">
-  <link rel="stylesheet" href="static/css/viewer.css?v=0.10.4">
-  <script type="module" src="static/js/app.js?v=0.10.4"></script>
+  <link rel="stylesheet" href="static/css/tokens.css?v=0.10.5">
+  <link rel="stylesheet" href="static/css/viewer.css?v=0.10.5">
+  <script type="module" src="static/js/app.js?v=0.10.5"></script>
 </head>
 <body>
   <!-- Header Bar -->
@@ -137,15 +137,12 @@
       <!-- Single Camera Focus Stage -->
       <div class="focus-stage" id="focus-stage" style="display:none;">
         <div class="video-container acoustic-below" id="video-container">
-          <div class="video-surface" id="video-surface" tabindex="0" aria-label="Video surface (press Space to pause or resume)">
-            <!-- Live WebRTC Video -->
-            <video class="video-player" id="live-video" autoplay playsinline muted style="display:none;"></video>
+          <div class="video-surface" id="video-surface" tabindex="0" data-player-surface="stage" aria-keyshortcuts="Space ArrowLeft ArrowRight ArrowUp ArrowDown Home End" aria-label="Video player. Space plays or pauses, left and right seek, up and down change volume.">
+            <!-- One shared media element for live, event, story, and segment playback. -->
+            <video class="video-player" id="event-video" data-player-surface="media" autoplay playsinline muted style="display:none;" aria-hidden="true"></video>
 
             <!-- Truthful live-state badge, driven by LivePlayer's state machine -->
-            <span class="badge-status focus-status-badge" id="live-status-badge" data-state="snapshotFallback">Snapshot</span>
-
-            <!-- Recorded Event Video -->
-            <video class="video-player" id="event-video" playsinline controls style="display:none;"></video>
+            <span class="badge-status focus-status-badge" id="live-status-badge" data-player-scope="live" data-state="snapshotFallback">Snapshot</span>
 
             <!-- Dedicated Snapshot Card Container -->
             <div class="event-snapshot-card" id="event-snapshot-card" style="display:none;">
@@ -155,7 +152,7 @@
             </div>
 
             <!-- Snapshot Overlay with Interactive Live Stream Launcher -->
-            <div class="snapshot-overlay" id="snapshot-overlay">
+            <div class="snapshot-overlay" id="snapshot-overlay" data-player-scope="live">
               <button class="start-live-btn" id="start-live-btn" type="button">
                 ▶ Start Live Stream
               </button>
@@ -164,15 +161,55 @@
 
             <!-- Player-owned story disclosure (#238): a DOM overlay sibling of
                  the <video>. It never touches the media bytes or the MP4. -->
-            <aside class="player-story-panel" id="player-story-panel" hidden role="region" aria-labelledby="player-story-title" tabindex="-1">
+            <aside class="player-story-panel" id="player-story-panel" data-player-scope="event" hidden role="region" aria-labelledby="player-story-title" tabindex="-1">
               <div class="player-story-header">
                 <h3 class="player-story-title" id="player-story-title">📖 Story</h3>
-                <button class="btn btn-sm player-story-close" id="player-story-close" type="button" aria-label="Close story panel" title="Close story panel">✕</button>
+                <button class="btn btn-sm player-story-close" id="player-story-close" type="button" data-icon="✕" aria-label="Close story panel" title="Close story panel">✕</button>
               </div>
               <p class="player-story-summary" id="player-story-summary"></p>
+              <div class="matched-references" id="player-story-reference"></div>
+              <section class="match-explanation" id="player-story-match-explanation" aria-label="Match explanation" hidden></section>
               <ol class="player-story-timeline" id="player-story-timeline" aria-label="Story timeline"></ol>
               <p class="player-story-empty" id="player-story-empty" hidden>No structured timeline was recorded for this event.</p>
               <p class="visually-hidden" id="player-story-status" role="status" aria-live="polite"></p>
+
+              <!-- Operator correction overlay: the stored story is never rewritten. -->
+              <section class="player-story-corrections" aria-labelledby="player-story-corrections-title">
+                <h4 class="player-story-corrections-title" id="player-story-corrections-title">Correct this story</h4>
+                <ul class="player-story-corrections-list" id="player-story-corrections-list" aria-label="Recorded corrections"></ul>
+                <form class="player-story-correction-form" id="player-story-correction-form">
+                  <fieldset class="player-story-correction-fieldset">
+                    <legend class="player-story-correction-legend">Report missed action</legend>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-expected-action">Expected action</label>
+                      <select class="player-story-correction-select" id="player-story-expected-action" name="expected_action">
+                        <option value="enters">enters</option>
+                        <option value="exits_vehicle">exits_vehicle</option>
+                        <option value="vehicle_stops">vehicle_stops</option>
+                        <option value="package_placed">package_placed</option>
+                        <option value="pet_squats">pet_squats</option>
+                        <option value="approaches">approaches</option>
+                        <option value="pauses">pauses</option>
+                        <option value="leaves">leaves</option>
+                      </select>
+                    </div>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-offset">Clip offset (seconds)</label>
+                      <input class="player-story-correction-input" id="player-story-offset" name="offset" type="number" min="0" step="0.1" inputmode="decimal" />
+                    </div>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-note">Note</label>
+                      <textarea class="player-story-correction-textarea" id="player-story-note" name="note" rows="2" maxlength="500"></textarea>
+                    </div>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-reviewer">Reviewer</label>
+                      <input class="player-story-correction-input" id="player-story-reviewer" name="reviewer" type="text" maxlength="80" />
+                    </div>
+                    <button class="btn btn-sm player-story-correction-submit" id="player-story-correction-submit" type="submit">Report missed action</button>
+                  </fieldset>
+                </form>
+                <p class="visually-hidden" id="player-story-correction-status" role="status" aria-live="polite"></p>
+              </section>
             </aside>
           </div>
 
@@ -186,8 +223,8 @@
               <div class="focus-stage-actions" id="focus-stage-actions">
                 <button class="btn btn-sm" id="back-to-grid-btn" type="button" data-icon="←" aria-label="Back to all cameras grid" title="All Cameras Grid">← All Cameras Grid</button>
                 <button class="btn btn-sm" id="focus-settings-btn" type="button" data-icon="⚙" aria-label="Camera settings" title="Camera settings">⚙ Settings</button>
-                <button class="btn btn-sm" id="capture-snapshot-btn" type="button" data-icon="📸" aria-label="Capture snapshot" title="Capture snapshot">📸 Snapshot</button>
-                <button class="btn btn-sm" id="capture-record-btn" type="button" data-icon="⏺" aria-label="Record clip" title="Record clip">⏺ Record clip</button>
+                <button class="btn btn-sm" id="capture-snapshot-btn" type="button" data-player-scope="live" data-icon="📸" aria-label="Capture snapshot" title="Capture snapshot">📸 Snapshot</button>
+                <button class="btn btn-sm" id="capture-record-btn" type="button" data-player-scope="live" data-icon="⏺" aria-label="Record clip" title="Record clip">⏺ Record clip</button>
                 <button class="btn btn-sm" id="fullscreen-btn" type="button" data-icon="⛶" aria-label="Enter fullscreen" title="Fullscreen">⛶ Fullscreen</button>
                 <button class="btn btn-sm" id="maximize-btn" type="button" data-icon="⤢" aria-label="Maximize in app" title="Maximize in app">⤢ Maximize</button>
                 <button class="btn btn-sm" id="return-to-live-btn" type="button" data-icon="🔴" aria-label="Return to live" title="Return to live" style="display:none;">
@@ -199,11 +236,17 @@
               <div class="playback-essentials" id="playback-essentials">
                 <button class="btn btn-sm" id="player-pause-btn" type="button" data-icon="⏸" aria-label="Pause video" aria-pressed="false" title="Pause video">⏸ Pause</button>
                 <button class="btn btn-sm" id="player-mute-btn" type="button" data-icon="🔇" aria-label="Mute video" aria-pressed="true" title="Mute video">🔇 Mute</button>
-                <button class="btn btn-sm player-story-toggle" id="player-story-btn" type="button" data-icon="📖" aria-label="Show story" aria-controls="player-story-panel" aria-expanded="false" title="Show story" hidden>📖 Story</button>
+                <button class="btn btn-sm player-story-toggle" id="player-story-btn" type="button" data-player-scope="event" data-icon="📖" aria-label="Show story" aria-controls="player-story-panel" aria-expanded="false" title="Show story" hidden>📖 Story</button>
               </div>
 
               <div class="player-controls-bar" id="player-controls">
-                <div class="playback-toggles" id="video-playback-controls">
+                <div class="player-scrub" id="player-scrub" data-player-scope="event">
+                  <input class="player-seek" id="player-seek" type="range" min="0" max="1000" step="1" value="0"
+                         aria-label="Seek recorded playback" aria-valuetext="0:00 of 0:00" />
+                  <span class="player-time" id="player-time-label" aria-hidden="true">0:00 / 0:00</span>
+                </div>
+
+                <div class="playback-toggles" id="video-playback-controls" data-player-scope="event">
                   <span class="speed-label" style="font-weight:600;font-size:0.75rem;margin-right:4px;">Speed:</span>
                   <button class="btn-pill active" id="speed-1x" type="button" data-icon="1×" aria-label="Playback speed 1x" title="Playback speed 1x">1.0x</button>
                   <button class="btn-pill" id="speed-15x" type="button" data-icon="1.5×" aria-label="Playback speed 1.5x" title="Playback speed 1.5x">1.5x</button>
@@ -211,12 +254,12 @@
                   <button class="btn-pill" id="loop-toggle" type="button" data-icon="🔁" aria-label="Toggle loop" aria-pressed="false" title="Toggle loop">🔁 Loop</button>
                 </div>
 
-                <div class="snapshot-action-controls" id="snapshot-playback-controls" style="display:none;gap:6px;">
+                <div class="snapshot-action-controls" id="snapshot-playback-controls" data-player-scope="event" style="display:none;">
                   <button class="btn btn-primary" id="download-snapshot-btn" type="button" data-icon="⬇" aria-label="Download snapshot" title="Download Snapshot">⬇ Download Snapshot</button>
                   <button class="btn" id="inspect-frame-btn" type="button" data-icon="🔍" aria-label="Inspect frame" title="Inspect Frame">🔍 Inspect Frame</button>
                 </div>
 
-                <div id="video-download-wrap">
+                <div id="video-download-wrap" data-player-scope="event">
                   <button class="btn" id="download-btn" type="button" data-icon="⬇" aria-label="Download MP4" title="Download MP4">⬇ Download MP4</button>
                 </div>
               </div>
@@ -225,7 +268,7 @@
 
             <!-- Live Session Duration Overlay HUD (e.g. 🔴 LIVE 00:01:24).
                  Rightmost item in the bar, so it never overlaps a control. -->
-            <div class="live-duration-badge" id="live-duration-badge" style="display:none;">
+            <div class="live-duration-badge" id="live-duration-badge" data-player-scope="live" style="display:none;">
               <span class="live-indicator-dot" aria-hidden="true">🔴</span> <span class="duration-timer" id="live-duration-timer">00:00:00</span>
             </div>
 
@@ -263,7 +306,7 @@
              the bottom edge (never over the frame's top border) and is hidden
              whenever the control bar is visible or clean view is active. -->
         <button class="btn btn-sm focus-reveal-controls" id="focus-reveal-controls-btn"
-                type="button" hidden aria-label="Show camera controls"
+                type="button" data-icon="☰" hidden aria-label="Show camera controls"
                 title="Show camera controls">☰</button>
 
         <!-- Focus Mode AI Details & Telemetry Card -->
@@ -282,6 +325,8 @@
                     data-icon="✕" aria-label="Close AI details" title="Close AI details">✕</button>
           </div>
           <div class="ai-details-chips" id="ai-details-chips"></div>
+          <div class="matched-references" id="ai-details-reference"></div>
+          <section class="match-explanation" id="ai-details-match-explanation" aria-label="Match explanation" hidden></section>
           <div class="ai-summary-text" id="ai-summary-text">Select an event from the timeline to view intelligence details.</div>
           <div class="ai-story-block" id="ai-story-block" hidden>
             <div class="ai-story-summary" id="ai-story-summary"></div>
@@ -306,8 +351,13 @@
           <button id="recordings-tab" class="timeline-tab" role="tab" type="button"
                   aria-selected="false" aria-controls="recordings-panel" tabindex="-1">Recordings</button>
         </div>
+        <label class="corrected-only-label" id="corrected-only-label" for="corrected-only-toggle">
+          <input class="corrected-only-toggle" id="corrected-only-toggle" type="checkbox" />
+          Corrected only
+        </label>
       </div>
       <div id="events-panel" class="timeline-panel" role="tabpanel" aria-labelledby="events-tab">
+        <div class="saved-search-bar" id="saved-search-bar"></div>
         <div class="event-search-bar" id="event-search-bar"></div>
         <div class="filter-bar" id="filter-bar"></div>
         <div class="timeline-list" id="timeline-list"></div>
@@ -336,6 +386,7 @@
         <nav class="settings-nav" role="tablist" aria-label="Settings sections">
           <a href="#section-appearance" class="btn btn-sm settings-tab" id="tab-appearance" role="tab" aria-controls="section-appearance" aria-selected="true" tabindex="0" data-settings-tab="appearance">Appearance</a>
           <a href="#section-ai" class="btn btn-sm settings-tab" id="tab-ai-runtime" role="tab" aria-controls="section-ai" aria-selected="false" tabindex="-1" data-settings-tab="ai-runtime">AI</a>
+          <a href="#section-audio" class="btn btn-sm settings-tab" id="tab-audio" role="tab" aria-controls="section-audio" aria-selected="false" tabindex="-1" data-settings-tab="audio">Audio</a>
           <a href="#section-focus" class="btn btn-sm settings-tab" id="tab-focus-view" role="tab" aria-controls="section-focus" aria-selected="false" tabindex="-1" data-settings-tab="focus-view">Focus view</a>
           <a href="#section-catalog" class="btn btn-sm settings-tab" id="tab-entity-catalog" role="tab" aria-controls="section-catalog" aria-selected="false" tabindex="-1" data-settings-tab="entity-catalog">Catalog</a>
           <a href="#section-faces" class="btn btn-sm settings-tab" id="tab-face-gallery" role="tab" aria-controls="section-faces" aria-selected="false" tabindex="-1" data-settings-tab="face-gallery">Faces</a>
@@ -377,6 +428,59 @@
           </div>
         </section>
 
+        <!-- Acoustic model provisioning and per-camera classification -->
+        <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-audio" id="section-audio" tabindex="0" data-section="audio" data-settings-panel="audio" hidden>
+          <h3 class="settings-section-title">Audio</h3>
+          <div class="setting-group" id="audio-capability-group">
+            <label class="setting-label">Acoustic Classification</label>
+            <p class="setting-desc">YAMNet ONNX model and AudioSet class map used for barking, glass break, alarms, and sirens. Uploads are validated (type, size, CSV parse, ONNX load, class-count parity, smoke inference) before they replace the working model.</p>
+            <div class="cam-notif-status" id="audio-capability-status" role="status" aria-live="polite"></div>
+            <div style="display:grid;gap:4px;margin-top:8px;font-size:0.8125rem;">
+              <div>Model: <span id="audio-model-path" class="text-muted">not configured</span></div>
+              <div>Class map: <span id="audio-class-map-path" class="text-muted">not configured</span></div>
+              <div>Last validation: <span id="audio-last-validation" class="text-muted">No validation recorded yet</span></div>
+            </div>
+          </div>
+
+          <div class="setting-group" id="audio-controls-group">
+            <label class="setting-label" for="setting-audio-enabled">Classification enabled</label>
+            <p class="setting-desc">The global switch. Per-camera disables are independent below, and recording audio stays controlled by each camera's recording settings.</p>
+            <label style="display:flex;align-items:center;gap:8px;font-size:0.8125rem;cursor:pointer;">
+              <input type="checkbox" id="setting-audio-enabled" checked>
+              <span>Classify acoustic events</span>
+            </label>
+            <label class="setting-label" for="setting-audio-threshold" style="margin-top:10px;">Confidence threshold</label>
+            <p class="setting-desc">Labels below this score abstain with <code>low_confidence</code>.</p>
+            <input class="input-control" id="setting-audio-threshold" type="number" min="0" max="1" step="0.01">
+            <label class="setting-label" for="audio-taxonomy-json" style="margin-top:10px;">Label taxonomy (JSON)</label>
+            <p class="setting-desc">Map sound labels to event categories. Use <code>null</code> for benign labels.</p>
+            <textarea class="input-control" id="audio-taxonomy-json" rows="8" spellcheck="false"></textarea>
+            <div class="cam-notif-status" id="audio-controls-status" role="status" aria-live="polite"></div>
+            <button class="btn btn-sm" id="audio-controls-save" type="button">Save audio controls</button>
+          </div>
+
+          <div class="setting-group" id="audio-provisioning-group">
+            <label class="setting-label">Model provisioning</label>
+            <p class="setting-desc">Upload a pre-exported <code>.onnx</code> YAMNet model (max 64 MiB) and its AudioSet class map <code>.csv</code> (max 4 MiB). Model weights are never committed to git; use <code>LOOKOUT_MODEL_DIR</code> or the data-root models directory.</p>
+            <label class="setting-label" for="audio-model-file">ONNX model</label>
+            <input class="input-control" id="audio-model-file" type="file" accept=".onnx,application/octet-stream">
+            <label class="setting-label" for="audio-class-map-file" style="margin-top:8px;">Class map CSV</label>
+            <input class="input-control" id="audio-class-map-file" type="file" accept=".csv,text/csv">
+            <div style="display:flex;gap:8px;margin-top:10px;">
+              <button class="btn btn-sm" id="audio-validate-btn" type="button">Validate pair</button>
+              <button class="btn btn-sm" id="audio-upload-btn" type="button">Upload and activate</button>
+            </div>
+            <div class="cam-notif-status" id="audio-validation-status" role="status" aria-live="polite"></div>
+          </div>
+
+          <h4 class="settings-subsection-title">Per-camera classification</h4>
+          <div class="setting-group" id="audio-camera-group">
+            <label class="setting-label">Camera opt-out</label>
+            <p class="setting-desc">Disable acoustic classification for one camera without changing recording audio or other cameras.</p>
+            <div id="audio-camera-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
+          </div>
+        </section>
+
         <!-- Focus view layout preferences (persisted in localStorage) -->
         <section class="settings-section settings-panel" role="tabpanel" aria-labelledby="tab-focus-view" id="section-focus" tabindex="0" data-section="focus-view" data-settings-panel="focus-view" hidden>
           <h3 class="settings-section-title">Focus view</h3>
@@ -410,6 +514,11 @@
           <div class="setting-group">
             <label class="setting-label">Entity Reference Catalog (People, Pets &amp; Vehicles)</label>
             <p class="setting-desc">Manage enrolled household people, pets, and vehicles for visual matching.</p>
+            <div class="dropzone" id="catalog-dropzone" style="padding:var(--space-md);">
+              <div style="font-size:1.25rem;">📷</div>
+              <div style="font-size:0.8125rem;font-weight:600;">Click or drag &amp; drop a reference photo to enroll it</div>
+              <input type="file" id="catalog-file-input" accept="image/*" style="display:none;">
+            </div>
             <form class="entity-create-form" id="entity-create-form" aria-label="Add a catalog entity">
               <div class="entity-create-row">
                 <div class="entity-create-field">
@@ -524,6 +633,43 @@
             <p class="setting-desc">Per-camera notification settings are managed from each camera's focus view (open a camera, then ⚙ Settings). Quick links:</p>
             <div class="cam-notif-status" id="camera-notifications-status" role="status" aria-live="polite"></div>
             <div id="camera-notifications-list" style="display:flex;flex-direction:column;gap:10px;margin-top:8px;"></div>
+          </div>
+
+          <h4 class="settings-subsection-title">Camera Diagnostics</h4>
+          <div class="setting-group" id="camera-diagnostics-setting-group">
+            <label class="setting-label">Per-camera health &amp; read-only checks</label>
+            <p class="setting-desc">Recorder, buffer, sampling, RTSP, detection, audio, and last-event state reported by the API. Each check is read-only: fetch a snapshot, probe the live stream, re-check audio capability, or send one notification test. No check changes camera settings.</p>
+            <div class="cam-notif-status" id="camera-diagnostics-status" role="status" aria-live="polite"></div>
+            <div id="camera-diagnostics-list" class="camera-diagnostics-list"></div>
+          </div>
+
+          <h4 class="settings-subsection-title">Story Corrections</h4>
+          <div class="setting-group" id="story-corrections-setting-group">
+            <label class="setting-label">Operator story corrections</label>
+            <p class="setting-desc">Review the actions operators marked false or reported as missed and undo a disposition. Aggregate counts are read-only tuning evidence; nothing here changes thresholds or rewrites the stored story.</p>
+            <div class="story-corrections-filters">
+              <label class="story-corrections-filter" for="story-corrections-camera-filter">Camera
+                <select class="select-control" id="story-corrections-camera-filter">
+                  <option value="">All cameras</option>
+                </select>
+              </label>
+              <label class="story-corrections-filter" for="story-corrections-action-filter">Action
+                <select class="select-control" id="story-corrections-action-filter">
+                  <option value="">All actions</option>
+                </select>
+              </label>
+              <label class="story-corrections-filter" for="story-corrections-kind-filter">Disposition
+                <select class="select-control" id="story-corrections-kind-filter">
+                  <option value="">All dispositions</option>
+                  <option value="false">Marked false</option>
+                  <option value="missed">Missed</option>
+                </select>
+              </label>
+            </div>
+            <div class="story-corrections-summary" id="story-corrections-summary"></div>
+            <ul class="story-corrections-list" id="story-corrections-list" aria-label="Story correction review list"></ul>
+            <p class="story-corrections-empty" id="story-corrections-empty" hidden>No corrections recorded yet.</p>
+            <p class="visually-hidden" id="story-corrections-status" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -686,12 +832,81 @@
             </div>
           </div>
 
+          <!-- Per-camera usage, forecast, and retention overrides -->
+          <div class="setting-group" id="storage-camera-group" style="margin-top:12px;">
+            <label class="setting-label">Per-Camera Usage &amp; Retention</label>
+            <p class="setting-desc">Continuous segments, finished exports, and protected event clips per camera.</p>
+            <p class="storage-forecast" id="storage-forecast">Retention forecast unavailable</p>
+            <table class="storage-camera-table" id="storage-camera-usage">
+              <thead>
+                <tr>
+                  <th scope="col">Camera</th>
+                  <th scope="col">Continuous</th>
+                  <th scope="col">Exports</th>
+                  <th scope="col">Event clips</th>
+                  <th scope="col">Oldest / newest</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+            <div class="storage-override-grid">
+              <div>
+                <label class="setting-desc" for="storage-override-camera">Camera</label>
+                <select class="select-control" id="storage-override-camera"></select>
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-continuous-days">Continuous days</label>
+                <input class="input-control" type="number" min="1" id="storage-override-continuous-days" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-export-hours">Export hours</label>
+                <input class="input-control" type="number" min="1" id="storage-override-export-hours" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-gb">Max GB</label>
+                <input class="input-control" type="number" min="0" step="0.1" id="storage-override-max-gb" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-segments">Max segments</label>
+                <input class="input-control" type="number" min="1" id="storage-override-max-segments" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-exports">Max exports</label>
+                <input class="input-control" type="number" min="1" id="storage-override-max-exports" placeholder="Inherit">
+              </div>
+              <div>
+                <label class="setting-desc" for="storage-override-max-event-clips">Max event clips</label>
+                <input class="input-control" type="number" min="1" id="storage-override-max-event-clips" placeholder="Inherit">
+              </div>
+              <div>
+                <button class="btn" id="save-camera-retention-btn" type="button">Save camera retention</button>
+              </div>
+            </div>
+            <div id="camera-retention-feedback" role="status" aria-live="polite"></div>
+          </div>
+
           <!-- Action Buttons -->
           <div style="display:flex;gap:8px;margin-top:12px;">
             <button class="btn btn-primary" id="save-storage-config-btn" type="button">Save Storage Settings</button>
             <button class="btn" id="trigger-eviction-btn" type="button">⚡ Run Eviction / Sync Now</button>
           </div>
           <div id="storage-action-feedback" style="font-size:0.75rem;margin-top:6px;display:none;"></div>
+          </div>
+
+          <div class="setting-group" id="backup-restore-group" style="margin-top:12px;">
+            <label class="setting-label">Backup &amp; restore</label>
+            <p class="setting-desc">Download a versioned archive of config.yaml, the SQLite database, and the entity/media reference manifest. Secrets are redacted by default.</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+              <button class="btn" id="backup-download-btn" type="button">Download redacted backup</button>
+              <button class="btn" id="backup-download-secrets-btn" type="button">Download with secrets</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+              <input class="input-control" type="file" id="backup-file-input" accept=".zip,application/zip" aria-label="Backup archive to validate">
+              <button class="btn" id="backup-inspect-btn" type="button">Validate archive</button>
+            </div>
+            <div id="backup-inspect-result" role="status" aria-live="polite" style="font-size:0.75rem;margin-top:8px;white-space:pre-wrap;"></div>
+            <p class="setting-desc" id="backup-restore-hint" style="margin-top:8px;">Restore is a maintenance operation. Stop Lookout, then run <code>lookout backup restore &lt;archive&gt; --config &lt;path&gt; --database &lt;path&gt; --data-dir &lt;path&gt;</code> from the host; the CLI writes a pre-restore backup first.</p>
           </div>
         </section>
 
@@ -869,6 +1084,46 @@
             <button class="btn btn-primary" id="cs-save-btn" type="button">Save</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Synchronized Multi-Camera Review Modal -->
+  <div class="modal-backdrop" id="multi-camera-modal" role="dialog" aria-modal="true" aria-labelledby="multi-camera-modal-title" hidden inert>
+    <div class="modal-box multi-camera-box">
+      <div class="modal-header">
+        <h2 id="multi-camera-modal-title">Synchronized review</h2>
+        <button class="btn" id="multi-camera-close" type="button" aria-label="Close synchronized review" title="Close synchronized review"><span aria-hidden="true">✕</span></button>
+      </div>
+      <div class="modal-body multi-camera-body">
+        <section class="multi-camera-setup" id="multi-camera-setup" aria-label="Synchronized review setup">
+          <div class="multi-camera-picker" id="multi-camera-picker" role="group" aria-label="Cameras to review"></div>
+          <div class="multi-camera-setup-row">
+            <label for="multi-camera-at">Review from</label>
+            <input class="input-control" id="multi-camera-at" type="datetime-local" step="60" aria-label="Review start time" />
+            <button class="btn btn-primary" id="multi-camera-start" type="button">Start review</button>
+          </div>
+          <p class="multi-camera-setup-status" id="multi-camera-setup-status" role="status" aria-live="polite"></p>
+        </section>
+        <section class="multi-camera-review" id="multi-camera-review" aria-label="Synchronized review" hidden>
+          <div class="multi-camera-toolbar">
+            <button class="btn btn-sm" id="multi-camera-play" type="button" aria-label="Play synchronized review">▶</button>
+            <button class="btn btn-sm" id="multi-camera-prev" type="button" aria-label="Step back 5 seconds">‹</button>
+            <button class="btn btn-sm" id="multi-camera-next" type="button" aria-label="Step forward 5 seconds">›</button>
+            <span class="multi-camera-clock" id="multi-camera-clock" aria-live="off">--:--:--</span>
+            <label for="multi-camera-audio">Audio</label>
+            <select class="input-control" id="multi-camera-audio" aria-label="Synchronized review audio source">
+              <option value="">Muted</option>
+            </select>
+          </div>
+          <div class="multi-camera-scrub" id="multi-camera-scrub" role="slider" tabindex="0" aria-label="Synchronized review position" aria-valuemin="0" aria-valuemax="1000" aria-valuenow="0" aria-valuetext="0:00">
+            <div class="multi-camera-scrub-track"></div>
+            <div class="multi-camera-scrub-playhead"></div>
+          </div>
+          <div class="multi-camera-lanes" id="multi-camera-lanes" aria-label="Camera coverage"></div>
+          <div class="multi-camera-tabs" id="multi-camera-tabs" role="tablist" aria-label="Camera panes"></div>
+          <div class="multi-camera-panes" id="multi-camera-panes" data-layout="grid" data-count="0"></div>
+        </section>
       </div>
     </div>
   </div>

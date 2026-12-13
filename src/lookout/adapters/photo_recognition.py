@@ -45,6 +45,7 @@ from PIL import Image, ImageFilter, ImageStat
 
 from lookout.config.schema import PetConfig, VehicleConfig
 from lookout.domain.models import BoundingBox
+from lookout.media_paths import resolve_entity_reference
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,24 @@ class PhotoDescriptor:
     ahash: int
     bits: int
     color_layout: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class PhotoMatch:
+    """One reference-photo score, keeping the file that produced it (#294)."""
+
+    entity_id: str
+    score: float
+    reference: str | None = None
+    variant: float | None = None
+
+
+@dataclass(frozen=True)
+class PhotoMatchReport:
+    """Gated decision scores plus the explanation-only evaluated scores."""
+
+    matches: dict[int, dict[str, float]]
+    evaluated: dict[int, dict[str, PhotoMatch]]
 
 
 class PhotoDescriptorBackend(Protocol):
@@ -276,20 +295,8 @@ class PhotoRecognitionAdapter:
         return str(reason) if reason else None
 
     def _resolve_path(self, value: str, entity_id: str) -> Path | None:
-        """Map a stored reference to a local file, rejecting traversal."""
-        raw = str(value).split("?", 1)[0].split("#", 1)[0].strip()
-        if not raw:
-            return None
-        if ".." in Path(raw).parts:
-            return None
-        if raw.startswith("/media/"):
-            return self.media_root / raw[len("/media/") :]
-        path = Path(raw)
-        if path.is_absolute():
-            return path
-        if len(path.parts) == 1:
-            return self.media_root / "entities" / entity_id / path
-        return self.media_root / path
+        """Map a stored reference to a local file through the shared resolver."""
+        return resolve_entity_reference(self.media_root, entity_id, value)
 
     def _reference_descriptor(self, path: Path, variant: float) -> PhotoDescriptor | None:
         """Return the cached descriptor for one reference/variant."""
@@ -375,25 +382,51 @@ class PhotoRecognitionAdapter:
         denominator = math.sqrt(left_var * right_var)
         return covariance / denominator if denominator else 0.0
 
-    def _score_entity(
+    @staticmethod
+    def _reference_hint(entity_id: str, photo: str) -> str | None:
+        """Return a media-route hint for the enrolled file that produced a score.
+
+        Enrolled uploads are already stored as ``/media/...`` URIs. A legacy bare
+        filename resolves under ``<root>/entities/<id>/`` (the same rule the
+        shared resolver uses), so its media URL is synthesized here. Anything
+        else is reported as-is; serialization verifies it against the media root
+        before emitting a URL.
+        """
+        raw = str(photo).strip()
+        if not raw:
+            return None
+        if raw.startswith("/media/"):
+            return raw
+        name = Path(raw).name
+        if not name:
+            return None
+        return f"/media/entities/{entity_id}/{name}"
+
+    def _match_entity(
         self, query: PhotoDescriptor, entity: PetConfig | VehicleConfig
-    ) -> float | None:
-        """Return the best variant score for one entity, or ``None``."""
-        best: float | None = None
+    ) -> PhotoMatch | None:
+        """Return the best variant score for one entity, with its reference."""
+        best: PhotoMatch | None = None
         for photo in entity.enrolled_photos:
             path = self._resolve_path(photo, entity.id)
             if path is None:
                 continue
+            reference = self._reference_hint(entity.id, photo)
             for variant in _REFERENCE_VARIANTS:
                 descriptor = self._reference_descriptor(path, variant)
                 if descriptor is None:
                     continue
                 score = self._similarity(query, descriptor)
-                if best is None or score > best:
-                    best = score
+                if best is None or score > best.score:
+                    best = PhotoMatch(
+                        entity_id=entity.id,
+                        score=score,
+                        reference=reference,
+                        variant=variant,
+                    )
         return best
 
-    def match_boxes(
+    def match_boxes_detailed(
         self,
         boxes: Sequence[BoundingBox],
         box_types: Sequence[str | None],
@@ -401,13 +434,15 @@ class PhotoRecognitionAdapter:
         *,
         pets: Sequence[PetConfig],
         vehicles: Sequence[VehicleConfig],
-    ) -> dict[int, dict[str, float]]:
-        """Return ``{box_index: {entity_id: score}}`` for pet/vehicle boxes.
+    ) -> PhotoMatchReport:
+        """Return the gated decision scores plus every evaluated score.
 
-        Only a box whose best entity score clears ``min_similarity`` is emitted;
-        the full per-entity score map is returned so the matcher can apply its
-        ambiguity margin. Any failure yields no entry, never a fabricated match.
+        ``matches`` is byte-identical to :meth:`match_boxes`; ``evaluated``
+        additionally keeps finite below-``min_similarity`` scores so the
+        explanation can name a rejection reason. Those extra scores are never
+        part of the matcher's decision input.
         """
+        empty = PhotoMatchReport(matches={}, evaluated={})
         if not self.available:
             if not self._unavailable_logged:
                 logger.debug(
@@ -415,23 +450,24 @@ class PhotoRecognitionAdapter:
                     self.unavailable_reason or "unknown reason",
                 )
                 self._unavailable_logged = True
-            return {}
+            return empty
         if not frame_bytes:
-            return {}
+            return empty
 
         pets_with_photos = [pet for pet in pets if pet.enrolled_photos]
         vehicles_with_photos = [vehicle for vehicle in vehicles if vehicle.enrolled_photos]
         if not pets_with_photos and not vehicles_with_photos:
-            return {}
+            return empty
         if not any(box_type in _PHOTO_BOX_TYPES for box_type in box_types):
-            return {}
+            return empty
 
         frame = _decode_image(frame_bytes)
         if frame is None:
-            return {}
+            return empty
 
         frame_width, frame_height = frame.size
-        result: dict[int, dict[str, float]] = {}
+        matches: dict[int, dict[str, float]] = {}
+        evaluated: dict[int, dict[str, PhotoMatch]] = {}
         for index, box in enumerate(boxes):
             if index >= len(box_types):
                 break
@@ -467,11 +503,41 @@ class PhotoRecognitionAdapter:
                 continue
 
             scores: dict[str, float] = {}
+            matches_by_id: dict[str, PhotoMatch] = {}
             for entity in catalog:
-                score = self._score_entity(query, entity)
-                if score is not None and math.isfinite(score):
-                    scores[entity.id] = score
-            if scores and max(scores.values()) >= self.min_similarity:
-                result[index] = scores
+                match = self._match_entity(query, entity)
+                if match is None or not math.isfinite(match.score):
+                    continue
+                scores[entity.id] = match.score
+                matches_by_id[entity.id] = match
+            if not scores:
+                continue
+            evaluated[index] = matches_by_id
+            if max(scores.values()) >= self.min_similarity:
+                matches[index] = scores
 
-        return result
+        return PhotoMatchReport(matches=matches, evaluated=evaluated)
+
+    def match_boxes(
+        self,
+        boxes: Sequence[BoundingBox],
+        box_types: Sequence[str | None],
+        frame_bytes: bytes,
+        *,
+        pets: Sequence[PetConfig],
+        vehicles: Sequence[VehicleConfig],
+    ) -> dict[int, dict[str, float]]:
+        """Return ``{box_index: {entity_id: score}}`` for pet/vehicle boxes.
+
+        Only a box whose best entity score clears ``min_similarity`` is emitted;
+        the full per-entity score map is returned so the matcher can apply its
+        ambiguity margin. Any failure yields no entry, never a fabricated match.
+        """
+        report = self.match_boxes_detailed(
+            boxes,
+            box_types,
+            frame_bytes,
+            pets=pets,
+            vehicles=vehicles,
+        )
+        return report.matches

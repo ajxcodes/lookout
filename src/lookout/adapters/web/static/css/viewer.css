@@ -403,14 +403,86 @@
   flex: 0 0 auto;
 }
 
-.focus-control-overlay .btn,
-.focus-control-overlay .btn-pill {
-  padding: 3px 8px;
-  font-size: 0.75rem;
+/* Shared player toolbar icon-button treatment (#285): the event player, the
+   focus/live player, and the recordings browser consume this one rule set so
+   glyph centring, padding, and target size cannot drift per surface. */
+.focus-control-overlay .btn[data-icon],
+.focus-control-overlay .btn-pill[data-icon],
+.player-story-panel .btn[data-icon],
+.recordings-toolbar .btn[data-icon],
+#focus-reveal-controls-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2xs);
+  text-align: center;
+  line-height: normal;
 }
 
-.focus-control-overlay .btn-pill {
-  padding: 0.2rem 0.5rem;
+/* The shared `display` above outranks the UA and component `[hidden]` rules,
+   so each icon button keeps an explicit hidden state. */
+.focus-control-overlay .btn[data-icon][hidden],
+.focus-control-overlay .btn-pill[data-icon][hidden],
+.player-story-panel .btn[data-icon][hidden],
+.recordings-toolbar .btn[data-icon][hidden],
+#focus-reveal-controls-btn[hidden] {
+  display: none;
+}
+
+.snapshot-action-controls {
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+/* Always-icon-only affordance: the glyph owns the whole target box, so the
+   flex box centres it instead of a baseline inside a line-height. `gap: 0` is
+   load-bearing here too: a non-zero gap leaves a zero-width text item beside
+   the `width: 100%` pseudo, which flex-shrinks the glyph box below the target
+   and knocks the ink off centre. */
+#focus-reveal-controls-btn {
+  gap: 0;
+  padding: 0;
+  font-size: 0;
+}
+
+#focus-reveal-controls-btn::before {
+  content: attr(data-icon);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+/* Desktop: one 32 px target height for every action; the two stateful
+   controls reserve their widest label so play/pause cannot reflow the bar. */
+@media (min-width: 961px) {
+  .focus-control-overlay {
+    padding-block: var(--space-2xs);
+  }
+
+  .focus-control-overlay .btn[data-icon],
+  .focus-control-overlay .btn-pill[data-icon],
+  .player-story-panel .btn[data-icon],
+  .recordings-toolbar .btn[data-icon] {
+    min-width: 32px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 var(--space-1-5);
+    font-size: 0.75rem;
+  }
+
+  #player-pause-btn,
+  #player-mute-btn {
+    min-width: 4.75rem;
+  }
+
+  .recordings-toolbar .btn:not([data-icon]),
+  .recordings-export-fields .btn:not([data-icon]) {
+    min-height: 32px;
+  }
 }
 
 /* Single 3-state acoustic control (Overlay / Below / Hidden). Exactly one
@@ -777,6 +849,47 @@
   display: none;
 }
 
+/* Declarative mode boundary: live-only groups never render over recorded media
+   and recorded-only groups never render over live. `!important` beats the
+   legacy inline `style.display` writes that still adapt snapshot-only events. */
+#video-container[data-mode="event"] [data-player-scope="live"],
+#video-container[data-mode="live"] [data-player-scope="event"] {
+  display: none !important;
+}
+
+/* Compact seek slider + clock. The range input is not a `.btn`, so it keeps
+   its real font size and 24px+ hit area inside the 44px compact bar. */
+.player-scrub {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+/* `display: flex` above outranks the UA `[hidden]` rule, so the
+   snapshot-only hide (`setSeekable(false)`) needs its own declaration. */
+.player-scrub[hidden] {
+  display: none;
+}
+
+.player-seek {
+  width: 140px;
+  accent-color: var(--accent-primary);
+}
+
+.player-time {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .player-seek {
+    width: 96px;
+    min-height: 24px;
+  }
+}
+
 /* Auto-hide: reveal on pointer movement/tap/focus, hide only after idle while
    playing. Focus inside the bar or hover keeps the bar visible indefinitely. */
 .focus-control-overlay {
@@ -1136,6 +1249,7 @@
   gap: var(--space-sm);
   min-height: 0;
   min-width: 0;
+  overflow-y: auto;
   padding: var(--space-sm);
 }
 
@@ -1167,6 +1281,7 @@
 
 .recordings-list {
   display: flex;
+  flex: 1 0 6rem;
   flex-direction: column;
   gap: var(--space-2xs);
   list-style: none;
@@ -1422,6 +1537,134 @@
 
 .event-filter-error[hidden] {
   display: none;
+}
+
+/* Saved event searches (#292): named filters that survive reload.
+   The bar is mounted inside the search bar's date-preset row; `display: contents`
+   promotes its select/actions to flex items of that row so it adds no vertical
+   row above the timeline. */
+.saved-search-bar {
+  display: contents;
+}
+
+.saved-search-controls {
+  display: contents;
+}
+
+.saved-search-select {
+  flex: 1 1 3rem;
+  min-width: 0;
+  padding: var(--space-0-5) var(--space-xs);
+  font-size: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.saved-search-save,
+.saved-search-manage {
+  height: 25px;
+  padding-block: 0;
+}
+
+.saved-search-select:focus-visible,
+.saved-search-bar .btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+.saved-search-status {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.saved-search-status:empty {
+  display: none;
+}
+
+.saved-search-modal[hidden] {
+  display: none;
+}
+
+.saved-search-title {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.saved-search-name,
+.saved-search-share-url {
+  width: 100%;
+}
+
+.saved-search-error {
+  font-size: 0.75rem;
+  color: var(--status-error-fg);
+}
+
+.saved-search-error[hidden],
+.saved-search-modal-actions[hidden],
+.saved-search-share-row[hidden] {
+  display: none;
+}
+
+.saved-search-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.saved-search-share-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.saved-search-help {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.saved-search-close,
+.saved-search-submit,
+.saved-search-rename,
+.saved-search-duplicate,
+.saved-search-delete,
+.saved-search-share,
+.saved-search-copy {
+  min-height: 32px;
+}
+
+@media (max-width: 640px) {
+  .saved-search-bar {
+    display: flex;
+    flex: 1 1 100%;
+    flex-direction: column;
+    gap: var(--space-xs);
+  }
+  .saved-search-controls {
+    display: flex;
+    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .saved-search-select {
+    min-height: 44px;
+  }
+  .saved-search-save,
+  .saved-search-manage {
+    min-height: 44px;
+  }
+  .saved-search-name,
+  .saved-search-share-url {
+    min-height: 44px;
+  }
+  .saved-search-modal-actions button {
+    min-height: 44px;
+  }
 }
 
 .filter-chip {
@@ -1816,6 +2059,171 @@
   cursor: pointer;
 }
 
+.face-img-link {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background-color: rgba(15, 23, 42, 0.82);
+  color: #ffffff;
+  font-size: 0.625rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* Matched reference photo strip (AI details and player story) */
+.matched-references {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+}
+
+.matched-reference {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+}
+
+.matched-reference-photo {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.matched-reference-caption {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  text-align: center;
+  max-width: 96px;
+}
+
+.matched-reference-unknown {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
+
+/* Match confidence explanation (#294): read-only "Why this match". */
+.match-explanation {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.match-explanation[hidden] {
+  display: none;
+}
+
+.match-explanation-title {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.match-explanation-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-xs);
+  padding: var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-subtle);
+  min-width: 0;
+}
+
+.match-explanation-rejected {
+  border-style: dashed;
+}
+
+.match-explanation-photo {
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  flex: 0 0 auto;
+}
+
+.match-explanation-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-2xs) var(--space-xs);
+  margin: 0;
+  min-width: 0;
+}
+
+.match-explanation-verdict {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.match-explanation-detail {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.match-explanation-warning {
+  margin: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.match-explanation-reason {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.match-explanation-candidates {
+  margin: 0;
+  padding-left: var(--space-md);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.match-explanation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.match-explanation-action {
+  font-size: 0.75rem;
+  color: var(--text-main);
+}
+
+/* The existing phone breakpoint for the AI drawer: stack the thumbnail and
+   facts so long names and scores never overflow a 390px stage. */
+@media (max-width: 640px) {
+  .match-explanation-box {
+    flex-direction: column;
+  }
+
+  .match-explanation-photo {
+    width: 100%;
+    max-width: 48px;
+    height: 48px;
+  }
+}
+
 /* 24-Hour Continuous Scrubber & Heatmap Track */
 .timeline-scrubber {
   background-color: var(--bg-surface);
@@ -1971,6 +2379,12 @@
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+}
+
+.entity-row.dragover {
+  border-color: var(--color-accent, #38bdf8);
+  background-color: rgba(56, 189, 248, 0.12);
+  box-shadow: 0 0 0 1px var(--color-accent, #38bdf8) inset;
 }
 
 .entity-meta {
@@ -2549,7 +2963,6 @@
   align-items: center;
   justify-content: center;
   font-size: 0.875rem;
-  line-height: 1;
   border-radius: var(--radius-full);
   opacity: 0.6;
   transition: opacity var(--transition-fast);
@@ -2612,7 +3025,9 @@
     flex: 0 0 auto;
     height: 44px;
     min-height: 44px;
-    padding: 4px 6px;
+    padding: 0 6px;
+    border-bottom-width: 0;
+    box-shadow: inset 0 -1px 0 var(--border-subtle), var(--shadow-sm);
     gap: 6px;
     align-items: center;
   }
@@ -2648,18 +3063,27 @@
   }
   .focus-control-overlay .btn,
   .focus-control-overlay .btn-pill {
-    width: 32px;
-    min-width: 32px;
-    height: 32px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
     padding: 0;
     font-size: 0;
-    line-height: 1;
     justify-content: center;
+  }
+  .focus-control-overlay .btn[data-icon],
+  .focus-control-overlay .btn-pill[data-icon] {
+    gap: 0;
   }
   .focus-control-overlay .btn::before,
   .focus-control-overlay .btn-pill::before {
     content: attr(data-icon);
-    font-size: 0.875rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    font-size: 1rem;
+    line-height: 1;
   }
   .focus-control-overlay .return-live-dot {
     display: none;
@@ -2714,6 +3138,25 @@
   #global-pause-btn::before {
     content: attr(data-icon);
     font-size: 0.875rem;
+  }
+  .recordings-toolbar .btn[data-icon] {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    font-size: 1rem;
+  }
+
+  .recordings-toolbar .btn:not([data-icon]),
+  .recordings-export-fields .btn:not([data-icon]) {
+    min-height: 44px;
+  }
+
+  .player-story-panel .btn[data-icon] {
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
@@ -3243,6 +3686,375 @@
   100% { background-position: -200% 0; }
 }
 
+/* Synchronized multi-camera review (#295). Panes are runtime-created and reuse
+   the unified PlayerController; this block only paints layout and state. */
+.multi-camera-box {
+  width: min(96vw, 1200px);
+  max-width: 1200px;
+}
+
+#multi-camera-modal-title {
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+#multi-camera-close {
+  padding: 2px var(--space-xs);
+}
+
+.multi-camera-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.multi-camera-setup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.multi-camera-setup[hidden] {
+  display: none;
+}
+
+.multi-camera-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.multi-camera-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.multi-camera-option:has(input:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.multi-camera-setup-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.multi-camera-setup-row .input-control {
+  flex: 1 1 12rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.multi-camera-setup-status {
+  margin: 0;
+  min-height: 1.2em;
+  color: var(--text-muted);
+}
+
+.multi-camera-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.multi-camera-review[hidden] {
+  display: none;
+}
+
+.multi-camera-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.multi-camera-clock {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.multi-camera-toolbar .input-control {
+  max-width: 10rem;
+  min-width: 0;
+}
+
+.multi-camera-scrub {
+  position: relative;
+  height: 20px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.multi-camera-scrub:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.multi-camera-scrub-track {
+  position: absolute;
+  inset: 8px 0;
+  background-color: var(--bg-elevated);
+  border-radius: var(--radius-full);
+}
+
+.multi-camera-scrub-playhead {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: var(--sync-playhead, 0%);
+  width: 3px;
+  margin-left: -1.5px;
+  background-color: var(--accent);
+  border-radius: var(--radius-full);
+}
+
+.multi-camera-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.multi-camera-lane {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.multi-camera-lane-name {
+  flex: 0 0 auto;
+  width: 6rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+}
+
+.multi-camera-lane-track {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  height: 6px;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-elevated);
+}
+
+.multi-camera-lane-segment {
+  flex: 1 1 0;
+  background-color: transparent;
+}
+
+.multi-camera-lane-segment[data-recorded] {
+  background-color: var(--accent);
+}
+
+.multi-camera-lane-status {
+  flex: 0 0 auto;
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.multi-camera-tabs {
+  display: flex;
+  gap: var(--space-xs);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.multi-camera-tab {
+  flex: 0 0 auto;
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.multi-camera-tab[aria-selected="true"] {
+  background-color: var(--bg-elevated);
+  border-color: var(--accent);
+}
+
+.multi-camera-panes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.multi-camera-panes[data-layout="single"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.multi-camera-panes[data-layout="grid"][data-count="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.multi-camera-panes[data-layout="grid"][data-count="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.multi-camera-panes[data-layout="grid"][data-count="4"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.multi-camera-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--bg-elevated);
+  border-radius: var(--radius-md);
+}
+
+.multi-camera-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  padding: var(--space-xs) var(--space-sm);
+  min-width: 0;
+}
+
+.multi-camera-pane-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.multi-camera-pane-status {
+  flex: 0 0 auto;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.multi-camera-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background-color: rgba(2, 6, 23, 0.9);
+}
+
+.multi-camera-stage video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.multi-camera-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-sm);
+  text-align: center;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+  background-color: rgba(2, 6, 23, 0.72);
+}
+
+.multi-camera-status[hidden] {
+  display: none;
+}
+
+.multi-camera-pane-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: 0 var(--space-sm) var(--space-xs);
+  font-size: 0.75rem;
+  min-width: 0;
+}
+
+.multi-camera-pane-clock {
+  font-variant-numeric: tabular-nums;
+}
+
+.multi-camera-pane-offset {
+  color: var(--text-muted);
+}
+
+.multi-camera-offset {
+  padding: 0 var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+@media (max-width: 959px) {
+  .multi-camera-panes[data-layout="single"] .multi-camera-pane:not(.is-active) {
+    display: none;
+  }
+}
+
+@media (min-width: 960px) {
+  .multi-camera-tabs {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  #multi-camera-modal {
+    align-items: stretch;
+  }
+  #multi-camera-modal .modal-box {
+    width: 100%;
+    max-width: none;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+  }
+  #multi-camera-modal .multi-camera-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: calc(var(--space-lg) + env(safe-area-inset-bottom, 0px));
+  }
+  .multi-camera-lane-name {
+    width: 4.5rem;
+  }
+}
+
 /* Phone settings sheet (#237): fill the viewport instead of shrink-wrapping
    to a 258px scroll trap, with an internally scrolling body and a visible
    horizontally scrollable tab strip. Scoped to #settings-modal so the camera
@@ -3483,5 +4295,102 @@
   }
   .switcher-scroll-btn[hidden] {
     display: none;
+  }
+}
+
+/* Per-camera storage usage, forecast, and media delete controls (#291) */
+.storage-camera-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: var(--space-2);
+  font-size: 0.8125rem;
+}
+
+.storage-camera-table th,
+.storage-camera-table td {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.storage-camera-row:nth-child(even) {
+  background-color: var(--bg-subtle);
+}
+
+.storage-usage-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-px) var(--space-2);
+  border-radius: var(--radius-full);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+.storage-usage-badge.is-success {
+  color: var(--status-success-fg);
+  background-color: var(--status-success-bg);
+}
+
+.storage-usage-badge.is-error {
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+}
+
+.storage-forecast {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.storage-override-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.recordings-delete {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+}
+
+.recordings-delete-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.recordings-delete-fields .input-control {
+  flex: 1 1 auto;
+}
+
+.recordings-delete-status {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.recordings-delete-status.is-error {
+  color: var(--status-error-fg);
+}
+
+.recordings-delete-summary {
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .storage-override-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .recordings-delete-fields .btn,
+  .recordings-delete-fields .input-control {
+    min-width: 44px;
+    min-height: 44px;
   }
 }

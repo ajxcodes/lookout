@@ -1568,6 +1568,327 @@
   margin-top: var(--space-1);
 }
 
+/* ==========================================================================
+   Operator story corrections (#290)
+   The story/event stays immutable; corrections are an overlay.
+   ========================================================================== */
+
+.player-story-corrections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-on-dark);
+}
+
+.player-story-corrections-title {
+  margin: 0;
+  color: var(--text-on-dark-strong);
+  font-size: 0.85rem;
+}
+
+.player-story-corrections-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.player-story-correction-form {
+  margin: 0;
+}
+
+.player-story-correction-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border-on-dark);
+  border-radius: var(--radius-sm);
+}
+
+.player-story-correction-legend {
+  padding: 0 var(--space-1);
+  color: var(--text-on-dark-subtle);
+  font-size: 0.8rem;
+}
+
+.player-story-correction-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.player-story-correction-label {
+  color: var(--text-on-dark-subtle);
+  font-size: 0.75rem;
+}
+
+.player-story-correction-select,
+.player-story-correction-input,
+.player-story-correction-textarea {
+  width: 100%;
+  padding: var(--space-1);
+  color: var(--text-on-dark-strong);
+  background-color: transparent;
+  border: 1px solid var(--border-on-dark);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.player-story-correction-textarea {
+  resize: vertical;
+}
+
+.player-story-correction-submit {
+  align-self: flex-start;
+}
+
+.player-story-text {
+  flex: 1 1 auto;
+}
+
+.player-story-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.player-story-row-corrected .player-story-text {
+  color: var(--text-on-dark-muted);
+  text-decoration: line-through;
+}
+
+.player-story-row-missed .player-story-text {
+  text-decoration: none;
+  font-style: italic;
+}
+
+.player-story-correction-badge {
+  padding: 0 var(--space-1);
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+  border-radius: var(--radius-full);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.player-story-correction-note {
+  flex-basis: 100%;
+  color: var(--text-on-dark-muted);
+  font-size: 0.72rem;
+}
+
+.player-story-row-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.player-story-false {
+  color: var(--status-error-fg);
+}
+
+.player-story-undo {
+  color: var(--text-on-dark-strong);
+}
+
+.ai-story-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.ai-story-row-text {
+  flex: 1 1 auto;
+}
+
+.ai-story-row-corrected .ai-story-row-text {
+  text-decoration: line-through;
+}
+
+.ai-story-correction-badge {
+  padding: 0 var(--space-1);
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+  border-radius: var(--radius-full);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.ai-story-note {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.event-story-row-corrected {
+  text-decoration: line-through;
+}
+
+.event-story-badge {
+  margin-left: var(--space-1);
+  padding: 0 var(--space-1);
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+  border-radius: var(--radius-full);
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.event-story-note {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  text-decoration: none;
+}
+
+.story-corrections-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.story-corrections-filter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.story-corrections-summary {
+  margin-bottom: var(--space-2);
+  overflow-x: auto;
+}
+
+.story-corrections-summary-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.story-corrections-summary-row {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.story-corrections-summary-camera,
+.story-corrections-summary-action,
+.story-corrections-summary-false,
+.story-corrections-summary-missed {
+  padding: var(--space-1);
+  text-align: left;
+}
+
+.story-corrections-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.story-correction-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.story-correction-meta {
+  flex-basis: 100%;
+  color: var(--text-main);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.story-correction-event {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.story-correction-note {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.story-correction-reviewer {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.story-correction-undo {
+  margin-left: auto;
+}
+
+.story-corrections-empty {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.story-corrections-empty[hidden] {
+  display: none;
+}
+
+.corrected-only-label {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: var(--space-1);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.corrected-only-label[hidden] {
+  display: none;
+}
+
+.corrected-only-toggle {
+  width: 1rem;
+  height: 1rem;
+}
+
+@media (max-width: 640px) {
+  .player-story-correction-fieldset,
+  .story-corrections-filters {
+    flex-direction: column;
+  }
+
+  .player-story-false,
+  .player-story-undo,
+  .player-story-correction-submit,
+  .story-correction-undo {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .player-story-row-actions {
+    flex-basis: 100%;
+  }
+
+  .corrected-only-label {
+    gap: var(--space-2xs);
+    font-size: 0.75rem;
+  }
+}
+
 @media (max-width: 640px) {
   .player-story-panel {
     top: var(--space-1);
@@ -1669,5 +1990,186 @@
 
 .timeline-empty-reset[hidden] {
   display: none;
+}
+
+/* ==========================================================================
+   Per-camera diagnostics panel (#288)
+   ========================================================================== */
+
+.camera-diagnostics-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2-5);
+  margin-top: var(--space-2);
+  min-width: 0;
+}
+
+.camera-diagnostics-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2-5);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.camera-diagnostics-title {
+  min-width: 0;
+  font-weight: 600;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-badge {
+  flex: none;
+  padding: var(--space-0-5) var(--space-2);
+  border: 1px solid currentColor;
+  border-radius: var(--radius-full);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.camera-diagnostics-badge.is-ok {
+  color: var(--color-success);
+}
+
+.camera-diagnostics-badge.is-failing {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-badge.is-unhealthy {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-badge.is-degraded {
+  color: var(--color-warning);
+}
+
+.camera-diagnostics-badge.is-unsupported {
+  color: var(--text-muted);
+}
+
+.camera-diagnostics-badge.is-unknown {
+  color: var(--text-muted);
+}
+
+.camera-diagnostics-detail {
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.camera-diagnostics-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.camera-diagnostics-field.is-error .camera-diagnostics-value {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-label {
+  min-width: 0;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.camera-diagnostics-value {
+  min-width: 0;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
+}
+
+.camera-diagnostics-targets {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.camera-diagnostics-targets select {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.camera-diagnostics-result {
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-result[data-diagnostics-result-state="error"] {
+  color: var(--color-danger);
+}
+
+.camera-diagnostics-result[data-diagnostics-result-state="ok"] {
+  color: var(--color-success);
+}
+
+.camera-diagnostics-logs {
+  min-width: 0;
+  max-height: 180px;
+  margin: 0;
+  padding: var(--space-1-5);
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  font-size: 0.6875rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.camera-diagnostics-empty {
+  padding: var(--space-2);
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+}
+
+@media (max-width: 640px) {
+  .camera-diagnostics-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .camera-diagnostics-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 }

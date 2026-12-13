@@ -35,10 +35,10 @@ export class CategoryFilter {
     this.render();
   }
 
-  setFilter(filterId) {
+  setFilter(filterId, { emit = true } = {}) {
     this.activeFilter = filterId;
     this.render();
-    if (this.onFilterChange) {
+    if (emit && this.onFilterChange) {
       this.onFilterChange(filterId);
     }
   }

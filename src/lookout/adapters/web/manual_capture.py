@@ -257,6 +257,8 @@ class ManualCaptureService:
         audio_state: str
         audio_reason: str | None
         audio_duration: float | None
+        audio_started_at: str | None = None
+        audio_ended_at: str | None = None
         if not audio_enabled:
             audio_state, audio_reason, audio_duration = (
                 "audio_disabled",
@@ -265,14 +267,21 @@ class ManualCaptureService:
             )
         else:
             audio_duration = await self._probe_audio(dest)
-            if audio_duration is not None and audio_duration > 0:
-                audio_state, audio_reason = "audio_present", None
-            else:
+            if audio_duration is None or audio_duration <= 0:
                 audio_state, audio_reason, audio_duration = (
                     "audio_unavailable",
                     "no_audio_track",
                     None,
                 )
+            else:
+                if audio_duration + _SPAN_TOLERANCE_SECONDS < duration_seconds:
+                    audio_state, audio_reason = "audio_partial", "audio_shorter_than_window"
+                else:
+                    audio_state, audio_reason = "audio_present", None
+                audio_started_at = actual_start.isoformat()
+                audio_ended_at = (
+                    actual_start + timedelta(seconds=min(audio_duration, duration_seconds))
+                ).isoformat()
 
         snapshot_uri: str | None = None
         if self.recorder is not None:
@@ -316,6 +325,8 @@ class ManualCaptureService:
                 "audio_state": audio_state,
                 "audio_reason": audio_reason,
                 "audio_duration_seconds": audio_duration,
+                "audio_started_at": audio_started_at,
+                "audio_ended_at": audio_ended_at,
             },
         )
         await self._save_and_broadcast(event)

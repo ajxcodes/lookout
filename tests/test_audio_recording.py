@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,12 @@ import pytest
 import respx
 
 import lookout.adapters.native_stream_manager as nsm
-from lookout.adapters.clip_audio import AudioMuxResult, AudioStreamProbe, ClipAudioMuxer
+from lookout.adapters.clip_audio import (
+    AudioMuxResult,
+    AudioStreamProbe,
+    ClipAudioMuxer,
+    probe_audio_stream,
+)
 from lookout.adapters.continuous_recorder import ContinuousRecorderService
 from lookout.adapters.go2rtc import Go2RtcAdapter
 from lookout.adapters.memory import InMemoryEventRepository
@@ -581,3 +587,322 @@ def test_composition_root_wires_clip_muxer_and_segment_index(tmp_path: Path) -> 
     window = TimeWindow(start=start, end=start + timedelta(seconds=5))
 
     assert recorder._audio_muxer.find_segments(tmp_path, "cam1", window) == [(segment, start)]
+
+
+def test_build_ffmpeg_command_tags_audio_segments_as_fragmented() -> None:
+    """TR-12: audio-bearing segments are fragmented so in-progress files are readable."""
+    recorder = ContinuousRecorderService(
+        config=LookoutConfig(), cameras=[], storage_base_path="/tmp/audio-smoke"
+    )
+
+    cmd = recorder.build_ffmpeg_command("cam1")
+
+    assert "-segment_format" in cmd
+    assert cmd[cmd.index("-segment_format") + 1] == "mp4"
+    options = cmd[cmd.index("-segment_format_options") + 1]
+    assert "flush_packets=1" in options
+    assert "movflags=+frag_keyframe+empty_moov+default_base_moof" in options
+    assert "frag_duration=250000" in options
+    assert cmd[-1].endswith("continuous/cam1/%Y-%m-%d_%H-%M-%S.mp4")
+
+
+def test_build_ffmpeg_command_without_audio_keeps_plain_segments() -> None:
+    """TR-13: the audio-off segment path is unchanged."""
+    recorder = ContinuousRecorderService(
+        config=LookoutConfig(transcode=TranscodeConfig(record_audio=False)),
+        cameras=[],
+        storage_base_path="/tmp/audio-smoke",
+    )
+
+    cmd = recorder.build_ffmpeg_command("cam1")
+
+    assert "-an" in cmd
+    assert "-segment_format" not in cmd
+    assert "-segment_format_options" not in cmd
+
+
+def test_clip_audio_mux_reports_partial_audio_without_truncating_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-14: shorter readable audio is reported partial and is not padded."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = TimeWindow(start=start, end=start + timedelta(seconds=5))
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        commands.append(cmd)
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return type("Completed", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(
+        "lookout.adapters.clip_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(True, 2.0),
+    )
+    clip = tmp_path / "silent.mp4"
+    segment = tmp_path / "segment.mp4"
+    clip.write_bytes(b"silent")
+    segment.write_bytes(b"segment")
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe", runner=fake_run)
+
+    result = muxer.mux(clip, window, [(segment, start)])
+
+    assert result.ok is True
+    assert result.partial is True
+    assert result.reason == "audio_shorter_than_window"
+    assert result.duration_seconds == 2.0
+    pairs = _pairs(commands[0])
+    assert "-shortest" not in commands[0]
+    assert ("-t", "5.000") in pairs
+
+
+def test_clip_audio_mux_full_window_stays_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-15: readable audio matching the window keeps the full-window path."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = TimeWindow(start=start, end=start + timedelta(seconds=5))
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        commands.append(cmd)
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return type("Completed", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(
+        "lookout.adapters.clip_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(True, 5.0),
+    )
+    clip = tmp_path / "silent.mp4"
+    segment = tmp_path / "segment.mp4"
+    clip.write_bytes(b"silent")
+    segment.write_bytes(b"segment")
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe", runner=fake_run)
+
+    result = muxer.mux(clip, window, [(segment, start)])
+
+    assert result.ok is True
+    assert result.partial is False
+    assert result.reason is None
+    assert result.duration_seconds == 5.0
+    assert "-shortest" in commands[0]
+
+
+def test_clip_audio_mux_skips_unreadable_leading_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-16: an unreadable in-progress segment never runs ffmpeg."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = TimeWindow(start=start, end=start + timedelta(seconds=5))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return type("Completed", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(
+        "lookout.adapters.clip_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(False, None, "media_unprobeable"),
+    )
+    clip = tmp_path / "silent.mp4"
+    segment = tmp_path / "segment.mp4"
+    clip.write_bytes(b"silent")
+    segment.write_bytes(b"segment")
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe", runner=fake_run)
+
+    result = muxer.mux(clip, window, [(segment, start)])
+
+    assert result.ok is False
+    assert result.reason == "buffer_audio_unavailable"
+    assert calls == []
+
+
+def test_clip_audio_mux_does_not_shift_late_starting_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TR-22: late audio is skipped, never shifted back to the clip start."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = TimeWindow(start=start, end=start + timedelta(seconds=5))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return type("Completed", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(
+        "lookout.adapters.clip_audio.probe_audio_stream",
+        lambda *_args, **_kwargs: AudioStreamProbe(True, 5.0),
+    )
+    clip = tmp_path / "silent.mp4"
+    segment = tmp_path / "segment.mp4"
+    clip.write_bytes(b"silent")
+    segment.write_bytes(b"segment")
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe", runner=fake_run)
+
+    result = muxer.mux(clip, window, [(segment, start + timedelta(seconds=2))])
+
+    assert result.ok is False
+    assert result.reason == "buffer_audio_unavailable"
+    assert calls == []
+
+
+def test_mux_buffer_audio_surfaces_partial_status() -> None:
+    """TR-17: the recorder maps a partial mux result to ``audio_partial``."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam",
+                stream_url="rtsp://x",
+                continuous_recording=True,
+            )
+        ]
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=cfg.cameras,
+        storage_base_path="/tmp/audio-smoke",
+        audio_muxer=_FakeMuxer(
+            AudioMuxResult(True, "audio_shorter_than_window", 4.0, partial=True)
+        ),
+    )
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    window = TimeWindow(start=start, end=start + timedelta(seconds=10))
+
+    assert recorder._mux_buffer_audio(Path("out.mp4"), window, "cam1") == (
+        "audio_partial",
+        "audio_shorter_than_window",
+        4.0,
+    )
+
+
+def _ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+@pytest.mark.skipif(not _ffmpeg_available(), reason="ffmpeg/ffprobe not installed")
+def test_clip_audio_muxes_truncated_in_progress_fragmented_segment(tmp_path: Path) -> None:
+    """TR-18: a fragmented file truncated before finalization is still probeable."""
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration",
+            "250000",
+            "-flush_packets",
+            "1",
+            str(source),
+            "-y",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    data = source.read_bytes()
+    markers = [index for index in range(len(data) - 4) if data[index : index + 4] == b"moof"]
+    assert markers
+    cut = max(4, markers[len(markers) // 2] - 4)
+    truncated = tmp_path / "in_progress.mp4"
+    truncated.write_bytes(data[:cut])
+
+    probe = probe_audio_stream(truncated)
+    assert probe.has_audio is True
+    readable = probe.duration_seconds
+    assert readable is not None and readable > 0.8
+
+    silent = tmp_path / "silent.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10",
+            "-t",
+            "4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(silent),
+            "-y",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    muxer = ClipAudioMuxer(ffmpeg_path="ffmpeg", ffprobe_path="ffprobe")
+
+    short_span = max(0.5, readable - 0.4)
+    full_clip = tmp_path / "full_clip.mp4"
+    full_clip.write_bytes(silent.read_bytes())
+    full = muxer.mux(
+        full_clip,
+        TimeWindow(start=start, end=start + timedelta(seconds=short_span)),
+        [(truncated, start)],
+    )
+    assert full.ok is True
+    assert full.partial is False
+    assert abs((full.duration_seconds or 0.0) - short_span) <= 0.5
+
+    partial_clip = tmp_path / "partial_clip.mp4"
+    partial_clip.write_bytes(silent.read_bytes())
+    partial = muxer.mux(
+        partial_clip,
+        TimeWindow(start=start, end=start + timedelta(seconds=4.0)),
+        [(truncated, start)],
+    )
+    assert partial.ok is True
+    assert partial.partial is True
+    assert partial.reason == "audio_shorter_than_window"
+    video_probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "csv=p=0",
+            str(partial_clip),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert abs(float(video_probe.stdout.strip()) - 4.0) <= 0.5
+    assert (partial.duration_seconds or 0.0) < 4.0

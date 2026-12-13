@@ -88,6 +88,10 @@ def test_entity_delete_confirms_and_reports_failure(
 ) -> None:
     """TR-16: entity deletion is confirmed and a failure is visible."""
     base_url = configured_server["standalone_base_url"]
+    existing = page.request.get(f"{base_url}/api/entities")
+    assert existing.status == 200, existing.text()
+    baseline = len(existing.json()["entities"])
+
     seed = page.request.post(
         f"{base_url}/api/entities",
         data={
@@ -111,20 +115,22 @@ def test_entity_delete_confirms_and_reports_failure(
     page.locator("#open-settings-btn").click()
     expect(page.locator("#settings-modal")).to_be_visible()
     page.locator('a[href="#section-catalog"]').click()
-    row = page.locator(".entity-row")
-    expect(row).to_have_count(1)
+    rows = page.locator(".entity-row")
+    milo = page.locator('.entity-row[data-entity-id="milo"]')
+    expect(milo).to_be_visible()
+    expect(rows).to_have_count(baseline + 1)
 
-    row.locator(".entity-delete").click()
+    milo.locator(".entity-delete").click()
     dialog = page.locator(".confirm-dialog")
     expect(dialog).to_be_visible()
     expect(dialog).to_contain_text("Milo")
     page.locator(".confirm-cancel").click()
     expect(dialog).to_have_count(0)
-    expect(row).to_have_count(1)
+    expect(rows).to_have_count(baseline + 1)
 
-    row.locator(".entity-delete").click()
+    milo.locator(".entity-delete").click()
     page.locator(".confirm-confirm").click()
-    expect(row).to_have_count(1)
+    expect(rows).to_have_count(baseline + 1)
     expect(page.locator("#capture-toast-stack .capture-toast-error")).to_contain_text(
         "simulated entity failure", timeout=10000
     )

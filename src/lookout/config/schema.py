@@ -35,6 +35,15 @@ class ResidentConfig(BaseModel):
     )
     emoji: str = Field(default="👤", description="Display emoji for this catalog entity")
 
+    @property
+    def enrolled_photos(self) -> list[str]:
+        """Compatibility alias: residents store their reference images as faces."""
+        return self.enrolled_faces
+
+    @enrolled_photos.setter
+    def enrolled_photos(self, value: list[str]) -> None:
+        self.enrolled_faces = list(value or [])
+
 
 class PetConfig(BaseModel):
     """Configuration for an enrolled household pet."""
@@ -48,6 +57,15 @@ class PetConfig(BaseModel):
     color: str | None = Field(default=None, description="Coat color")
     enrolled_photos: list[str] = Field(default_factory=list, description="List of reference photos")
     emoji: str = Field(default="🐶", description="Display emoji for this catalog entity")
+
+    @property
+    def enrolled_faces(self) -> list[str]:
+        """Compatibility alias: pets use the canonical photo list."""
+        return self.enrolled_photos
+
+    @enrolled_faces.setter
+    def enrolled_faces(self, value: list[str]) -> None:
+        self.enrolled_photos = list(value or [])
 
 
 class VehicleConfig(BaseModel):
@@ -65,6 +83,15 @@ class VehicleConfig(BaseModel):
         default_factory=list, description="List of reference photo paths or filenames"
     )
     emoji: str = Field(default="🚗", description="Display emoji for this catalog entity")
+
+    @property
+    def enrolled_faces(self) -> list[str]:
+        """Compatibility alias: vehicles use the canonical photo list."""
+        return self.enrolled_photos
+
+    @enrolled_faces.setter
+    def enrolled_faces(self, value: list[str]) -> None:
+        self.enrolled_photos = list(value or [])
 
 
 class PolygonZoneConfig(BaseModel):
@@ -261,6 +288,57 @@ class ContinuousRecordingConfig(BaseModel):
         return self
 
 
+class CameraRetentionConfig(BaseModel):
+    """Per-camera storage retention/quota overrides.
+
+    Every field is optional; ``None`` inherits the matching global value. The
+    byte cap covers continuous segments plus finished exports and deliberately
+    excludes event media. ``max_event_clips`` is an alert-only cap because event
+    clips and snapshots are never automatically deleted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    continuous_retention_days: int | None = Field(
+        default=None,
+        ge=1,
+        le=3650,
+        description="Days to retain this camera's continuous segments (None inherits global)",
+    )
+    export_retention_hours: int | None = Field(
+        default=None,
+        ge=1,
+        le=8760,
+        description="Hours to retain this camera's finished exports (None inherits global)",
+    )
+    max_storage_gb: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "Per-camera cap for continuous segments plus finished exports in GB "
+            "(None inherits no per-camera cap; event media is protected)"
+        ),
+    )
+    max_segments: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum continuous segments retained for this camera (None = uncapped)",
+    )
+    max_exports: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum finished exports retained for this camera (None = uncapped)",
+    )
+    max_event_clips: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Alert-only event-clip cap; crossing it reports over_quota but never "
+            "deletes event media (None = uncapped)"
+        ),
+    )
+
+
 class CameraConfig(BaseModel):
     """Configuration for an ingested camera feed."""
 
@@ -320,6 +398,13 @@ class CameraConfig(BaseModel):
             "(None inherits transcode.record_audio)"
         ),
     )
+    audio_classification_enabled: bool | None = Field(
+        default=None,
+        description=(
+            "Whether acoustic classification runs for this camera; None inherits the global "
+            "audio_classifier.enabled switch. Independent of record_audio."
+        ),
+    )
     timestamp_overlay: bool | None = Field(
         default=None,
         description="Whether to render session timestamp overlay (auto-enabled for Ring)",
@@ -370,6 +455,13 @@ class CameraConfig(BaseModel):
             "Whether this camera records continuously (None inherits the global "
             "continuous_recording.enabled setting; Ring cameras are not continuously "
             "recorded by default and are unsupported when requested)"
+        ),
+    )
+    retention: CameraRetentionConfig | None = Field(
+        default=None,
+        description=(
+            "Optional per-camera retention/quota overrides; every unset field inherits "
+            "the global value and event media is never auto-deleted"
         ),
     )
     detection_mode: DetectionMode | None = Field(

@@ -54,6 +54,48 @@ CREATE TABLE IF NOT EXISTS media_assets (
 CREATE INDEX IF NOT EXISTS idx_media_assets_event_id ON media_assets(event_id);
 CREATE INDEX IF NOT EXISTS idx_media_assets_expires_at ON media_assets(expires_at);
 
+-- Operator corrections overlay over rule-derived story actions. There is no FK
+-- cascade: corrections are audit data and outlive event retention.
+CREATE TABLE IF NOT EXISTS story_corrections (
+    id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    camera_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    action TEXT NOT NULL,
+    at TEXT NOT NULL,
+    track_id TEXT NOT NULL DEFAULT '',
+    entity TEXT NOT NULL DEFAULT '',
+    action_index INTEGER,
+    expected_action TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    reviewer TEXT NOT NULL DEFAULT 'local',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_story_corrections_event_id
+    ON story_corrections(event_id);
+CREATE INDEX IF NOT EXISTS idx_story_corrections_camera_id
+    ON story_corrections(camera_id);
+CREATE INDEX IF NOT EXISTS idx_story_corrections_camera_action
+    ON story_corrections(camera_id, action);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_story_corrections_false_unique
+    ON story_corrections(event_id, at, action, track_id)
+    WHERE kind = 'false';
+
+-- Installation-scoped named event searches. Viewer state only: there is no FK
+-- to camera_events, so CRUD never touches event rows.
+CREATE TABLE IF NOT EXISTS saved_event_searches (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    filters_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_event_searches_name_key
+    ON saved_event_searches(name_key);
+
 -- Household members table for residents, pets, vehicles, and things
 CREATE TABLE IF NOT EXISTS household_members (
     id TEXT PRIMARY KEY,
@@ -61,6 +103,7 @@ CREATE TABLE IF NOT EXISTS household_members (
     name TEXT NOT NULL,
     species TEXT,
     enrolled_faces_json TEXT NOT NULL DEFAULT '[]',
+    enrolled_photos_json TEXT NOT NULL DEFAULT '[]',
     notification_targets_json TEXT NOT NULL DEFAULT '[]',
     attributes_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -209,10 +252,18 @@ def initialize_database(
         "ALTER TABLE camera_events ADD COLUMN native_provider TEXT;",
         "ALTER TABLE camera_events ADD COLUMN native_event_id TEXT;",
         "ALTER TABLE household_members ADD COLUMN attributes_json TEXT NOT NULL DEFAULT '{}';",
+        "ALTER TABLE household_members ADD COLUMN enrolled_photos_json TEXT NOT NULL DEFAULT '[]';",
         "CREATE INDEX IF NOT EXISTS idx_camera_events_bookmarked ON camera_events(bookmarked);",
     ]:
         with contextlib.suppress(sqlite3.OperationalError):
             cursor.execute(col_ddl)
+
+    # One-time canonical photo backfill: preserve every pre-#286 face reference.
+    with contextlib.suppress(sqlite3.OperationalError):
+        cursor.execute(
+            "UPDATE household_members SET enrolled_photos_json = enrolled_faces_json "
+            "WHERE enrolled_photos_json = '[]' AND enrolled_faces_json != '[]';"
+        )
 
     _backfill_native_identity(cursor)
     cursor.execute(

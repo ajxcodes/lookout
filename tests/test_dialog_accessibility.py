@@ -156,7 +156,7 @@ def test_camera_and_add_dialogs_use_the_shared_controller() -> None:
     close_add = _block(app, "  closeAddCameraModal() {")
     assert "this.addCameraDialog.close()" in close_add
 
-    assert len(_DISPLAY_ASSIGNMENT.findall(app)) == 46
+    assert len(_DISPLAY_ASSIGNMENT.findall(app)) == 44
 
 
 def test_separator_hardware_label_and_pause_name_are_truthful() -> None:

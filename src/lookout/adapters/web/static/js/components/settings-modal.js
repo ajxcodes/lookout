@@ -11,8 +11,26 @@ import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
 import { slugifyEntityId } from "../utils/entity-form.js";
 import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
+import {
+  AUDIO_CLASS_MAP_ACCEPT,
+  AUDIO_MODEL_ACCEPT,
+  audioProvisioningView,
+  audioValidationMessage,
+  buildAudioUploadForm,
+} from "../utils/audio-provisioning.js";
+import {
+  redactDiagnosticText,
+  renderCameraDiagnostics,
+  runDiagnosticAction,
+} from "./camera-diagnostics.js";
 import { dialogFocusableElements, trapTabKey } from "../utils/dialog-controller.js";
 import { readThemePreference, setThemePreference } from "../utils/theme.js";
+import {
+  CORRECTION_ACTIONS,
+  renderCorrectionList,
+  renderCorrectionSummary,
+} from "../utils/story-corrections.js";
+import { formatBytes, formatRetentionForecast } from "../utils/recordings.js";
 
 export class SettingsModal {
   constructor({
@@ -73,6 +91,59 @@ export class SettingsModal {
     this.providerAuthPanel = null;
     this.nativeDiscoveryPanel = null;
     this.cameraNotificationsContainer = this.modal ? this.modal.querySelector("#camera-notifications-list") : null;
+    this.cameraDiagnosticsContainer = this.modal ? this.modal.querySelector("#camera-diagnostics-list") : null;
+    this.cameraDiagnosticsStatus = this.modal ? this.modal.querySelector("#camera-diagnostics-status") : null;
+    this.storyCorrectionsList = this.modal
+      ? this.modal.querySelector("#story-corrections-list")
+      : null;
+    this.storyCorrectionsSummary = this.modal
+      ? this.modal.querySelector("#story-corrections-summary")
+      : null;
+    this.storyCorrectionsEmpty = this.modal
+      ? this.modal.querySelector("#story-corrections-empty")
+      : null;
+    this.storyCorrectionsStatus = this.modal
+      ? this.modal.querySelector("#story-corrections-status")
+      : null;
+    this.storyCorrectionsCameraFilter = this.modal
+      ? this.modal.querySelector("#story-corrections-camera-filter")
+      : null;
+    this.storyCorrectionsActionFilter = this.modal
+      ? this.modal.querySelector("#story-corrections-action-filter")
+      : null;
+    this.storyCorrectionsKindFilter = this.modal
+      ? this.modal.querySelector("#story-corrections-kind-filter")
+      : null;
+    this._storyCorrectionFiltersBound = false;
+    this.audioCapabilityStatus = this.modal ? this.modal.querySelector("#audio-capability-status") : null;
+    this.audioModelPathEl = this.modal ? this.modal.querySelector("#audio-model-path") : null;
+    this.audioClassMapPathEl = this.modal ? this.modal.querySelector("#audio-class-map-path") : null;
+    this.audioLastValidationEl = this.modal
+      ? this.modal.querySelector("#audio-last-validation")
+      : null;
+    this.audioEnabledToggle = this.modal ? this.modal.querySelector("#setting-audio-enabled") : null;
+    this.audioThresholdInput = this.modal
+      ? this.modal.querySelector("#setting-audio-threshold")
+      : null;
+    this.audioTaxonomyInput = this.modal
+      ? this.modal.querySelector("#audio-taxonomy-json")
+      : null;
+    this.audioControlsSave = this.modal ? this.modal.querySelector("#audio-controls-save") : null;
+    this.audioControlsStatus = this.modal
+      ? this.modal.querySelector("#audio-controls-status")
+      : null;
+    this.audioModelFileInput = this.modal
+      ? this.modal.querySelector("#audio-model-file")
+      : null;
+    this.audioClassMapFileInput = this.modal
+      ? this.modal.querySelector("#audio-class-map-file")
+      : null;
+    this.audioValidateBtn = this.modal ? this.modal.querySelector("#audio-validate-btn") : null;
+    this.audioUploadBtn = this.modal ? this.modal.querySelector("#audio-upload-btn") : null;
+    this.audioValidationStatus = this.modal
+      ? this.modal.querySelector("#audio-validation-status")
+      : null;
+    this.audioCameraList = this.modal ? this.modal.querySelector("#audio-camera-list") : null;
     this.notificationTargetsStatus = this.modal ? this.modal.querySelector("#notification-targets-status") : null;
     this.notificationTargetsList = this.modal ? this.modal.querySelector("#notification-targets-list") : null;
     this.notificationTargetEditorTitle = this.modal
@@ -140,6 +211,10 @@ export class SettingsModal {
       ? this.modal.querySelector("#public-url-effective")
       : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
+    this.catalogDropzone = this.modal ? this.modal.querySelector("#catalog-dropzone") : null;
+    this.catalogFileInput = this.modal
+      ? this.modal.querySelector("#catalog-file-input")
+      : null;
     this.versionLabel = this.modal ? this.modal.querySelector("#settings-version") : null;
     this.versionValue = this.modal ? this.modal.querySelector("#settings-version-value") : null;
     this.currentResetScope = null;
@@ -151,6 +226,7 @@ export class SettingsModal {
     this.sectionLoaders = {
       appearance: async () => {},
       "ai-runtime": () => this.loadSettings(),
+      audio: () => this.loadAudioSettings(),
       "focus-view": async () => {},
       "entity-catalog": () => this.loadEntities(),
       "face-gallery": () => this.loadFaces(),
@@ -168,6 +244,40 @@ export class SettingsModal {
     this.saveStorageBtn = this.modal ? this.modal.querySelector("#save-storage-config-btn") : null;
     this.triggerEvictionBtn = this.modal ? this.modal.querySelector("#trigger-eviction-btn") : null;
     this.feedbackEl = this.modal ? this.modal.querySelector("#storage-action-feedback") : null;
+    this.saveCameraRetentionBtn = this.modal
+      ? this.modal.querySelector("#save-camera-retention-btn")
+      : null;
+    const cameraUsageTable = this.modal
+      ? this.modal.querySelector("#storage-camera-usage")
+      : null;
+    this.cameraUsageBody = cameraUsageTable
+      ? cameraUsageTable.querySelector("tbody")
+      : null;
+    this.storageForecastEl = this.modal
+      ? this.modal.querySelector("#storage-forecast")
+      : null;
+    this.cameraOverrideSelect = this.modal
+      ? this.modal.querySelector("#storage-override-camera")
+      : null;
+    this.cameraRetentionFeedback = this.modal
+      ? this.modal.querySelector("#camera-retention-feedback")
+      : null;
+    this.cameraUsage = [];
+    this.backupDownloadBtn = this.modal
+      ? this.modal.querySelector("#backup-download-btn")
+      : null;
+    this.backupDownloadSecretsBtn = this.modal
+      ? this.modal.querySelector("#backup-download-secrets-btn")
+      : null;
+    this.backupFileInput = this.modal
+      ? this.modal.querySelector("#backup-file-input")
+      : null;
+    this.backupInspectBtn = this.modal
+      ? this.modal.querySelector("#backup-inspect-btn")
+      : null;
+    this.backupInspectResult = this.modal
+      ? this.modal.querySelector("#backup-inspect-result")
+      : null;
 
     // The credentials-only wizard is a separate surface; make its launch link
     // ingress-aware and route Done back into this Integrations section.
@@ -239,8 +349,63 @@ export class SettingsModal {
       this.saveStorageBtn.addEventListener("click", () => this.saveStorageConfig());
     }
 
+    if (this.saveCameraRetentionBtn) {
+      this.saveCameraRetentionBtn.addEventListener("click", () =>
+        this.saveCameraRetention(),
+      );
+    }
+
+    if (this.cameraOverrideSelect) {
+      this.cameraOverrideSelect.addEventListener("change", () =>
+        this.fillCameraRetentionForm(),
+      );
+    }
+
     if (this.triggerEvictionBtn) {
       this.triggerEvictionBtn.addEventListener("click", () => this.triggerEviction());
+    }
+
+    if (this.backupDownloadBtn) {
+      this.backupDownloadBtn.addEventListener("click", () => {
+        void this.downloadBackup(false);
+      });
+    }
+    if (this.backupDownloadSecretsBtn) {
+      this.backupDownloadSecretsBtn.addEventListener("click", () => {
+        void this.downloadBackup(true);
+      });
+    }
+    if (this.backupInspectBtn) {
+      this.backupInspectBtn.addEventListener("click", () => {
+        void this.inspectBackup();
+      });
+    }
+    if (this.backupFileInput) {
+      this.backupFileInput.addEventListener("change", () => {
+        if (this.backupInspectResult) this.backupInspectResult.textContent = "";
+      });
+    }
+
+    if (this.audioModelFileInput) {
+      this.audioModelFileInput.accept = AUDIO_MODEL_ACCEPT;
+    }
+    if (this.audioClassMapFileInput) {
+      this.audioClassMapFileInput.accept = AUDIO_CLASS_MAP_ACCEPT;
+    }
+    if (this.audioControlsSave) {
+      this.audioControlsSave.addEventListener("click", () => {
+        void this.saveAudioControls();
+      });
+    }
+    if (this.audioValidateBtn) {
+      this.audioValidateBtn.addEventListener("click", () => {
+        void this.validateAudioPair();
+      });
+    }
+    if (this.audioUploadBtn) {
+      this.audioUploadBtn.addEventListener("click", () => {
+        void this.uploadAudioModel();
+      });
     }
 
     if (this.notificationTargetSave) {
@@ -420,6 +585,33 @@ export class SettingsModal {
       this.fileInput.addEventListener("change", async (e) => {
         if (e.target.files && e.target.files[0]) {
           await this.uploadFace(e.target.files[0]);
+        }
+      });
+    }
+
+    if (this.catalogDropzone && this.catalogFileInput) {
+      this.catalogDropzone.addEventListener("click", () => this.catalogFileInput.click());
+
+      this.catalogDropzone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        this.catalogDropzone.classList.add("dragover");
+      });
+
+      this.catalogDropzone.addEventListener("dragleave", () => {
+        this.catalogDropzone.classList.remove("dragover");
+      });
+
+      this.catalogDropzone.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        this.catalogDropzone.classList.remove("dragover");
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          await this.uploadCatalogPhoto(e.dataTransfer.files[0]);
+        }
+      });
+
+      this.catalogFileInput.addEventListener("change", async (e) => {
+        if (e.target.files && e.target.files[0]) {
+          await this.uploadCatalogPhoto(e.target.files[0]);
         }
       });
     }
@@ -653,6 +845,23 @@ export class SettingsModal {
     return this.open();
   }
 
+  /** Open the entity catalog at one row and focus its Edit control. */
+  async openEntity(entityId) {
+    const id = typeof entityId === "string" ? entityId.trim() : "";
+    if (!this.modal) return null;
+    await this.openSection("entity-catalog");
+    if (!id || !this.entitiesContainer) return null;
+    const rows = Array.from(this.entitiesContainer.querySelectorAll(".entity-row"));
+    const row =
+      rows.find((candidate) => candidate.dataset && candidate.dataset.entityId === id) || null;
+    if (row) {
+      if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+      const edit = row.querySelector(".entity-edit");
+      if (edit && typeof edit.focus === "function") edit.focus();
+    }
+    return row;
+  }
+
   async open() {
     if (!this.modal) return;
     this._lastFocused = document.activeElement;
@@ -791,6 +1000,7 @@ export class SettingsModal {
       entities.forEach((ent) => {
         const row = document.createElement("div");
         row.className = "entity-row";
+        row.dataset.entityId = ent.id;
 
         const renderView = () => {
           const icon = ent.emoji || defaultEmoji[ent.entity_type] || "👤";
@@ -935,14 +1145,15 @@ export class SettingsModal {
   }
 
   /**
-   * Append reference-photo controls for a vehicle or pet row.
+   * Append reference-photo controls for a resident, pet, or vehicle row.
    *
-   * Residents, things, and unknown types never get these controls: the face
-   * gallery stays the resident surface. Only the path list is persisted; the
-   * API stores the file under the entity media directory.
+   * Only entity types with a matcher class show the surface; `thing` and
+   * unknown types stay excluded. Every thumbnail is the servable URL the
+   * matcher reads, with view, remove, and add controls.
    */
   _renderEntityPhotos(row, ent) {
-    if (!row || !ent || (ent.entity_type !== "vehicle" && ent.entity_type !== "pet")) return;
+    if (!row || !ent) return;
+    if (!["resident", "pet", "vehicle"].includes(ent.entity_type)) return;
 
     const wrap = document.createElement("div");
     wrap.className = "entity-photos";
@@ -957,14 +1168,23 @@ export class SettingsModal {
       if (!filename) return;
       const card = document.createElement("div");
       card.className = "face-card";
+      const photoUrl = resolveUrl(entityPhotoUrl(ent.id, photo));
 
       const img = document.createElement("img");
       img.className = "face-img";
-      img.src = resolveUrl(entityPhotoUrl(ent.id, photo));
+      img.src = photoUrl;
       img.alt = ent.name;
       img.addEventListener("error", () => {
         img.src = placeholderUrl;
       });
+
+      const view = document.createElement("a");
+      view.className = "face-img-link";
+      view.href = photoUrl;
+      view.target = "_blank";
+      view.rel = "noopener";
+      view.title = "View reference photo";
+      view.textContent = "View";
 
       const del = document.createElement("button");
       del.className = "face-card-del";
@@ -992,6 +1212,7 @@ export class SettingsModal {
       });
 
       card.appendChild(img);
+      card.appendChild(view);
       card.appendChild(del);
       grid.appendChild(card);
     });
@@ -1012,25 +1233,85 @@ export class SettingsModal {
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
       if (!file) return;
-      const formData = new FormData();
-      formData.append("file", file);
-      const result = await runMutation({
-        label: `Upload ${ent.name} photo`,
-        path: `api/entities/${encodeURIComponent(ent.id)}/photos`,
-        options: { method: "POST", body: formData },
-        fetchImpl: this.fetchImpl,
-        toastCenter: this.toastCenter,
-        showProgress: false,
-        successMessage: "Photo uploaded",
-      });
-      if (result.ok) await this.loadEntities();
+      await this._uploadEntityPhoto(ent, file);
       input.value = "";
+    });
+
+    row.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      row.classList.add("dragover");
+    });
+    row.addEventListener("dragleave", () => {
+      row.classList.remove("dragover");
+    });
+    row.addEventListener("drop", async (event) => {
+      event.preventDefault();
+      row.classList.remove("dragover");
+      const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+      if (file) await this._uploadEntityPhoto(ent, file);
     });
 
     wrap.appendChild(grid);
     wrap.appendChild(addBtn);
     wrap.appendChild(input);
     row.appendChild(wrap);
+  }
+
+  async _uploadEntityPhoto(ent, file) {
+    const formData = new FormData();
+    formData.append("file", file);
+    const result = await runMutation({
+      label: `Upload ${ent.name} photo`,
+      path: `api/entities/${encodeURIComponent(ent.id)}/photos`,
+      options: { method: "POST", body: formData },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+      successMessage: "Photo uploaded",
+    });
+    if (result.ok) await this.loadEntities();
+    return result;
+  }
+
+  /** Derive the drop target: an existing resident by display name, else a new id. */
+  _catalogDropTarget(file) {
+    const stem = String((file && file.name) || "")
+      .replace(/\.[^.]+$/, "")
+      .replace(/[-_]+/g, " ")
+      .trim();
+    const displayName = stem || "Resident";
+    const entities = Array.isArray(this.entityList) ? this.entityList : [];
+    const existing = entities.find(
+      (entity) =>
+        entity &&
+        entity.entity_type === "resident" &&
+        String(entity.name || "").toLowerCase() === displayName.toLowerCase()
+    );
+    if (existing) {
+      return { id: String(existing.id), name: String(existing.name || displayName) };
+    }
+    const existingIds = entities.map((entity) => entity && entity.id).filter(Boolean);
+    return { id: slugifyEntityId(displayName, "resident", existingIds), name: displayName };
+  }
+
+  /** Upload a catalog drop, creating or updating the resident in one request. */
+  async uploadCatalogPhoto(file) {
+    const target = this._catalogDropTarget(file);
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("name", target.name);
+    formData.append("entity_type", "resident");
+    const result = await runMutation({
+      label: `Upload ${target.name} photo`,
+      path: `api/entities/${encodeURIComponent(target.id)}/photos`,
+      options: { method: "POST", body: formData },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+      successMessage: "Reference photo added",
+    });
+    if (result.ok) await this.loadEntities();
+    return result;
   }
 
   _entityFieldValue(element) {
@@ -1192,7 +1473,7 @@ export class SettingsModal {
       const res = await fetch(resolveUrl("/api/settings/ai-mode"));
       if (res.ok) {
         const data = await res.json();
-        if (this.aiSelect && data.active_mode) {
+        if (this.aiSelect && data.active_mode && !this.aiSelect.disabled) {
           this.aiSelect.value = data.active_mode;
           this._aiMode = data.active_mode;
         }
@@ -1200,6 +1481,300 @@ export class SettingsModal {
     } catch (err) {
       console.warn("Could not load AI mode setting:", err);
     }
+  }
+
+  async loadAudioSettings() {
+    if (!this.audioCapabilityStatus && !this.audioModelPathEl && !this.audioCameraList) {
+      return;
+    }
+    try {
+      const res = await this.fetchImpl("api/settings/audio");
+      if (!res || !res.ok) {
+        this._setAudioCapabilityStatus(
+          `Audio settings unavailable (HTTP ${res ? res.status : 0})`
+        );
+        return;
+      }
+      const payload = await res.json();
+      this._renderAudioSettings(payload);
+      await this.loadAudioCameras();
+    } catch (_err) {
+      this._setAudioCapabilityStatus("Audio settings unavailable");
+    }
+  }
+
+  _setAudioCapabilityStatus(message) {
+    if (!this.audioCapabilityStatus) return;
+    const unavailable = message.startsWith("Unavailable") || message.includes("unavailable");
+    this.audioCapabilityStatus.textContent = message;
+    this.audioCapabilityStatus.classList.toggle("is-error", unavailable);
+  }
+
+  _renderAudioSettings(payload) {
+    const view = audioProvisioningView(payload);
+    this._audioView = view;
+    if (this.audioCapabilityStatus) {
+      const parts = [view.available ? "Available" : "Unavailable"];
+      if (!view.available && view.reason) parts.push(`reason: ${view.reason}`);
+      if (view.classCount !== null && view.classCount !== undefined) {
+        parts.push(`${view.classCount} classes`);
+      }
+      this.audioCapabilityStatus.textContent = parts.join(" · ");
+      this.audioCapabilityStatus.classList.toggle("is-error", !view.available);
+    }
+    if (this.audioModelPathEl) {
+      this.audioModelPathEl.textContent = view.modelPath || "not configured";
+    }
+    if (this.audioClassMapPathEl) {
+      this.audioClassMapPathEl.textContent = view.classMapPath || "not configured";
+    }
+    if (this.audioLastValidationEl) {
+      if (!view.lastValidation) {
+        this.audioLastValidationEl.textContent = "No validation recorded yet";
+      } else {
+        const stamp = view.lastValidation.checkedAt || "";
+        this.audioLastValidationEl.textContent = `${stamp ? `${stamp} — ` : ""}${audioValidationMessage(
+          view.lastValidation
+        )}`;
+      }
+    }
+    if (this.audioEnabledToggle) this.audioEnabledToggle.checked = view.enabled;
+    if (this.audioThresholdInput) {
+      this.audioThresholdInput.value =
+        view.confidenceThreshold === null || view.confidenceThreshold === undefined
+          ? ""
+          : String(view.confidenceThreshold);
+    }
+    if (this.audioTaxonomyInput) {
+      try {
+        this.audioTaxonomyInput.value = JSON.stringify(view.soundLabelCategories, null, 2);
+      } catch (_err) {
+        this.audioTaxonomyInput.value = "{}";
+      }
+    }
+    return view;
+  }
+
+  _setAudioControlsStatus(message, isError) {
+    if (!this.audioControlsStatus) return;
+    this.audioControlsStatus.textContent = message || "";
+    this.audioControlsStatus.classList.toggle("is-error", Boolean(isError));
+  }
+
+  _setAudioValidationStatus(message, isError) {
+    if (!this.audioValidationStatus) return;
+    this.audioValidationStatus.textContent = message || "";
+    this.audioValidationStatus.classList.toggle("is-error", Boolean(isError));
+  }
+
+  _audioUploadForm() {
+    const modelFile = this.audioModelFileInput?.files
+      ? this.audioModelFileInput.files[0]
+      : null;
+    const classMapFile = this.audioClassMapFileInput?.files
+      ? this.audioClassMapFileInput.files[0]
+      : null;
+    try {
+      return buildAudioUploadForm({ modelFile, classMapFile });
+    } catch (err) {
+      this._setAudioValidationStatus(err && err.message ? err.message : "Choose files first", true);
+      return null;
+    }
+  }
+
+  async saveAudioControls() {
+    if (!this.audioControlsSave) return null;
+    let taxonomy = {};
+    if (this.audioTaxonomyInput && this.audioTaxonomyInput.value.trim()) {
+      try {
+        taxonomy = JSON.parse(this.audioTaxonomyInput.value);
+      } catch (_err) {
+        this._setAudioControlsStatus("Taxonomy must be valid JSON", true);
+        return null;
+      }
+    }
+    const thresholdValue = this.audioThresholdInput ? this.audioThresholdInput.value : "";
+    const payload = {
+      enabled: Boolean(this.audioEnabledToggle && this.audioEnabledToggle.checked),
+      sound_label_categories: taxonomy,
+    };
+    if (thresholdValue !== "") payload.confidence_threshold = Number(thresholdValue);
+    const result = await runMutation({
+      label: "Save audio settings",
+      path: "api/settings/audio",
+      options: {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      control: this.audioControlsSave,
+      showProgress: false,
+      successMessage: "Audio settings saved",
+    });
+    if (result.ok) {
+      this._setAudioControlsStatus("Saved", false);
+      await this.loadAudioSettings();
+    } else {
+      this._setAudioControlsStatus(
+        `Couldn't save: ${(result.error && result.error.message) || "failed"}`,
+        true
+      );
+    }
+    return result;
+  }
+
+  async validateAudioPair() {
+    const form = this._audioUploadForm();
+    if (!form) return null;
+    let response = null;
+    try {
+      response = await this.fetchImpl("api/settings/audio/model/validate", {
+        method: "POST",
+        body: form,
+      });
+    } catch (err) {
+      this._setAudioValidationStatus(
+        `Validation failed: ${(err && err.message) || "request failed"}`,
+        true
+      );
+      return null;
+    }
+    const payload = response && typeof response.json === "function" ? await response.json() : null;
+    const validation = payload && payload.validation ? payload.validation : payload;
+    if (!validation) {
+      this._setAudioValidationStatus("Validation failed: empty response", true);
+      return null;
+    }
+    this._setAudioValidationStatus(
+      audioValidationMessage(validation),
+      !validation.valid
+    );
+    return validation;
+  }
+
+  async uploadAudioModel() {
+    const form = this._audioUploadForm();
+    if (!form) return null;
+    let response = null;
+    try {
+      // Never set Content-Type manually: FormData supplies the boundary.
+      response = await this.fetchImpl("api/settings/audio/model", {
+        method: "POST",
+        body: form,
+      });
+    } catch (err) {
+      this._setAudioValidationStatus(
+        `Upload failed: ${(err && err.message) || "request failed"}`,
+        true
+      );
+      return null;
+    }
+    const payload = response && typeof response.json === "function" ? await response.json() : null;
+    if (!response || !response.ok) {
+      const validation = payload || { valid: false, reason: `http_${response ? response.status : 0}` };
+      this._setAudioValidationStatus(audioValidationMessage(validation), true);
+      return null;
+    }
+    if (payload && payload.validation) {
+      this._setAudioValidationStatus(audioValidationMessage(payload.validation), false);
+    }
+    await this.loadAudioSettings();
+    return payload;
+  }
+
+  async selectAudioPair(modelFile, classMapFile) {
+    if (!modelFile || !classMapFile) return null;
+    const result = await runMutation({
+      label: "Select audio model pair",
+      path: "api/settings/audio/model/select",
+      options: {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_file: modelFile, class_map_file: classMapFile }),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
+    if (result.ok) await this.loadAudioSettings();
+    return result;
+  }
+
+  async loadAudioCameras() {
+    if (!this.audioCameraList) return;    try {
+      const res = await this.fetchImpl("api/cameras");
+      if (!res || !res.ok) {
+        this.audioCameraList.textContent = "Camera list unavailable";
+        return;
+      }
+      const data = await res.json();
+      const cameras = Array.isArray(data.cameras) ? data.cameras : [];
+      this.audioCameraList.textContent = "";
+      if (cameras.length === 0) {
+        this.audioCameraList.textContent = "No cameras configured";
+        return;
+      }
+      cameras.forEach((cam) => {
+        const card = document.createElement("div");
+        card.className = "camera-notification-card";
+        const header = document.createElement("div");
+        header.className = "cam-notif-header";
+        const title = document.createElement("div");
+        title.className = "cam-notif-title";
+        title.textContent = cam.name || cam.id;
+        header.appendChild(title);
+        const flags = document.createElement("div");
+        flags.className = "cam-notif-flags";
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = cam.audio_classification_enabled !== false;
+        const text = document.createElement("span");
+        text.textContent = "Acoustic classification";
+        label.appendChild(checkbox);
+        label.appendChild(text);
+        flags.appendChild(label);
+        const status = document.createElement("div");
+        status.className = "cam-notif-status";
+        checkbox.addEventListener("change", () => {
+          void (async () => {
+            const result = await this.saveCameraAudioSetting(cam, checkbox.checked);
+            if (result && result.ok) {
+              status.textContent = "Saved";
+              status.classList.remove("is-error");
+            } else {
+              status.textContent = "Couldn't save";
+              status.classList.add("is-error");
+              checkbox.checked = !checkbox.checked;
+            }
+          })();
+        });
+        card.appendChild(header);
+        card.appendChild(flags);
+        card.appendChild(status);
+        this.audioCameraList.appendChild(card);
+      });
+    } catch (_err) {
+      this.audioCameraList.textContent = "Camera list unavailable";
+    }
+  }
+
+  async saveCameraAudioSetting(cam, enabled) {
+    const payload = buildCameraSettingsPayload({ audioClassificationEnabled: enabled });
+    return runMutation({
+      label: `Save audio setting for ${cam.name || cam.id}`,
+      path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
+      options: {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      fetchImpl: this.fetchImpl,
+      toastCenter: this.toastCenter,
+      showProgress: false,
+    });
   }
 
   async loadFaces() {
@@ -1219,7 +1794,8 @@ export class SettingsModal {
       faces.forEach((f) => {
         const card = document.createElement("div");
         card.className = "face-card";
-        const faceImgUrl = resolveUrl(`/media/faces/${encodeURIComponent(f.resident_id)}/${encodeURIComponent(f.filename)}`);
+        const fallbackUrl = `/media/faces/${encodeURIComponent(f.resident_id)}/${encodeURIComponent(f.filename)}`;
+        const faceImgUrl = resolveUrl(f.url || fallbackUrl);
         const placeholderUrl = resolveUrl("/static/placeholder.jpg");
         card.innerHTML = `
           <img class="face-img" src="${faceImgUrl}" alt="${f.filename}" onerror="this.src='${placeholderUrl}'" />
@@ -1247,7 +1823,10 @@ export class SettingsModal {
             showProgress: false,
             successMessage: "Face deleted",
           });
-          if (result.ok) await this.loadFaces();
+          if (result.ok) {
+            await this.loadFaces();
+            await this.loadEntities();
+          }
         });
 
         this.facesContainer.appendChild(card);
@@ -1258,19 +1837,9 @@ export class SettingsModal {
   }
 
   async uploadFace(file) {
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("resident_id", "default");
-
-    const result = await runMutation({
-      label: "Upload face",
-      path: "api/settings/faces/upload",
-      options: { method: "POST", body: formData },
-      fetchImpl: this.fetchImpl,
-      toastCenter: this.toastCenter,
-      showProgress: false,
-      successMessage: "Face uploaded",
-    });
+    // The Face Gallery is a resident view over the unified catalog, so an
+    // upload here creates the same catalog reference a catalog drop would.
+    const result = await this.uploadCatalogPhoto(file);
     if (result.ok) await this.loadFaces();
   }
 
@@ -1304,13 +1873,131 @@ export class SettingsModal {
   async loadCameraManagement() {
     await this.loadNativeDiscovery();
     await this.loadCameraNotifications();
+    await this.loadCameraDiagnostics();
+    await this.loadStoryCorrections();
+  }
+
+  _bindStoryCorrectionFilters() {
+    if (this._storyCorrectionFiltersBound) return;
+    this._storyCorrectionFiltersBound = true;
+    CORRECTION_ACTIONS.forEach((action) => {
+      if (!this.storyCorrectionsActionFilter) return;
+      const option = document.createElement("option");
+      option.value = action;
+      option.textContent = action;
+      this.storyCorrectionsActionFilter.appendChild(option);
+    });
+    [this.storyCorrectionsCameraFilter, this.storyCorrectionsActionFilter, this.storyCorrectionsKindFilter]
+      .filter(Boolean)
+      .forEach((control) => {
+        control.addEventListener("change", () => {
+          void this.loadStoryCorrections();
+        });
+      });
+  }
+
+  _setStoryCorrectionStatus(message) {
+    if (this.storyCorrectionsStatus) this.storyCorrectionsStatus.textContent = message;
+  }
+
+  _storyCorrectionSummaryParams() {
+    const params = new URLSearchParams();
+    if (this.storyCorrectionsCameraFilter?.value) {
+      params.append("camera_id", this.storyCorrectionsCameraFilter.value);
+    }
+    if (this.storyCorrectionsActionFilter?.value) {
+      params.append("action", this.storyCorrectionsActionFilter.value);
+    }
+    return params;
+  }
+
+  _storyCorrectionListParams() {
+    const params = this._storyCorrectionSummaryParams();
+    if (this.storyCorrectionsKindFilter?.value) {
+      params.append("kind", this.storyCorrectionsKindFilter.value);
+    }
+    return params;
+  }
+
+  _syncStoryCorrectionCameraOptions(corrections) {
+    if (!this.storyCorrectionsCameraFilter) return;
+    const selected = this.storyCorrectionsCameraFilter.value;
+    const cameras = Array.from(
+      new Set((corrections || []).map((record) => String(record.camera_id || "")).filter(Boolean))
+    ).sort();
+    if (selected && !cameras.includes(selected)) cameras.unshift(selected);
+    this.storyCorrectionsCameraFilter.innerHTML = "";
+    const all = document.createElement("option");
+    all.value = "";
+    all.textContent = "All cameras";
+    this.storyCorrectionsCameraFilter.appendChild(all);
+    cameras.forEach((cameraId) => {
+      const option = document.createElement("option");
+      option.value = cameraId;
+      option.textContent = cameraId;
+      this.storyCorrectionsCameraFilter.appendChild(option);
+    });
+    if (selected && cameras.includes(selected)) {
+      this.storyCorrectionsCameraFilter.value = selected;
+    }
+  }
+
+  async loadStoryCorrections() {
+    if (!this.storyCorrectionsList) return;
+    this._bindStoryCorrectionFilters();
+    const summaryParams = this._storyCorrectionSummaryParams();
+    const listParams = this._storyCorrectionListParams();
+    try {
+      const [summaryRes, listRes] = await Promise.all([
+        apiFetch(`/api/story-corrections/summary?${summaryParams.toString()}`),
+        apiFetch(`/api/story-corrections?${listParams.toString()}`),
+      ]);
+      const summary = summaryRes.ok ? await summaryRes.json() : { counts: [] };
+      const listing = listRes.ok ? await listRes.json() : { corrections: [], total: 0 };
+      const corrections = Array.isArray(listing.corrections) ? listing.corrections : [];
+      renderCorrectionSummary(this.storyCorrectionsSummary, summary.counts || []);
+      renderCorrectionList(this.storyCorrectionsList, corrections, {
+        onUndo: (correctionId) => this.undoStoryCorrection(correctionId),
+      });
+      this._syncStoryCorrectionCameraOptions(corrections);
+      if (this.storyCorrectionsEmpty) this.storyCorrectionsEmpty.hidden = corrections.length > 0;
+      this._setStoryCorrectionStatus(
+        `${Number(listing.total || corrections.length)} correction${
+          Number(listing.total || corrections.length) === 1 ? "" : "s"
+        } recorded.`
+      );
+    } catch (error) {
+      this._setStoryCorrectionStatus("Could not load story corrections.");
+    }
+  }
+
+  async undoStoryCorrection(correctionId) {
+    if (!correctionId) return null;
+    try {
+      const response = await apiFetch(
+        `/api/story-corrections/${encodeURIComponent(correctionId)}`,
+        { method: "DELETE" }
+      );
+      if (!response.ok) {
+        this._setStoryCorrectionStatus("Could not undo the correction.");
+        return null;
+      }
+      const data = await response.json();
+      await this.loadStoryCorrections();
+      this._setStoryCorrectionStatus("Correction undone. The action is no longer marked.");
+      return data;
+    } catch (error) {
+      this._setStoryCorrectionStatus("Could not undo the correction.");
+      return null;
+    }
   }
 
   async loadStorage() {
     try {
-      const [statusRes, configRes] = await Promise.all([
+      const [statusRes, configRes, usageRes] = await Promise.all([
         fetch(resolveUrl("/api/storage/status")),
         fetch(resolveUrl("/api/storage/config")),
+        fetch(resolveUrl("/api/storage/cameras")),
       ]);
 
       if (statusRes.ok) {
@@ -1410,9 +2097,311 @@ export class SettingsModal {
           archMaxPctInput.value = c.archive_max_storage_percent;
         }
       }
+
+      if (usageRes && usageRes.ok) {
+        this.renderCameraUsage(await usageRes.json());
+      }
     } catch (err) {
       console.warn("Failed to load storage telemetry:", err);
     }
+  }
+
+  renderCameraUsage(payload) {
+    this.cameraUsage = payload && Array.isArray(payload.cameras) ? payload.cameras : [];
+    if (this.cameraUsageBody) {
+      this.cameraUsageBody.textContent = "";
+      this.cameraUsage.forEach((usage) => {
+        const row = document.createElement("tr");
+        row.classList.add("storage-camera-row");
+        const classes = usage.classes || {};
+        const continuous = classes.continuous || {};
+        const exportsUsage = classes.exports || {};
+        const eventClips = classes.event_clips || {};
+        const cells = [
+          usage.camera_name || usage.camera_id || "Camera",
+          `${Number(continuous.count) || 0} · ${formatBytes(Number(continuous.bytes) || 0)}`,
+          `${Number(exportsUsage.count) || 0} · ${formatBytes(Number(exportsUsage.bytes) || 0)}`,
+          `${Number(eventClips.count) || 0} · ${formatBytes(Number(eventClips.bytes) || 0)}`,
+          `${usage.oldest_at || "—"} / ${usage.newest_at || "—"}`,
+        ];
+        cells.forEach((value) => {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          row.appendChild(cell);
+        });
+        const statusCell = document.createElement("td");
+        const badge = document.createElement("span");
+        badge.classList.add("storage-usage-badge");
+        if (usage.over_quota) {
+          badge.classList.add("is-error");
+          badge.textContent = `Over quota (${(usage.over_quota_classes || []).join(", ")})`;
+        } else {
+          badge.classList.add("is-success");
+          badge.textContent = "OK";
+        }
+        statusCell.appendChild(badge);
+        row.appendChild(statusCell);
+        this.cameraUsageBody.appendChild(row);
+      });
+    }
+    if (this.storageForecastEl) {
+      const forecast = this.cameraUsage.length
+        ? this.cameraUsage[0].forecast
+        : null;
+      this.storageForecastEl.textContent = formatRetentionForecast(forecast);
+    }
+    if (this.cameraOverrideSelect) {
+      const previous = this.cameraOverrideSelect.value;
+      this.cameraOverrideSelect.textContent = "";
+      this.cameraUsage.forEach((usage) => {
+        const option = document.createElement("option");
+        option.value = usage.camera_id;
+        option.textContent = usage.camera_name || usage.camera_id;
+        this.cameraOverrideSelect.appendChild(option);
+      });
+      if (previous && this.cameraUsage.some((usage) => usage.camera_id === previous)) {
+        this.cameraOverrideSelect.value = previous;
+      }
+      if (!this.cameraOverrideSelect.value && this.cameraUsage.length) {
+        this.cameraOverrideSelect.value = this.cameraUsage[0].camera_id;
+      }
+      this.fillCameraRetentionForm();
+    }
+  }
+
+  _selectedCameraUsage() {
+    const cameraId = this.cameraOverrideSelect ? this.cameraOverrideSelect.value : null;
+    return this.cameraUsage.find((usage) => usage.camera_id === cameraId) || null;
+  }
+
+  fillCameraRetentionForm() {
+    const usage = this._selectedCameraUsage();
+    const limits = usage && usage.limits ? usage.limits : {};
+    const overridden = new Set(limits.overridden || []);
+    const fields = [
+      ["storage-override-continuous-days", "continuous_retention_days"],
+      ["storage-override-export-hours", "export_retention_hours"],
+      ["storage-override-max-gb", "max_storage_gb"],
+      ["storage-override-max-segments", "max_segments"],
+      ["storage-override-max-exports", "max_exports"],
+      ["storage-override-max-event-clips", "max_event_clips"],
+    ];
+    fields.forEach(([elementId, key]) => {
+      const input = this.modal.querySelector(`#${elementId}`);
+      if (!input) return;
+      input.value = overridden.has(key) && limits[key] !== null && limits[key] !== undefined
+        ? String(limits[key])
+        : "";
+    });
+  }
+
+  async saveCameraRetention() {
+    if (!this.cameraOverrideSelect) return;
+    const cameraId = this.cameraOverrideSelect.value;
+    if (!cameraId) return;
+    const field = (elementId) => {
+      const input = this.modal.querySelector(`#${elementId}`);
+      if (!input) return null;
+      const raw = String(input.value || "").trim();
+      return raw === "" ? null : Number(raw);
+    };
+    const body = {
+      continuous_retention_days: field("storage-override-continuous-days"),
+      export_retention_hours: field("storage-override-export-hours"),
+      max_storage_gb: field("storage-override-max-gb"),
+      max_segments: field("storage-override-max-segments"),
+      max_exports: field("storage-override-max-exports"),
+      max_event_clips: field("storage-override-max-event-clips"),
+    };
+    if (this.saveCameraRetentionBtn) this.saveCameraRetentionBtn.disabled = true;
+    try {
+      const response = await this.fetchImpl(
+        `/api/storage/cameras/${encodeURIComponent(cameraId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!response || !response.ok) {
+        let detail = "";
+        if (response) {
+          try {
+            const payload = await response.json();
+            detail = payload && payload.detail ? String(payload.detail) : "";
+          } catch (_error) {
+            detail = "";
+          }
+        }
+        if (this.cameraRetentionFeedback) {
+          this.cameraRetentionFeedback.textContent =
+            detail || "Couldn't save camera retention";
+          this.cameraRetentionFeedback.classList.add("is-error");
+        }
+        return;
+      }
+      if (this.cameraRetentionFeedback) {
+        this.cameraRetentionFeedback.classList.remove("is-error");
+        this.cameraRetentionFeedback.textContent = "Camera retention saved";
+      }
+      await this.loadStorage();
+    } catch (_error) {
+      if (this.cameraRetentionFeedback) {
+        this.cameraRetentionFeedback.textContent = "Couldn't save camera retention";
+        this.cameraRetentionFeedback.classList.add("is-error");
+      }
+    } finally {
+      if (this.saveCameraRetentionBtn) this.saveCameraRetentionBtn.disabled = false;
+    }
+  }
+
+  async downloadBackup(includeSecrets = false) {
+    const params = new URLSearchParams();
+    if (includeSecrets) {
+      const confirmed = await this.confirmFn({
+        title: "Download an unredacted backup?",
+        body:
+          "This archive contains API keys, tokens, and notification destinations in " +
+          "plain text. Store it securely and delete it when it is no longer needed.",
+        confirmLabel: "Download with secrets",
+        cancelLabel: "Cancel",
+      });
+      if (!confirmed) {
+        if (this.backupInspectResult) {
+          this.backupInspectResult.textContent = "Secrets export cancelled.";
+        }
+        return;
+      }
+      params.set("include_secrets", "true");
+      params.set("confirm", "INCLUDE-SECRETS");
+    }
+    const query = params.toString();
+    const path = `api/system/backup/export${query ? `?${query}` : ""}`;
+    try {
+      const response = await this.fetchImpl(path, { method: "GET" });
+      if (!response.ok) {
+        let reason = "backup export failed";
+        try {
+          const body = await response.json();
+          reason = body.message || body.detail || reason;
+        } catch (_) {
+          // Keep the generic reason.
+        }
+        if (this.backupInspectResult) {
+          this.backupInspectResult.textContent = `Export rejected: ${reason}`;
+        }
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = includeSecrets
+        ? "lookout-backup-with-secrets.zip"
+        : "lookout-backup.zip";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = includeSecrets
+          ? "Secrets backup downloaded. Store it securely."
+          : "Redacted backup downloaded.";
+      }
+    } catch (err) {
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = "Couldn't download backup.";
+      }
+    }
+  }
+
+  async inspectBackup() {
+    const file = this.backupFileInput && this.backupFileInput.files
+      ? this.backupFileInput.files[0]
+      : null;
+    if (!file) {
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = "Choose an archive to validate.";
+      }
+      return;
+    }
+    if (this.backupInspectResult) {
+      this.backupInspectResult.textContent = "Validating archive...";
+    }
+    const form = new FormData();
+    form.append("archive", file);
+    try {
+      const response = await this.fetchImpl("api/system/backup/inspect", {
+        method: "POST",
+        body: form,
+      });
+      let data = {};
+      try {
+        data = await response.json();
+      } catch (_) {
+        data = {};
+      }
+      if (!response.ok) {
+        const reason = data.message || data.detail || "archive unreadable";
+        if (this.backupInspectResult) {
+          this.backupInspectResult.textContent = `Archive rejected: ${reason}`;
+        }
+        return;
+      }
+      this.renderBackupReport(data, file.name);
+    } catch (err) {
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = "Couldn't validate archive.";
+      }
+    }
+  }
+
+  renderBackupReport(data, fallbackName) {
+    if (!this.backupInspectResult) return;
+    const lines = [];
+    lines.push(`Archive format: ${data.archive_version}`);
+    lines.push(`Created by: Lookout ${data.app_version}`);
+    lines.push(`Archive: ${data.filename || fallbackName} (${formatBytes(data.size || 0)})`);
+    if (data.include_secrets) {
+      lines.push(`Secrets: included (${(data.redacted_paths || []).length} field(s))`);
+    } else {
+      lines.push(`Secrets: redacted (${(data.redacted_paths || []).length} field(s))`);
+    }
+    lines.push("Files:");
+    Object.entries(data.files || {}).forEach(([name, entry]) => {
+      lines.push(`  ${name} (${formatBytes((entry && entry.size) || 0)})`);
+    });
+    const config = data.config || {};
+    lines.push(
+      `Config: ${config.cameras || 0} camera(s), ${config.residents || 0} resident(s), ` +
+      `${config.notification_targets || 0} notification target(s)`,
+    );
+    const entities = data.entities || {};
+    const household = entities.household_members || [];
+    lines.push(`Entity records: ${household.length}`);
+    const database = data.database || {};
+    const counts = database.counts || {};
+    lines.push(`Database: ${database.filename || "lookout.db"} (integrity ${database.integrity || "unknown"})`);
+    Object.entries(counts).forEach(([table, count]) => {
+      lines.push(`  ${table}: ${count}`);
+    });
+    const media = data.media_references || {};
+    Object.entries(media).forEach(([kind, bucket]) => {
+      const value = bucket || {};
+      lines.push(
+        `Media ${kind}: ${value.present || 0} present, ${value.missing || 0} missing, ` +
+        `${value.unsafe || 0} unsafe`,
+      );
+    });
+    if (!data.valid) {
+      lines.push("Issues:");
+      (data.issues || []).forEach((issue) => {
+        lines.push(`  ${issue.code}: ${issue.message}`);
+      });
+    } else {
+      lines.push("Issues: none");
+    }
+    this.backupInspectResult.textContent = lines.join("\n");
   }
 
   async saveStorageConfig() {
@@ -1770,6 +2759,97 @@ export class SettingsModal {
     } catch (err) {
       this.cameraNotificationsContainer.innerHTML = '<div style="font-size:0.8rem;color:#ef4444;">Failed to load camera notification settings.</div>';
     }
+  }
+
+  async loadCameraDiagnostics() {
+    if (!this.cameraDiagnosticsContainer) return;
+    if (this.cameraDiagnosticsStatus) this.cameraDiagnosticsStatus.textContent = "Loading diagnostics…";
+    try {
+      const res = await this.fetchImpl("api/cameras");
+      if (!res || !res.ok) throw new Error(`Failed to load cameras (HTTP ${res ? res.status : 0})`);
+      const data = await res.json();
+      const cameras = Array.isArray(data.cameras) ? data.cameras : [];
+      this.cameraDiagnosticsContainer.textContent = "";
+      if (cameras.length === 0) {
+        renderCameraDiagnostics(this.cameraDiagnosticsContainer, []);
+        if (this.cameraDiagnosticsStatus) this.cameraDiagnosticsStatus.textContent = "No cameras configured.";
+        return;
+      }
+
+      const results = await Promise.all(
+        cameras.map(async (cam) => {
+          try {
+            const diagRes = await this.fetchImpl(
+              `api/cameras/${encodeURIComponent(cam.id)}/diagnostics`,
+            );
+            if (!diagRes || !diagRes.ok) {
+              throw new Error(`HTTP ${diagRes ? diagRes.status : 0}`);
+            }
+            return { cam, diag: await diagRes.json(), error: null };
+          } catch (err) {
+            return { cam, diag: null, error: err };
+          }
+        }),
+      );
+
+      for (const item of results) {
+        if (item.diag) {
+          renderCameraDiagnostics(this.cameraDiagnosticsContainer, item.diag, {
+            onTest: (kind, context) => this.runCameraDiagnostic(kind, context),
+          });
+          continue;
+        }
+        const card = document.createElement("div");
+        card.className = "camera-diagnostics-card";
+        const title = document.createElement("div");
+        title.className = "camera-diagnostics-title";
+        title.textContent = item.cam.name || item.cam.id;
+        const detail = document.createElement("div");
+        detail.className = "camera-diagnostics-detail";
+        const message = item.error && item.error.message ? item.error.message : "request failed";
+        detail.textContent = `diagnostics unavailable: ${redactDiagnosticText(message)}`;
+        card.appendChild(title);
+        card.appendChild(detail);
+        this.cameraDiagnosticsContainer.appendChild(card);
+      }
+
+      if (this.cameraDiagnosticsStatus) {
+        const failed = results.filter((item) => !item.diag).length;
+        this.cameraDiagnosticsStatus.textContent = failed
+          ? `${results.length} camera(s) checked · ${failed} unavailable`
+          : `${results.length} camera(s) checked`;
+      }
+    } catch (err) {
+      const message = err && err.message ? err.message : err;
+      if (this.cameraDiagnosticsStatus) {
+        this.cameraDiagnosticsStatus.textContent = `Diagnostics unavailable: ${redactDiagnosticText(message)}`;
+      }
+    }
+  }
+
+  async runCameraDiagnostic(kind, context) {
+    const { cameraId, targetName, logsUrl, resultEl, logsEl } = context || {};
+    if (resultEl) {
+      resultEl.textContent = "Running read-only check…";
+      resultEl.dataset.diagnosticsResultState = "loading";
+    }
+    const result = await runDiagnosticAction(kind, {
+      cameraId,
+      targetName,
+      logsUrl,
+      fetchImpl: this.fetchImpl,
+    });
+    if (resultEl) {
+      resultEl.textContent = `${result.label}: ${result.detail}`;
+      resultEl.dataset.diagnosticsResultState = result.ok ? "ok" : "error";
+    }
+    if (kind === "logs" && logsEl) {
+      const entries = Array.isArray(result.entries) ? result.entries : [];
+      logsEl.textContent = entries.length
+        ? entries.map((entry) => redactDiagnosticText(entry.message)).join("\n")
+        : "No log entries";
+    }
+    return result;
   }
 
   publicUrlSourceLabel(source) {

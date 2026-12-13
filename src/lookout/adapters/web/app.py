@@ -32,7 +32,7 @@ from lookout.adapters.light_ml import (
     SpatialZoneEvaluator,
 )
 from lookout.adapters.media_audio import FfmpegMediaAudioExtractor
-from lookout.adapters.memory import InMemoryEventRepository
+from lookout.adapters.memory import InMemoryEventRepository, InMemorySavedSearchRepository
 from lookout.adapters.native_event_poller import NativeEventPoller
 from lookout.adapters.native_stream_manager import (
     Go2RtcUnavailableError,
@@ -59,12 +59,17 @@ from lookout.adapters.runtime_health import (
 from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
+from lookout.adapters.sqlite.saved_searches import SqliteSavedSearchRepository
 from lookout.adapters.storage_service import StorageService
+from lookout.adapters.web.audio_provisioning import AudioModelProvisioner
 from lookout.adapters.web.broadcast import SSEBroadcastHub
+from lookout.adapters.web.diagnostics_log import DiagnosticsLogBuffer
+from lookout.adapters.web.entity_catalog import hydrate_catalog_references
 from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
 from lookout.adapters.web.routes import (
     auth_router,
+    backup_router,
     cameras_router,
     entities_router,
     events_router,
@@ -74,9 +79,11 @@ from lookout.adapters.web.routes import (
     providers_router,
     recordings_router,
     reset_router,
+    saved_searches_router,
     settings_router,
     setup_router,
     storage_router,
+    story_corrections_router,
     system_router,
     zones_router,
 )
@@ -108,7 +115,7 @@ from lookout.domain.recordings import SegmentSpan
 from lookout.domain.service import EventProcessingService, parse_event_timestamp
 from lookout.domain.story import TimedFrame, activity_times, evenly_spaced_times
 from lookout.media_paths import media_path_candidates
-from lookout.ports.egress import EventRepositoryPort
+from lookout.ports.egress import EventRepositoryPort, SavedSearchRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
 from lookout.storage_paths import resolve_lookout_storage
 
@@ -517,6 +524,30 @@ def rebind_notification(app: FastAPI) -> None:
             previous.close()
 
 
+def rebind_audio_classifier(app: FastAPI) -> YamnetAudioClassifierAdapter:
+    """Build and install a fresh acoustic classifier from the current config.
+
+    The new adapter is created before the swap so a failed construction cannot
+    leave the application without a classifier. The event service keeps sharing
+    the same config object, and any cached runtime-health snapshot is cleared so
+    the next ``api/health`` read probes the rebound adapter live.
+    """
+    config = getattr(app.state, "config", None)
+    audio_config = getattr(config, "audio_classifier", None) if config is not None else None
+    adapter = YamnetAudioClassifierAdapter(
+        config=audio_config,
+        model_factory=getattr(app.state, "audio_model_factory", None),
+    )
+    app.state.audio_classifier = adapter
+    service = getattr(app.state, "event_service", None)
+    if service is not None:
+        service.audio_classifier = adapter
+        service.audio_config = audio_config
+    if getattr(app.state, "runtime_health_snapshot", None) is not None:
+        app.state.runtime_health_snapshot = None
+    return adapter
+
+
 def rebind_native_runtime(app: FastAPI) -> None:
     """Point every native runtime reference at the current ``app.state.config``.
 
@@ -596,6 +627,11 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         segment_lookup=_segment_lookup,
     )
 
+    storage_service = getattr(app.state, "storage_service", None)
+    storage_hook = getattr(storage_service, "enforce_camera_quota", None)
+    if not callable(storage_hook):
+        storage_hook = None
+
     return ContinuousRecorderService(
         config=config,
         cameras=(config.cameras if config is not None else []),
@@ -610,6 +646,7 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         snapshot_provider=snapshot_provider,
         on_local_candidate=getattr(app.state, "on_local_candidate", None),
         audio_muxer=audio_muxer,
+        camera_storage_hook=storage_hook,
     )
 
 
@@ -797,6 +834,7 @@ def create_app(
     event_service: EventProcessingService | None = None,
     vision_adapter: CascadeVisionAdapter | None = None,
     config_path: Path | str | None = None,
+    saved_search_repository: SavedSearchRepositoryPort | None = None,
 ) -> FastAPI:
     """Create and configure a modern Lookout FastAPI web application."""
     resolved_config_path: Path
@@ -880,6 +918,38 @@ def create_app(
             active_repo = InMemoryEventRepository()
     else:
         active_repo = InMemoryEventRepository()
+
+    def _build_saved_search_repository() -> SavedSearchRepositoryPort:
+        """Derive an installation store on the same database file (or memory)."""
+        if saved_search_repository is not None:
+            return saved_search_repository
+        candidate: str | None = None
+        manager = getattr(active_repo, "manager", None)
+        repository_path = getattr(manager, "db_path", None) if manager is not None else None
+        if isinstance(repository_path, str) and repository_path != ":memory:":
+            candidate = repository_path
+        elif (
+            active_config is not None
+            and getattr(active_config, "storage", None) is not None
+            and active_config.storage.database_path
+            and active_config.storage.database_path != ":memory:"
+        ):
+            candidate = active_config.storage.database_path
+        if candidate is None:
+            return InMemorySavedSearchRepository()
+        try:
+            # A separate manager keeps the saved-search write lock independent
+            # from the event repository's loop-bound connection.
+            return SqliteSavedSearchRepository(db_path=candidate)
+        except Exception as exc:  # noqa: BLE001 - a read-only data dir must not block startup
+            logger.warning(
+                "Failed to initialize saved-search repository at %s: %s; "
+                "falling back to in-memory storage",
+                candidate,
+                exc,
+            )
+            return InMemorySavedSearchRepository()
+
     active_vision: CascadeVisionAdapter = (
         vision_adapter
         if vision_adapter is not None
@@ -934,6 +1004,13 @@ def create_app(
                 logger.info("Hydrated %d pet/vehicle entities into the entity matcher", hydrated)
         except Exception as exc:  # noqa: BLE001 - startup hydration is best effort
             logger.warning("Could not hydrate entity matcher from members: %s", exc)
+
+        try:
+            migrated = await hydrate_catalog_references(app)
+            if migrated:
+                logger.info("Reconciled %d entity reference catalog entries", migrated)
+        except Exception as exc:  # noqa: BLE001 - startup hydration is best effort
+            logger.warning("Could not hydrate entity reference catalog: %s", exc)
 
         ha_sync_startup = getattr(app.state, "ha_sync", None)
         if ha_sync_startup is not None:
@@ -990,8 +1067,16 @@ def create_app(
         ):
             runtime_monitor.start()
 
+        diagnostics_log = DiagnosticsLogBuffer()
+        logging.getLogger("lookout").addHandler(diagnostics_log)
+        app.state.diagnostics_log = diagnostics_log
+
         yield
         logger.info("Lookout web application shutting down")
+        shutdown_log = getattr(app.state, "diagnostics_log", None)
+        if shutdown_log is not None:
+            logging.getLogger("lookout").removeHandler(shutdown_log)
+        app.state.diagnostics_log = None
         shutdown_monitor = getattr(app.state, "runtime_health_monitor", None)
         if shutdown_monitor is not None:
             with suppress(Exception):
@@ -1041,6 +1126,11 @@ def create_app(
     active_audio = YamnetAudioClassifierAdapter(
         config=active_config.audio_classifier if active_config else None
     )
+    try:
+        audio_provisioner: AudioModelProvisioner | None = AudioModelProvisioner.from_environment()
+    except Exception as exc:  # noqa: BLE001 - provisioning degrades to unsupported
+        logger.warning("Audio model provisioning unavailable: %s", exc)
+        audio_provisioner = None
     media_audio = FfmpegMediaAudioExtractor(
         active_config.transcode if active_config else None,
         media_dir,
@@ -1599,9 +1689,24 @@ def create_app(
                                 enriched.metadata["audio_reason"] = getattr(
                                     extended_info, "audio_reason", None
                                 )
-                                enriched.metadata["audio_duration_seconds"] = getattr(
+                                audio_duration = getattr(
                                     extended_info, "audio_duration_seconds", None
                                 )
+                                enriched.metadata["audio_duration_seconds"] = audio_duration
+                                if audio_status in ("audio_present", "audio_partial"):
+                                    enriched.metadata["audio_started_at"] = (
+                                        extended_window.start.isoformat()
+                                    )
+                                    if audio_duration is not None:
+                                        enriched.metadata["audio_ended_at"] = (
+                                            extended_window.start
+                                            + timedelta(
+                                                seconds=min(
+                                                    audio_duration,
+                                                    extended_window.duration_seconds,
+                                                )
+                                            )
+                                        ).isoformat()
                                 classification = enriched.metadata.get("audio_classification")
                                 if isinstance(classification, dict) and classification.get("label"):
                                     # The media changed after analysis: the label is
@@ -2151,10 +2256,14 @@ def create_app(
         getattr(active_config, "api_key", None) or os.getenv("LOOKOUT_API_KEY") or None
     )
     app.state.config_path = resolved_config_path
+    app.state.config_path_explicit = config_path is not None or (
+        config is None and ("LOOKOUT_CONFIG" in os.environ or resolved_config_path.exists())
+    )
     app.state.is_configured = is_configured
     app.state.config_load_error = config_load_error
     app.state.notification_runtime = notification
     app.state.repository = active_repo
+    app.state.saved_searches = _build_saved_search_repository()
     app.state.event_service = active_event_service
     app.state.broadcast_event = _broadcast_event
     app.state.media_dir = media_dir
@@ -2166,7 +2275,14 @@ def create_app(
     )
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
+    app.state.face_recognition = active_faces
     app.state.audio_classifier = active_audio
+    app.state.audio_provisioner = audio_provisioner
+    app.state.audio_validation = (
+        audio_provisioner.read_last_validation() if audio_provisioner is not None else None
+    )
+    app.state.audio_provisioning_lock = asyncio.Lock()
+    app.state.audio_model_factory = None
     app.state.media_audio_extractor = media_audio
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
@@ -2400,6 +2516,7 @@ def create_app(
         config=storage_cfg,
         repository=active_repo,
         continuous_config=getattr(active_config, "continuous_recording", None),
+        cameras=(active_config.cameras if active_config is not None else []),
     )
     app.state.storage_service = storage_svc
 
@@ -2434,6 +2551,7 @@ def create_app(
 
     # Mount REST API routers
     app.include_router(events_router, prefix="/api")
+    app.include_router(backup_router, prefix="/api")
     app.include_router(native_router, prefix="/api")
     app.include_router(native_alias_router, prefix="/api")
     app.include_router(cameras_router, prefix="/api")
@@ -2445,6 +2563,8 @@ def create_app(
     app.include_router(auth_router, prefix="/api")
     app.include_router(providers_router, prefix="/api")
     app.include_router(storage_router, prefix="/api")
+    app.include_router(story_corrections_router, prefix="/api")
+    app.include_router(saved_searches_router, prefix="/api")
     app.include_router(recordings_router, prefix="/api")
     app.include_router(reset_router, prefix="/api")
     app.include_router(system_router, prefix="/api")

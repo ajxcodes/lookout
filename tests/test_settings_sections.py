@@ -21,6 +21,7 @@ HARNESS = REPO_ROOT / "tests" / "js" / "settings_sections_dom_check.mjs"
 SECTION_KEYS = [
     "appearance",
     "ai-runtime",
+    "audio",
     "focus-view",
     "entity-catalog",
     "face-gallery",
@@ -53,13 +54,13 @@ def _run_harness(tmp_path: Path) -> dict[str, Any]:
 
 
 def test_nav_is_a_sticky_tablist_with_one_panel_per_section() -> None:
-    """TR-5 (AC4): twelve tabs, twelve panels, one initially visible panel."""
+    """TR-5 (AC4): thirteen tabs, thirteen panels, one initially visible panel."""
     html = INDEX.read_text(encoding="utf-8")
     css = COMPONENTS.read_text(encoding="utf-8")
 
     tabs = re.findall(r'<a[^>]*data-settings-tab="([^"]+)"[^>]*>', html)
     assert tabs == SECTION_KEYS
-    assert html.count("data-settings-panel=") == 12
+    assert html.count("data-settings-panel=") == 13
     assert 'role="tablist"' in html
     assert 'aria-label="Settings sections"' in html
 

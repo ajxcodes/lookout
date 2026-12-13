@@ -6,6 +6,7 @@ import struct
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -548,3 +549,58 @@ def test_manual_capture_dom_harness_executes() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "PASS:" in result.stdout
+
+
+def _install_audio_probe(app: Any, duration: float | None) -> None:
+    app.state.media_audio_extractor = SimpleNamespace(probe_audio_duration=lambda _path: duration)
+
+
+def test_buffered_clip_reports_partial_audio_span(tmp_path: Path) -> None:
+    """TR-19: short audio reports ``audio_partial`` with the analyzed span."""
+    app, client = _build(tmp_path, recorder=InfoClipRecorder(tmp_path))
+    app.state.clip_duration_probe = lambda _path: 10.0
+    _install_audio_probe(app, 6.0)
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    metadata = response.json()["event"]["metadata"]
+    assert metadata["audio_state"] == "audio_partial"
+    assert metadata["audio_reason"] == "audio_shorter_than_window"
+    assert metadata["audio_duration_seconds"] == pytest.approx(6.0)
+    assert metadata["audio_started_at"] == metadata["clip_started_at"]
+    started = datetime.fromisoformat(metadata["clip_started_at"])
+    ended = datetime.fromisoformat(metadata["audio_ended_at"])
+    assert (ended - started).total_seconds() == pytest.approx(6.0, abs=0.01)
+
+
+def test_buffered_clip_audio_shorter_by_under_half_second_stays_present(
+    tmp_path: Path,
+) -> None:
+    """TR-20: the ±0.5 s tolerance does not mislabel near-full audio as partial."""
+    app, client = _build(tmp_path, recorder=InfoClipRecorder(tmp_path))
+    app.state.clip_duration_probe = lambda _path: 10.0
+    _install_audio_probe(app, 9.6)
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    metadata = response.json()["event"]["metadata"]
+    assert metadata["audio_state"] == "audio_present"
+    assert metadata["audio_reason"] is None
+
+
+def test_buffered_clip_without_audio_track_reports_unavailable(tmp_path: Path) -> None:
+    """TR-21: no readable audio stays honestly ``audio_unavailable``."""
+    app, client = _build(tmp_path, recorder=InfoClipRecorder(tmp_path))
+    app.state.clip_duration_probe = lambda _path: 10.0
+    _install_audio_probe(app, None)
+
+    response = client.post("/api/cameras/cam1/record", json={"duration": 10})
+
+    assert response.status_code == 200, response.text
+    metadata = response.json()["event"]["metadata"]
+    assert metadata["audio_state"] == "audio_unavailable"
+    assert metadata["audio_reason"] == "no_audio_track"
+    assert metadata["audio_started_at"] is None
+    assert metadata["audio_ended_at"] is None

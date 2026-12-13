@@ -368,3 +368,128 @@ replace the backend without changing the matcher contract. Resident face
 recognition stays separate, and `FaceRecognitionAdapter`'s deterministic
 pseudo-embedding remains a placeholder: it is not evidence for pets or vehicles
 until a real face extractor is configured.
+
+## 10. Match Explanation (Issue #294)
+
+The event payload and the player can explain *why* a name was applied without
+changing the decision. `lookout.domain.match_explanation` projects the matcher's
+ranked candidates into `metadata["identity_match"]`, which serialization exposes
+as `match_explanation`:
+
+```json
+{
+  "version": 1,
+  "status": "matched",
+  "min_confidence": 0.6,
+  "ambiguity_margin": 0.1,
+  "photo_threshold": 0.85,
+  "boxes": [
+    {
+      "box_index": 0,
+      "label": "dog",
+      "entity_type": "pet",
+      "status": "matched",
+      "entity_name": "Mochi",
+      "score": 0.9123,
+      "source": "reference_photo",
+      "threshold": 0.85,
+      "threshold_met": true,
+      "margin_met": true,
+      "reference": "/media/entities/pet-mochi/ref.png",
+      "catalog_url": "api/entities/pet-mochi",
+      "candidates": []
+    }
+  ]
+}
+```
+
+* **Additive.** The five-tuple `match_entities_for_boxes(...)` and the
+  `{box_index: {entity_id: score}}` photo map are unchanged; the detailed entry
+  points (`match_entities_detailed`, `match_boxes_detailed`) are projections of
+  the same inputs. `record_explanation` merges by box and never downgrades a
+  scored Pass 1 match in Pass 2.
+* **Allowlisted.** Sources are `face_embedding`, `reference_photo`,
+  `attributes`, `catalog`, `singleton_opt_in`, and `provider`. Reasons are
+  `below_threshold`, `ambiguous`, `no_catalog`, `no_evidence`,
+  `unscoped_evidence`, and `photo_unavailable`. Scores are rounded to four
+  decimals and clamped to `[0, 1]`; names are control-stripped and capped; ids
+  reject `/`, `\`, `?`, and `#`, so they cannot become a URL path.
+* **Verified references.** A stored reference survives only when it is a
+  relative `/media/` URI with no `..`, `?`, `#`, or `//`. `serialize_event_for_read`
+  re-confirms the file inside the media root with `reference_media_url` and
+  otherwise falls back to the catalog index photo. The matched-reference
+  thumbnail uses that same verified file.
+* **No photo for a rejected candidate.** `reference` is emitted only on a
+  matched box; candidate objects have no photo/reference field at all. An
+  unknown detection shows the named rejection reason and the evaluated
+  candidates, never a saved resident's, pet's, or vehicle's image.
+
+The player renders the explanation in both the AI details card and the story
+panel via `utils/match-explanation.js`. Matched boxes show the score, source,
+threshold, ambiguity margin, thumbnail, a catalog link, and (when the story has
+an action for that entity) "Correct this match", which posts the existing story
+correction. Unknown boxes list the candidates with no `<img>`. The catalog
+anchor defaults to `?open=settings&section=entity-catalog&entity=<id>` and is
+intercepted by `SettingsModal.openEntity(id)` when JavaScript is wired, so the
+control works with and without the callback.
+
+## 11. Synchronized Multi-Camera Review (Issue #295)
+
+`GET /api/recordings/sync?camera_id=a&camera_id=b&date=YYYY-MM-DD` serves the
+review. One `collect_segments(base, camera_id=None, day=date)` scan is grouped by
+`span.camera_id`, so 1–4 cameras share one index pass. The response is a day
+envelope plus per camera:
+
+```json
+{
+  "date": "2026-12-12",
+  "day_start": "2026-12-12T00:00:00-06:00",
+  "day_end": "2026-12-13T00:00:00-06:00",
+  "range": {"start": "…", "end": "…"},
+  "overlap": {"start": "…", "end": "…"} | null,
+  "initial_position": "…",
+  "cameras": [{
+    "camera_id": "front-door",
+    "name": "Front door",
+    "supported": true, "enabled": true, "state": "idle", "reason": null,
+    "segments": [], "events": [],
+    "coverage": {"start": "…", "end": "…", "intervals": [], "gaps": [], "gap_count": 0},
+    "summary": {"segments": 3, "recorded_seconds": 180.0, "event_clips": 0},
+    "clock": {"skew_seconds": 4.0, "skew_source": "measured"}
+  }]
+}
+```
+
+`range` is the union of every camera's coverage window; `overlap` is the
+intersection and is `null` unless at least two cameras have media. Unknown,
+unsafe, and fifth-plus camera ids and a malformed date are `400` with a precise
+`detail`; segment paths and media URIs stay relative.
+
+**One clock, many decoders.** `components/multi-camera-review.js` advances one
+host-clock position (`anchorPosition + (hostNow() - anchorHost)`), never a
+media element's `timeupdate`. Each pane resolves independently, so a gap, an
+empty day, or an unsupported provider can only change that pane's state and can
+never pause or stall the shared timeline.
+
+**Wall clock -> camera clock -> media time.** The `utils/multi-camera-sync.js`
+model maps the shared instant as
+`cameraTime = sharedTime + (skewSeconds + offsetSeconds) * 1000` and
+`mediaSeconds = (cameraTime - source.startMs) / 1000`. Positive skew means the
+recorder clock leads the storage clock, so the pane shows a frame stamped later
+than the shared instant. The manual offset is a per-browser preference stored
+under `lookout_multicam_offset_<cameraId>`.
+
+**Skew is measured, not invented.** `domain.recordings.clock_skew_seconds`
+takes the median `end - mtime` over closed spans, excluding the newest span
+(the index derives its end from that same `mtime`), skipping naive timestamps,
+and rejecting samples beyond ±300 s. One-segment cameras therefore report
+`0.0` with `skew_source: "unmeasured"`.
+
+**Continuous wins, clips fill holes.** Source resolution is two-pass: a covering
+continuous segment always beats an event clip at the same instant, and a clip is
+used only when continuous media is absent. Panes are runtime-created `<video>`
+elements bound to the existing `PlayerController`; `index.html` keeps exactly one
+static `<video>`, and the component writes no inline layout styles. Audio is
+muted on every pane by default and the selector unmutes exactly one camera.
+Desktop renders a grid keyed by `data-count`; below 960 px the review renders one
+pane plus a tab switcher.
