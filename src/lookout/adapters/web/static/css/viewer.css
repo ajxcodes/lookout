@@ -2112,6 +2112,118 @@
   padding: 2px 0;
 }
 
+/* Match confidence explanation (#294): read-only "Why this match". */
+.match-explanation {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.match-explanation[hidden] {
+  display: none;
+}
+
+.match-explanation-title {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.match-explanation-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-xs);
+  padding: var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-subtle);
+  min-width: 0;
+}
+
+.match-explanation-rejected {
+  border-style: dashed;
+}
+
+.match-explanation-photo {
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  flex: 0 0 auto;
+}
+
+.match-explanation-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-2xs) var(--space-xs);
+  margin: 0;
+  min-width: 0;
+}
+
+.match-explanation-verdict {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.match-explanation-detail {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.match-explanation-warning {
+  margin: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.match-explanation-reason {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.match-explanation-candidates {
+  margin: 0;
+  padding-left: var(--space-md);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.match-explanation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.match-explanation-action {
+  font-size: 0.75rem;
+  color: var(--text-main);
+}
+
+/* The existing phone breakpoint for the AI drawer: stack the thumbnail and
+   facts so long names and scores never overflow a 390px stage. */
+@media (max-width: 640px) {
+  .match-explanation-box {
+    flex-direction: column;
+  }
+
+  .match-explanation-photo {
+    width: 100%;
+    max-width: 48px;
+    height: 48px;
+  }
+}
+
 /* 24-Hour Continuous Scrubber & Heatmap Track */
 .timeline-scrubber {
   background-color: var(--bg-surface);

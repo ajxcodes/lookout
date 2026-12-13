@@ -29,6 +29,10 @@ import {
   matchedReferenceState,
   renderMatchedReferences,
 } from "../utils/matched-reference.js";
+import {
+  matchExplanationState,
+  renderMatchExplanation,
+} from "../utils/match-explanation.js";
 
 export class EventPlayer {
   constructor({
@@ -42,6 +46,7 @@ export class EventPlayer {
     controller = null,
     onTimeUpdate,
     onEnded,
+    onOpenCatalog = null,
   }) {
     this.video = videoElement;
     this.controller = controller;
@@ -56,6 +61,7 @@ export class EventPlayer {
     this.snapshotControls = snapshotControlsElement || document.getElementById("snapshot-playback-controls");
     this.onTimeUpdate = onTimeUpdate;
     this.onEnded = onEnded;
+    this.onOpenCatalog = onOpenCatalog;
     this.currentSpeed = 1.0;
     this.isLooping = false;
     this.currentEvent = null;
@@ -75,6 +81,8 @@ export class EventPlayer {
     this.storyReviewerInput = document.getElementById("player-story-reviewer");
     this.storyCorrectionStatus = document.getElementById("player-story-correction-status");
     this.aiDetailsReference = document.getElementById("ai-details-reference");
+    this.aiDetailsExplanation = document.getElementById("ai-details-match-explanation");
+    this.storyExplanation = document.getElementById("player-story-match-explanation");
     this.storyModel = null;
     this._storyOpen = false;
     this._lastCorrectionId = null;
@@ -381,6 +389,10 @@ export class EventPlayer {
       if (this.storyReference) {
         this.storyReference.innerHTML = "";
       }
+      if (this.storyExplanation) {
+        this.storyExplanation.innerHTML = "";
+        this.storyExplanation.hidden = true;
+      }
       if (this.storyTimeline) {
         this.storyTimeline.innerHTML = "";
         delete this.storyTimeline.dataset.storyActiveIndex;
@@ -418,7 +430,33 @@ export class EventPlayer {
     if (this.storyReference) {
       renderMatchedReferences(this.storyReference, eventItem);
     }
+    if (this.storyExplanation) {
+      renderMatchExplanation(
+        this.storyExplanation,
+        eventItem,
+        this._explanationOptions(eventItem)
+      );
+    }
     this.updateStoryPlayback(this.isSnapshotOnly() ? null : this.video?.currentTime ?? 0);
+  }
+
+  /** First un-corrected story action whose entity equals the matched name. */
+  _matchedActionIndex(entityName) {
+    if (!entityName || !this.storyModel || !Array.isArray(this.storyModel.actions)) {
+      return null;
+    }
+    const index = this.storyModel.actions.findIndex(
+      (action) => action && action.entity === entityName && !action.correction
+    );
+    return index >= 0 ? index : null;
+  }
+
+  _explanationOptions(eventItem) {
+    return {
+      correctionIndexFor: (entityName) => this._matchedActionIndex(entityName),
+      onCorrectMatch: (index) => this.markActionFalse(index),
+      onOpenCatalog: this.onOpenCatalog || undefined,
+    };
   }
 
   /** Open/close the story panel; focus moves in on open and back on close. */
@@ -485,6 +523,10 @@ export class EventPlayer {
     if (this.storyEmpty) this.storyEmpty.hidden = true;
     if (this.storyStatus) this.storyStatus.textContent = "";
     if (this.storyCorrectionStatus) this.storyCorrectionStatus.textContent = "";
+    if (this.storyExplanation) {
+      this.storyExplanation.innerHTML = "";
+      this.storyExplanation.hidden = true;
+    }
     this.currentEvent = null;
   }
 
@@ -785,17 +827,22 @@ export class EventPlayer {
   }
 
   updateAiDetailsCard(eventItem) {
-    updateAiDetailsCard(eventItem);
+    updateAiDetailsCard(eventItem, this._explanationOptions(eventItem));
   }
 }
 
 /**
  * Lazily fetch a computed detail payload when the event item came from SSE or
- * manual capture and therefore lacks ``matched_references``. A computed empty
- * array never triggers a fetch, so this cannot loop.
+ * manual capture and therefore lacks ``matched_references``/``match_explanation``.
+ * A computed empty array/value never triggers a fetch, so this cannot loop.
  */
-export function refreshMatchedReferences(eventItem) {
-  if (!eventItem || matchedReferenceState(eventItem) !== "unknown") {
+export function refreshMatchedReferences(eventItem, options = {}) {
+  if (!eventItem) {
+    return Promise.resolve(eventItem);
+  }
+  const needsReferences = matchedReferenceState(eventItem) === "unknown";
+  const needsExplanation = matchExplanationState(eventItem) === "absent";
+  if (!needsReferences && !needsExplanation) {
     return Promise.resolve(eventItem);
   }
   if (typeof fetch !== "function" || !eventItem.id) {
@@ -805,18 +852,27 @@ export function refreshMatchedReferences(eventItem) {
   return fetch(url)
     .then((response) => (response && response.ok ? response.json() : null))
     .then((detail) => {
-      if (!detail || !Array.isArray(detail.matched_references)) return eventItem;
-      eventItem.matched_references = detail.matched_references;
+      if (!detail) return eventItem;
+      if (Array.isArray(detail.matched_references)) {
+        eventItem.matched_references = detail.matched_references;
+      }
+      if ("match_explanation" in detail) {
+        eventItem.match_explanation = detail.match_explanation;
+      }
       const aiReference = document.getElementById("ai-details-reference");
       if (aiReference) renderMatchedReferences(aiReference, eventItem);
       const storyReference = document.getElementById("player-story-reference");
       if (storyReference) renderMatchedReferences(storyReference, eventItem);
+      const aiExplanation = document.getElementById("ai-details-match-explanation");
+      if (aiExplanation) renderMatchExplanation(aiExplanation, eventItem, options);
+      const storyExplanation = document.getElementById("player-story-match-explanation");
+      if (storyExplanation) renderMatchExplanation(storyExplanation, eventItem, options);
       return eventItem;
     })
     .catch(() => eventItem);
 }
 
-export function updateAiDetailsCard(eventItem) {
+export function updateAiDetailsCard(eventItem, options = {}) {
   const card = document.getElementById("focus-ai-details-card");
   if (!card) return;
   if (!eventItem) {
@@ -1015,5 +1071,11 @@ export function updateAiDetailsCard(eventItem) {
   if (referenceEl) {
     renderMatchedReferences(referenceEl, eventItem);
   }
-  void refreshMatchedReferences(eventItem);
+
+  // 8. Read-only match explanation ("Why this match")
+  const explanationEl = document.getElementById("ai-details-match-explanation");
+  if (explanationEl) {
+    renderMatchExplanation(explanationEl, eventItem, options);
+  }
+  void refreshMatchedReferences(eventItem, options);
 }

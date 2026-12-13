@@ -14,7 +14,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import shutil
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -850,10 +850,21 @@ async def build_reference_index(app: Any) -> dict[str, Any]:
     return {"by_id": by_id, "by_name": by_name}
 
 
-def references_for_event(event: CameraEvent, index: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return one matched-reference entry per matched entity name."""
+def references_for_event(
+    event: CameraEvent,
+    index: dict[str, Any],
+    *,
+    photo_hints: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return one matched-reference entry per matched entity name.
+
+    ``photo_hints`` maps an entity id to the verified reference the matcher
+    actually scored, so the 64px thumbnail is that exact file instead of the
+    catalog index's first photo.
+    """
     by_id: dict[str, dict[str, Any]] = index.get("by_id") or {}
     by_name: dict[str, str] = index.get("by_name") or {}
+    hints = photo_hints or {}
     annotated: dict[str, str] = {}
     for box in event.metrics.bounding_boxes:
         if box.entity_name and box.entity_id:
@@ -870,12 +881,15 @@ def references_for_event(event: CameraEvent, index: dict[str, Any]) -> list[dict
         if entity_id is None:
             entity_id = by_name.get(matched_name)
         record = by_id.get(entity_id) if entity_id else None
+        photo = hints.get(entity_id) if entity_id else None
+        if photo is None and record:
+            photo = record.get("photo")
         references.append(
             {
                 "name": matched_name,
                 "entity_type": record.get("entity_type") if record else None,
                 "entity_id": entity_id,
-                "photo": record.get("photo") if record else None,
+                "photo": photo,
             }
         )
     return references
