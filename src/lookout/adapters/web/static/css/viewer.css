@@ -1249,6 +1249,7 @@
   gap: var(--space-sm);
   min-height: 0;
   min-width: 0;
+  overflow-y: auto;
   padding: var(--space-sm);
 }
 
@@ -1280,6 +1281,7 @@
 
 .recordings-list {
   display: flex;
+  flex: 1 0 6rem;
   flex-direction: column;
   gap: var(--space-2xs);
   list-style: none;
@@ -3684,5 +3686,102 @@
   }
   .switcher-scroll-btn[hidden] {
     display: none;
+  }
+}
+
+/* Per-camera storage usage, forecast, and media delete controls (#291) */
+.storage-camera-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: var(--space-2);
+  font-size: 0.8125rem;
+}
+
+.storage-camera-table th,
+.storage-camera-table td {
+  text-align: left;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.storage-camera-row:nth-child(even) {
+  background-color: var(--bg-subtle);
+}
+
+.storage-usage-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-px) var(--space-2);
+  border-radius: var(--radius-full);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+.storage-usage-badge.is-success {
+  color: var(--status-success-fg);
+  background-color: var(--status-success-bg);
+}
+
+.storage-usage-badge.is-error {
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+}
+
+.storage-forecast {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.storage-override-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.recordings-delete {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-subtle);
+}
+
+.recordings-delete-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.recordings-delete-fields .input-control {
+  flex: 1 1 auto;
+}
+
+.recordings-delete-status {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.recordings-delete-status.is-error {
+  color: var(--status-error-fg);
+}
+
+.recordings-delete-summary {
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .storage-override-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .recordings-delete-fields .btn,
+  .recordings-delete-fields .input-control {
+    min-width: 44px;
+    min-height: 44px;
   }
 }

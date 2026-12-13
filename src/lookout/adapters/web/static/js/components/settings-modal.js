@@ -30,6 +30,7 @@ import {
   renderCorrectionList,
   renderCorrectionSummary,
 } from "../utils/story-corrections.js";
+import { formatBytes, formatRetentionForecast } from "../utils/recordings.js";
 
 export class SettingsModal {
   constructor({
@@ -243,6 +244,25 @@ export class SettingsModal {
     this.saveStorageBtn = this.modal ? this.modal.querySelector("#save-storage-config-btn") : null;
     this.triggerEvictionBtn = this.modal ? this.modal.querySelector("#trigger-eviction-btn") : null;
     this.feedbackEl = this.modal ? this.modal.querySelector("#storage-action-feedback") : null;
+    this.saveCameraRetentionBtn = this.modal
+      ? this.modal.querySelector("#save-camera-retention-btn")
+      : null;
+    const cameraUsageTable = this.modal
+      ? this.modal.querySelector("#storage-camera-usage")
+      : null;
+    this.cameraUsageBody = cameraUsageTable
+      ? cameraUsageTable.querySelector("tbody")
+      : null;
+    this.storageForecastEl = this.modal
+      ? this.modal.querySelector("#storage-forecast")
+      : null;
+    this.cameraOverrideSelect = this.modal
+      ? this.modal.querySelector("#storage-override-camera")
+      : null;
+    this.cameraRetentionFeedback = this.modal
+      ? this.modal.querySelector("#camera-retention-feedback")
+      : null;
+    this.cameraUsage = [];
 
     // The credentials-only wizard is a separate surface; make its launch link
     // ingress-aware and route Done back into this Integrations section.
@@ -312,6 +332,18 @@ export class SettingsModal {
 
     if (this.saveStorageBtn) {
       this.saveStorageBtn.addEventListener("click", () => this.saveStorageConfig());
+    }
+
+    if (this.saveCameraRetentionBtn) {
+      this.saveCameraRetentionBtn.addEventListener("click", () =>
+        this.saveCameraRetention(),
+      );
+    }
+
+    if (this.cameraOverrideSelect) {
+      this.cameraOverrideSelect.addEventListener("change", () =>
+        this.fillCameraRetentionForm(),
+      );
     }
 
     if (this.triggerEvictionBtn) {
@@ -1388,7 +1420,7 @@ export class SettingsModal {
       const res = await fetch(resolveUrl("/api/settings/ai-mode"));
       if (res.ok) {
         const data = await res.json();
-        if (this.aiSelect && data.active_mode) {
+        if (this.aiSelect && data.active_mode && !this.aiSelect.disabled) {
           this.aiSelect.value = data.active_mode;
           this._aiMode = data.active_mode;
         }
@@ -1909,9 +1941,10 @@ export class SettingsModal {
 
   async loadStorage() {
     try {
-      const [statusRes, configRes] = await Promise.all([
+      const [statusRes, configRes, usageRes] = await Promise.all([
         fetch(resolveUrl("/api/storage/status")),
         fetch(resolveUrl("/api/storage/config")),
+        fetch(resolveUrl("/api/storage/cameras")),
       ]);
 
       if (statusRes.ok) {
@@ -2011,8 +2044,161 @@ export class SettingsModal {
           archMaxPctInput.value = c.archive_max_storage_percent;
         }
       }
+
+      if (usageRes && usageRes.ok) {
+        this.renderCameraUsage(await usageRes.json());
+      }
     } catch (err) {
       console.warn("Failed to load storage telemetry:", err);
+    }
+  }
+
+  renderCameraUsage(payload) {
+    this.cameraUsage = payload && Array.isArray(payload.cameras) ? payload.cameras : [];
+    if (this.cameraUsageBody) {
+      this.cameraUsageBody.textContent = "";
+      this.cameraUsage.forEach((usage) => {
+        const row = document.createElement("tr");
+        row.classList.add("storage-camera-row");
+        const classes = usage.classes || {};
+        const continuous = classes.continuous || {};
+        const exportsUsage = classes.exports || {};
+        const eventClips = classes.event_clips || {};
+        const cells = [
+          usage.camera_name || usage.camera_id || "Camera",
+          `${Number(continuous.count) || 0} · ${formatBytes(Number(continuous.bytes) || 0)}`,
+          `${Number(exportsUsage.count) || 0} · ${formatBytes(Number(exportsUsage.bytes) || 0)}`,
+          `${Number(eventClips.count) || 0} · ${formatBytes(Number(eventClips.bytes) || 0)}`,
+          `${usage.oldest_at || "—"} / ${usage.newest_at || "—"}`,
+        ];
+        cells.forEach((value) => {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          row.appendChild(cell);
+        });
+        const statusCell = document.createElement("td");
+        const badge = document.createElement("span");
+        badge.classList.add("storage-usage-badge");
+        if (usage.over_quota) {
+          badge.classList.add("is-error");
+          badge.textContent = `Over quota (${(usage.over_quota_classes || []).join(", ")})`;
+        } else {
+          badge.classList.add("is-success");
+          badge.textContent = "OK";
+        }
+        statusCell.appendChild(badge);
+        row.appendChild(statusCell);
+        this.cameraUsageBody.appendChild(row);
+      });
+    }
+    if (this.storageForecastEl) {
+      const forecast = this.cameraUsage.length
+        ? this.cameraUsage[0].forecast
+        : null;
+      this.storageForecastEl.textContent = formatRetentionForecast(forecast);
+    }
+    if (this.cameraOverrideSelect) {
+      const previous = this.cameraOverrideSelect.value;
+      this.cameraOverrideSelect.textContent = "";
+      this.cameraUsage.forEach((usage) => {
+        const option = document.createElement("option");
+        option.value = usage.camera_id;
+        option.textContent = usage.camera_name || usage.camera_id;
+        this.cameraOverrideSelect.appendChild(option);
+      });
+      if (previous && this.cameraUsage.some((usage) => usage.camera_id === previous)) {
+        this.cameraOverrideSelect.value = previous;
+      }
+      if (!this.cameraOverrideSelect.value && this.cameraUsage.length) {
+        this.cameraOverrideSelect.value = this.cameraUsage[0].camera_id;
+      }
+      this.fillCameraRetentionForm();
+    }
+  }
+
+  _selectedCameraUsage() {
+    const cameraId = this.cameraOverrideSelect ? this.cameraOverrideSelect.value : null;
+    return this.cameraUsage.find((usage) => usage.camera_id === cameraId) || null;
+  }
+
+  fillCameraRetentionForm() {
+    const usage = this._selectedCameraUsage();
+    const limits = usage && usage.limits ? usage.limits : {};
+    const overridden = new Set(limits.overridden || []);
+    const fields = [
+      ["storage-override-continuous-days", "continuous_retention_days"],
+      ["storage-override-export-hours", "export_retention_hours"],
+      ["storage-override-max-gb", "max_storage_gb"],
+      ["storage-override-max-segments", "max_segments"],
+      ["storage-override-max-exports", "max_exports"],
+      ["storage-override-max-event-clips", "max_event_clips"],
+    ];
+    fields.forEach(([elementId, key]) => {
+      const input = this.modal.querySelector(`#${elementId}`);
+      if (!input) return;
+      input.value = overridden.has(key) && limits[key] !== null && limits[key] !== undefined
+        ? String(limits[key])
+        : "";
+    });
+  }
+
+  async saveCameraRetention() {
+    if (!this.cameraOverrideSelect) return;
+    const cameraId = this.cameraOverrideSelect.value;
+    if (!cameraId) return;
+    const field = (elementId) => {
+      const input = this.modal.querySelector(`#${elementId}`);
+      if (!input) return null;
+      const raw = String(input.value || "").trim();
+      return raw === "" ? null : Number(raw);
+    };
+    const body = {
+      continuous_retention_days: field("storage-override-continuous-days"),
+      export_retention_hours: field("storage-override-export-hours"),
+      max_storage_gb: field("storage-override-max-gb"),
+      max_segments: field("storage-override-max-segments"),
+      max_exports: field("storage-override-max-exports"),
+      max_event_clips: field("storage-override-max-event-clips"),
+    };
+    if (this.saveCameraRetentionBtn) this.saveCameraRetentionBtn.disabled = true;
+    try {
+      const response = await this.fetchImpl(
+        `/api/storage/cameras/${encodeURIComponent(cameraId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!response || !response.ok) {
+        let detail = "";
+        if (response) {
+          try {
+            const payload = await response.json();
+            detail = payload && payload.detail ? String(payload.detail) : "";
+          } catch (_error) {
+            detail = "";
+          }
+        }
+        if (this.cameraRetentionFeedback) {
+          this.cameraRetentionFeedback.textContent =
+            detail || "Couldn't save camera retention";
+          this.cameraRetentionFeedback.classList.add("is-error");
+        }
+        return;
+      }
+      if (this.cameraRetentionFeedback) {
+        this.cameraRetentionFeedback.classList.remove("is-error");
+        this.cameraRetentionFeedback.textContent = "Camera retention saved";
+      }
+      await this.loadStorage();
+    } catch (_error) {
+      if (this.cameraRetentionFeedback) {
+        this.cameraRetentionFeedback.textContent = "Couldn't save camera retention";
+        this.cameraRetentionFeedback.classList.add("is-error");
+      }
+    } finally {
+      if (this.saveCameraRetentionBtn) this.saveCameraRetentionBtn.disabled = false;
     }
   }
 

@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         ThreatLevel,
     )
     from lookout.domain.pagination import EventCursor
+    from lookout.domain.storage import CameraMediaReference, CameraStorageUsage
     from lookout.domain.story_corrections import StoryCorrectionCount, StoryCorrectionRecord
 
 
@@ -256,6 +257,10 @@ class EventRepositoryPort(Protocol):
         """Delete an event by ID; returns True if deleted, False if not found."""
         ...
 
+    async def list_camera_media_references(self, camera_id: str) -> list[CameraMediaReference]:
+        """Return this camera's persisted media/snapshot references, oldest first."""
+        ...
+
 
 @runtime_checkable
 class StoryCorrectionPort(Protocol):
@@ -383,6 +388,14 @@ class StorageServicePort(Protocol):
 
     async def stop(self) -> None:
         """Stop background cleaner daemon."""
+        ...
+
+    async def get_camera_usage(self, camera_id: str, now: Any = None) -> CameraStorageUsage | None:
+        """Return one camera's storage inventory, or ``None`` when unknown."""
+        ...
+
+    async def get_camera_usages(self, now: Any = None) -> list[CameraStorageUsage]:
+        """Return every configured/observed camera's storage inventory."""
         ...
 
 

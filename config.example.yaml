@@ -147,6 +147,22 @@ continuous_recording:
 #   - id: "front-porch"
 #     continuous_recording: true   # explicit opt-in for a supported RTSP camera
 #
+# Optional per-camera retention/quota overrides. Every unset field inherits the
+# global value; an explicit null clears an override. max_storage_gb covers the
+# camera's continuous segments plus finished exports; event clips and snapshots
+# are protected and are never automatically deleted. max_event_clips is
+# alert-only: crossing it surfaces over_quota without deleting event media.
+# cameras:
+#   - id: "front-porch"
+#     continuous_recording: true
+#     retention:
+#       continuous_retention_days: 3     # null inherits continuous_recording.retention_days
+#       export_retention_hours: 12       # null inherits export_retention_hours
+#       max_storage_gb: 5.0              # null = no per-camera byte cap
+#       max_segments: 4320               # null = no per-camera segment cap
+#       max_exports: 24                  # null = no per-camera export cap
+#       max_event_clips: 500             # alert-only; event media is protected
+#
 # Subscription-free local detection examples. Ring uses snapshot sampling and
 # an on-demand clip; Wyze/generic stream cameras use the rolling buffer and the
 # pre/post clip window. Neither reads provider cloud history.

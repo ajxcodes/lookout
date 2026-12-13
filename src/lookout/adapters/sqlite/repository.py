@@ -22,6 +22,7 @@ from lookout.domain.models import (
 )
 from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
+from lookout.domain.storage import CameraMediaReference
 from lookout.domain.story_corrections import (
     StoryCorrectionConflict,
     StoryCorrectionCount,
@@ -506,6 +507,34 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
             if row is None:
                 return None
             return _row_to_event(row)
+
+        return await self._manager.execute_read(_read)
+
+    async def list_camera_media_references(self, camera_id: str) -> list[CameraMediaReference]:
+        """Return this camera's media/snapshot references in timestamp order."""
+
+        def _read(conn: sqlite3.Connection) -> list[CameraMediaReference]:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT media_uri, snapshot_uri, timestamp FROM camera_events "
+                "WHERE camera_id = ? AND (media_uri IS NOT NULL OR snapshot_uri IS NOT NULL) "
+                "ORDER BY timestamp;",
+                (camera_id,),
+            )
+            references: list[CameraMediaReference] = []
+            for media_uri, snapshot_uri, timestamp in cursor.fetchall():
+                try:
+                    at = datetime.fromisoformat(str(timestamp))
+                except (TypeError, ValueError):
+                    continue
+                references.append(
+                    CameraMediaReference(
+                        media_uri=str(media_uri) if media_uri else None,
+                        snapshot_uri=str(snapshot_uri) if snapshot_uri else None,
+                        at=at,
+                    )
+                )
+            return references
 
         return await self._manager.execute_read(_read)
 

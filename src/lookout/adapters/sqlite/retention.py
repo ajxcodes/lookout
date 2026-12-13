@@ -10,7 +10,7 @@ from pathlib import Path
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.domain.models import ThreatLevel
-from lookout.media_paths import media_path_candidates
+from lookout.media_paths import is_within_root, media_path_candidates
 
 
 @dataclass
@@ -117,6 +117,15 @@ class MediaRetentionWorker:
                 if p in seen_paths:
                     continue
                 seen_paths.add(p)
+                if self.base_path is not None:
+                    roots = [
+                        Path(self.base_path) / "events",
+                        Path(self.base_path) / "snapshots",
+                    ]
+                    if not any(is_within_root(p, root) for root in roots):
+                        continue
+                    if p.is_symlink():
+                        continue
                 try:
                     if p.is_file():
                         size = p.stat().st_size

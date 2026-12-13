@@ -6,9 +6,115 @@ so the leaf ``sqlite`` adapter can use it without a sibling-adapter import.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 _MEDIA_PREFIX = "/media/"
+
+
+def is_within_root(path: str | Path, root: str | Path) -> bool:
+    """Return True when ``path`` resolves to ``root`` or a descendant of it."""
+    try:
+        resolved = Path(path).resolve()
+        root_resolved = Path(root).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved == root_resolved or root_resolved in resolved.parents
+
+
+def _resolve_contained(root: str | Path, relative: str | Path) -> Path | None:
+    """Resolve ``relative`` under ``root`` and reject traversal/symlink escapes."""
+    raw = str(relative).strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return None
+    parts = candidate.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    try:
+        root_resolved = Path(root).resolve()
+        target = root_resolved
+        for part in parts:
+            target = target / part
+            if target.is_symlink():
+                return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    try:
+        resolved = target.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        return None
+    return resolved
+
+
+def resolve_contained_child(root: str | Path, relative: str | Path) -> Path | None:
+    """Return the contained child path for ``relative`` or ``None``.
+
+    Absolute paths, empty/``.``/``..`` components, symlinks at or below the
+    root, and resolved targets outside the resolved root are all rejected.
+    """
+    return _resolve_contained(root, relative)
+
+
+def unlink_contained(
+    root: str | Path,
+    relative: str | Path,
+    *,
+    expected_size: int | None = None,
+    expected_mtime_ns: int | None = None,
+) -> tuple[bool, str | None]:
+    """Atomically unlink one contained file, reporting (removed, reason).
+
+    A changed size/mtime fingerprint, a missing file, a symlink, or an escaped
+    path is reported instead of deleted; errors never propagate to the caller.
+    """
+    target = _resolve_contained(root, relative)
+    if target is None:
+        return False, "unsafe_path"
+    try:
+        stat = target.stat()
+    except OSError:
+        return False, "missing"
+    if not target.is_file():
+        return False, "not_a_file"
+    if expected_size is not None and stat.st_size != expected_size:
+        return False, "changed"
+    if expected_mtime_ns is not None and stat.st_mtime_ns != expected_mtime_ns:
+        return False, "changed"
+    try:
+        os.unlink(target)
+    except OSError:
+        return False, "delete_failed"
+    return True, None
+
+
+def move_contained(
+    root: str | Path,
+    source_relative: str | Path,
+    destination_root: str | Path,
+    destination_relative: str | Path,
+) -> tuple[bool, str | None]:
+    """Move a contained file into a contained destination without overwriting."""
+    source = _resolve_contained(root, source_relative)
+    if source is None:
+        return False, "unsafe_path"
+    destination = _resolve_contained(destination_root, destination_relative)
+    if destination is None:
+        return False, "unsafe_destination"
+    if not source.is_file():
+        return False, "missing"
+    if destination.exists():
+        return False, "destination_exists"
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(source, destination)
+    except OSError:
+        return False, "move_failed"
+    return True, None
 
 
 def media_path_candidates(uri: str | None, base_path: str | Path) -> list[Path]:

@@ -36,6 +36,8 @@ _DEGRADED_REASONS = frozenset({REASON_AI_CASCADE_DEGRADED, REASON_RTSP_PORT_FALL
 _DEGRADED_REASON_PREFIXES = (
     "notification_target_unsupported:",
     "notification_dispatch_failed:",
+    "storage_over_quota:",
+    "storage_event_clips_over_quota:",
 )
 _DEGRADED_EXACT_REASONS = frozenset({"notifications_unconfigured"})
 
@@ -657,6 +659,87 @@ class RuntimeHealthProbe:
         )
         return block
 
+    async def _storage_health(self, storage_service: Any) -> dict[str, Any] | None:
+        """Return the per-camera quota block; never fail ``/health``."""
+        if storage_service is None:
+            return None
+        collector = getattr(storage_service, "get_camera_usages", None)
+        if not callable(collector):
+            return None
+        try:
+            result = collector()
+            if inspect.isawaitable(result):
+                result = await result
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        if not isinstance(result, list):
+            return None
+        cameras: dict[str, Any] = {}
+        over_quota_cameras: list[str] = []
+        total_bytes = 0
+        for usage in result:
+            camera_id = str(getattr(usage, "camera_id", "") or "")
+            if not camera_id:
+                continue
+            entry = usage.to_dict() if hasattr(usage, "to_dict") else {}
+            limits = entry.get("limits") if isinstance(entry, dict) else {}
+            forecast = entry.get("forecast") if isinstance(entry, dict) else {}
+            classes = entry.get("classes") if isinstance(entry, dict) else {}
+            over = bool(entry.get("over_quota")) if isinstance(entry, dict) else False
+            used = int(entry.get("total_bytes") or 0) if isinstance(entry, dict) else 0
+            quota = None
+            if isinstance(limits, dict) and limits.get("max_storage_gb") is not None:
+                quota = int(float(limits["max_storage_gb"]) * (1024**3))
+            state: dict[str, Any] = {}
+            state_getter = getattr(storage_service, "camera_quota_state", None)
+            if callable(state_getter):
+                try:
+                    state = state_getter(camera_id) or {}
+                except Exception:  # noqa: BLE001 - cached state is best effort
+                    state = {}
+            cameras[camera_id] = {
+                "used_bytes": used,
+                "quota_bytes": quota,
+                "over_quota": over,
+                "over_quota_classes": (
+                    list(entry.get("over_quota_classes") or []) if isinstance(entry, dict) else []
+                ),
+                "forecast_state": (forecast.get("state") if isinstance(forecast, dict) else None),
+                "retention_days": (
+                    limits.get("continuous_retention_days") if isinstance(limits, dict) else None
+                ),
+                "reason": state.get("reason") if isinstance(state, dict) else None,
+                "event_clip_bytes": (
+                    int((classes.get("event_clips") or {}).get("bytes") or 0)
+                    if isinstance(classes, dict) and isinstance(classes.get("event_clips"), dict)
+                    else 0
+                ),
+            }
+            total_bytes += used
+            if over:
+                over_quota_cameras.append(camera_id)
+        config = getattr(storage_service, "config", None)
+        quota_bytes = getattr(config, "max_storage_bytes", None)
+        unattributed = 0
+        getter = getattr(storage_service, "get_unattributed_exports", None)
+        if callable(getter):
+            try:
+                payload = getter()
+                if isinstance(payload, dict):
+                    unattributed = int(payload.get("bytes") or 0)
+            except Exception:  # noqa: BLE001 - best effort
+                unattributed = 0
+        return {
+            "ok": not over_quota_cameras,
+            "total_bytes": total_bytes,
+            "quota_bytes": quota_bytes,
+            "over_quota_cameras": over_quota_cameras,
+            "cameras": cameras,
+            "unattributed_exports_bytes": unattributed,
+        }
+
     async def collect(self) -> dict[str, Any]:
         config = getattr(self.state, "config", None)
         cameras = self._cameras()
@@ -823,6 +906,23 @@ class RuntimeHealthProbe:
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
         audio_health = self._audio_health()
+        storage_health = await self._storage_health(getattr(self.state, "storage_service", None))
+        if isinstance(storage_health, dict):
+            for camera_id in storage_health.get("over_quota_cameras") or []:
+                entry = (storage_health.get("cameras") or {}).get(str(camera_id), {})
+                classes = set(entry.get("over_quota_classes") or [])
+                new_reasons: list[str] = []
+                if classes - {"event_clips"} or not classes:
+                    new_reasons.append(f"storage_over_quota:{camera_id}")
+                if "event_clips" in classes:
+                    new_reasons.append(f"storage_event_clips_over_quota:{camera_id}")
+                for reason in new_reasons:
+                    if reason not in reasons:
+                        reasons.append(reason)
+                camera_entry = camera_payload.get(str(camera_id))
+                if isinstance(camera_entry, dict):
+                    camera_entry["over_quota"] = True
+                    camera_entry["storage"] = dict(entry)
         notification_status = self._notification_status()
         if notification_status is not None:
             for reason in notification_status.get("reasons") or []:
@@ -901,6 +1001,8 @@ class RuntimeHealthProbe:
             payload["checks"]["ai"] = ai_health
         if isinstance(audio_health, dict):
             payload["checks"]["audio"] = audio_health
+        if isinstance(storage_health, dict):
+            payload["checks"]["storage"] = storage_health
         return payload
 
 

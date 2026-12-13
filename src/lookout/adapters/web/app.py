@@ -624,6 +624,11 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         segment_lookup=_segment_lookup,
     )
 
+    storage_service = getattr(app.state, "storage_service", None)
+    storage_hook = getattr(storage_service, "enforce_camera_quota", None)
+    if not callable(storage_hook):
+        storage_hook = None
+
     return ContinuousRecorderService(
         config=config,
         cameras=(config.cameras if config is not None else []),
@@ -638,6 +643,7 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
         snapshot_provider=snapshot_provider,
         on_local_candidate=getattr(app.state, "on_local_candidate", None),
         audio_muxer=audio_muxer,
+        camera_storage_hook=storage_hook,
     )
 
 
@@ -2473,6 +2479,7 @@ def create_app(
         config=storage_cfg,
         repository=active_repo,
         continuous_config=getattr(active_config, "continuous_recording", None),
+        cameras=(active_config.cameras if active_config is not None else []),
     )
     app.state.storage_service = storage_svc
 

@@ -1123,3 +1123,62 @@ async def test_health_exposes_audio_capability() -> None:
     assert payload["checks"]["audio"]["ok"] is False
     assert payload["checks"]["audio"]["reason"] == "model_not_found"
     assert "model_not_found" not in payload["reasons"]
+
+
+class _FakeStorageUsage:
+    camera_id = "door"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "camera_id": "door",
+            "camera_name": "Door",
+            "total_bytes": 5000,
+            "over_quota": True,
+            "over_quota_classes": ["continuous"],
+            "limits": {"continuous_retention_days": 2, "max_storage_gb": 0.000001},
+            "forecast": {"state": "over_quota", "retention_days": 2},
+            "classes": {"event_clips": {"bytes": 0}},
+        }
+
+
+class _FakeStorage:
+    config = SimpleNamespace(max_storage_bytes=1000)
+
+    async def get_camera_usages(self) -> list[Any]:
+        return [_FakeStorageUsage()]
+
+    def camera_quota_state(self, camera_id: str) -> dict[str, Any]:
+        return {"reason": "protected_only"}
+
+    def get_unattributed_exports(self) -> dict[str, int]:
+        return {"count": 0, "bytes": 0}
+
+
+class _BrokenStorage:
+    async def get_camera_usages(self) -> list[Any]:
+        raise RuntimeError("storage scan exploded")
+
+
+async def test_health_storage_block_is_best_effort() -> None:
+    """SS-27: storage telemetry contributes a degraded block but never breaks /health."""
+    now = datetime.now(UTC)
+    state = _state(
+        now=now,
+        config=_config([SimpleNamespace(id="door", enabled=True, native_provider=None)]),
+    )
+    state.storage_service = _FakeStorage()
+    payload = await _collect(state, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
+    assert payload["checks"]["storage"]["ok"] is False
+    assert payload["checks"]["storage"]["over_quota_cameras"] == ["door"]
+    assert payload["checks"]["storage"]["cameras"]["door"]["reason"] == "protected_only"
+    assert "storage_over_quota:door" in payload["reasons"]
+    assert payload["status"] == "degraded"
+
+    broken = _state(
+        now=now,
+        config=_config([SimpleNamespace(id="door", enabled=True, native_provider=None)]),
+    )
+    broken.storage_service = _BrokenStorage()
+    fallback = await _collect(broken, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
+    assert "storage" not in fallback.get("checks", {})
+    assert fallback["status"] in {"ok", "degraded", "unhealthy"}

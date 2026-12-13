@@ -288,6 +288,57 @@ class ContinuousRecordingConfig(BaseModel):
         return self
 
 
+class CameraRetentionConfig(BaseModel):
+    """Per-camera storage retention/quota overrides.
+
+    Every field is optional; ``None`` inherits the matching global value. The
+    byte cap covers continuous segments plus finished exports and deliberately
+    excludes event media. ``max_event_clips`` is an alert-only cap because event
+    clips and snapshots are never automatically deleted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    continuous_retention_days: int | None = Field(
+        default=None,
+        ge=1,
+        le=3650,
+        description="Days to retain this camera's continuous segments (None inherits global)",
+    )
+    export_retention_hours: int | None = Field(
+        default=None,
+        ge=1,
+        le=8760,
+        description="Hours to retain this camera's finished exports (None inherits global)",
+    )
+    max_storage_gb: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "Per-camera cap for continuous segments plus finished exports in GB "
+            "(None inherits no per-camera cap; event media is protected)"
+        ),
+    )
+    max_segments: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum continuous segments retained for this camera (None = uncapped)",
+    )
+    max_exports: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum finished exports retained for this camera (None = uncapped)",
+    )
+    max_event_clips: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Alert-only event-clip cap; crossing it reports over_quota but never "
+            "deletes event media (None = uncapped)"
+        ),
+    )
+
+
 class CameraConfig(BaseModel):
     """Configuration for an ingested camera feed."""
 
@@ -404,6 +455,13 @@ class CameraConfig(BaseModel):
             "Whether this camera records continuously (None inherits the global "
             "continuous_recording.enabled setting; Ring cameras are not continuously "
             "recorded by default and are unsupported when requested)"
+        ),
+    )
+    retention: CameraRetentionConfig | None = Field(
+        default=None,
+        description=(
+            "Optional per-camera retention/quota overrides; every unset field inherits "
+            "the global value and event media is never auto-deleted"
         ),
     )
     detection_mode: DetectionMode | None = Field(
