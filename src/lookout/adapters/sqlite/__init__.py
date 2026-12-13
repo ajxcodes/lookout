@@ -7,6 +7,7 @@ from lookout.adapters.sqlite.migration import ImportResult, import_legacy_events
 from lookout.adapters.sqlite.ptz_presets import PtzPreset, PtzPresetRepository
 from lookout.adapters.sqlite.repository import SqliteEventRepository
 from lookout.adapters.sqlite.retention import MediaRetentionWorker, RetentionResult
+from lookout.adapters.sqlite.saved_searches import SqliteSavedSearchRepository
 from lookout.adapters.sqlite.schema import initialize_database
 
 __all__ = [
@@ -20,6 +21,7 @@ __all__ = [
     "PtzPreset",
     "PtzPresetRepository",
     "SqliteEventRepository",
+    "SqliteSavedSearchRepository",
     "import_legacy_events",
     "initialize_database",
 ]

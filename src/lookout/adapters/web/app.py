@@ -32,7 +32,7 @@ from lookout.adapters.light_ml import (
     SpatialZoneEvaluator,
 )
 from lookout.adapters.media_audio import FfmpegMediaAudioExtractor
-from lookout.adapters.memory import InMemoryEventRepository
+from lookout.adapters.memory import InMemoryEventRepository, InMemorySavedSearchRepository
 from lookout.adapters.native_event_poller import NativeEventPoller
 from lookout.adapters.native_stream_manager import (
     Go2RtcUnavailableError,
@@ -59,6 +59,7 @@ from lookout.adapters.runtime_health import (
 from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
+from lookout.adapters.sqlite.saved_searches import SqliteSavedSearchRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.audio_provisioning import AudioModelProvisioner
 from lookout.adapters.web.broadcast import SSEBroadcastHub
@@ -77,6 +78,7 @@ from lookout.adapters.web.routes import (
     providers_router,
     recordings_router,
     reset_router,
+    saved_searches_router,
     settings_router,
     setup_router,
     storage_router,
@@ -112,7 +114,7 @@ from lookout.domain.recordings import SegmentSpan
 from lookout.domain.service import EventProcessingService, parse_event_timestamp
 from lookout.domain.story import TimedFrame, activity_times, evenly_spaced_times
 from lookout.media_paths import media_path_candidates
-from lookout.ports.egress import EventRepositoryPort
+from lookout.ports.egress import EventRepositoryPort, SavedSearchRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
 from lookout.storage_paths import resolve_lookout_storage
 
@@ -831,6 +833,7 @@ def create_app(
     event_service: EventProcessingService | None = None,
     vision_adapter: CascadeVisionAdapter | None = None,
     config_path: Path | str | None = None,
+    saved_search_repository: SavedSearchRepositoryPort | None = None,
 ) -> FastAPI:
     """Create and configure a modern Lookout FastAPI web application."""
     resolved_config_path: Path
@@ -914,6 +917,38 @@ def create_app(
             active_repo = InMemoryEventRepository()
     else:
         active_repo = InMemoryEventRepository()
+
+    def _build_saved_search_repository() -> SavedSearchRepositoryPort:
+        """Derive an installation store on the same database file (or memory)."""
+        if saved_search_repository is not None:
+            return saved_search_repository
+        candidate: str | None = None
+        manager = getattr(active_repo, "manager", None)
+        repository_path = getattr(manager, "db_path", None) if manager is not None else None
+        if isinstance(repository_path, str) and repository_path != ":memory:":
+            candidate = repository_path
+        elif (
+            active_config is not None
+            and getattr(active_config, "storage", None) is not None
+            and active_config.storage.database_path
+            and active_config.storage.database_path != ":memory:"
+        ):
+            candidate = active_config.storage.database_path
+        if candidate is None:
+            return InMemorySavedSearchRepository()
+        try:
+            # A separate manager keeps the saved-search write lock independent
+            # from the event repository's loop-bound connection.
+            return SqliteSavedSearchRepository(db_path=candidate)
+        except Exception as exc:  # noqa: BLE001 - a read-only data dir must not block startup
+            logger.warning(
+                "Failed to initialize saved-search repository at %s: %s; "
+                "falling back to in-memory storage",
+                candidate,
+                exc,
+            )
+            return InMemorySavedSearchRepository()
+
     active_vision: CascadeVisionAdapter = (
         vision_adapter
         if vision_adapter is not None
@@ -2227,6 +2262,7 @@ def create_app(
     app.state.config_load_error = config_load_error
     app.state.notification_runtime = notification
     app.state.repository = active_repo
+    app.state.saved_searches = _build_saved_search_repository()
     app.state.event_service = active_event_service
     app.state.broadcast_event = _broadcast_event
     app.state.media_dir = media_dir
@@ -2526,6 +2562,7 @@ def create_app(
     app.include_router(providers_router, prefix="/api")
     app.include_router(storage_router, prefix="/api")
     app.include_router(story_corrections_router, prefix="/api")
+    app.include_router(saved_searches_router, prefix="/api")
     app.include_router(recordings_router, prefix="/api")
     app.include_router(reset_router, prefix="/api")
     app.include_router(system_router, prefix="/api")

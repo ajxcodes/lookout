@@ -1539,6 +1539,125 @@
   display: none;
 }
 
+/* Saved event searches (#292): named filters that survive reload. */
+.saved-search-bar {
+  padding: var(--space-xs) var(--space-md);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.saved-search-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.saved-search-select {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: var(--space-1-5) var(--space-2);
+  font-size: 0.8125rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.saved-search-select:focus-visible,
+.saved-search-bar .btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+.saved-search-status {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.saved-search-status:empty {
+  display: none;
+}
+
+.saved-search-modal[hidden] {
+  display: none;
+}
+
+.saved-search-title {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.saved-search-name,
+.saved-search-share-url {
+  width: 100%;
+}
+
+.saved-search-error {
+  font-size: 0.75rem;
+  color: var(--status-error-fg);
+}
+
+.saved-search-error[hidden],
+.saved-search-modal-actions[hidden],
+.saved-search-share-row[hidden] {
+  display: none;
+}
+
+.saved-search-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.saved-search-share-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.saved-search-help {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.saved-search-close,
+.saved-search-submit,
+.saved-search-rename,
+.saved-search-duplicate,
+.saved-search-delete,
+.saved-search-share,
+.saved-search-copy {
+  min-height: 32px;
+}
+
+@media (max-width: 640px) {
+  .saved-search-controls {
+    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .saved-search-select {
+    min-height: 44px;
+  }
+  .saved-search-save,
+  .saved-search-manage {
+    min-height: 44px;
+  }
+  .saved-search-name,
+  .saved-search-share-url {
+    min-height: 44px;
+  }
+  .saved-search-modal-actions button {
+    min-height: 44px;
+  }
+}
+
 .filter-chip {
   padding: 0.25rem 0.6rem;
   font-size: 0.75rem;

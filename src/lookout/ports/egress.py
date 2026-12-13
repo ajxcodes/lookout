@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         ThreatLevel,
     )
     from lookout.domain.pagination import EventCursor
+    from lookout.domain.saved_searches import SavedEventSearch
     from lookout.domain.storage import CameraMediaReference, CameraStorageUsage
     from lookout.domain.story_corrections import StoryCorrectionCount, StoryCorrectionRecord
 
@@ -315,6 +316,36 @@ class StoryCorrectionPort(Protocol):
         action: str | None = None,
     ) -> list[StoryCorrectionCount]:
         """Aggregate false/missed counts per ``(camera_id, action)``."""
+        ...
+
+
+@runtime_checkable
+class SavedSearchRepositoryPort(Protocol):
+    """Port for installation-scoped named event searches.
+
+    Saved searches are viewer state, not event data: no method reads or writes
+    an event row, so diagnostics, bookmarks and retention are unaffected by
+    renaming, duplicating or deleting a search.
+    """
+
+    async def list_saved_searches(self) -> list[SavedEventSearch]:
+        """Return every saved search in case-insensitive name order."""
+        ...
+
+    async def get_saved_search(self, search_id: str) -> SavedEventSearch | None:
+        """Retrieve one saved search by ID."""
+        ...
+
+    async def create_saved_search(self, search: SavedEventSearch) -> SavedEventSearch:
+        """Persist a new search; a duplicate name raises ``DuplicateSavedSearchNameError``."""
+        ...
+
+    async def update_saved_search(self, search: SavedEventSearch) -> SavedEventSearch | None:
+        """Replace an existing search; ``None`` when the ID is unknown."""
+        ...
+
+    async def delete_saved_search(self, search_id: str) -> bool:
+        """Delete one saved search; ``False`` when it never existed."""
         ...
 
 

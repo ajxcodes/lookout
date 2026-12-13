@@ -54,6 +54,17 @@ function toDate(value) {
   return null;
 }
 
+/** Format a Date for a `datetime-local` input in the browser's local zone. */
+function toLocalInputValue(value) {
+  const date = toDate(value);
+  if (!date) return "";
+  const pad = (part) => String(part).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  );
+}
+
 /** Normalize an arbitrary custom range, returning `null` when it is invalid. */
 export function normalizeCustomRange(custom) {
   if (!custom || typeof custom !== "object") return null;
@@ -165,6 +176,21 @@ export class EventSearchBar {
       item.textContent = option.label;
       select.appendChild(item);
     });
+  }
+
+  /**
+   * Keep a historical zone/entity filter selectable after the catalog changed.
+   * The value still matches stored events even when it has no live vocabulary
+   * entry, so it is preserved as an explicit unavailable option.
+   */
+  _ensureOption(select, value, label) {
+    if (!select || !value) return;
+    const options = select.options || select.children || [];
+    if (Array.from(options).some((option) => option.value === value)) return;
+    const item = document.createElement("option");
+    item.value = value;
+    item.textContent = label ? `${label} (unavailable)` : `${value} (unavailable)`;
+    select.appendChild(item);
   }
 
   _buildDom() {
@@ -400,7 +426,10 @@ export class EventSearchBar {
       { value: "", label: "All zones" },
       ...this.zones.map((zone) => ({ value: zone.id, label: zone.name })),
     ]);
-    if (previous) this.zoneSelect.value = previous;
+    if (previous) {
+      this._ensureOption(this.zoneSelect, previous, this._unavailableZoneName || "");
+      this.zoneSelect.value = previous;
+    }
     this._renderSummary();
   }
 
@@ -415,8 +444,71 @@ export class EventSearchBar {
         label: entity.emoji ? `${entity.emoji} ${entity.name}` : entity.name,
       })),
     ]);
-    if (previous) this.entitySelect.value = previous;
+    if (previous) {
+      this._ensureOption(this.entitySelect, previous, this._unavailableEntityName || "");
+      this.entitySelect.value = previous;
+    }
     this._renderSummary();
+  }
+
+  /**
+   * Apply a saved-search filter set to the live controls.
+   *
+   * Defaults to no emit so a saved search can be restored atomically before the
+   * next request is built. Relative presets resolve a fresh window; a custom
+   * range keeps its absolute instants and is shown in local `datetime-local`
+   * values. Historical zone/entity values get an "unavailable" option so they
+   * are preserved instead of silently dropped.
+   */
+  applyFilters(filters, { emit = false } = {}) {
+    const value = filters && typeof filters === "object" ? filters : {};
+
+    if (this.queryInput) this.queryInput.value = String(value.query ?? "");
+    if (this.threatSelect) {
+      this.threatSelect.value =
+        value.minThreat === null || value.minThreat === undefined
+          ? ""
+          : String(value.minThreat);
+    }
+
+    const zoneId = String(value.zoneId || "");
+    this._unavailableZoneName = String(value.zoneName || "");
+    if (this.zoneSelect) {
+      this._ensureOption(this.zoneSelect, zoneId, this._unavailableZoneName);
+      this.zoneSelect.value = zoneId;
+    }
+
+    const entity = String(value.entity || "");
+    this._unavailableEntityName = entity;
+    if (this.entitySelect) {
+      this._ensureOption(this.entitySelect, entity, "");
+      this.entitySelect.value = entity;
+    }
+
+    const preset = DATE_PRESET_OPTIONS.some((option) => option.key === value.preset)
+      ? value.preset
+      : "any";
+    this.preset = preset;
+    if (preset === "custom") {
+      const start = toDate(value.startTime);
+      const end = toDate(value.endTime);
+      if (start && end && start.getTime() < end.getTime()) {
+        this._presetRange = { start, end };
+      } else {
+        this._presetRange = null;
+      }
+      if (this.customStart) this.customStart.value = toLocalInputValue(start);
+      if (this.customEnd) this.customEnd.value = toLocalInputValue(end);
+      if (this.custom) this.custom.hidden = false;
+    } else {
+      this._presetRange = dateRangeForPreset(preset, new Date());
+      if (this.custom) this.custom.hidden = true;
+    }
+
+    this._setError("");
+    this._syncPresetButtons();
+    this._renderSummary();
+    if (emit) this._emitChange();
   }
 
   reset() {
