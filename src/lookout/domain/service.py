@@ -44,7 +44,13 @@ from lookout.domain.identity import (
     EntityIdentityEvidence,
     resident_evidence_from_matches,
 )
+from lookout.domain.match_explanation import (
+    MatchExplanation,
+    frame_match_explanation,
+    record_explanation,
+)
 from lookout.domain.models import (
+    BoundingBox,
     CameraEvent,
     DetectionMetrics,
     EventCategory,
@@ -452,6 +458,64 @@ class EventProcessingService(EventIngressPort):
         except (TypeError, ValueError):
             return 0.5
 
+    def _matcher_policy(self) -> tuple[float, float, float | None]:
+        """Return the matcher's (min_confidence, ambiguity_margin, photo floor)."""
+        matcher = self.entity_matcher
+        raw_min = getattr(matcher, "min_confidence", 0.6)
+        raw_margin = getattr(matcher, "ambiguity_margin", 0.1)
+        photo_matcher = getattr(matcher, "photo_matcher", None)
+        raw_photo = getattr(photo_matcher, "min_similarity", None)
+        try:
+            min_confidence = float(raw_min)
+        except (TypeError, ValueError):
+            min_confidence = 0.6
+        try:
+            ambiguity_margin = float(raw_margin)
+        except (TypeError, ValueError):
+            ambiguity_margin = 0.1
+        try:
+            photo_threshold = float(raw_photo) if raw_photo is not None else None
+        except (TypeError, ValueError):
+            photo_threshold = None
+        return min_confidence, ambiguity_margin, photo_threshold
+
+    def _match_entities(
+        self,
+        boxes: list[BoundingBox],
+        frame_bytes: bytes,
+        evidence: list[EntityIdentityEvidence],
+    ) -> tuple[
+        list[BoundingBox],
+        list[str],
+        str | None,
+        str | None,
+        str | None,
+        MatchExplanation | None,
+    ]:
+        """Match boxes through the detailed entry point when the matcher has it.
+
+        Duck-typed/stub matchers that only expose the legacy tuple method keep
+        working unchanged; their decision is simply not explained.
+        """
+        matcher = self.entity_matcher
+        detailed = getattr(matcher, "match_entities_detailed", None)
+        if callable(detailed):
+            result = detailed(boxes, frame_bytes=frame_bytes, evidence=evidence)
+            return (
+                result.annotated_boxes,
+                result.matched_names,
+                result.resident_id,
+                result.pet_id,
+                result.vehicle_id,
+                result.explanation,
+            )
+        annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
+            boxes,
+            frame_bytes=frame_bytes,
+            evidence=evidence,
+        )
+        return annotated, names, resident_id, pet_id, vehicle_id, None
+
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
 
@@ -731,14 +795,13 @@ class EventProcessingService(EventIngressPort):
                         r_id,
                         p_id,
                         v_id,
-                    ) = self.entity_matcher.match_entities_for_boxes(
-                        boxes,
-                        frame_bytes=image_bytes,
-                        evidence=identity_evidence,
-                    )
+                        explanation,
+                    ) = self._match_entities(boxes, image_bytes, identity_evidence)
                     metrics.bounding_boxes = ann_boxes
                     matched_entities = list(m_names)
                     metrics.tracked_entities = list(m_names)
+                    if explanation is not None:
+                        record_explanation(metadata, explanation)
                     if r_id:
                         resident_id = r_id
                     if p_id:
@@ -788,6 +851,30 @@ class EventProcessingService(EventIngressPort):
                 display_name = self._resident_display_name(best_face)
                 if display_name is not None and display_name not in matched_entities:
                     matched_entities.append(display_name)
+
+                # The face-only fallback applies a name with no detection box.
+                # Explain that decision from the same evidence and policy without
+                # fabricating a box.
+                frame_evidence = any(
+                    item.entity_type == "resident" and item.entity_id == best_face
+                    for item in identity_evidence
+                )
+                boxed = any(box.entity_id == best_face for box in (metrics.bounding_boxes or []))
+                if frame_evidence and not boxed:
+                    policy_min, policy_margin, photo_floor = self._matcher_policy()
+                    record_explanation(
+                        metadata,
+                        frame_match_explanation(
+                            identity_evidence,
+                            entity_type="resident",
+                            entity_id=best_face,
+                            entity_name=display_name,
+                            label="person",
+                            min_confidence=policy_min,
+                            ambiguity_margin=policy_margin,
+                            photo_threshold=photo_floor,
+                        ),
+                    )
 
             if self.audio_classifier is not None and audio_bytes:
                 wav_duration = wav_duration_seconds(audio_bytes)

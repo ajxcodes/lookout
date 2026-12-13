@@ -6,12 +6,14 @@ import asyncio
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import Request
 
 from lookout.adapters.web.entity_catalog import build_reference_index, references_for_event
 from lookout.adapters.web.media_bounds import DurationProbe, resolve_story_media_bounds
 from lookout.domain.copy import describe_event, matched_entity_types
+from lookout.domain.match_explanation import public_payload
 from lookout.domain.models import (
     BoundingBox,
     CameraEvent,
@@ -21,6 +23,7 @@ from lookout.domain.models import (
 )
 from lookout.domain.story_bounds import clamp_story_to_media
 from lookout.domain.story_corrections import StoryCorrectionRecord, apply_story_corrections
+from lookout.media_paths import reference_media_url
 
 
 def serialize_bounding_box(box: BoundingBox) -> dict[str, Any]:
@@ -68,6 +71,14 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
     """Serialize CameraEvent aggregate root to JSON-compatible dictionary."""
     media_uri = event.media_uri
     snapshot_uri = event.snapshot_uri or f"/media/{event.camera_id}/{event.id}.jpg"
+    raw_metadata = event.metadata if isinstance(event.metadata, dict) else {}
+    # The explanation is the only identity-decision surface; the raw stored key
+    # never leaks into the serialized metadata.
+    metadata = (
+        {key: value for key, value in raw_metadata.items() if key != "identity_match"}
+        if "identity_match" in raw_metadata
+        else raw_metadata
+    )
 
     return {
         "id": event.id,
@@ -84,7 +95,8 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "clip_url": media_uri,
         "snapshot_uri": snapshot_uri,
         "snapshot_url": snapshot_uri,
-        "metadata": event.metadata,
+        "metadata": metadata,
+        "match_explanation": public_payload(raw_metadata.get("identity_match")),
         "audio": event.metadata.get("audio_classification"),
         "audio_state": event.metadata.get("audio_state"),
         "pet_vocalization": bool(
@@ -114,6 +126,61 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
     }
 
 
+def _enrich_match_explanation(
+    explanation: Any,
+    *,
+    media_dir: str | Path | None,
+    reference_index: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Verify each matched reference against the media root for a read payload.
+
+    The stored explanation is already allowlisted; this only upgrades an
+    acceptable ``/media/`` hint to a servable URL after confirming the file
+    exists inside the media root, and otherwise falls back to the catalog
+    index's first servable photo. Rejected boxes always get ``None``.
+    """
+    if not isinstance(explanation, dict):
+        return None
+    by_id: dict[str, Any] = (reference_index or {}).get("by_id") or {}
+    payload = dict(explanation)
+    boxes: list[dict[str, Any]] = []
+    for raw in payload.get("boxes") or []:
+        if not isinstance(raw, dict):
+            continue
+        box = dict(raw)
+        entity_id = box.get("entity_id")
+        if box.get("status") == "matched" and isinstance(entity_id, str) and entity_id:
+            reference: str | None = None
+            hint = box.get("reference")
+            if media_dir is not None and isinstance(hint, str):
+                reference = reference_media_url(media_dir, entity_id, hint)
+            record = by_id.get(entity_id) or {}
+            if reference is None:
+                reference = record.get("photo")
+            box["reference"] = reference
+            box["catalog_url"] = f"api/entities/{quote(entity_id, safe='')}"
+        else:
+            box["reference"] = None
+        boxes.append(box)
+    payload["boxes"] = boxes
+    return payload
+
+
+def _verified_reference_hints(explanation: dict[str, Any] | None) -> dict[str, str]:
+    """Collect the verified reference each matched entity actually used."""
+    hints: dict[str, str] = {}
+    if not isinstance(explanation, dict):
+        return hints
+    for box in explanation.get("boxes") or []:
+        if not isinstance(box, dict) or box.get("status") != "matched":
+            continue
+        entity_id = box.get("entity_id")
+        reference = box.get("reference")
+        if isinstance(entity_id, str) and entity_id and isinstance(reference, str) and reference:
+            hints.setdefault(entity_id, reference)
+    return hints
+
+
 async def serialize_event_for_read(
     event: CameraEvent,
     *,
@@ -131,7 +198,17 @@ async def serialize_event_for_read(
     ``story_corrections`` (empty for an uncorrected event).
     """
     payload = serialize_event(event)
-    payload["matched_references"] = references_for_event(event, reference_index or {})
+    explanation = _enrich_match_explanation(
+        payload.get("match_explanation"),
+        media_dir=media_dir,
+        reference_index=reference_index,
+    )
+    payload["match_explanation"] = explanation
+    payload["matched_references"] = references_for_event(
+        event,
+        reference_index or {},
+        photo_hints=_verified_reference_hints(explanation),
+    )
     payload["story_corrections"] = [record.to_dict() for record in corrections]
     story = payload.get("story")
     if not isinstance(story, dict):

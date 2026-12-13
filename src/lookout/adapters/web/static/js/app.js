@@ -379,6 +379,9 @@ class LookoutApp {
       videoElement: this.playerVideo,
       controlsContainer: this.playerControlsBar,
       controller: this.playerController,
+      onOpenCatalog: (entityId) => {
+        if (this.settingsModal) this.settingsModal.openEntity(entityId);
+      },
       onEnded: () => {
         // Analysis stops; the Web Audio graph is kept for the next event.
         this.acousticVis.stop();
@@ -2993,8 +2996,11 @@ class LookoutApp {
     }
     if (params.get("open") !== "settings") return;
     const section = params.get("section") || "";
+    const entity = params.get("entity") || "";
     if (!this.settingsModal) return;
-    if (/^[a-z0-9-]+$/.test(section)) {
+    if (entity && /^[A-Za-z0-9_-]+$/.test(entity)) {
+      await this.settingsModal.openEntity(entity);
+    } else if (/^[a-z0-9-]+$/.test(section)) {
       await this.settingsModal.openSection(section);
     } else {
       await this.settingsModal.open();

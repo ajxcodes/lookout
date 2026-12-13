@@ -845,6 +845,23 @@ export class SettingsModal {
     return this.open();
   }
 
+  /** Open the entity catalog at one row and focus its Edit control. */
+  async openEntity(entityId) {
+    const id = typeof entityId === "string" ? entityId.trim() : "";
+    if (!this.modal) return null;
+    await this.openSection("entity-catalog");
+    if (!id || !this.entitiesContainer) return null;
+    const rows = Array.from(this.entitiesContainer.querySelectorAll(".entity-row"));
+    const row =
+      rows.find((candidate) => candidate.dataset && candidate.dataset.entityId === id) || null;
+    if (row) {
+      if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+      const edit = row.querySelector(".entity-edit");
+      if (edit && typeof edit.focus === "function") edit.focus();
+    }
+    return row;
+  }
+
   async open() {
     if (!this.modal) return;
     this._lastFocused = document.activeElement;
