@@ -13,9 +13,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import time as datetime_time
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -24,10 +24,15 @@ from lookout.adapters.recordings_index import InvalidRecordingQuery, collect_seg
 from lookout.adapters.web.helpers import continuous_recording_support
 from lookout.domain.recordings import (
     SAFE_CAMERA_ID_RE,
+    SEGMENT_DATE_RE,
     SegmentSpan,
+    clock_skew_seconds,
+    coverage_window,
     gaps_between,
+    intersect_windows,
     merge_intervals,
     select_covering_spans,
+    union_window,
 )
 from lookout.media_deletion import (
     DeletePlan,
@@ -321,6 +326,174 @@ async def list_segments_by_camera(
     request: Request, camera_id: str, date: str | None = None
 ) -> dict[str, Any]:
     return _envelope(request, camera_id, date)
+
+
+def _window_payload(window: tuple[datetime, datetime] | None) -> dict[str, str] | None:
+    if window is None:
+        return None
+    return {"start": window[0].isoformat(), "end": window[1].isoformat()}
+
+
+async def _sync_event_clips(
+    request: Request,
+    camera_ids: list[str],
+    day_start: datetime,
+    day_end: datetime,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return the day's event clips per camera as best-effort playback context."""
+    repository = getattr(request.app.state, "repository", None)
+    finder = getattr(repository, "find", None)
+    if not callable(finder):
+        return {}
+    try:
+        found = finder(
+            camera_ids=list(camera_ids),
+            start_time=day_start,
+            end_time=day_end,
+            limit=500,
+        )
+        if inspect.isawaitable(found):
+            found = await found
+    except Exception:  # noqa: BLE001 - event clips are best-effort context only
+        return {}
+    wanted = set(camera_ids)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for event in found or []:
+        camera_id = getattr(event, "camera_id", None)
+        if camera_id not in wanted:
+            continue
+        media_uri = getattr(event, "media_uri", None)
+        metrics = getattr(event, "metrics", None)
+        try:
+            duration = float(getattr(metrics, "duration_seconds", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        metadata = getattr(event, "metadata", None)
+        if not media_uri or duration <= 0:
+            continue
+        if isinstance(metadata, dict) and metadata.get("media_purged"):
+            continue
+        timestamp = getattr(event, "timestamp", None)
+        timestamp_value = timestamp.isoformat() if isinstance(timestamp, datetime) else None
+        grouped.setdefault(str(camera_id), []).append(
+            {
+                "id": str(getattr(event, "id", "")),
+                "timestamp": timestamp_value,
+                "duration_seconds": duration,
+                "media_uri": media_uri,
+            }
+        )
+    for rows in grouped.values():
+        rows.sort(key=lambda row: (row["timestamp"] or "", row["id"]))
+    return grouped
+
+
+@router.get("/recordings/sync")
+async def synchronized_recordings(
+    request: Request,
+    camera_id: Annotated[list[str] | None, Query(description="Repeated camera IDs")] = None,
+    date: str | None = None,
+) -> dict[str, Any]:
+    """Return one day's shared windows plus each selected camera's coverage.
+
+    One index scan serves every camera; the response never exposes a host path.
+    """
+    requested: list[str] = []
+    for value in camera_id or []:
+        text = str(value or "")
+        if text not in requested:
+            requested.append(text)
+    if not requested:
+        raise HTTPException(status_code=400, detail="Select at least one camera")
+    if len(requested) > 4:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Select at most 4 cameras; got {len(requested)}",
+        )
+    cfg = _config(request)
+    known = {str(getattr(cam, "id", "")) for cam in getattr(cfg, "cameras", []) or []}
+    for camera in requested:
+        if not SAFE_CAMERA_ID_RE.match(camera):
+            raise HTTPException(
+                status_code=400,
+                detail=f"camera_id '{camera}' contains an unsafe path segment",
+            )
+        if camera not in known:
+            raise HTTPException(status_code=400, detail=f"Camera '{camera}' not found")
+    if date is None or not SEGMENT_DATE_RE.match(date):
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+    base = _base_path(request)
+    continuous = _continuous_config(request)
+    segment_seconds = int(getattr(continuous, "segment_seconds", 60) or 60)
+    try:
+        spans = collect_segments(
+            base,
+            camera_id=None,
+            day=date,
+            segment_seconds=segment_seconds,
+        )
+    except InvalidRecordingQuery as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    grouped: dict[str, list[SegmentSpan]] = {camera: [] for camera in requested}
+    for span in spans:
+        if span.camera_id in grouped:
+            grouped[span.camera_id].append(span)
+
+    _, day_start, day_end = _day_bounds(date)
+    clips = await _sync_event_clips(request, requested, day_start, day_end)
+
+    cameras: list[dict[str, Any]] = []
+    windows: list[tuple[datetime, datetime] | None] = []
+    for camera in requested:
+        camera_spans = grouped[camera]
+        window = coverage_window(camera_spans)
+        windows.append(window)
+        skew = clock_skew_seconds(camera_spans)
+        cam = _camera(request, camera)
+        name = str(getattr(cam, "name", camera) or camera)
+        camera_clips = clips.get(camera, [])
+        gaps = gaps_between(camera_spans)
+        cameras.append(
+            {
+                "camera_id": camera,
+                "name": name,
+                "segments": [span.as_dict() for span in camera_spans],
+                "events": camera_clips,
+                **_recording_info(request, camera, camera_spans),
+                "coverage": {
+                    "start": window[0].isoformat() if window is not None else None,
+                    "end": window[1].isoformat() if window is not None else None,
+                    "intervals": merge_intervals(camera_spans),
+                    "gaps": gaps,
+                    "gap_count": len(gaps),
+                },
+                "summary": {
+                    "segments": len(camera_spans),
+                    "recorded_seconds": round(sum(span.duration for span in camera_spans), 3),
+                    "event_clips": len(camera_clips),
+                },
+                "clock": {
+                    "skew_seconds": skew if skew is not None else 0.0,
+                    "skew_source": "measured" if skew is not None else "unmeasured",
+                },
+            }
+        )
+
+    range_window = union_window(windows)
+    media_windows = [window for window in windows if window is not None]
+    overlap = intersect_windows(media_windows) if len(media_windows) >= 2 else None
+    initial = overlap or range_window or (day_start, day_end)
+    return {
+        "date": date,
+        "day_start": day_start.isoformat(),
+        "day_end": day_end.isoformat(),
+        "range": _window_payload(range_window),
+        "overlap": _window_payload(overlap),
+        "initial_position": initial[0].isoformat(),
+        "cameras": cameras,
+    }
 
 
 def _exports_dir(request: Request) -> Path:

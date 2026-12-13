@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from statistics import median
 
 SEGMENT_NAME_FORMAT = "%Y-%m-%d_%H-%M-%S"
 SEGMENT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -141,6 +142,83 @@ def select_covering_spans(
     if end <= start:
         return []
     return [span for span in spans if span.end > start and span.start < end]
+
+
+def coverage_window(spans: Iterable[object]) -> tuple[datetime, datetime] | None:
+    """Return the first start and last end for one camera, or ``None``.
+
+    A camera with no usable spans has no coverage window at all, which is what
+    lets the synchronized review tell "no media" apart from "a gap".
+    """
+    pairs = _pairs(spans)
+    if not pairs:
+        return None
+    return (pairs[0][0], max(end for _start, end in pairs))
+
+
+def union_window(
+    windows: Iterable[tuple[datetime, datetime] | None],
+) -> tuple[datetime, datetime] | None:
+    """Return the earliest start and latest end across camera windows."""
+    valid = [window for window in windows if window is not None]
+    if not valid:
+        return None
+    return (min(window[0] for window in valid), max(window[1] for window in valid))
+
+
+def intersect_windows(
+    windows: Iterable[tuple[datetime, datetime] | None],
+) -> tuple[datetime, datetime] | None:
+    """Return the latest start and earliest end, or ``None`` when they do not overlap."""
+    valid = [window for window in windows if window is not None]
+    if not valid:
+        return None
+    start = max(window[0] for window in valid)
+    end = min(window[1] for window in valid)
+    if end <= start:
+        return None
+    return (start, end)
+
+
+def clock_skew_seconds(
+    spans: Iterable[SegmentSpan],
+    *,
+    noise_seconds: float = 1.0,
+    max_abs_seconds: float = 300.0,
+) -> float | None:
+    """Measure how far the recorder clock runs from the storage host clock.
+
+    Each closed span contributes ``end - mtime``: the filename-derived end
+    compared with the host time at which the file was last written. The newest
+    span is excluded because the index derives its ``end`` from that same
+    ``mtime`` and therefore carries no independent comparison. Positive values
+    mean the recorder clock leads the storage clock. ``None`` means nothing was
+    measurable; values inside the noise floor report ``0.0``.
+    """
+    ordered = sorted(spans, key=lambda span: (span.start, span.path))
+    if len(ordered) < 2:
+        return None
+    samples: list[float] = []
+    for span in ordered[:-1]:
+        if span.in_progress:
+            continue
+        if span.end.tzinfo is None:
+            continue
+        try:
+            closed = span.end.timestamp()
+            written = float(span.mtime)
+        except (TypeError, ValueError):
+            continue
+        sample = closed - written
+        if abs(sample) > max_abs_seconds:
+            continue
+        samples.append(sample)
+    if not samples:
+        return None
+    value = median(samples)
+    if abs(value) < noise_seconds:
+        return 0.0
+    return round(value, 3)
 
 
 def uncovered_ranges(

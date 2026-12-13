@@ -3686,6 +3686,375 @@
   100% { background-position: -200% 0; }
 }
 
+/* Synchronized multi-camera review (#295). Panes are runtime-created and reuse
+   the unified PlayerController; this block only paints layout and state. */
+.multi-camera-box {
+  width: min(96vw, 1200px);
+  max-width: 1200px;
+}
+
+#multi-camera-modal-title {
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+#multi-camera-close {
+  padding: 2px var(--space-xs);
+}
+
+.multi-camera-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.multi-camera-setup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.multi-camera-setup[hidden] {
+  display: none;
+}
+
+.multi-camera-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.multi-camera-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.multi-camera-option:has(input:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.multi-camera-setup-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.multi-camera-setup-row .input-control {
+  flex: 1 1 12rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.multi-camera-setup-status {
+  margin: 0;
+  min-height: 1.2em;
+  color: var(--text-muted);
+}
+
+.multi-camera-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.multi-camera-review[hidden] {
+  display: none;
+}
+
+.multi-camera-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.multi-camera-clock {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.multi-camera-toolbar .input-control {
+  max-width: 10rem;
+  min-width: 0;
+}
+
+.multi-camera-scrub {
+  position: relative;
+  height: 20px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.multi-camera-scrub:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.multi-camera-scrub-track {
+  position: absolute;
+  inset: 8px 0;
+  background-color: var(--bg-elevated);
+  border-radius: var(--radius-full);
+}
+
+.multi-camera-scrub-playhead {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: var(--sync-playhead, 0%);
+  width: 3px;
+  margin-left: -1.5px;
+  background-color: var(--accent);
+  border-radius: var(--radius-full);
+}
+
+.multi-camera-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.multi-camera-lane {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.multi-camera-lane-name {
+  flex: 0 0 auto;
+  width: 6rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+}
+
+.multi-camera-lane-track {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  height: 6px;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background-color: var(--bg-elevated);
+}
+
+.multi-camera-lane-segment {
+  flex: 1 1 0;
+  background-color: transparent;
+}
+
+.multi-camera-lane-segment[data-recorded] {
+  background-color: var(--accent);
+}
+
+.multi-camera-lane-status {
+  flex: 0 0 auto;
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.multi-camera-tabs {
+  display: flex;
+  gap: var(--space-xs);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.multi-camera-tab {
+  flex: 0 0 auto;
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.multi-camera-tab[aria-selected="true"] {
+  background-color: var(--bg-elevated);
+  border-color: var(--accent);
+}
+
+.multi-camera-panes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.multi-camera-panes[data-layout="single"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.multi-camera-panes[data-layout="grid"][data-count="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.multi-camera-panes[data-layout="grid"][data-count="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.multi-camera-panes[data-layout="grid"][data-count="4"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.multi-camera-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--bg-elevated);
+  border-radius: var(--radius-md);
+}
+
+.multi-camera-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  padding: var(--space-xs) var(--space-sm);
+  min-width: 0;
+}
+
+.multi-camera-pane-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.multi-camera-pane-status {
+  flex: 0 0 auto;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.multi-camera-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background-color: rgba(2, 6, 23, 0.9);
+}
+
+.multi-camera-stage video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.multi-camera-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-sm);
+  text-align: center;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+  background-color: rgba(2, 6, 23, 0.72);
+}
+
+.multi-camera-status[hidden] {
+  display: none;
+}
+
+.multi-camera-pane-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: 0 var(--space-sm) var(--space-xs);
+  font-size: 0.75rem;
+  min-width: 0;
+}
+
+.multi-camera-pane-clock {
+  font-variant-numeric: tabular-nums;
+}
+
+.multi-camera-pane-offset {
+  color: var(--text-muted);
+}
+
+.multi-camera-offset {
+  padding: 0 var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+@media (max-width: 959px) {
+  .multi-camera-panes[data-layout="single"] .multi-camera-pane:not(.is-active) {
+    display: none;
+  }
+}
+
+@media (min-width: 960px) {
+  .multi-camera-tabs {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  #multi-camera-modal {
+    align-items: stretch;
+  }
+  #multi-camera-modal .modal-box {
+    width: 100%;
+    max-width: none;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+  }
+  #multi-camera-modal .multi-camera-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: calc(var(--space-lg) + env(safe-area-inset-bottom, 0px));
+  }
+  .multi-camera-lane-name {
+    width: 4.5rem;
+  }
+}
+
 /* Phone settings sheet (#237): fill the viewport instead of shrink-wrapping
    to a 258px scroll trap, with an internally scrolling body and a visible
    horizontally scrollable tab strip. Scoped to #settings-modal so the camera

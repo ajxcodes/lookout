@@ -14,6 +14,7 @@ import { SavedSearchesBar } from "./components/saved-searches.js";
 import { TimelineList } from "./components/timeline.js";
 import { TimelineScrubber } from "./components/scrubber.js";
 import { RecordingsBrowser } from "./components/recordings-browser.js";
+import { MultiCameraReview } from "./components/multi-camera-review.js";
 import { SettingsModal } from "./components/settings-modal.js";
 import { ZoomController } from "./components/zoom-controller.js";
 import { CaptureController } from "./components/capture-controller.js";
@@ -200,6 +201,7 @@ class LookoutApp {
     this.eventsResizeHandle = document.getElementById("events-resize-handle");
     this.scrubberEl = document.getElementById("scrubber-container");
     this.settingsModalEl = document.getElementById("settings-modal");
+    this.multiCameraModal = document.getElementById("multi-camera-modal");
     this.openSettingsBtn = document.getElementById("open-settings-btn");
     this.addCameraBtn = document.getElementById("add-camera-dropdown-btn") || document.getElementById("add-camera-btn");
     this.addCameraDropdown = document.getElementById("add-camera-dropdown");
@@ -516,8 +518,48 @@ class LookoutApp {
         fetchImpl: apiFetch,
         onSelectSegment: (segment) => this.playRecordingSegment(segment),
         onCoverageChange: (payload) => this.setContinuousCoverage(payload),
+        onMultiCamera: () => this.openMultiCameraReview(),
       });
       this._bindTimelineTabs();
+    }
+
+    if (this.multiCameraModal) {
+      this.multiCameraReview = new MultiCameraReview({
+        root: this.multiCameraModal,
+        fetchImpl: apiFetch,
+        cameras: [],
+        videoFactory: () => {
+          const video = document.createElement("video");
+          video.muted = true;
+          video.setAttribute("playsinline", "");
+          video.preload = "metadata";
+          return video;
+        },
+        createController: ({ video, container, surface }) =>
+          new PlayerController({
+            video,
+            container,
+            surface,
+            dialogOpen: () => this._modalOpen(),
+          }),
+        storage: (() => {
+          try {
+            return window.localStorage || null;
+          } catch (_error) {
+            return null;
+          }
+        })(),
+        onClose: () => {
+          if (this.multiCameraDialog && this.multiCameraDialog.isOpen) {
+            this.multiCameraDialog.close();
+          }
+        },
+      });
+      this.multiCameraDialog = new DialogController({
+        dialog: this.multiCameraModal,
+        initialFocus: "#multi-camera-at",
+        onClose: () => this.multiCameraReview.close(),
+      });
     }
 
     this.settingsModal = new SettingsModal({
@@ -2393,6 +2435,46 @@ class LookoutApp {
     return segment;
   }
 
+  /** Seed the multi-camera picker with the active camera and its next enabled peer. */
+  _multiCameraSeed() {
+    const known = (this.cameras || []).filter((cam) => cam && cam.id);
+    const enabled = known.filter((cam) => cam.enabled !== false);
+    const activeId = this.activeCamera ? this.activeCamera.id : null;
+    const primary =
+      (activeId && known.some((cam) => cam.id === activeId) ? activeId : null) ||
+      (enabled[0] && enabled[0].id) ||
+      (known[0] && known[0].id) ||
+      null;
+    const secondary =
+      enabled.find((cam) => cam.id !== primary) || known.find((cam) => cam.id !== primary);
+    const cameraIds = [primary, secondary && secondary.id].filter(Boolean);
+    let at = null;
+    if (this.currentEventItem && this.currentEventItem.timestamp) {
+      at = new Date(this.currentEventItem.timestamp);
+    }
+    if (!at || Number.isNaN(at.getTime())) {
+      const day = this.recordingsBrowser ? this.recordingsBrowser.day : null;
+      at =
+        typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day)
+          ? new Date(`${day}T12:00:00`)
+          : new Date();
+    }
+    return { cameraIds, at };
+  }
+
+  /** Open the synchronized review dialog at the seeded cameras and instant. */
+  openMultiCameraReview() {
+    if (!this.multiCameraReview || !this.multiCameraDialog) return;
+    this.multiCameraReview.setCameras(this.cameras);
+    this.multiCameraReview.open(this._multiCameraSeed());
+    this.multiCameraDialog.open();
+  }
+
+  /** Close the synchronized review and release every pane. */
+  closeMultiCameraReview() {
+    if (this.multiCameraDialog) this.multiCameraDialog.close();
+  }
+
   /** Delegate event deletion to the deferred, confirm-gated action owner. */
   async deleteEvent(eventItem, meta) {
     return this.eventActions.requestDelete(eventItem, meta);
@@ -3068,6 +3150,7 @@ class LookoutApp {
       this.timeline.setCameras(this.cameras);
       this.cameraSwitcher.setCameras(this.cameras);
       if (this.recordingsBrowser) this.recordingsBrowser.setCameras(this.cameras);
+      if (this.multiCameraReview) this.multiCameraReview.setCameras(this.cameras);
       this._syncScrubberLaneMode();
       this.savedSearchesBar?.refreshSaveState();
       // Management controls are rendered by LiveGrid.setCameras(), but a
