@@ -891,6 +891,21 @@
           </div>
           <div id="storage-action-feedback" style="font-size:0.75rem;margin-top:6px;display:none;"></div>
           </div>
+
+          <div class="setting-group" id="backup-restore-group" style="margin-top:12px;">
+            <label class="setting-label">Backup &amp; restore</label>
+            <p class="setting-desc">Download a versioned archive of config.yaml, the SQLite database, and the entity/media reference manifest. Secrets are redacted by default.</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+              <button class="btn" id="backup-download-btn" type="button">Download redacted backup</button>
+              <button class="btn" id="backup-download-secrets-btn" type="button">Download with secrets</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+              <input class="input-control" type="file" id="backup-file-input" accept=".zip,application/zip" aria-label="Backup archive to validate">
+              <button class="btn" id="backup-inspect-btn" type="button">Validate archive</button>
+            </div>
+            <div id="backup-inspect-result" role="status" aria-live="polite" style="font-size:0.75rem;margin-top:8px;white-space:pre-wrap;"></div>
+            <p class="setting-desc" id="backup-restore-hint" style="margin-top:8px;">Restore is a maintenance operation. Stop Lookout, then run <code>lookout backup restore &lt;archive&gt; --config &lt;path&gt; --database &lt;path&gt; --data-dir &lt;path&gt;</code> from the host; the CLI writes a pre-restore backup first.</p>
+          </div>
         </section>
 
         <!-- Edge Hardware Sizing Profiles & Diagnostic Benchmark -->

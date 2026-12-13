@@ -69,6 +69,7 @@ from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
 from lookout.adapters.web.routes import (
     auth_router,
+    backup_router,
     cameras_router,
     entities_router,
     events_router,
@@ -2550,6 +2551,7 @@ def create_app(
 
     # Mount REST API routers
     app.include_router(events_router, prefix="/api")
+    app.include_router(backup_router, prefix="/api")
     app.include_router(native_router, prefix="/api")
     app.include_router(native_alias_router, prefix="/api")
     app.include_router(cameras_router, prefix="/api")

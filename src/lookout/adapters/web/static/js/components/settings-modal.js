@@ -263,6 +263,21 @@ export class SettingsModal {
       ? this.modal.querySelector("#camera-retention-feedback")
       : null;
     this.cameraUsage = [];
+    this.backupDownloadBtn = this.modal
+      ? this.modal.querySelector("#backup-download-btn")
+      : null;
+    this.backupDownloadSecretsBtn = this.modal
+      ? this.modal.querySelector("#backup-download-secrets-btn")
+      : null;
+    this.backupFileInput = this.modal
+      ? this.modal.querySelector("#backup-file-input")
+      : null;
+    this.backupInspectBtn = this.modal
+      ? this.modal.querySelector("#backup-inspect-btn")
+      : null;
+    this.backupInspectResult = this.modal
+      ? this.modal.querySelector("#backup-inspect-result")
+      : null;
 
     // The credentials-only wizard is a separate surface; make its launch link
     // ingress-aware and route Done back into this Integrations section.
@@ -348,6 +363,27 @@ export class SettingsModal {
 
     if (this.triggerEvictionBtn) {
       this.triggerEvictionBtn.addEventListener("click", () => this.triggerEviction());
+    }
+
+    if (this.backupDownloadBtn) {
+      this.backupDownloadBtn.addEventListener("click", () => {
+        void this.downloadBackup(false);
+      });
+    }
+    if (this.backupDownloadSecretsBtn) {
+      this.backupDownloadSecretsBtn.addEventListener("click", () => {
+        void this.downloadBackup(true);
+      });
+    }
+    if (this.backupInspectBtn) {
+      this.backupInspectBtn.addEventListener("click", () => {
+        void this.inspectBackup();
+      });
+    }
+    if (this.backupFileInput) {
+      this.backupFileInput.addEventListener("change", () => {
+        if (this.backupInspectResult) this.backupInspectResult.textContent = "";
+      });
     }
 
     if (this.audioModelFileInput) {
@@ -2200,6 +2236,155 @@ export class SettingsModal {
     } finally {
       if (this.saveCameraRetentionBtn) this.saveCameraRetentionBtn.disabled = false;
     }
+  }
+
+  async downloadBackup(includeSecrets = false) {
+    const params = new URLSearchParams();
+    if (includeSecrets) {
+      const confirmed = await this.confirmFn({
+        title: "Download an unredacted backup?",
+        body:
+          "This archive contains API keys, tokens, and notification destinations in " +
+          "plain text. Store it securely and delete it when it is no longer needed.",
+        confirmLabel: "Download with secrets",
+        cancelLabel: "Cancel",
+      });
+      if (!confirmed) {
+        if (this.backupInspectResult) {
+          this.backupInspectResult.textContent = "Secrets export cancelled.";
+        }
+        return;
+      }
+      params.set("include_secrets", "true");
+      params.set("confirm", "INCLUDE-SECRETS");
+    }
+    const query = params.toString();
+    const path = `api/system/backup/export${query ? `?${query}` : ""}`;
+    try {
+      const response = await this.fetchImpl(path, { method: "GET" });
+      if (!response.ok) {
+        let reason = "backup export failed";
+        try {
+          const body = await response.json();
+          reason = body.message || body.detail || reason;
+        } catch (_) {
+          // Keep the generic reason.
+        }
+        if (this.backupInspectResult) {
+          this.backupInspectResult.textContent = `Export rejected: ${reason}`;
+        }
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = includeSecrets
+        ? "lookout-backup-with-secrets.zip"
+        : "lookout-backup.zip";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = includeSecrets
+          ? "Secrets backup downloaded. Store it securely."
+          : "Redacted backup downloaded.";
+      }
+    } catch (err) {
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = "Couldn't download backup.";
+      }
+    }
+  }
+
+  async inspectBackup() {
+    const file = this.backupFileInput && this.backupFileInput.files
+      ? this.backupFileInput.files[0]
+      : null;
+    if (!file) {
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = "Choose an archive to validate.";
+      }
+      return;
+    }
+    if (this.backupInspectResult) {
+      this.backupInspectResult.textContent = "Validating archive...";
+    }
+    const form = new FormData();
+    form.append("archive", file);
+    try {
+      const response = await this.fetchImpl("api/system/backup/inspect", {
+        method: "POST",
+        body: form,
+      });
+      let data = {};
+      try {
+        data = await response.json();
+      } catch (_) {
+        data = {};
+      }
+      if (!response.ok) {
+        const reason = data.message || data.detail || "archive unreadable";
+        if (this.backupInspectResult) {
+          this.backupInspectResult.textContent = `Archive rejected: ${reason}`;
+        }
+        return;
+      }
+      this.renderBackupReport(data, file.name);
+    } catch (err) {
+      if (this.backupInspectResult) {
+        this.backupInspectResult.textContent = "Couldn't validate archive.";
+      }
+    }
+  }
+
+  renderBackupReport(data, fallbackName) {
+    if (!this.backupInspectResult) return;
+    const lines = [];
+    lines.push(`Archive format: ${data.archive_version}`);
+    lines.push(`Created by: Lookout ${data.app_version}`);
+    lines.push(`Archive: ${data.filename || fallbackName} (${formatBytes(data.size || 0)})`);
+    if (data.include_secrets) {
+      lines.push(`Secrets: included (${(data.redacted_paths || []).length} field(s))`);
+    } else {
+      lines.push(`Secrets: redacted (${(data.redacted_paths || []).length} field(s))`);
+    }
+    lines.push("Files:");
+    Object.entries(data.files || {}).forEach(([name, entry]) => {
+      lines.push(`  ${name} (${formatBytes((entry && entry.size) || 0)})`);
+    });
+    const config = data.config || {};
+    lines.push(
+      `Config: ${config.cameras || 0} camera(s), ${config.residents || 0} resident(s), ` +
+      `${config.notification_targets || 0} notification target(s)`,
+    );
+    const entities = data.entities || {};
+    const household = entities.household_members || [];
+    lines.push(`Entity records: ${household.length}`);
+    const database = data.database || {};
+    const counts = database.counts || {};
+    lines.push(`Database: ${database.filename || "lookout.db"} (integrity ${database.integrity || "unknown"})`);
+    Object.entries(counts).forEach(([table, count]) => {
+      lines.push(`  ${table}: ${count}`);
+    });
+    const media = data.media_references || {};
+    Object.entries(media).forEach(([kind, bucket]) => {
+      const value = bucket || {};
+      lines.push(
+        `Media ${kind}: ${value.present || 0} present, ${value.missing || 0} missing, ` +
+        `${value.unsafe || 0} unsafe`,
+      );
+    });
+    if (!data.valid) {
+      lines.push("Issues:");
+      (data.issues || []).forEach((issue) => {
+        lines.push(`  ${issue.code}: ${issue.message}`);
+      });
+    } else {
+      lines.push("Issues: none");
+    }
+    this.backupInspectResult.textContent = lines.join("\n");
   }
 
   async saveStorageConfig() {
