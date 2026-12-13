@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 
 import uvicorn
 
@@ -55,6 +56,12 @@ def run_serve(host: str | None = None, port: int | None = None) -> None:
 
 def main() -> None:
     """CLI entrypoint parsing subcommands."""
+    argv = sys.argv[1:]
+    if argv and argv[0] == "backup":
+        from lookout.backup import main as backup_main
+
+        raise SystemExit(backup_main(argv[1:]))
+
     parser = argparse.ArgumentParser(
         prog="lookout",
         description="Lookout: Smart Home Camera Intelligence & Security Appliance",
@@ -68,6 +75,12 @@ def main() -> None:
 
     # benchmark command
     subparsers.add_parser("benchmark", help="Run hardware diagnostics and edge sizing benchmark")
+
+    # backup command (dispatched before the top-level parser consumes subcommands)
+    subparsers.add_parser(
+        "backup",
+        help="Export, inspect, or restore a config/database archive",
+    )
 
     # migrate-storage command
     migrate_parser = subparsers.add_parser(

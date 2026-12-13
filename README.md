@@ -21,6 +21,7 @@
   - [Sidebar Ingress Panel](#sidebar-ingress-panel)
   - [Camera Motion Automation Blueprint](#camera-motion-automation-blueprint)
 - [Configuration Reference](#configuration-reference)
+  - [Backup & restore](#backup--restore)
 - [Troubleshooting & FAQs](#troubleshooting--faqs)
 - [Contributing & Developer Guide](#contributing--developer-guide)
 
@@ -427,6 +428,16 @@ are preserved unchanged, and `database_path: ":memory:"` stays in memory.
 > Never use `/app/data` for storage. It is the container writable layer: a
 > `docker compose down/up`, image update, or container recreate wipes the SQLite
 > database, event clips, snapshots, and sidecar env files.
+
+### Backup & restore
+
+Lookout exports `config.yaml` and a consistent SQLite snapshot into one versioned
+archive, with secrets redacted by default. Export, inspect, and offline restore
+are CLI maintenance commands; the web UI offers export plus archive validation in
+**Settings → Storage**. Restore validates the whole archive before writing,
+creates a `backups/pre-restore-<UTC>/` backup first, and rolls back on failure.
+See [Backup & restore](docs/BACKUP_RESTORE.md) for the archive layout, the
+`INCLUDE-SECRETS` confirmation, and the supported version window.
 
 ### Upgrading from 0.8.5: move data onto `/data`
 
