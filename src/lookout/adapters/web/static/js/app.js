@@ -172,6 +172,7 @@ class LookoutApp {
     this.vuBarEl = document.getElementById("vu-bar");
     this.vuTextEl = document.getElementById("vu-db-text");
     this.filterBarEl = document.getElementById("filter-bar");
+    this.correctedOnlyLabel = document.getElementById("corrected-only-label");
     this.correctedOnlyToggle = document.getElementById("corrected-only-toggle");
     this.eventSearchBarEl = document.getElementById("event-search-bar");
     this.timelineEl = document.getElementById("timeline-list");
@@ -1978,6 +1979,7 @@ class LookoutApp {
     }
     if (this.eventsPanel) this.eventsPanel.hidden = showRecordings;
     if (this.recordingsPanel) this.recordingsPanel.hidden = !showRecordings;
+    if (this.correctedOnlyLabel) this.correctedOnlyLabel.hidden = showRecordings;
     if (showRecordings && this.recordingsBrowser) {
       const cameraId = this.activeCamera ? this.activeCamera.id : null;
       if (cameraId) {

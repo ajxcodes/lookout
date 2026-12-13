@@ -1847,11 +1847,17 @@
 .corrected-only-label {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: var(--space-1);
-  margin: var(--space-1);
+  margin: 0;
   color: var(--text-muted);
   font-size: 0.8rem;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.corrected-only-label[hidden] {
+  display: none;
 }
 
 .corrected-only-toggle {
@@ -1875,6 +1881,11 @@
 
   .player-story-row-actions {
     flex-basis: 100%;
+  }
+
+  .corrected-only-label {
+    gap: var(--space-2xs);
+    font-size: 0.75rem;
   }
 }
 
