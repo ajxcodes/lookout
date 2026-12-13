@@ -82,6 +82,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_story_corrections_false_unique
     ON story_corrections(event_id, at, action, track_id)
     WHERE kind = 'false';
 
+-- Installation-scoped named event searches. Viewer state only: there is no FK
+-- to camera_events, so CRUD never touches event rows.
+CREATE TABLE IF NOT EXISTS saved_event_searches (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    filters_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_event_searches_name_key
+    ON saved_event_searches(name_key);
+
 -- Household members table for residents, pets, vehicles, and things
 CREATE TABLE IF NOT EXISTS household_members (
     id TEXT PRIMARY KEY,

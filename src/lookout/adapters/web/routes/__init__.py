@@ -7,6 +7,7 @@ from lookout.adapters.web.routes.native import native_alias_router
 from lookout.adapters.web.routes.native import router as native_router
 from lookout.adapters.web.routes.providers import router as providers_router
 from lookout.adapters.web.routes.recordings import router as recordings_router
+from lookout.adapters.web.routes.saved_searches import router as saved_searches_router
 from lookout.adapters.web.routes.settings import router as settings_router
 from lookout.adapters.web.routes.setup import router as setup_router
 from lookout.adapters.web.routes.storage import router as storage_router
@@ -25,6 +26,7 @@ __all__ = [
     "providers_router",
     "recordings_router",
     "reset_router",
+    "saved_searches_router",
     "settings_router",
     "setup_router",
     "storage_router",

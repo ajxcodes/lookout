@@ -10,6 +10,7 @@ import { LiveGrid } from "./components/live-grid.js";
 import { AcousticVisualizer } from "./components/acoustic-canvas.js";
 import { CategoryFilter } from "./components/filters.js";
 import { EventSearchBar } from "./components/event-search.js";
+import { SavedSearchesBar } from "./components/saved-searches.js";
 import { TimelineList } from "./components/timeline.js";
 import { TimelineScrubber } from "./components/scrubber.js";
 import { RecordingsBrowser } from "./components/recordings-browser.js";
@@ -37,6 +38,16 @@ import { liveUnavailableControlTitle } from "./utils/live-health.js";
 import { resolveAcousticPresentation } from "./utils/focus-layout.js";
 import { DialogController } from "./utils/dialog-controller.js";
 import { buildEventSource, buildSegmentSource } from "./utils/playback-source.js";
+import {
+  eventSearchFiltersFromSaved,
+  filtersFromEventSearch,
+  getActiveSavedSearchId,
+  hasSavedSearchParams,
+  parseSavedSearchQuery,
+  sanitizeSavedSearchCameras,
+  setActiveSavedSearchId,
+  unknownCamerasMessage,
+} from "./utils/saved-search-url.js";
 
 // AC10: labels live here so the viewer keeps a single, explicit vocabulary for
 // the universal camera-management controls rendered by LiveGrid.
@@ -80,6 +91,8 @@ class LookoutApp {
     this.activeCategory = "all";
     this.correctedOnly = false; // viewer "Corrected only" story-correction filter
     this.eventFilters = { ...DEFAULT_EVENT_FILTERS };
+    this.savedSearches = [];
+    this._pendingSavedSearch = null;
     this.viewMode = "grid"; // Default primary main landing view
     this.timelineTab = "events";
     this._continuousCoverageCamId = null;
@@ -175,6 +188,7 @@ class LookoutApp {
     this.correctedOnlyLabel = document.getElementById("corrected-only-label");
     this.correctedOnlyToggle = document.getElementById("corrected-only-toggle");
     this.eventSearchBarEl = document.getElementById("event-search-bar");
+    this.savedSearchBarEl = document.getElementById("saved-search-bar");
     this.timelineEl = document.getElementById("timeline-list");
     this.timelineAside = document.querySelector(".timeline-section");
     this.eventsTab = document.getElementById("events-tab");
@@ -377,6 +391,8 @@ class LookoutApp {
       scrollButton: this.switcherScrollBtn,
       onSelectCamera: (cam) => {
         this.activeCamera = cam;
+        this._markManualFilters();
+        this.savedSearchesBar?.refreshSaveState();
         this.livePlayer.setCamera(cam);
         if (this.captureController) {
           this.updateCaptureControls(cam.id, this.captureController.stateFor(cam.id));
@@ -396,6 +412,8 @@ class LookoutApp {
       },
       onSelectionChange: (cameraIds) => {
         this.liveGrid.setSelectedCameras(cameraIds);
+        this._markManualFilters();
+        this.savedSearchesBar?.refreshSaveState();
         if (cameraIds.length === 1) {
           const singleCam = this.cameras.find((c) => c.id === cameraIds[0]);
           if (singleCam) {
@@ -428,6 +446,7 @@ class LookoutApp {
       container: this.filterBarEl,
       onFilterChange: (catId) => {
         this.activeCategory = catId;
+        this._markManualFilters();
         this.connectSse();
         this.fetchEvents();
       },
@@ -437,10 +456,29 @@ class LookoutApp {
       container: this.eventSearchBarEl,
       onChange: (filters) => {
         this.eventFilters = filters;
+        this._markManualFilters();
         this.connectSse();
         this.fetchEvents();
       },
     });
+
+    // Keep the saved-search controls inside the search bar's date-preset row
+    // (rather than a stacked row above it) so the timeline's vertical offset
+    // stays unchanged.
+    if (this.savedSearchBarEl && this.eventSearch.dates) {
+      this.eventSearch.dates.appendChild(this.savedSearchBarEl);
+    }
+
+    this.savedSearchesBar = new SavedSearchesBar({
+      container: this.savedSearchBarEl,
+      fetchImpl: apiFetch,
+      getCurrentFilters: () => this._currentSavedSearchFilters(),
+      onSelect: (search) => this._onSavedSearchSelected(search),
+      onChanged: (searches) => {
+        this.savedSearches = searches;
+      },
+    });
+    this.savedSearchesBar.refreshSaveState();
 
     this.timeline = new TimelineList({
       container: this.timelineEl,
@@ -3025,6 +3063,7 @@ class LookoutApp {
       this.cameraSwitcher.setCameras(this.cameras);
       if (this.recordingsBrowser) this.recordingsBrowser.setCameras(this.cameras);
       this._syncScrubberLaneMode();
+      this.savedSearchesBar?.refreshSaveState();
       // Management controls are rendered by LiveGrid.setCameras(), but a
       // single-camera install lands directly on the focus stage: do not build
       // a hidden grid player beside the one shared media element.
@@ -3130,6 +3169,164 @@ class LookoutApp {
       activeFilters: this.eventSearch ? this.eventSearch.activeFilterLabels() : [],
       onResetFilters: () => this.resetEventFilters(),
     };
+  }
+
+  /** A manual chip/search/camera change detaches the saved-search marker. */
+  _markManualFilters() {
+    if (this.savedSearchesBar) this.savedSearchesBar.clearActive();
+    setActiveSavedSearchId(null);
+  }
+
+  /** Snapshot the live controls into canonical saved-search filters. */
+  _currentSavedSearchFilters() {
+    return filtersFromEventSearch({
+      activeCategory: this.activeCategory,
+      eventFilters: this.eventFilters,
+      cameraIds: this.cameraSwitcher ? this.cameraSwitcher.getSelectedCameraIds() : [],
+    });
+  }
+
+  _onSavedSearchSelected(search) {
+    if (!search) {
+      this._markManualFilters();
+      return;
+    }
+    setActiveSavedSearchId(search.id);
+    this.applySavedSearch(search);
+  }
+
+  /**
+   * Apply one saved search through the same state a manual interaction writes.
+   *
+   * This is the only bridge between saved data and the event surfaces; the
+   * unchanged request builder then makes AC1 equivalence structural.
+   */
+  applySavedSearch(search) {
+    if (!search || !search.filters) return;
+    const applied = eventSearchFiltersFromSaved(search.filters, {
+      zones: this.eventSearch ? this.eventSearch.zones : [],
+      now: new Date(),
+    });
+    this.activeCategory = applied.activeCategory || "all";
+    if (this.categoryFilter) {
+      this.categoryFilter.setFilter(this.activeCategory, { emit: false });
+    }
+    if (this.eventSearch) {
+      this.eventSearch.applyFilters(applied.eventFilters, { emit: false });
+      this.eventFilters = this.eventSearch.getFilters();
+    }
+
+    const knownIds = (this.cameras || []).map((camera) => camera.id);
+    const scope = sanitizeSavedSearchCameras(search.filters.camera_ids, knownIds);
+    if (knownIds.length > 0) {
+      this.cameraSwitcher.setSelectedCameraIds(scope.cameraIds);
+      this.liveGrid.setSelectedCameras(scope.cameraIds);
+    }
+    this._pendingSavedSearch = { search };
+
+    if (this.viewMode === "focus") {
+      const single =
+        scope.cameraIds.length === 1
+          ? this.cameras.find((camera) => camera.id === scope.cameraIds[0])
+          : null;
+      if (single) {
+        this.switchToFocus(single, { fetchTimeline: false });
+      } else {
+        this.switchToGrid();
+      }
+    }
+
+    if (this.savedSearchesBar) {
+      if (scope.unknown.length > 0) {
+        this.savedSearchesBar.setStatus(unknownCamerasMessage(scope.unknown));
+      } else if (scope.usedAll && knownIds.length > 0) {
+        this.savedSearchesBar.setStatus(
+          "This saved search has no available cameras; showing all cameras.",
+        );
+      } else {
+        this.savedSearchesBar.setStatus("");
+      }
+    }
+
+    this.connectSse();
+    this.fetchEvents();
+  }
+
+  /** Re-intersect a pending saved search once the camera catalog is known. */
+  _finalizePendingSavedSearch() {
+    const pending = this._pendingSavedSearch;
+    if (!pending) return;
+    const knownIds = (this.cameras || []).map((camera) => camera.id);
+    if (knownIds.length === 0) return;
+    const scope = sanitizeSavedSearchCameras(pending.search.filters.camera_ids, knownIds);
+    this.cameraSwitcher.setSelectedCameraIds(scope.cameraIds);
+    this.liveGrid.setSelectedCameras(scope.cameraIds);
+    if (this.savedSearchesBar) {
+      if (scope.unknown.length > 0) {
+        this.savedSearchesBar.setStatus(unknownCamerasMessage(scope.unknown));
+      } else if (scope.usedAll) {
+        this.savedSearchesBar.setStatus(
+          "This saved search has no available cameras; showing all cameras.",
+        );
+      }
+    }
+    this._pendingSavedSearch = null;
+  }
+
+  _sharedSearchFromLocation() {
+    if (typeof window === "undefined" || !window.location) {
+      return { search: null, malformed: false };
+    }
+    const query = window.location.search || "";
+    if (!hasSavedSearchParams(query)) {
+      return { search: null, malformed: false };
+    }
+    const search = parseSavedSearchQuery(query);
+    return { search, malformed: search === null };
+  }
+
+  /**
+   * Load saved searches and restore a pending URL share or the stored active
+   * search before the first camera-driven event request.
+   */
+  async _restoreSavedSearchBeforeEvents() {
+    const shared = this._sharedSearchFromLocation();
+    let searches = [];
+    try {
+      if (this.savedSearchesBar) searches = await this.savedSearchesBar.load();
+      this.savedSearches = searches;
+    } catch (err) {
+      console.warn("Saved searches unavailable; keeping manual filters", err);
+    }
+
+    if (shared.malformed) {
+      this.savedSearchesBar?.setStatus(
+        "This shared saved-search link is invalid; showing manual filters.",
+      );
+      return;
+    }
+    if (shared.search) {
+      // A share is transient: it must not overwrite the user's stored choice.
+      this.savedSearchesBar?.clearActive();
+      const sharedSearch = {
+        id: null,
+        name: "Shared search",
+        filters: shared.search,
+      };
+      this._pendingSavedSearch = { search: sharedSearch, source: "share" };
+      this.applySavedSearch(sharedSearch);
+      return;
+    }
+
+    const storedId = getActiveSavedSearchId();
+    if (!storedId) return;
+    const stored = searches.find((search) => search.id === storedId);
+    if (!stored) {
+      setActiveSavedSearchId(null);
+      return;
+    }
+    this.savedSearchesBar?.setActive(stored.id);
+    this.applySavedSearch(stored);
   }
 
   /** Clear every advanced filter and reload the first page. */
@@ -3720,7 +3917,10 @@ class LookoutApp {
     await this.refreshAiHealth();
     await this.loadPublicConfig();
     await this.loadViewerFilterOptions();
+    await this._restoreSavedSearchBeforeEvents();
     await this.fetchCameras();
+    this._finalizePendingSavedSearch();
+    this.savedSearchesBar?.refreshSaveState();
     await this.fetchEvents();
     this.connectSse();
     this.checkDeepLink();
