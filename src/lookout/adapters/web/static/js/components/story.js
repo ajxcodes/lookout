@@ -2,6 +2,8 @@
  * Structured Pass 2 story presentation: "What happened" summary plus timeline.
  */
 
+import { correctionKindLabel } from "../utils/story-corrections.js";
+
 export function storyFromEvent(eventItem) {
   if (!eventItem || typeof eventItem !== "object") return null;
   if (eventItem.story && typeof eventItem.story === "object") return eventItem.story;
@@ -27,11 +29,16 @@ export function storyTimelineRows(story) {
   if (!story || !Array.isArray(story.timeline)) return [];
   return story.timeline
     .filter((entry) => entry && typeof entry === "object")
-    .map((entry) => ({
+    .map((entry, index) => ({
       time: storyTime(entry.at),
       action: String(entry.action || ""),
       entity: String(entry.entity || ""),
       zone: entry.zone_id ? String(entry.zone_id) : "",
+      at: entry.at || null,
+      trackId: String(entry.track_id || ""),
+      actionIndex: index,
+      correction:
+        entry.correction && typeof entry.correction === "object" ? entry.correction : null,
     }));
 }
 
@@ -82,7 +89,7 @@ export function storyPlaybackModel(story, eventItem) {
   if (!Number.isFinite(originMs)) originMs = firstActionMs(entries);
   const hasOrigin = Number.isFinite(originMs);
 
-  const actions = entries.map((entry) => {
+  const actions = entries.map((entry, index) => {
     const atMs = storyTimestampMs(entry.at);
     let offsetSeconds = null;
     if (hasOrigin) {
@@ -94,6 +101,12 @@ export function storyPlaybackModel(story, eventItem) {
       entity: String(entry.entity || ""),
       zone: entry.zone_id ? String(entry.zone_id) : "",
       offsetSeconds,
+      at: entry.at || null,
+      trackId: String(entry.track_id || ""),
+      actionIndex: index,
+      storedIndex: Number.isInteger(entry.stored_index) ? entry.stored_index : null,
+      correction:
+        entry.correction && typeof entry.correction === "object" ? entry.correction : null,
     };
   });
 
@@ -126,7 +139,11 @@ export function storyActionIndexAt(model, currentTime) {
 }
 
 /** Rebuild the player timeline list from a playback model. */
-export function renderStoryPlaybackInto(listElement, model) {
+export function renderStoryPlaybackInto(
+  listElement,
+  model,
+  { eventId = null, onFalse = null, onUndo = null } = {}
+) {
   if (!listElement) return 0;
   listElement.innerHTML = "";
   delete listElement.dataset.storyActiveIndex;
@@ -135,9 +152,63 @@ export function renderStoryPlaybackInto(listElement, model) {
     const item = document.createElement("li");
     item.className = "player-story-row";
     item.dataset.storyIndex = String(index);
+    const correction = action.correction;
+    if (correction) item.classList.add("player-story-row-corrected");
+    if (correction && correction.kind === "missed") {
+      item.classList.add("player-story-row-missed");
+    }
     const parts = [action.time, action.action, action.entity];
     if (action.zone) parts.push(`(${action.zone})`);
-    item.textContent = parts.filter(Boolean).join(" · ");
+    const text = document.createElement("span");
+    text.className = "player-story-text";
+    text.textContent = parts.filter(Boolean).join(" · ");
+    item.appendChild(text);
+
+    if (correction) {
+      const badge = document.createElement("span");
+      badge.className = "player-story-correction-badge";
+      badge.textContent = correctionKindLabel(correction.kind);
+      item.appendChild(badge);
+      if (correction.note) {
+        const note = document.createElement("span");
+        note.className = "player-story-correction-note";
+        note.textContent = correction.note;
+        item.appendChild(note);
+      }
+    }
+
+    const controls = document.createElement("span");
+    controls.className = "player-story-row-actions";
+    const label = [action.action, action.time].filter(Boolean).join(" at ");
+    if (correction && typeof onUndo === "function") {
+      const undo = document.createElement("button");
+      undo.type = "button";
+      undo.className = "btn btn-sm player-story-undo";
+      undo.textContent = "Undo";
+      if (correction.id) undo.dataset.correctionId = String(correction.id);
+      undo.setAttribute("aria-label", `Undo correction for ${label}`);
+      undo.addEventListener("click", (event) => {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        // A missed row disappears on undo, so only a restored stored row can
+        // receive focus afterwards.
+        onUndo(String(correction.id || ""), correction.kind === "missed" ? null : index);
+      });
+      controls.appendChild(undo);
+    } else if (!correction && typeof onFalse === "function" && action.action) {
+      const falseButton = document.createElement("button");
+      falseButton.type = "button";
+      falseButton.className = "btn btn-sm player-story-false";
+      falseButton.textContent = "False";
+      falseButton.dataset.storyIndex = String(index);
+      if (eventId) falseButton.dataset.eventId = String(eventId);
+      falseButton.setAttribute("aria-label", `Mark ${label} false`);
+      falseButton.addEventListener("click", (event) => {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        onFalse(index);
+      });
+      controls.appendChild(falseButton);
+    }
+    if (controls.children.length) item.appendChild(controls);
     listElement.appendChild(item);
   });
   return actions.length;
@@ -203,9 +274,25 @@ export function renderStoryInto(container, story) {
     rows.forEach((row) => {
       const item = document.createElement("li");
       item.className = "ai-story-row";
+      if (row.correction) item.classList.add("ai-story-row-corrected");
       const parts = [row.time, row.action, row.entity];
       if (row.zone) parts.push(`(${row.zone})`);
-      item.textContent = parts.filter(Boolean).join(" · ");
+      const label = document.createElement("span");
+      label.className = "ai-story-row-text";
+      label.textContent = parts.filter(Boolean).join(" · ");
+      item.appendChild(label);
+      if (row.correction) {
+        const badge = document.createElement("span");
+        badge.className = "ai-story-correction-badge";
+        badge.textContent = correctionKindLabel(row.correction.kind);
+        item.appendChild(badge);
+        if (row.correction.note) {
+          const note = document.createElement("span");
+          note.className = "ai-story-note";
+          note.textContent = row.correction.note;
+          item.appendChild(note);
+        }
+      }
       list.appendChild(item);
     });
   }

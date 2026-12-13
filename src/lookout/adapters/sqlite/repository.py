@@ -22,7 +22,12 @@ from lookout.domain.models import (
 )
 from lookout.domain.pagination import EventCursor
 from lookout.domain.replay_merge import merge_replay_state
-from lookout.ports.egress import EventRepositoryPort
+from lookout.domain.story_corrections import (
+    StoryCorrectionConflict,
+    StoryCorrectionCount,
+    StoryCorrectionRecord,
+)
+from lookout.ports.egress import EventRepositoryPort, StoryCorrectionPort
 from lookout.ports.ingress import ViewerApiPort
 
 logger = logging.getLogger(__name__)
@@ -63,6 +68,7 @@ def _build_event_query(
     entity: str | None = None,
     metadata_kinds: Sequence[str] | None = None,
     cursor: EventCursor | None = None,
+    corrected_only: bool = False,
 ) -> tuple[str, list[str], list[Any]] | None:
     """Build the shared from-clause/conditions/params for event queries.
 
@@ -141,6 +147,8 @@ def _build_event_query(
         conditions.append("(c.timestamp < ? OR (c.timestamp = ? AND c.id < ?))")
         cursor_timestamp = cursor.timestamp.isoformat()
         params.extend([cursor_timestamp, cursor_timestamp, cursor.event_id])
+    if corrected_only:
+        conditions.append("EXISTS (SELECT 1 FROM story_corrections sc WHERE sc.event_id = c.id)")
 
     return from_clause, conditions, params
 
@@ -322,7 +330,32 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
     )
 
 
-class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
+def _query_story_corrections(
+    conn: sqlite3.Connection,
+    conditions: Sequence[str],
+    params: Sequence[Any],
+    *,
+    limit: int | None = 100,
+    offset: int = 0,
+) -> list[StoryCorrectionRecord]:
+    """Run one ordered correction query with optional paging."""
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = f"SELECT * FROM story_corrections {where_clause} ORDER BY created_at ASC, id ASC"
+    query_params: list[Any] = list(params)
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        query_params.extend([max(0, int(limit)), max(0, int(offset))])
+    cursor = conn.cursor()
+    cursor.execute(sql, query_params)
+    return [_row_to_story_correction(row) for row in cursor.fetchall()]
+
+
+def _row_to_story_correction(row: sqlite3.Row) -> StoryCorrectionRecord:
+    """Convert a ``story_corrections`` row into its frozen domain record."""
+    return StoryCorrectionRecord.from_dict(dict(row))
+
+
+class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiPort):
     """SQLite-backed event repository supporting FTS5 search, WAL mode, and flexible queries."""
 
     def __init__(
@@ -493,6 +526,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
         cursor: EventCursor | None = None,
+        corrected_only: bool = False,
     ) -> list[CameraEvent]:
         """Find events matching search criteria with pagination and optional FTS search."""
         built = _build_event_query(
@@ -509,6 +543,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             entity=entity,
             metadata_kinds=metadata_kinds,
             cursor=cursor,
+            corrected_only=corrected_only,
         )
         if built is None:
             return []
@@ -543,6 +578,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> int:
         """Return the number of saved events matching the supplied filters."""
         built = _build_event_query(
@@ -558,6 +594,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             zone_id=zone_id,
             entity=entity,
             metadata_kinds=metadata_kinds,
+            corrected_only=corrected_only,
         )
         if built is None:
             return 0
@@ -586,6 +623,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> dict[str, int]:
         """Return ``camera_id -> count`` for the same predicate as ``find``/``count``."""
         built = _build_event_query(
@@ -601,6 +639,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             zone_id=zone_id,
             entity=entity,
             metadata_kinds=metadata_kinds,
+            corrected_only=corrected_only,
         )
         if built is None:
             return {}
@@ -634,6 +673,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         categories: Sequence[EventCategory] | None = None,
         exclude_categories: Sequence[EventCategory] | None = None,
         metadata_kinds: Sequence[str] | None = None,
+        corrected_only: bool = False,
     ) -> EventHistogram:
         """Bucket the filtered window's timestamps for the 24-hour scrubber."""
         built = _build_event_query(
@@ -649,6 +689,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             zone_id=zone_id,
             entity=entity,
             metadata_kinds=metadata_kinds,
+            corrected_only=corrected_only,
         )
         if built is None:
             return build_histogram([], start_time, end_time, bucket_count)
@@ -679,6 +720,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
         zone_id: str | None = None,
         entity: str | None = None,
         min_threat: ThreatLevel | None = None,
+        corrected_only: bool = False,
     ) -> EventCountSummary:
         """Return the scope aggregate behind the per-chip counts contract."""
         built = _build_event_query(
@@ -690,6 +732,7 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             zone_id=zone_id,
             entity=entity,
             min_threat=min_threat,
+            corrected_only=corrected_only,
         )
         if built is None:
             return EventCountSummary(
@@ -750,6 +793,182 @@ class SqliteEventRepository(EventRepositoryPort, ViewerApiPort):
             return cursor.rowcount > 0
 
         return await self._manager.execute_write(_write)
+
+    # StoryCorrectionPort implementation
+    async def save_story_correction(self, record: StoryCorrectionRecord) -> None:
+        """Persist one correction; a duplicate false mark surfaces as a conflict."""
+
+        def _write(conn: sqlite3.Connection) -> None:
+            payload = record.to_dict()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO story_corrections (
+                        id, event_id, camera_id, kind, action, at, track_id, entity,
+                        action_index, expected_action, note, reviewer, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        payload["id"],
+                        payload["event_id"],
+                        payload["camera_id"],
+                        payload["kind"],
+                        payload["action"],
+                        payload["at"],
+                        payload["track_id"],
+                        payload["entity"],
+                        payload["action_index"],
+                        payload["expected_action"],
+                        payload["note"],
+                        payload["reviewer"],
+                        payload["created_at"],
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise StoryCorrectionConflict("That action is already marked false") from exc
+
+        await self._manager.execute_write(_write)
+
+    async def get_story_correction(self, correction_id: str) -> StoryCorrectionRecord | None:
+        """Retrieve one correction by ID."""
+
+        def _read(conn: sqlite3.Connection) -> StoryCorrectionRecord | None:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM story_corrections WHERE id = ?;", (correction_id,))
+            row = cursor.fetchone()
+            return _row_to_story_correction(row) if row is not None else None
+
+        return await self._manager.execute_read(_read)
+
+    async def list_story_corrections(
+        self,
+        *,
+        event_id: str | None = None,
+        event_ids: Sequence[str] | None = None,
+        camera_id: str | None = None,
+        action: str | None = None,
+        kind: str | None = None,
+        limit: int | None = 100,
+        offset: int = 0,
+    ) -> list[StoryCorrectionRecord]:
+        """Return matching corrections oldest first, chunking batched event IDs."""
+
+        def _read(conn: sqlite3.Connection) -> list[StoryCorrectionRecord]:
+            conditions: list[str] = []
+            params: list[Any] = []
+            if event_id is not None:
+                conditions.append("event_id = ?")
+                params.append(event_id)
+            if camera_id is not None:
+                conditions.append("camera_id = ?")
+                params.append(camera_id)
+            if action is not None:
+                conditions.append("action = ?")
+                params.append(action)
+            if kind is not None:
+                conditions.append("kind = ?")
+                params.append(kind)
+            if event_ids is not None:
+                ids = list(dict.fromkeys(str(candidate) for candidate in event_ids))
+                if not ids:
+                    return []
+                records: list[StoryCorrectionRecord] = []
+                for start in range(0, len(ids), 400):
+                    chunk = ids[start : start + 400]
+                    clause = ", ".join("?" for _ in chunk)
+                    chunk_conditions = [*conditions, f"event_id IN ({clause})"]
+                    records.extend(
+                        _query_story_corrections(conn, chunk_conditions, [*params, *chunk])
+                    )
+                records.sort(key=lambda record: (record.created_at, record.id))
+                if limit is not None:
+                    return records[offset : offset + limit]
+                return records[offset:]
+            return _query_story_corrections(conn, conditions, params, limit=limit, offset=offset)
+
+        return await self._manager.execute_read(_read)
+
+    async def count_story_corrections(
+        self,
+        *,
+        event_id: str | None = None,
+        camera_id: str | None = None,
+        action: str | None = None,
+        kind: str | None = None,
+    ) -> int:
+        """Return the total number of corrections matching the same filters."""
+
+        def _read(conn: sqlite3.Connection) -> int:
+            conditions: list[str] = []
+            params: list[Any] = []
+            if event_id is not None:
+                conditions.append("event_id = ?")
+                params.append(event_id)
+            if camera_id is not None:
+                conditions.append("camera_id = ?")
+                params.append(camera_id)
+            if action is not None:
+                conditions.append("action = ?")
+                params.append(action)
+            if kind is not None:
+                conditions.append("kind = ?")
+                params.append(kind)
+            where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT COUNT(*) FROM story_corrections {where_clause};", params)
+            row = cursor.fetchone()
+            return int(row[0]) if row else 0
+
+        return await self._manager.execute_read(_read)
+
+    async def delete_story_correction(self, correction_id: str) -> bool:
+        """Delete a correction (undo); returns False when it never existed."""
+
+        def _write(conn: sqlite3.Connection) -> bool:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM story_corrections WHERE id = ?;", (correction_id,))
+            return cursor.rowcount > 0
+
+        return await self._manager.execute_write(_write)
+
+    async def story_correction_counts(
+        self,
+        *,
+        camera_id: str | None = None,
+        action: str | None = None,
+    ) -> list[StoryCorrectionCount]:
+        """Aggregate false/missed counts per ``(camera_id, action)``."""
+
+        def _read(conn: sqlite3.Connection) -> list[StoryCorrectionCount]:
+            conditions: list[str] = []
+            params: list[Any] = []
+            if camera_id is not None:
+                conditions.append("camera_id = ?")
+                params.append(camera_id)
+            if action is not None:
+                conditions.append("action = ?")
+                params.append(action)
+            where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT camera_id, action, "
+                "SUM(CASE WHEN kind = 'false' THEN 1 ELSE 0 END) AS false_count, "
+                "SUM(CASE WHEN kind = 'missed' THEN 1 ELSE 0 END) AS missed_count "
+                f"FROM story_corrections {where_clause} "
+                "GROUP BY camera_id, action ORDER BY camera_id, action;",
+                params,
+            )
+            return [
+                StoryCorrectionCount(
+                    camera_id=str(row["camera_id"]),
+                    action=str(row["action"]),
+                    false_count=int(row["false_count"] or 0),
+                    missed_count=int(row["missed_count"] or 0),
+                )
+                for row in cursor.fetchall()
+            ]
+
+        return await self._manager.execute_read(_read)
 
     # ViewerApiPort implementation
     async def get_event(self, event_id: str) -> CameraEvent | None:

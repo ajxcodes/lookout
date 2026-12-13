@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from lookout.domain.models import (
     InferenceProvenance,
 )
 from lookout.domain.story_bounds import clamp_story_to_media
+from lookout.domain.story_corrections import StoryCorrectionRecord, apply_story_corrections
 
 
 def serialize_bounding_box(box: BoundingBox) -> dict[str, Any]:
@@ -119,20 +120,24 @@ async def serialize_event_for_read(
     media_dir: str | Path | None,
     duration_probe: DurationProbe | None = None,
     reference_index: dict[str, Any] | None = None,
+    corrections: Sequence[StoryCorrectionRecord] = (),
 ) -> dict[str, Any]:
     """Serialize an event, projecting a stored story onto its real media bounds.
 
-    The stored row is never mutated: the story is deep-copied by
-    :func:`clamp_story_to_media` and the response metadata is a shallow copy
-    whose ``story`` points at that projection. An in-bounds story keeps the
-    existing payload objects unchanged.
+    The stored row is never mutated: the story is deep-copied by the correction
+    overlay and by :func:`clamp_story_to_media`, and the response metadata is a
+    shallow copy whose ``story`` points at that projection. With no corrections
+    the existing clamp-only path is unchanged; the read payload always carries
+    ``story_corrections`` (empty for an uncorrected event).
     """
     payload = serialize_event(event)
     payload["matched_references"] = references_for_event(event, reference_index or {})
+    payload["story_corrections"] = [record.to_dict() for record in corrections]
     story = payload.get("story")
     if not isinstance(story, dict):
         return payload
 
+    overlaid = apply_story_corrections(story, corrections) if corrections else None
     bounds = await resolve_story_media_bounds(
         event,
         media_dir,
@@ -140,17 +145,41 @@ async def serialize_event_for_read(
         stored_window=story.get("window") or event.metadata.get("window"),
     )
     if bounds is None:
+        if overlaid is not None:
+            _apply_story_projection(payload, overlaid)
         return payload
 
-    projected = clamp_story_to_media(story, bounds)
-    if projected == story:
+    projected = clamp_story_to_media(overlaid if overlaid is not None else story, bounds)
+    if overlaid is None and projected == story:
         return payload
 
-    payload["story"] = projected
+    _apply_story_projection(payload, projected)
+    return payload
+
+
+def _apply_story_projection(payload: dict[str, Any], story: dict[str, Any]) -> None:
+    """Point both the top-level and metadata story at the read projection."""
+    payload["story"] = story
     metadata = payload.get("metadata")
     if isinstance(metadata, dict):
-        payload["metadata"] = {**metadata, "story": projected}
-    return payload
+        payload["metadata"] = {**metadata, "story": story}
+
+
+async def corrections_by_event(
+    repository: Any,
+    event_ids: Sequence[str],
+) -> dict[str, list[StoryCorrectionRecord]]:
+    """Batch-load corrections for a response, grouped by event ID."""
+    unique_ids = list(dict.fromkeys(str(event_id) for event_id in event_ids))
+    if repository is None or not unique_ids:
+        return {}
+    if not hasattr(repository, "list_story_corrections"):
+        return {}
+    records = await repository.list_story_corrections(event_ids=unique_ids, limit=None)
+    grouped: dict[str, list[StoryCorrectionRecord]] = {}
+    for record in records:
+        grouped.setdefault(record.event_id, []).append(record)
+    return grouped
 
 
 async def serialize_events_for_read(
@@ -160,9 +189,11 @@ async def serialize_events_for_read(
     duration_probe: DurationProbe | None = None,
     concurrency: int = 4,
     reference_index: dict[str, Any] | None = None,
+    corrections_by_event_id: Mapping[str, Sequence[StoryCorrectionRecord]] | None = None,
 ) -> list[dict[str, Any]]:
     """Serialize many events, bounding parallel probe work on list responses."""
     semaphore = asyncio.Semaphore(max(1, concurrency))
+    corrections = corrections_by_event_id or {}
 
     async def _one(event: CameraEvent) -> dict[str, Any]:
         async with semaphore:
@@ -171,6 +202,7 @@ async def serialize_events_for_read(
                 media_dir=media_dir,
                 duration_probe=duration_probe,
                 reference_index=reference_index,
+                corrections=corrections.get(event.id, ()),
             )
 
     return list(await asyncio.gather(*(_one(event) for event in events)))
@@ -179,11 +211,13 @@ async def serialize_events_for_read(
 async def serialize_request_event(request: Request, event: CameraEvent) -> dict[str, Any]:
     """Serialize one event for a route, reading the probe from app state."""
     reference_index = await build_reference_index(request.app)
+    grouped = await corrections_by_event(getattr(request.app.state, "repository", None), [event.id])
     return await serialize_event_for_read(
         event,
         media_dir=getattr(request.app.state, "media_dir", None),
         duration_probe=getattr(request.app.state, "media_duration_probe", None),
         reference_index=reference_index,
+        corrections=grouped.get(event.id, ()),
     )
 
 
@@ -191,10 +225,16 @@ async def serialize_request_events(
     request: Request, events: Iterable[CameraEvent]
 ) -> list[dict[str, Any]]:
     """Serialize many events for a route, building the reference index once."""
+    event_list = list(events)
     reference_index = await build_reference_index(request.app)
+    grouped = await corrections_by_event(
+        getattr(request.app.state, "repository", None),
+        [event.id for event in event_list],
+    )
     return await serialize_events_for_read(
-        events,
+        event_list,
         media_dir=getattr(request.app.state, "media_dir", None),
         duration_probe=getattr(request.app.state, "media_duration_probe", None),
         reference_index=reference_index,
+        corrections_by_event_id=grouped,
     )

@@ -472,11 +472,23 @@ export class TimelineList {
                 ${storyRows
                   .map(
                     (row) =>
-                      `<li class="event-story-row">${escapeStoryText(
+                      `<li class="event-story-row ${
+                        row.correction ? "event-story-row-corrected" : ""
+                      }">${escapeStoryText(
                         [row.time, row.action, row.entity, row.zone ? `(${row.zone})` : ""]
                           .filter(Boolean)
                           .join(" · ")
-                      )}</li>`
+                      )}${
+                        row.correction
+                          ? `<span class="event-story-badge">${
+                              row.correction.kind === "missed" ? "Missed" : "Marked false"
+                            }</span>`
+                          : ""
+                      }${
+                        row.correction && row.correction.note
+                          ? `<span class="event-story-note">${escapeStoryText(row.correction.note)}</span>`
+                          : ""
+                      }</li>`
                   )
                   .join("")}
               </ul>

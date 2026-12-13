@@ -171,6 +171,44 @@
               <ol class="player-story-timeline" id="player-story-timeline" aria-label="Story timeline"></ol>
               <p class="player-story-empty" id="player-story-empty" hidden>No structured timeline was recorded for this event.</p>
               <p class="visually-hidden" id="player-story-status" role="status" aria-live="polite"></p>
+
+              <!-- Operator correction overlay: the stored story is never rewritten. -->
+              <section class="player-story-corrections" aria-labelledby="player-story-corrections-title">
+                <h4 class="player-story-corrections-title" id="player-story-corrections-title">Correct this story</h4>
+                <ul class="player-story-corrections-list" id="player-story-corrections-list" aria-label="Recorded corrections"></ul>
+                <form class="player-story-correction-form" id="player-story-correction-form">
+                  <fieldset class="player-story-correction-fieldset">
+                    <legend class="player-story-correction-legend">Report missed action</legend>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-expected-action">Expected action</label>
+                      <select class="player-story-correction-select" id="player-story-expected-action" name="expected_action">
+                        <option value="enters">enters</option>
+                        <option value="exits_vehicle">exits_vehicle</option>
+                        <option value="vehicle_stops">vehicle_stops</option>
+                        <option value="package_placed">package_placed</option>
+                        <option value="pet_squats">pet_squats</option>
+                        <option value="approaches">approaches</option>
+                        <option value="pauses">pauses</option>
+                        <option value="leaves">leaves</option>
+                      </select>
+                    </div>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-offset">Clip offset (seconds)</label>
+                      <input class="player-story-correction-input" id="player-story-offset" name="offset" type="number" min="0" step="0.1" inputmode="decimal" />
+                    </div>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-note">Note</label>
+                      <textarea class="player-story-correction-textarea" id="player-story-note" name="note" rows="2" maxlength="500"></textarea>
+                    </div>
+                    <div class="player-story-correction-field">
+                      <label class="player-story-correction-label" for="player-story-reviewer">Reviewer</label>
+                      <input class="player-story-correction-input" id="player-story-reviewer" name="reviewer" type="text" maxlength="80" />
+                    </div>
+                    <button class="btn btn-sm player-story-correction-submit" id="player-story-correction-submit" type="submit">Report missed action</button>
+                  </fieldset>
+                </form>
+                <p class="visually-hidden" id="player-story-correction-status" role="status" aria-live="polite"></p>
+              </section>
             </aside>
           </div>
 
@@ -311,6 +349,10 @@
           <button id="recordings-tab" class="timeline-tab" role="tab" type="button"
                   aria-selected="false" aria-controls="recordings-panel" tabindex="-1">Recordings</button>
         </div>
+        <label class="corrected-only-label" id="corrected-only-label" for="corrected-only-toggle">
+          <input class="corrected-only-toggle" id="corrected-only-toggle" type="checkbox" />
+          Corrected only
+        </label>
       </div>
       <div id="events-panel" class="timeline-panel" role="tabpanel" aria-labelledby="events-tab">
         <div class="event-search-bar" id="event-search-bar"></div>
@@ -596,6 +638,35 @@
             <p class="setting-desc">Recorder, buffer, sampling, RTSP, detection, audio, and last-event state reported by the API. Each check is read-only: fetch a snapshot, probe the live stream, re-check audio capability, or send one notification test. No check changes camera settings.</p>
             <div class="cam-notif-status" id="camera-diagnostics-status" role="status" aria-live="polite"></div>
             <div id="camera-diagnostics-list" class="camera-diagnostics-list"></div>
+          </div>
+
+          <h4 class="settings-subsection-title">Story Corrections</h4>
+          <div class="setting-group" id="story-corrections-setting-group">
+            <label class="setting-label">Operator story corrections</label>
+            <p class="setting-desc">Review the actions operators marked false or reported as missed and undo a disposition. Aggregate counts are read-only tuning evidence; nothing here changes thresholds or rewrites the stored story.</p>
+            <div class="story-corrections-filters">
+              <label class="story-corrections-filter" for="story-corrections-camera-filter">Camera
+                <select class="select-control" id="story-corrections-camera-filter">
+                  <option value="">All cameras</option>
+                </select>
+              </label>
+              <label class="story-corrections-filter" for="story-corrections-action-filter">Action
+                <select class="select-control" id="story-corrections-action-filter">
+                  <option value="">All actions</option>
+                </select>
+              </label>
+              <label class="story-corrections-filter" for="story-corrections-kind-filter">Disposition
+                <select class="select-control" id="story-corrections-kind-filter">
+                  <option value="">All dispositions</option>
+                  <option value="false">Marked false</option>
+                  <option value="missed">Missed</option>
+                </select>
+              </label>
+            </div>
+            <div class="story-corrections-summary" id="story-corrections-summary"></div>
+            <ul class="story-corrections-list" id="story-corrections-list" aria-label="Story correction review list"></ul>
+            <p class="story-corrections-empty" id="story-corrections-empty" hidden>No corrections recorded yet.</p>
+            <p class="visually-hidden" id="story-corrections-status" role="status" aria-live="polite"></p>
           </div>
         </section>
 
