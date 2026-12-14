@@ -1022,3 +1022,324 @@ async def test_false_positive_without_evidence_is_retained_and_marked_reviewed()
     assert stored.metadata["ignored_review"]["outcome"] == "retained"
     assert stored.metadata["pass2"]["skip_reason"] == "empty_scene"
     assert recorder.sent == []
+
+
+class _PetBoxDetector:
+    posture_min_frames = 3
+
+    def analyze_timed_frames(self, frames: list[TimedFrame], **_kwargs: Any) -> ClipAnalysisResult:
+        observations = [
+            FrameObservation(
+                at=frame.at,
+                entity="dog",
+                label="dog",
+                confidence=0.95,
+                bbox=(0.1, 0.1, 0.4, 0.7),
+            )
+            for frame in frames
+        ]
+        return ClipAnalysisResult(
+            frames_analyzed=len(frames),
+            tracked_entities=["dog"],
+            traversed_zones=[],
+            sustained_elimination=False,
+            best_confidence=0.95,
+            telemetry={"frames_analyzed": len(frames)},
+            observations=observations,
+            backend="onnx",
+        )
+
+    def analyze_clip_frames(self, frames: list[bytes], **_kwargs: Any) -> ClipAnalysisResult:
+        return ClipAnalysisResult(
+            frames_analyzed=len(frames),
+            tracked_entities=["dog"],
+            traversed_zones=[],
+            sustained_elimination=False,
+            best_confidence=0.95,
+            telemetry={"frames_analyzed": len(frames)},
+        )
+
+
+class _RecordingMatcher:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def annotate_event(
+        self,
+        event: Any,
+        *,
+        frame_bytes: bytes,
+        evidence: list[Any] | None = None,
+    ) -> None:
+        self.calls.append(
+            {
+                "frame_bytes": frame_bytes,
+                "evidence": evidence,
+                "bounding_boxes": list(event.metrics.bounding_boxes) if event.metrics else [],
+            }
+        )
+        event.metadata["match_explanation"] = [
+            {
+                "status": "matched",
+                "source": "photo",
+                "threshold": 0.85,
+                "score": 0.96,
+                "entity_id": "mochi",
+                "entity_name": "Mochi",
+                "reference_photo": "mochi-ref.jpg",
+            }
+        ]
+
+
+async def test_clamped_window_with_explicit_frames_survives() -> None:
+    app, repo, _recorder = _app_with(StoryDetector())
+    event = _event("evt-clamped-survives", frame_count=3)
+    await repo.save(event)
+    frames = list(event.metadata["clip_frame_samples"])[:3]
+    timed = [
+        TimedFrame(at=ANCHOR - timedelta(seconds=2), data=b"f0"),
+        TimedFrame(at=ANCHOR + timedelta(seconds=1), data=b"f1"),
+        TimedFrame(at=ANCHOR + timedelta(seconds=9), data=b"f2"),
+    ]
+
+    enriched = await app.state.event_service.enrich_event_from_media(
+        event.id,
+        frames,
+        timed_frames=timed,
+        window={
+            "start": (ANCHOR - timedelta(seconds=10)).isoformat(),
+            "end": (ANCHOR + timedelta(seconds=4)).isoformat(),
+        },
+        frames_source="event",
+        media_bounds=MediaBounds(ANCHOR, ANCHOR + timedelta(seconds=8)),
+    )
+
+    assert enriched is not None
+    assert enriched.metadata["pass2"]["analyzed"] is True
+    assert enriched.metadata["pass2"]["frames"] > 0
+    assert enriched.metadata["pass2"]["skip_reason"] is None
+    assert enriched.metadata["story"]["partial_reason"] == "clamped_to_media"
+
+
+async def test_genuinely_out_of_media_frame_rejected() -> None:
+    app, repo, _recorder = _app_with(StoryDetector())
+    event = _event("evt-far-out", frame_count=2)
+    await repo.save(event)
+    frames = list(event.metadata["clip_frame_samples"])[:2]
+    timed = [
+        TimedFrame(at=ANCHOR + timedelta(seconds=1), data=b"in-bounds"),
+        TimedFrame(at=ANCHOR + timedelta(hours=1), data=b"far-out"),
+    ]
+
+    enriched = await app.state.event_service.enrich_event_from_media(
+        event.id,
+        frames,
+        timed_frames=timed,
+        window={
+            "start": (ANCHOR - timedelta(seconds=10)).isoformat(),
+            "end": (ANCHOR + timedelta(seconds=10)).isoformat(),
+        },
+        frames_source="event",
+        media_bounds=MediaBounds(ANCHOR, ANCHOR + timedelta(seconds=8)),
+    )
+
+    assert enriched is not None
+    assert enriched.metadata["pass2"]["analyzed"] is True
+    assert enriched.metadata["pass2"]["frames"] == 1
+    assert enriched.metadata["pass2"]["skip_reason"] is None
+
+
+async def test_clamped_window_story_observations_surface_pet_box_for_identity_match() -> None:
+    app, repo, _recorder = _app_with(_PetBoxDetector())
+    matcher = _RecordingMatcher()
+    app.state.event_service.entity_matcher = matcher
+    event = _event("evt-clamped-pet", frame_count=3)
+    await repo.save(event)
+    frames = list(event.metadata["clip_frame_samples"])[:3]
+    timed = [
+        TimedFrame(at=ANCHOR - timedelta(seconds=2), data=b"f0"),
+        TimedFrame(at=ANCHOR + timedelta(seconds=1), data=b"f1"),
+        TimedFrame(at=ANCHOR + timedelta(seconds=9), data=b"f2"),
+    ]
+
+    enriched = await app.state.event_service.enrich_event_from_media(
+        event.id,
+        frames,
+        timed_frames=timed,
+        window={
+            "start": (ANCHOR - timedelta(seconds=10)).isoformat(),
+            "end": (ANCHOR + timedelta(seconds=10)).isoformat(),
+        },
+        frames_source="event",
+        media_bounds=MediaBounds(ANCHOR, ANCHOR + timedelta(seconds=8)),
+    )
+
+    assert enriched is not None
+    assert enriched.metadata["pass2"]["analyzed"] is True
+    assert enriched.metadata["pass2"]["frames"] > 0
+    assert enriched.metadata["pass2"]["skip_reason"] is None
+    assert any(box.label in ("dog", "cat", "pet") for box in enriched.metrics.bounding_boxes)
+    assert enriched.metadata["match_explanation"][0]["status"] in (
+        "matched",
+        "candidate",
+        "no_match",
+    )
+    assert "source" in enriched.metadata["match_explanation"][0]
+    # AC2/AC3 mechanism evidence (review remediation): matcher ran on the
+    # clamped-window story path, observed the surfaced pet box, and recorded a
+    # match explanation with the required identity/score/threshold/reference
+    # fields (deterministic crate-cam-like clamped clip + real enrich pipeline).
+    assert matcher.calls
+    observed_boxes = matcher.calls[-1]["bounding_boxes"]
+    assert any(box.label in ("dog", "cat", "pet") for box in observed_boxes)
+    explanation = enriched.metadata["match_explanation"][0]
+    assert explanation["status"] == "matched"
+    assert explanation["entity_id"] == "mochi"
+    assert explanation["entity_name"] == "Mochi"
+    assert explanation["score"] == 0.96
+    assert explanation["source"] == "photo"
+    assert explanation["threshold"] == 0.85
+    assert explanation["reference_photo"] == "mochi-ref.jpg"
+
+
+def _make_mochi_reference_jpeg() -> bytes:
+    """Create a distinctive (non-flat) JPEG for deterministic photo matching."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (128, 128), (40, 40, 40))
+    draw = ImageDraw.Draw(image)
+    for index in range(0, 128, 8):
+        color = (30 + index, 90 + (index % 60), 180 - (index % 80))
+        draw.rectangle((index, 0, index + 4, 128), fill=color)
+    draw.rectangle((20, 30, 108, 110), outline=(220, 180, 60), width=4)
+    draw.ellipse((36, 44, 92, 96), fill=(160, 110, 70))
+    buf = BytesIO()
+    image.save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+class _MochiFullFrameDetector:
+    """Detector that returns a dog observation covering the full frame (for real photo match)."""
+
+    posture_min_frames = 3
+
+    def analyze_timed_frames(self, frames: list[TimedFrame], **_kwargs: Any) -> ClipAnalysisResult:
+        observations = [
+            FrameObservation(
+                at=frame.at,
+                entity="dog",
+                label="dog",
+                confidence=0.96,
+                bbox=(0.0, 0.0, 1.0, 1.0),
+            )
+            for frame in frames
+        ]
+        return ClipAnalysisResult(
+            frames_analyzed=len(frames),
+            tracked_entities=["dog"],
+            traversed_zones=[],
+            sustained_elimination=False,
+            best_confidence=0.96,
+            telemetry={"frames_analyzed": len(frames)},
+            observations=observations,
+            backend="onnx",
+        )
+
+    def analyze_clip_frames(self, frames: list[bytes], **_kwargs: Any) -> ClipAnalysisResult:
+        return ClipAnalysisResult(
+            frames_analyzed=len(frames),
+            tracked_entities=["dog"],
+            traversed_zones=[],
+            sustained_elimination=False,
+            best_confidence=0.96,
+            telemetry={"frames_analyzed": len(frames)},
+        )
+
+
+async def test_clamped_window_real_matcher_identifies_mochi_end_to_end(tmp_path: Path) -> None:
+    """AC3 mechanism evidence (review remediation): clamped-window crate-cam-like
+    clip flows through the real enrich_event_from_media pipeline with a real
+    EntityCatalogMatcher + PhotoReferenceMatcher and produces a matched/candidate
+    Mochi match_explanation (score/source/threshold/exact reference photo)."""
+    from lookout.adapters.entity_matcher import EntityCatalogMatcher
+    from lookout.adapters.photo_recognition import PhotoRecognitionAdapter
+    from lookout.config.schema import PetConfig
+
+    # Real reference photo on disk (resolved by the real photo matcher).
+    media_root = tmp_path
+    ref_dir = media_root / "entities" / "mochi"
+    ref_dir.mkdir(parents=True)
+    ref_bytes = _make_mochi_reference_jpeg()
+    (ref_dir / "mochi-ref.jpg").write_bytes(ref_bytes)
+
+    photo_matcher = PhotoRecognitionAdapter(media_root, min_similarity=0.85)
+    entity_matcher = EntityCatalogMatcher(
+        pets=[
+            PetConfig(
+                id="mochi",
+                name="Mochi",
+                species="dog",
+                enrolled_photos=["mochi-ref.jpg"],
+            )
+        ],
+        photo_matcher=photo_matcher,
+    )
+
+    app, repo, _recorder = _app_with(_MochiFullFrameDetector())
+    app.state.event_service.entity_matcher = entity_matcher
+
+    # Frame bytes are the same distinctive image so the real photo matcher
+    # scores the bbox crop against the enrolled Mochi reference.
+    frame_bytes = ref_bytes
+    event = _event("evt-clamped-mochi-real", frame_count=3)
+    event.metadata["clip_frame_samples"] = [frame_bytes, frame_bytes, frame_bytes]
+    await repo.save(event)
+
+    # Clamped-window crate-cam shape: explicit timed frames overshoot the saved
+    # media bounds (would have been dropped before the fix) but are within the
+    # clamp-skew limit, so they must be clamped and analyzed.
+    timed = [
+        TimedFrame(at=ANCHOR - timedelta(seconds=2), data=frame_bytes),
+        TimedFrame(at=ANCHOR + timedelta(seconds=1), data=frame_bytes),
+        TimedFrame(at=ANCHOR + timedelta(seconds=9), data=frame_bytes),
+    ]
+
+    enriched = await app.state.event_service.enrich_event_from_media(
+        event.id,
+        [frame_bytes, frame_bytes, frame_bytes],
+        timed_frames=timed,
+        window={
+            "start": (ANCHOR - timedelta(seconds=10)).isoformat(),
+            "end": (ANCHOR + timedelta(seconds=10)).isoformat(),
+        },
+        frames_source="event",
+        media_bounds=MediaBounds(ANCHOR, ANCHOR + timedelta(seconds=8)),
+    )
+
+    assert enriched is not None
+    # AC1 mechanism: clamped window still produces a Pass 2 story.
+    assert enriched.metadata["pass2"]["analyzed"] is True
+    assert enriched.metadata["pass2"]["frames"] > 0
+    assert enriched.metadata["pass2"]["skip_reason"] is None
+
+    # AC2 mechanism: pet box surfaced for identity matching.
+    assert enriched.metrics is not None
+    assert any(box.label in ("dog", "cat", "pet") for box in enriched.metrics.bounding_boxes)
+
+    # AC3 mechanism: real matcher/photo reference yields a Mochi match
+    # explanation through the normal enrich pipeline (no manual enrich shortcut).
+    identity_match = enriched.metadata.get("identity_match")
+    assert isinstance(identity_match, dict)
+    assert identity_match["status"] in ("matched", "candidate")
+    boxes = identity_match.get("boxes", [])
+    mochi = next((b for b in boxes if b.get("entity_id") == "mochi"), None)
+    assert mochi is not None
+    assert mochi["status"] in ("matched", "candidate")
+    assert mochi["entity_id"] == "mochi"
+    assert mochi["entity_name"] == "Mochi"
+    assert isinstance(mochi["score"], float) and mochi["score"] >= 0.85
+    assert mochi["source"] == "reference_photo"
+    assert mochi["threshold"] == 0.85
+    assert mochi["reference"] == "/media/entities/mochi/mochi-ref.jpg"

@@ -1470,13 +1470,35 @@ class EventProcessingService(EventIngressPort):
             ]
 
         # The persisted clip is the source of truth: never analyse a sampled
-        # frame that lies outside the media that was actually saved.
+        # frame outside the saved media. Keep in-bounds frames as-is; clamp
+        # explicit/clip frames whose timestamp overshot a clamped window back
+        # onto the nearest media edge when the skew is plausible; drop only
+        # genuinely out-of-media frames.
+        # Skew limit for the clamped-window case: tolerate provider/event-clock
+        # skew and window-vs-clip overhang up to 2x clip duration, with a 120s
+        # floor for short clips; anything farther from the saved media edge is
+        # treated as genuinely out-of-media and rejected.
         if media_bounds is not None and effective_timed:
-            effective_timed = [
-                frame
-                for frame in effective_timed
-                if media_bounds.contains(frame.at, tolerance=0.05)
-            ]
+            bounded: list[TimedFrame] = []
+            clamp_skew_floor_seconds = 120.0
+            max_clamp_skew_seconds = max(
+                clamp_skew_floor_seconds, media_bounds.duration_seconds * 2.0
+            )
+            for timed_frame in effective_timed:
+                if media_bounds.contains(timed_frame.at, tolerance=0.05):
+                    bounded.append(timed_frame)
+                    continue
+                clamped_at = media_bounds.clamp_moment(timed_frame.at)
+                moment = (
+                    timed_frame.at.replace(tzinfo=UTC)
+                    if timed_frame.at.tzinfo is None
+                    else timed_frame.at.astimezone(UTC)
+                )
+                distance = abs((moment - clamped_at).total_seconds())
+                if distance <= max_clamp_skew_seconds:
+                    bounded.append(TimedFrame(at=clamped_at, data=timed_frame.data))
+                # else: genuinely out-of-media; drop it.
+            effective_timed = bounded
 
         timed_result: Any = None
         if effective_timed and story_enabled:
@@ -1507,6 +1529,23 @@ class EventProcessingService(EventIngressPort):
         observations: list[FrameObservation] = []
         if timed_result is not None:
             observations = list(getattr(timed_result, "observations", []) or [])
+        if observations and event.metrics is not None and not event.metrics.bounding_boxes:
+            best_by_label: dict[str, FrameObservation] = {}
+            for obs in observations:
+                current = best_by_label.get(obs.label)
+                if current is None or obs.confidence > current.confidence:
+                    best_by_label[obs.label] = obs
+            event.metrics.bounding_boxes = [
+                BoundingBox(
+                    label=obs.label,
+                    confidence=obs.confidence,
+                    x_min=obs.bbox[0],
+                    y_min=obs.bbox[1],
+                    x_max=obs.bbox[2],
+                    y_max=obs.bbox[3],
+                )
+                for obs in best_by_label.values()
+            ]
         backend = str(getattr(timed_result, "backend", "unknown") or "unknown")
         frames_analyzed = int(getattr(timed_result, "frames_analyzed", 0) or 0)
         skip_reason: str | None = None
