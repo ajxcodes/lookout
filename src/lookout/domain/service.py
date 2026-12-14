@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -163,6 +164,10 @@ class EventProcessingService(EventIngressPort):
         config: Any = None,
         audio_config: AcousticConfigLike | None = None,
         media_audio: MediaAudioPort | None = None,
+        continuous_audio_source: Callable[
+            [str, TimeWindow, float | None], Awaitable[MediaAudioSample | None]
+        ]
+        | None = None,
     ) -> None:
         self.repository = repository
         self.notification = notification
@@ -183,6 +188,7 @@ class EventProcessingService(EventIngressPort):
             getattr(config, "audio_classifier", None) if config is not None else None
         )
         self.media_audio = media_audio
+        self._continuous_audio_source = continuous_audio_source
 
     @staticmethod
     def _is_unresolved(category: EventCategory) -> bool:
@@ -1450,6 +1456,7 @@ class EventProcessingService(EventIngressPort):
                             unavailable_reason=unavailable,
                         )
 
+            provider_had_audio = bool(sample.has_audio and sample.audio_bytes)
             audio_category, audio_reason = await self._apply_audio_classification(
                 event.metadata,
                 audio_bytes=sample.audio_bytes if sample.has_audio else None,
@@ -1462,6 +1469,65 @@ class EventProcessingService(EventIngressPort):
             )
             classification = event.metadata.get("audio_classification")
             label = classification.get("label") if isinstance(classification, dict) else None
+            source = "provider_clip"
+            fallback_attempted = False
+            fallback_reason: str | None = None
+
+            continuous_source = self._continuous_audio_source
+            provider_silent = (not provider_had_audio) or label in (None, "", "silence")
+            if continuous_source is not None and analysis_window is not None and provider_silent:
+                fallback_attempted = True
+                fallback_reason = (
+                    sample.reason or "no_audio_track" if not provider_had_audio else "silence"
+                )
+                try:
+                    fallback_sample = await continuous_source(
+                        event.camera_id,
+                        analysis_window,
+                        requested_seconds,
+                    )
+                except Exception:  # noqa: BLE001 - fallback is best effort
+                    fallback_sample = None
+                if (
+                    fallback_sample is not None
+                    and fallback_sample.has_audio
+                    and fallback_sample.audio_bytes
+                ):
+                    fallback_span = resolve_audio_span(
+                        window=analysis_window,
+                        media_bounds=media_bounds,
+                        audio_started_at=analysis_window.start,
+                        audio_duration_seconds=fallback_sample.duration_seconds,
+                        requested_duration_seconds=requested_seconds,
+                    )
+                    audio_category, audio_reason = await self._apply_audio_classification(
+                        event.metadata,
+                        audio_bytes=fallback_sample.audio_bytes,
+                        span=fallback_span,
+                        window=analysis_window,
+                        media_bounds=media_bounds,
+                        requested_duration_seconds=requested_seconds,
+                        provenance=event.provenance,
+                        camera_id=event.camera_id,
+                    )
+                    source = "continuous_segment"
+                    classification = event.metadata.get("audio_classification")
+                    label = (
+                        classification.get("label") if isinstance(classification, dict) else None
+                    )
+
+            if isinstance(classification, dict):
+                classification["source"] = source
+                classification["fallback_attempted"] = fallback_attempted
+                classification["fallback_reason"] = fallback_reason
+            logger.debug(
+                "event_id=%s camera_id=%s source=%s fallback_attempted=%s reason=%s",
+                event.id,
+                event.camera_id,
+                source,
+                fallback_attempted,
+                fallback_reason,
+            )
             if audio_category is not None and self._is_unresolved(event.category):
                 event.category = audio_category
                 event.threat_level = self._evaluate_threat_level(event.category)

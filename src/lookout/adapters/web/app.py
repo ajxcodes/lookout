@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
-from lookout.adapters.clip_audio import ClipAudioMuxer
+from lookout.adapters.clip_audio import ClipAudioMuxer, extract_audio_for_window
 from lookout.adapters.clip_frames import ClipFrameExtractor
 from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
@@ -1154,6 +1154,42 @@ def create_app(
         else None
     )
 
+    continuous_audio_source = None
+    if active_config is not None and media_audio is not None:
+        transcode_cfg = getattr(active_config, "transcode", None)
+        ffmpeg_path = str(getattr(transcode_cfg, "ffmpeg_path", None) or "ffmpeg")
+        ffprobe_path = str(getattr(transcode_cfg, "ffprobe_path", None) or "ffprobe")
+        continuous_cfg = getattr(active_config, "continuous_recording", None)
+        seg_seconds = int(getattr(continuous_cfg, "segment_seconds", None) or 60)
+
+        def _segment_lookup(
+            base: str | Path, camera_id: str, segment_seconds: int
+        ) -> list[SegmentSpan]:
+            return collect_segments(base, camera_id=camera_id, segment_seconds=segment_seconds)
+
+        continuous_muxer = ClipAudioMuxer(
+            ffmpeg_path=ffmpeg_path,
+            ffprobe_path=ffprobe_path,
+            segment_seconds=seg_seconds,
+            segment_lookup=_segment_lookup,
+        )
+
+        async def _continuous_audio_source(
+            camera_id: str, window: TimeWindow, requested_duration_seconds: float | None
+        ) -> Any:
+            try:
+                return await extract_audio_for_window(
+                    media_audio,
+                    storage_base=Path(media_dir),
+                    camera_id=camera_id,
+                    window=window,
+                    muxer=continuous_muxer,
+                )
+            except Exception:  # noqa: BLE001 - fallback is best effort
+                return None
+
+        continuous_audio_source = _continuous_audio_source
+
     active_event_service: EventProcessingService = (
         event_service
         if event_service is not None
@@ -1164,6 +1200,7 @@ def create_app(
             face_recognition=active_faces,
             audio_classifier=active_audio,
             media_audio=media_audio,
+            continuous_audio_source=continuous_audio_source,
             notification_threshold=notify_threshold,
             notification_target=notify_target,
             light_ml_detector=LightMLObjectDetector(
