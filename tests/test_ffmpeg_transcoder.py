@@ -1,5 +1,7 @@
 """Unit tests for FFmpeg transcoder adapter and mock transcoder."""
 
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -80,6 +82,55 @@ async def test_ffmpeg_generate_fast_preview_gif(tmp_path: Path) -> None:
         command_str = " ".join(adapter.last_command)
         assert "palettegen=max_colors=128" in command_str
         assert gif_path.endswith(".gif")
+
+
+@pytest.mark.asyncio
+async def test_real_ffmpeg_generate_preview_gif_accepts_tmp_output_path(tmp_path: Path) -> None:
+    """TR-335-1: real ffmpeg writes a valid GIF to a .gif.tmp output path."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg binary not available")
+
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=10:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    adapter = FFmpegTranscoderAdapter(
+        config=TranscodeConfig(ffmpeg_path=ffmpeg, nice_level=0, temp_dir=str(tmp_path)),
+        temp_manager=TempMediaManager(preferred_temp_dir=str(tmp_path)),
+    )
+    tmp_output = tmp_path / ".clip.gif.tmp"
+
+    gif_path = await adapter.generate_preview_gif(
+        str(clip),
+        output_path=str(tmp_output),
+        duration_seconds=1.0,
+        fps=6,
+        width=160,
+    )
+
+    assert gif_path == str(tmp_output)
+    assert tmp_output.is_file()
+    assert tmp_output.stat().st_size > 0
+    header = tmp_output.read_bytes()[:6]
+    assert header in (b"GIF87a", b"GIF89a"), header
+
+    command = adapter.last_command
+    format_index = command.index("-f")
+    assert command[format_index + 1] == "gif"
+    assert format_index < command.index(str(tmp_output))
 
 
 @pytest.mark.asyncio

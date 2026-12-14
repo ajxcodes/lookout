@@ -1878,6 +1878,197 @@ async def test_native_clip_gif_failure_or_timeout_is_non_fatal(tmp_path: Any) ->
     assert not list(events_dir.glob("door_evt-gif-timeout*.tmp"))
 
 
+async def test_real_ffmpeg_native_clip_generates_gif_sets_metadata_and_cleans_temp(
+    tmp_path: Any,
+) -> None:
+    """TR-335-2: real ffmpeg poller writes GIF via .gif.tmp and cleans temp files."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    import pytest
+
+    from lookout.adapters.ffmpeg import FFmpegTranscoderAdapter
+    from lookout.config.schema import TranscodeConfig
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg binary not available")
+
+    clip = Path(tmp_path) / "real_clip.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=10:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    class ClipCapableAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            return str(clip)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-real-gif-1",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    transcoder = FFmpegTranscoderAdapter(
+        TranscodeConfig(ffmpeg_path=ffmpeg, nice_level=0, temp_dir=str(tmp_path))
+    )
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "evt-real-gif-1",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+            "metadata": {},
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=transcoder,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=10.0)
+
+    stem = "door_evt-real-gif-1"
+    events_dir = Path(tmp_path) / "events"
+    gif_path = events_dir / f"{stem}.gif"
+    assert gif_path.is_file()
+    assert gif_path.stat().st_size > 0
+    header = gif_path.read_bytes()[:6]
+    assert header in (b"GIF87a", b"GIF89a"), header
+    assert not list(events_dir.glob("*.gif.tmp"))
+    assert not [p for p in events_dir.iterdir() if ".tmp" in p.name]
+
+    assert len(clip_ready_events) == 1
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] == f"/media/events/{stem}.mp4"
+    assert updated["gif_url"] == f"/media/events/{stem}.gif"
+    assert updated["metadata"]["gif_uri"] == f"/media/events/{stem}.gif"
+
+    command = transcoder.last_command
+    assert "-f" in command
+    assert command[command.index("-f") + 1] == "gif"
+    assert command[-1].endswith(f".{stem}.gif.tmp")
+
+
+async def test_native_clip_gif_failure_preserves_snapshot_and_cleans_temp(
+    tmp_path: Any,
+) -> None:
+    """TR-335-3: GIF failure keeps the still snapshot and cleans temp files."""
+    from pathlib import Path
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mdat" + b"clipdata" * 128
+
+    class FailingGifTranscoder:
+        async def generate_preview_gif(self, *args: Any, **kwargs: Any) -> str | None:
+            output_path = kwargs.get("output_path")
+            if output_path:
+                Path(output_path).write_bytes(b"partial-gif")
+            raise RuntimeError("boom")
+
+    class ClipCapableAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(mp4_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-gif-fail",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "evt-gif-fail",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": "/media/events/door_evt-gif-fail.jpg",
+            "metadata": {},
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=FailingGifTranscoder(),
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert len(clip_ready_events) == 1
+    updated = clip_ready_events[0]
+    assert updated["snapshot_uri"] == "/media/events/door_evt-gif-fail.jpg"
+    assert not updated.get("gif_url")
+    assert "gif_uri" not in (updated.get("metadata") or {})
+
+    events_dir = Path(tmp_path) / "events"
+    assert not list(events_dir.glob("*.gif"))
+    assert not (events_dir / ".door_evt-gif-fail.gif.tmp").exists()
+    assert not list(events_dir.glob("*.gif.tmp"))
+    assert not [p for p in events_dir.iterdir() if ".tmp" in p.name]
+
+
 async def test_native_event_serialization_exposes_gif_url(tmp_path: Any) -> None:
     """TR-315-6: serialization exposes gif_url from event field or metadata."""
     from lookout.adapters.web.serialization import serialize_event
