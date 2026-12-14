@@ -8,6 +8,7 @@ import pytest
 
 from lookout.adapters.audio_classifier import (
     YamnetAudioClassifierAdapter,
+    audioset_label,
     resolve_acoustic_category,
 )
 from lookout.adapters.memory import InMemoryEventRepository
@@ -396,6 +397,16 @@ def test_sound_taxonomy_uses_configurable_label_category_table() -> None:
     assert resolve_acoustic_category("car_alarm", 0.9, override) == (
         EventCategory.SECURITY_INTRUSION,
         None,
+    )
+
+
+def test_audioset_label_maps_silence_to_silence() -> None:
+    """TR-1/AC3 (#312): Silence maps to silence and is benign, not other."""
+    assert audioset_label("Silence") == "silence"
+    assert audioset_label("Dog bark") == "dog_bark"
+    assert resolve_acoustic_category("silence", 0.99, AudioClassifierConfig()) == (
+        None,
+        "benign_label",
     )
 
 
