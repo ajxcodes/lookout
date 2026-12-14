@@ -1583,8 +1583,22 @@ def decide_correction(
         sustained_tracks = [track for track in tracks if track.frame_count >= 2]
         if len(observations) < 2 or not sustained_tracks:
             return None
+
+        def _precedence(label: str) -> int:
+            if label == "person":
+                return 0
+            if label in PET_LABELS:
+                return 1
+            if label in VEHICLE_LABELS:
+                return 2
+            return 3
+
         sustained_tracks.sort(
-            key=lambda track: (track.frame_count, track.max_confidence), reverse=True
+            key=lambda track: (
+                _precedence(str(track.label).lower()),
+                -track.frame_count,
+                -track.max_confidence,
+            )
         )
         for track in sustained_tracks:
             target = _ignored_label_target(str(track.label).lower())
