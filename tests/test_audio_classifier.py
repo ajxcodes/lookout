@@ -12,7 +12,7 @@ from lookout.adapters.audio_classifier import (
 )
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.memory.notification import MockNotificationAdapter
-from lookout.config.schema import AudioClassifierConfig
+from lookout.config.schema import AudioClassifierConfig, CameraConfig, LookoutConfig
 from lookout.domain.audio import MediaAudioSample
 from lookout.domain.frame_window import MediaBounds
 from lookout.domain.models import (
@@ -28,6 +28,8 @@ from tests.fixtures.audio_samples import (
     FakeMediaAudioPort,
     FakeYamnetModel,
     ScoreByClassYamnetModel,
+    WindowedYamnetModel,
+    silence_then_tone_wav,
     wav_bytes,
 )
 from tests.fixtures.inference_samples import (
@@ -647,3 +649,93 @@ async def test_audio_source_metadata_present_for_provider_clip() -> None:
     classification = enriched.metadata["audio_classification"]
     assert classification["source"] == "provider_clip"
     assert classification["fallback_attempted"] is False
+
+
+@pytest.mark.asyncio
+async def test_silence_then_bark_windowed_classifies_as_dog_bark_not_silence() -> None:
+    """TR-1: 15s silence followed by 4s bark classifies as dog_bark, not silence/other."""
+    class_names = ("Silence", "Dog", "Speech", "Glass shatter")
+    silence_rows = [[0.99, 0.003, 0.004, 0.003]] * 15
+    bark_rows = [[0.01, 0.95, 0.02, 0.02]] * 4
+    model = WindowedYamnetModel(silence_rows + bark_rows, class_names=class_names)
+    adapter = YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+        model=model,
+    )
+
+    label, confidence, provenance = await adapter.classify_audio(
+        silence_then_tone_wav(silence_seconds=15.0, tone_seconds=4.0)
+    )
+
+    assert label == "dog_bark"
+    assert confidence >= 0.9
+    assert label not in {"other", "silence"}
+    assert provenance.provider == "yamnet"
+
+
+@pytest.mark.asyncio
+async def test_silence_then_bark_notifies_once_when_pet_vocalization_opted_in_else_zero() -> None:
+    """TR-2: same silence+bark event notifies once when opted in, zero when not."""
+    class_names = ("Silence", "Dog", "Speech", "Glass shatter")
+    silence_rows = [[0.99, 0.003, 0.004, 0.003]] * 15
+    bark_rows = [[0.01, 0.95, 0.02, 0.02]] * 4
+    model = WindowedYamnetModel(silence_rows + bark_rows, class_names=class_names)
+    adapter = YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+        model=model,
+    )
+    wav_bytes_19s = silence_then_tone_wav(silence_seconds=15.0, tone_seconds=4.0)
+    payload = {"audio": wav_bytes_19s, "metadata": {"alarm_type": "Sound", "trigger": "sound"}}
+
+    # Enabled case: pet_vocalization opted in, INFO threshold allows benign bark.
+    enabled_notifier = MockNotificationAdapter()
+    enabled_service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=enabled_notifier,
+        audio_classifier=adapter,
+        notification_threshold=ThreatLevel.INFO,
+        config=LookoutConfig(
+            cameras=[
+                CameraConfig(
+                    id="cam1",
+                    name="Cam 1",
+                    stream_url="rtsp://localhost/cam1",
+                    notification_min_threat=ThreatLevel.INFO,
+                    notification_event_types=[
+                        "motion",
+                        "sound",
+                        "person",
+                        "ding",
+                        "pet_vocalization",
+                    ],
+                )
+            ]
+        ),
+    )
+    enabled_event = await enabled_service.ingest_raw_event("cam1", payload)
+    enabled_classification = enabled_event.metadata["audio_classification"]
+    assert enabled_classification["label"] == "dog_bark"
+    assert enabled_classification["pet_vocalization"] is True
+    assert len(enabled_notifier.sent_notifications) == 1
+
+    # Disabled case: pet_vocalization not opted in (motion also omitted).
+    disabled_notifier = MockNotificationAdapter()
+    disabled_service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=disabled_notifier,
+        audio_classifier=adapter,
+        notification_threshold=ThreatLevel.INFO,
+        config=LookoutConfig(
+            cameras=[
+                CameraConfig(
+                    id="cam1",
+                    name="Cam 1",
+                    stream_url="rtsp://localhost/cam1",
+                    notification_min_threat=ThreatLevel.INFO,
+                    notification_event_types=["sound", "ding", "person"],
+                )
+            ]
+        ),
+    )
+    await disabled_service.ingest_raw_event("cam1", payload)
+    assert len(disabled_notifier.sent_notifications) == 0

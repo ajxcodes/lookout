@@ -8,6 +8,7 @@ it was asked for. WAV bytes are synthesized with the stdlib ``wave`` module.
 from __future__ import annotations
 
 import io
+import math
 import wave
 from collections.abc import Sequence
 
@@ -110,3 +111,53 @@ class FakeTranscoder:
             }
         )
         return self.data
+
+
+class WindowedYamnetModel:
+    """Fake YAMNet model that returns a fixed per-window score row sequence.
+
+    Models the real YAMNet contract where ``infer`` returns one score row per
+    analyzed window. The configured rows are returned as-is (copied), ignoring
+    the input samples, so tests can deterministically drive aggregation.
+    """
+
+    def __init__(
+        self,
+        rows: Sequence[Sequence[float]],
+        class_names: Sequence[str] = DEFAULT_CLASS_NAMES,
+    ) -> None:
+        self._rows = [list(row) for row in rows]
+        self.class_names = tuple(class_names)
+
+    def infer(self, samples: Sequence[float]) -> list[list[float]]:
+        return [list(row) for row in self._rows]
+
+
+def silence_then_tone_wav(
+    silence_seconds: float = 15.0,
+    tone_seconds: float = 4.0,
+    rate: int = 16000,
+    tone_frequency_hz: float = 440.0,
+    amplitude: float = 0.4,
+) -> bytes:
+    """Build a deterministic mono 16-bit PCM WAV: silence followed by a tone.
+
+    The result is a single valid WAV containing ``silence_seconds`` of silence
+    followed by ``tone_seconds`` of a non-silent synthetic sine tone. No file
+    I/O, no randomness, stdlib only.
+    """
+    silence_frames = int(rate * silence_seconds)
+    tone_frames = int(rate * tone_seconds)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        # 16-bit PCM silence.
+        handle.writeframes(b"\x00\x00" * silence_frames)
+        # 16-bit PCM sine tone.
+        max_amp = 32767 * max(0.0, min(1.0, amplitude))
+        for i in range(tone_frames):
+            sample = int(max_amp * math.sin(2 * math.pi * tone_frequency_hz * (i / rate)))
+            handle.writeframes(int(sample).to_bytes(2, byteorder="little", signed=True))
+    return buffer.getvalue()
