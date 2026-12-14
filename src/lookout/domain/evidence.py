@@ -12,6 +12,7 @@ so the architecture guards keep the domain free of adapter and config imports.
 from __future__ import annotations
 
 from lookout.domain.models import (
+    BoundingBox,
     CameraEvent,
     DetectionMetrics,
     EventCategory,
@@ -23,6 +24,11 @@ AI_DISABLED_ABSTAIN_REASON = "ai_disabled_for_camera"
 
 #: Local-edge abstain reasons that mean "motion, but no object evidence".
 NO_EVIDENCE_ABSTAIN_REASONS = frozenset({"no_detections", "unmapped_detections"})
+
+#: Canonical subject labels used by Pass 2 precedence (person > pet > vehicle).
+PERSON_LABELS = frozenset({"person"})
+PET_LABELS = frozenset({"pet", "dog", "cat"})
+VEHICLE_LABELS = frozenset({"vehicle", "car", "truck", "bus", "motorcycle"})
 
 
 def has_object_evidence(metrics: DetectionMetrics | None) -> bool:
@@ -84,3 +90,26 @@ def should_persist_local_candidate(event: CameraEvent, *, ai_enabled: bool) -> b
     if _abstain_reason_for(event.metadata) == AI_DISABLED_ABSTAIN_REASON:
         return True
     return not is_no_evidence_classification(event)
+
+
+def qualifying_label_boxes(
+    boxes: list[BoundingBox] | None,
+    labels: frozenset[str],
+    *,
+    threshold: float,
+) -> list[BoundingBox]:
+    """Return boxes whose lowercased label is in ``labels`` at or above ``threshold``."""
+    if not boxes:
+        return []
+    floor = float(threshold)
+    return [
+        box
+        for box in boxes
+        if str(getattr(box, "label", "")).lower() in labels
+        and float(getattr(box, "confidence", 0.0)) >= floor
+    ]
+
+
+def has_qualifying_person(boxes: list[BoundingBox] | None, *, threshold: float) -> bool:
+    """Return True when any person box meets the class confidence threshold."""
+    return bool(qualifying_label_boxes(boxes, PERSON_LABELS, threshold=threshold))

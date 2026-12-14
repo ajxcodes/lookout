@@ -30,8 +30,11 @@ from lookout.domain.copy import (
 )
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
+    PERSON_LABELS,
+    has_qualifying_person,
     is_no_evidence_classification,
     is_no_evidence_vision_result,
+    qualifying_label_boxes,
 )
 from lookout.domain.frame_window import (
     MediaBounds,
@@ -185,6 +188,43 @@ class EventProcessingService(EventIngressPort):
     def _is_unresolved(category: EventCategory) -> bool:
         """True only while a category has not been resolved by a trusted signal."""
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
+
+    @staticmethod
+    def _person_box_confidence_max(boxes: list[BoundingBox] | None) -> float:
+        """Return the max confidence among person-labeled boxes (0.0 if none)."""
+        person_boxes = qualifying_label_boxes(boxes, PERSON_LABELS, threshold=0.0)
+        if not person_boxes:
+            return 0.0
+        return max(float(getattr(box, "confidence", 0.0)) for box in person_boxes)
+
+    @staticmethod
+    def _record_pass2_conflict(
+        event: CameraEvent | SimpleNamespace,
+        *,
+        source: str,
+        proposed_category: EventCategory,
+        kept_category: EventCategory,
+        reason: str,
+        person_box_confidence_max: float,
+        threshold: float,
+    ) -> None:
+        """Append an auditable Pass 2 conflict record to event metadata."""
+        if event.metadata is None:
+            event.metadata = {}
+        conflicts = event.metadata.get("pass2_conflicts")
+        if not isinstance(conflicts, list):
+            conflicts = []
+            event.metadata["pass2_conflicts"] = conflicts
+        conflicts.append(
+            {
+                "source": source,
+                "proposed_category": proposed_category.value,
+                "kept_category": kept_category.value,
+                "reason": reason,
+                "person_box_confidence_max": round(float(person_box_confidence_max), 6),
+                "threshold": float(threshold),
+            }
+        )
 
     def _audio_capability(self) -> tuple[bool, str | None, dict[str, Any]]:
         """Return ``(available, reason, status)`` for the wired audio classifier."""
@@ -859,24 +899,54 @@ class EventProcessingService(EventIngressPort):
                         elif p_id:
                             category = EventCategory.KNOWN_PET
                         elif v_id:
-                            category = EventCategory.VEHICLE
+                            evidence_threshold = self._evidence_confidence_threshold()
+                            boxes = metrics.bounding_boxes
+                            if has_qualifying_person(boxes, threshold=evidence_threshold):
+                                self._record_pass2_conflict(
+                                    SimpleNamespace(metadata=metadata),
+                                    source="entity_matcher",
+                                    proposed_category=EventCategory.VEHICLE,
+                                    kept_category=category,
+                                    reason="person_subject_precedence",
+                                    person_box_confidence_max=self._person_box_confidence_max(
+                                        boxes
+                                    ),
+                                    threshold=evidence_threshold,
+                                )
+                            else:
+                                category = EventCategory.VEHICLE
 
             # Stage 2: Heavy VLM Cascade (only while the event is unresolved)
             if self.vision_inference is not None and image_bytes and self._is_unresolved(category):
                 vis_cat, vis_metrics, vis_prov = await self.vision_inference.analyze_scene(
                     image_bytes
                 )
-                category = vis_cat
-                if getattr(vis_prov, "abstain_reason", None):
-                    abstain_reason = vis_prov.abstain_reason
-                if not metrics.bounding_boxes:
-                    metrics = vis_metrics
+                evidence_threshold = self._evidence_confidence_threshold()
+                if vis_cat == EventCategory.VEHICLE and has_qualifying_person(
+                    metrics.bounding_boxes, threshold=evidence_threshold
+                ):
+                    self._record_pass2_conflict(
+                        SimpleNamespace(metadata=metadata),
+                        source="vision_cascade",
+                        proposed_category=EventCategory.VEHICLE,
+                        kept_category=category,
+                        reason="person_subject_precedence",
+                        person_box_confidence_max=self._person_box_confidence_max(
+                            metrics.bounding_boxes
+                        ),
+                        threshold=evidence_threshold,
+                    )
+                else:
+                    category = vis_cat
+                    if getattr(vis_prov, "abstain_reason", None):
+                        abstain_reason = vis_prov.abstain_reason
+                    if not metrics.bounding_boxes:
+                        metrics = vis_metrics
                 provenance.append(vis_prov)
 
                 # A false positive with no object evidence is an abstention, not
                 # a resolved rejection. Demoting it lets a meaningful provider
                 # tag (Pet/Person/Vehicle) resolve the event below.
-                evidence_threshold = self._evidence_confidence_threshold()
                 if is_no_evidence_vision_result(category, metrics, vis_prov, evidence_threshold):
                     category = EventCategory.ABSTAINED
                     abstain_reason = getattr(vis_prov, "abstain_reason", None) or "no_detections"
@@ -967,15 +1037,42 @@ class EventProcessingService(EventIngressPort):
             # A bare 'sound' trigger is not evidence of an acoustic anomaly: bark and
             # other benign sounds must not escalate an event.
             if self._is_unresolved(category) and ai_tags:
+                evidence_threshold = self._evidence_confidence_threshold()
+                boxes = metrics.bounding_boxes
+                has_qp = has_qualifying_person(boxes, threshold=evidence_threshold)
                 if "package" in ai_tags:
                     category = EventCategory.PACKAGE_EVENT
                 elif "vehicle" in ai_tags:
-                    category = EventCategory.VEHICLE
-                elif "pet" in ai_tags:
-                    category = EventCategory.KNOWN_PET
-                elif "person" in ai_tags:
+                    if has_qp:
+                        self._record_pass2_conflict(
+                            SimpleNamespace(metadata=metadata),
+                            source="ai_tags",
+                            proposed_category=EventCategory.VEHICLE,
+                            kept_category=category,
+                            reason="person_subject_precedence",
+                            person_box_confidence_max=self._person_box_confidence_max(boxes),
+                            threshold=evidence_threshold,
+                        )
+                    else:
+                        category = EventCategory.VEHICLE
+                if self._is_unresolved(category) and "pet" in ai_tags:
+                    if has_qp:
+                        self._record_pass2_conflict(
+                            SimpleNamespace(metadata=metadata),
+                            source="ai_tags",
+                            proposed_category=EventCategory.KNOWN_PET,
+                            kept_category=category,
+                            reason="person_subject_precedence",
+                            person_box_confidence_max=self._person_box_confidence_max(boxes),
+                            threshold=evidence_threshold,
+                        )
+                    else:
+                        category = EventCategory.KNOWN_PET
+                if self._is_unresolved(category) and "person" in ai_tags:
                     category = EventCategory.UNKNOWN_VISITOR
-                elif any(tag in ai_tags for tag in ("shadow", "wind", "leaves")):
+                if self._is_unresolved(category) and any(
+                    tag in ai_tags for tag in ("shadow", "wind", "leaves")
+                ):
                     category = EventCategory.FALSE_POSITIVE
             if (
                 (alarm_type == "sound" or trigger_type == "sound")
@@ -1755,7 +1852,20 @@ class EventProcessingService(EventIngressPort):
                 elif event.pet_id:
                     event.category = EventCategory.KNOWN_PET
                 elif event.vehicle_id:
-                    event.category = EventCategory.VEHICLE
+                    evidence_threshold = self._evidence_confidence_threshold()
+                    boxes = event.metrics.bounding_boxes if event.metrics else []
+                    if has_qualifying_person(boxes, threshold=evidence_threshold):
+                        self._record_pass2_conflict(
+                            event,
+                            source="entity_matcher",
+                            proposed_category=EventCategory.VEHICLE,
+                            kept_category=event.category,
+                            reason="person_subject_precedence",
+                            person_box_confidence_max=self._person_box_confidence_max(boxes),
+                            threshold=evidence_threshold,
+                        )
+                    else:
+                        event.category = EventCategory.VEHICLE
                 if not self._is_unresolved(event.category):
                     event.threat_level = self._evaluate_threat_level(event.category)
 
@@ -1766,6 +1876,7 @@ class EventProcessingService(EventIngressPort):
             and self._is_unresolved(event.category)
             and not event.matched_entities
         ):
+            evidence_threshold = self._evidence_confidence_threshold()
             key_frames: list[bytes] = []
             if len(frame_samples) <= 3:
                 key_frames = list(frame_samples)
@@ -1793,6 +1904,26 @@ class EventProcessingService(EventIngressPort):
                     if event.provenance is None:
                         event.provenance = []
                     event.provenance.append(vis_prov)
+                if (
+                    vis_cat == EventCategory.VEHICLE
+                    and self._is_unresolved(event.category)
+                    and has_qualifying_person(
+                        event.metrics.bounding_boxes if event.metrics else [],
+                        threshold=evidence_threshold,
+                    )
+                ):
+                    self._record_pass2_conflict(
+                        event,
+                        source="vision_cascade",
+                        proposed_category=EventCategory.VEHICLE,
+                        kept_category=event.category,
+                        reason="person_subject_precedence",
+                        person_box_confidence_max=self._person_box_confidence_max(
+                            event.metrics.bounding_boxes if event.metrics else []
+                        ),
+                        threshold=evidence_threshold,
+                    )
+                    continue
                 if event.metrics is None:
                     event.metrics = DetectionMetrics()
                 if (
@@ -1872,7 +2003,7 @@ class EventProcessingService(EventIngressPort):
             event.summary,
             effective_story_summary,
         )
-        event.metadata["pass2"] = {
+        pass2_payload: dict[str, Any] = {
             "version": STORY_VERSION,
             "analyzed": skip_reason is None,
             "skip_reason": skip_reason,
@@ -1888,6 +2019,10 @@ class EventProcessingService(EventIngressPort):
             "partial": partial,
             "partial_reason": partial_reason,
         }
+        conflicts = event.metadata.get("pass2_conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            pass2_payload["conflicts"] = list(conflicts)
+        event.metadata["pass2"] = pass2_payload
 
         if event.category == EventCategory.ABSTAINED:
             reason = abstain_reason or "no_classification_signal"
