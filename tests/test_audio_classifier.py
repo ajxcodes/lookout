@@ -397,3 +397,253 @@ def test_sound_taxonomy_uses_configurable_label_category_table() -> None:
         EventCategory.SECURITY_INTRUSION,
         None,
     )
+
+
+@pytest.mark.asyncio
+async def test_silence_windows_do_not_mask_bark_window() -> None:
+    """TR-1 (AC1): silence windows must not mask a real bark window."""
+
+    class _RowsModel:
+        class_names = ("Silence", "Dog", "Speech")
+
+        def infer(self, samples):
+            rows = [[1.0, 0.01, 0.01] for _ in range(15)]
+            rows.append([0.01, 0.95, 0.01])
+            return rows
+
+    adapter = YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+        model=_RowsModel(),
+    )
+    label, confidence, provenance = await adapter.classify_audio(wav_bytes(2.0))
+
+    assert label == "dog_bark"
+    assert confidence >= 0.5
+    assert label != "other"
+    assert label != "silence"
+    assert provenance.provider == "yamnet"
+
+
+@pytest.mark.asyncio
+async def test_specific_bark_beats_generic_animal_other_in_same_window() -> None:
+    """TR-2 (AC1 edge): specific bark beats generic Animal/other in same window."""
+
+    class _RowsModel:
+        class_names = ("Animal", "Dog", "Bark", "Silence")
+
+        def infer(self, samples):
+            return [[0.998, 0.985, 0.705, 0.001]]
+
+    adapter = YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+        model=_RowsModel(),
+    )
+    label, confidence, _provenance = await adapter.classify_audio(wav_bytes(1.0))
+
+    assert label == "dog_bark"
+    assert confidence >= 0.5
+
+
+@pytest.mark.asyncio
+async def test_genuinely_silent_segment_abstains_as_silence() -> None:
+    """TR-3 (AC2): genuine silence maps to silence and benign abstain."""
+
+    class _RowsModel:
+        class_names = ("Silence", "Dog", "Speech")
+
+        def infer(self, samples):
+            return [[0.99, 0.01, 0.01] for _ in range(5)]
+
+    adapter = YamnetAudioClassifierAdapter(
+        config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+        model=_RowsModel(),
+    )
+    label, confidence, _provenance = await adapter.classify_audio(wav_bytes(1.0))
+
+    assert label == "silence"
+    assert confidence >= 0.9
+    assert resolve_acoustic_category(label, confidence, AudioClassifierConfig()) == (
+        None,
+        "benign_label",
+    )
+
+
+@pytest.mark.asyncio
+async def test_enrichment_falls_back_to_continuous_audio_when_provider_clip_has_no_audio_track() -> (  # noqa: E501
+    None
+):
+    """TR-4 (AC3): no-audio provider clip falls back to continuous segment audio."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    port = FakeMediaAudioPort(MediaAudioSample(b"", 0.0, False, "no_audio_track"))
+
+    async def _continuous_source(camera_id: str, window: object, requested: float | None):
+        assert camera_id == "cam"
+        return MediaAudioSample(wav_bytes(1.0), 1.0, True)
+
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        audio_classifier=YamnetAudioClassifierAdapter(
+            config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+            model=FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]),
+        ),
+        media_audio=port,  # type: ignore[arg-type]
+        continuous_audio_source=_continuous_source,  # type: ignore[arg-type]
+    )
+    event = CameraEvent(
+        id="fallback-1",
+        camera_id="cam",
+        timestamp=start,
+        category=EventCategory.ABSTAINED,
+        threat_level=ThreatLevel.INFO,
+        summary="Unclassified activity on camera cam",
+        media_uri="/media/events/silent.mp4",
+        metadata={
+            "window": {
+                "start": start.isoformat(),
+                "end": (start + timedelta(seconds=4)).isoformat(),
+            }
+        },
+    )
+    await service.repository.save(event)
+
+    enriched = await service.enrich_event_from_media(
+        event.id,
+        frame_samples=[],
+        media_bounds=MediaBounds(start=start, end=start + timedelta(seconds=10)),
+    )
+
+    assert enriched is not None
+    classification = enriched.metadata["audio_classification"]
+    assert classification["label"] == "dog_bark"
+    assert classification["source"] == "continuous_segment"
+    assert classification["fallback_attempted"] is True
+
+
+@pytest.mark.asyncio
+async def test_enrichment_fallback_silent_provider_audio_uses_continuous_source() -> None:
+    """TR-5 (AC3/AC2): silent provider audio falls back; silence fallback stays benign."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    bounds = MediaBounds(start=start, end=start + timedelta(seconds=10))
+
+    class _FlipModel:
+        class_names = ("Silence", "Dog", "Speech")
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def infer(self, samples):
+            self.calls += 1
+            if self.calls == 1:
+                return [[0.99, 0.01, 0.01]]
+            return [[0.01, 0.95, 0.01]]
+
+    silent_provider = FakeMediaAudioPort(MediaAudioSample(wav_bytes(1.0), 1.0, True))
+
+    async def _bark_source(camera_id: str, window: object, requested: float | None):
+        return MediaAudioSample(wav_bytes(1.0), 1.0, True)
+
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        audio_classifier=YamnetAudioClassifierAdapter(
+            config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+            model=_FlipModel(),
+        ),
+        media_audio=silent_provider,  # type: ignore[arg-type]
+        continuous_audio_source=_bark_source,  # type: ignore[arg-type]
+    )
+    event = CameraEvent(
+        id="fallback-silence-1",
+        camera_id="cam",
+        timestamp=start,
+        category=EventCategory.ABSTAINED,
+        threat_level=ThreatLevel.INFO,
+        summary="Unclassified activity on camera cam",
+        media_uri="/media/events/quiet.mp4",
+        metadata={
+            "window": {
+                "start": start.isoformat(),
+                "end": (start + timedelta(seconds=4)).isoformat(),
+            }
+        },
+    )
+    await service.repository.save(event)
+    enriched = await service.enrich_event_from_media(
+        event.id, frame_samples=[], media_bounds=bounds
+    )
+    assert enriched is not None
+    classification = enriched.metadata["audio_classification"]
+    assert classification["label"] == "dog_bark"
+    assert classification["source"] == "continuous_segment"
+    assert classification["fallback_attempted"] is True
+
+    class _AlwaysSilence:
+        class_names = ("Silence", "Dog", "Speech")
+
+        def infer(self, samples):
+            return [[0.99, 0.01, 0.01]]
+
+    async def _silent_source(camera_id: str, window: object, requested: float | None):
+        return MediaAudioSample(wav_bytes(1.0), 1.0, True)
+
+    service2 = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        audio_classifier=YamnetAudioClassifierAdapter(
+            config=AudioClassifierConfig(model_path="models/yamnet.onnx"),
+            model=_AlwaysSilence(),
+        ),
+        media_audio=FakeMediaAudioPort(MediaAudioSample(wav_bytes(1.0), 1.0, True)),  # type: ignore[arg-type]
+        continuous_audio_source=_silent_source,  # type: ignore[arg-type]
+    )
+    event2 = CameraEvent(
+        id="fallback-silence-2",
+        camera_id="cam",
+        timestamp=start,
+        category=EventCategory.ABSTAINED,
+        threat_level=ThreatLevel.INFO,
+        summary="Unclassified activity on camera cam",
+        media_uri="/media/events/quiet2.mp4",
+        metadata={
+            "window": {
+                "start": start.isoformat(),
+                "end": (start + timedelta(seconds=4)).isoformat(),
+            }
+        },
+    )
+    await service2.repository.save(event2)
+    enriched2 = await service2.enrich_event_from_media(
+        event2.id, frame_samples=[], media_bounds=bounds
+    )
+    assert enriched2 is not None
+    classification2 = enriched2.metadata["audio_classification"]
+    assert classification2["label"] == "silence"
+    assert classification2["fallback_attempted"] is True
+    assert enriched2.category == EventCategory.ABSTAINED
+
+
+@pytest.mark.asyncio
+async def test_audio_source_metadata_present_for_provider_clip() -> None:
+    """TR-6 (AC4 regression): normal provider-clip classification records source metadata."""
+    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    port = FakeMediaAudioPort(MediaAudioSample(wav_bytes(1.0), 1.0, True))
+    service = _service(FakeYamnetModel([0.94, 0.02, 0.02, 0.01, 0.01]), media_audio=port)
+    event = CameraEvent(
+        id="source-meta-1",
+        camera_id="cam",
+        timestamp=start,
+        category=EventCategory.ABSTAINED,
+        threat_level=ThreatLevel.INFO,
+        summary="Unclassified activity on camera cam",
+        media_uri="/media/events/bark.mp4",
+    )
+    await service.repository.save(event)
+
+    enriched = await service.enrich_event_from_media(
+        event.id,
+        frame_samples=[],
+        media_bounds=MediaBounds(start=start, end=start + timedelta(seconds=1.0)),
+    )
+
+    assert enriched is not None
+    classification = enriched.metadata["audio_classification"]
+    assert classification["source"] == "provider_clip"
+    assert classification["fallback_attempted"] is False

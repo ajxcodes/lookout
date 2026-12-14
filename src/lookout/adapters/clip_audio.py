@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from lookout.audio_probe import AudioStreamProbe, probe_audio_stream
+from lookout.domain.audio import MediaAudioSample
 from lookout.domain.frame_window import TimeWindow
 from lookout.domain.recordings import SegmentSpan
 
@@ -247,6 +248,41 @@ class ClipAudioMuxer:
         )
 
 
+async def extract_audio_for_window(
+    extractor: Any,
+    *,
+    storage_base: Path,
+    camera_id: str,
+    window: TimeWindow,
+    muxer: ClipAudioMuxer,
+) -> MediaAudioSample | None:
+    """Extract the first overlapping continuous-segment audio for an event window.
+
+    Returns the first bounded sample that actually contains audio. Never pads
+    silence and never widens past the requested window.
+    """
+    segments = muxer.find_segments(storage_base, camera_id, window)
+    for index, (segment_path, segment_start) in enumerate(segments):
+        next_start = segments[index + 1][1] if index + 1 < len(segments) else window.end
+        overlap_start = max(window.start, segment_start)
+        overlap_end = min(window.end, next_start)
+        if overlap_end <= overlap_start:
+            continue
+        offset = max(0.0, (overlap_start - segment_start).total_seconds())
+        duration = (overlap_end - overlap_start).total_seconds()
+        if duration <= 0:
+            continue
+        sample: MediaAudioSample | None = await extractor.extract(
+            str(segment_path),
+            camera_id=camera_id,
+            start_offset=offset,
+            duration=duration,
+        )
+        if sample is not None and sample.has_audio and sample.audio_bytes:
+            return sample
+    return None
+
+
 def _unlink(path: Path) -> None:
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
@@ -256,5 +292,6 @@ __all__ = [
     "AudioMuxResult",
     "AudioStreamProbe",
     "ClipAudioMuxer",
+    "extract_audio_for_window",
     "probe_audio_stream",
 ]
