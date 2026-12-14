@@ -83,25 +83,18 @@ class ObjectDetectorProtocol(Protocol):
     def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome: ...
 
 
-def _letterbox_image(
-    image_bytes: bytes, input_size: int = 640
+def _letterbox_pil(
+    rgb_image: Any, input_size: int = 640
 ) -> tuple[Any, float, float, float, int, int]:
-    """Decode and letterbox a frame into a normalized NCHW float32 tensor."""
+    """Letterbox a decoded RGB PIL image into a normalized NCHW float32 tensor."""
     import numpy as np  # type: ignore[import-not-found, unused-ignore]
     from PIL import Image
 
-    try:
-        with Image.open(BytesIO(image_bytes)) as image:
-            rgb = image.convert("RGB")
-            rgb.load()
-    except Exception as exc:
-        raise ImageDecodeError(str(exc)) from exc
-
-    width, height = rgb.size
+    width, height = rgb_image.size
     scale = min(input_size / width, input_size / height)
     new_width = max(1, int(round(width * scale)))
     new_height = max(1, int(round(height * scale)))
-    resized = rgb.resize((new_width, new_height), Image.Resampling.BILINEAR)
+    resized = rgb_image.resize((new_width, new_height), Image.Resampling.BILINEAR)
     pad_x = (input_size - new_width) / 2.0
     pad_y = (input_size - new_height) / 2.0
 
@@ -111,6 +104,27 @@ def _letterbox_image(
     array = np.asarray(canvas, dtype=np.float32) / 255.0
     tensor = np.transpose(array, (2, 0, 1))[np.newaxis, ...]
     return tensor, scale, pad_x, pad_y, width, height
+
+
+def _decode_rgb_image(image_bytes: bytes) -> Any:
+    """Decode frame bytes to an RGB PIL image."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(image_bytes)) as image:
+            rgb = image.convert("RGB")
+            rgb.load()
+    except Exception as exc:
+        raise ImageDecodeError(str(exc)) from exc
+    return rgb
+
+
+def _letterbox_image(
+    image_bytes: bytes, input_size: int = 640
+) -> tuple[Any, float, float, float, int, int]:
+    """Decode and letterbox a frame into a normalized NCHW float32 tensor."""
+    rgb = _decode_rgb_image(image_bytes)
+    return _letterbox_pil(rgb, input_size)
 
 
 def preprocess_image(image_bytes: bytes, input_size: int = 640) -> tuple[Any, float, float, float]:
@@ -131,6 +145,114 @@ def _box_iou(a: BoundingBox, b: BoundingBox) -> float:
     if union <= 0.0:
         return 0.0
     return inter / union
+
+
+@dataclass(frozen=True)
+class TileRect:
+    """Pixel-space tile rectangle within a source frame (inclusive-exclusive)."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+
+def _tile_starts(size: int, tile_len: int, grid: int) -> list[int]:
+    if grid <= 1 or size <= tile_len:
+        return [0]
+    step = (size - tile_len) / float(grid - 1)
+    starts = [min(int(round(i * step)), size - tile_len) for i in range(grid)]
+    starts[-1] = size - tile_len
+    # Ensure monotonic and clamped.
+    out: list[int] = []
+    for pos in starts:
+        clamped = max(0, min(int(pos), size - tile_len))
+        out.append(clamped)
+    return out
+
+
+def generate_tiles(
+    width: int,
+    height: int,
+    *,
+    grid: int = 2,
+    overlap: float = 0.2,
+) -> list[TileRect]:
+    """Generate a deterministic, bounded NxN tile grid covering the full frame."""
+    if width <= 0 or height <= 0:
+        return []
+    grid_n = max(2, min(int(grid), 3))
+    ov = max(0.0, min(float(overlap), 0.45))
+
+    def _axis_len(size: int) -> int:
+        # tile_len such that grid tiles with ov overlap cover the axis.
+        denom = grid_n - ov * (grid_n - 1)
+        if denom <= 0:
+            return size
+        tile = int(math.ceil(size / denom))
+        return max(1, min(tile, size))
+
+    tile_w = _axis_len(width)
+    tile_h = _axis_len(height)
+    xs = _tile_starts(width, tile_w, grid_n)
+    ys = _tile_starts(height, tile_h, grid_n)
+    tiles: list[TileRect] = []
+    for y0 in ys:
+        for x0 in xs:
+            x1 = min(width, x0 + tile_w)
+            y1 = min(height, y0 + tile_h)
+            # If clamping at edge shrank the tile (shouldn't with _tile_starts), extend back.
+            x0c = max(0, x1 - tile_w)
+            y0c = max(0, y1 - tile_h)
+            tiles.append(TileRect(x0=x0c, y0=y0c, x1=x1, y1=y1))
+    # Deterministic order: row-major. Count is grid_n*grid_n.
+    return tiles
+
+
+def map_tile_box_to_frame(
+    box: BoundingBox,
+    tile: TileRect,
+    frame_width: int,
+    frame_height: int,
+) -> BoundingBox:
+    """Remap a box normalized to a tile back to full-frame normalized coords."""
+    if frame_width <= 0 or frame_height <= 0:
+        return box
+    tile_w = max(1, tile.x1 - tile.x0)
+    tile_h = max(1, tile.y1 - tile.y0)
+    x_min = (tile.x0 + box.x_min * tile_w) / frame_width
+    y_min = (tile.y0 + box.y_min * tile_h) / frame_height
+    x_max = (tile.x0 + box.x_max * tile_w) / frame_width
+    y_max = (tile.y0 + box.y_max * tile_h) / frame_height
+    return BoundingBox(
+        label=box.label,
+        confidence=box.confidence,
+        x_min=min(1.0, max(0.0, x_min)),
+        y_min=min(1.0, max(0.0, y_min)),
+        x_max=min(1.0, max(0.0, x_max)),
+        y_max=min(1.0, max(0.0, y_max)),
+    )
+
+
+def merge_nms_boxes(
+    boxes: list[BoundingBox],
+    *,
+    iou_threshold: float,
+    max_entities: int,
+) -> list[BoundingBox]:
+    """Class-aware NMS merge: sort by confidence, suppress same-label IoU overlaps."""
+    candidates = sorted(boxes, key=lambda box: box.confidence, reverse=True)
+    kept: list[BoundingBox] = []
+    kept_by_label: dict[str, list[BoundingBox]] = {}
+    for candidate in candidates:
+        peers = kept_by_label.setdefault(candidate.label, [])
+        if any(_box_iou(candidate, peer) >= iou_threshold for peer in peers):
+            continue
+        kept.append(candidate)
+        peers.append(candidate)
+        if len(kept) >= max_entities:
+            break
+    return kept
 
 
 def postprocess_yolo_output(
@@ -192,18 +314,7 @@ def postprocess_yolo_output(
             )
         )
 
-    candidates.sort(key=lambda box: box.confidence, reverse=True)
-    kept: list[BoundingBox] = []
-    kept_by_label: dict[str, list[BoundingBox]] = {}
-    for candidate in candidates:
-        peers = kept_by_label.setdefault(candidate.label, [])
-        if any(_box_iou(candidate, peer) >= iou_threshold for peer in peers):
-            continue
-        kept.append(candidate)
-        peers.append(candidate)
-        if len(kept) >= max_entities:
-            break
-    return kept
+    return merge_nms_boxes(candidates, iou_threshold=iou_threshold, max_entities=max_entities)
 
 
 def _select_ort_providers(execution_provider: str, ort: Any) -> list[str]:
@@ -239,6 +350,11 @@ class YoloOnnxDetector:
         execution_provider: str = "auto",
         max_entities: int = 20,
         session: Any = None,
+        *,
+        tile_inference: bool = False,
+        tile_grid: int = 2,
+        tile_overlap: float = 0.2,
+        tile_full_frame: bool = True,
     ) -> None:
         self.model_path = model_path
         self.confidence_threshold = confidence_threshold
@@ -246,6 +362,10 @@ class YoloOnnxDetector:
         self.input_size = input_size
         self.execution_provider = execution_provider
         self.max_entities = max_entities
+        self.tile_inference = bool(tile_inference)
+        self.tile_grid = int(tile_grid)
+        self.tile_overlap = float(tile_overlap)
+        self.tile_full_frame = bool(tile_full_frame)
         self._session: Any = None
         self._input_name: str = "images"
         self._resolved_model_path: Path | None = None
@@ -337,30 +457,114 @@ class YoloOnnxDetector:
     def resolved_model_path(self) -> Path | None:
         return self._resolved_model_path
 
-    def detect(self, frame_bytes: bytes) -> tuple[list[BoundingBox], float]:
-        """Run inference on a frame, returning mapped boxes and wall-clock latency."""
-        if not self._available or self._session is None:
-            raise DetectorUnavailableError(self._unavailable_reason or "inference_failed")
-
-        start = time.perf_counter()
-        tensor, scale, pad_x, pad_y, width, height = _letterbox_image(frame_bytes, self.input_size)
+    def _run_tensor(
+        self,
+        tensor: Any,
+        *,
+        scale: float,
+        pad_x: float,
+        pad_y: float,
+        original_width: int,
+        original_height: int,
+        confidence_threshold: float,
+    ) -> list[BoundingBox]:
         outputs = self._session.run(None, {self._input_name: tensor})
         if not outputs:
-            return [], (time.perf_counter() - start) * 1000.0
-
-        boxes = postprocess_yolo_output(
+            return []
+        return postprocess_yolo_output(
             outputs[0][0],
             scale=scale,
             pad_x=pad_x,
             pad_y=pad_y,
-            original_width=width,
-            original_height=height,
-            confidence_threshold=self.confidence_threshold,
+            original_width=original_width,
+            original_height=original_height,
+            confidence_threshold=confidence_threshold,
+            iou_threshold=self.iou_threshold,
+            max_entities=self.max_entities,
+        )
+
+    def detect(
+        self,
+        frame_bytes: bytes,
+        *,
+        confidence_threshold: float | None = None,
+        tile_inference: bool | None = None,
+        tile_grid: int | None = None,
+        tile_overlap: float | None = None,
+        tile_full_frame: bool | None = None,
+    ) -> tuple[list[BoundingBox], float]:
+        """Run inference on a frame, returning mapped boxes and wall-clock latency."""
+        if not self._available or self._session is None:
+            raise DetectorUnavailableError(self._unavailable_reason or "inference_failed")
+
+        effective = (
+            self.confidence_threshold
+            if confidence_threshold is None
+            else float(confidence_threshold)
+        )
+        use_tiling = self.tile_inference if tile_inference is None else bool(tile_inference)
+        if not use_tiling:
+            start = time.perf_counter()
+            tensor, scale, pad_x, pad_y, width, height = _letterbox_image(
+                frame_bytes, self.input_size
+            )
+            boxes = self._run_tensor(
+                tensor,
+                scale=scale,
+                pad_x=pad_x,
+                pad_y=pad_y,
+                original_width=width,
+                original_height=height,
+                confidence_threshold=effective,
+            )
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            return boxes, latency_ms
+
+        grid = self.tile_grid if tile_grid is None else int(tile_grid)
+        overlap = self.tile_overlap if tile_overlap is None else float(tile_overlap)
+        full_frame = self.tile_full_frame if tile_full_frame is None else bool(tile_full_frame)
+
+        start = time.perf_counter()
+        rgb = _decode_rgb_image(frame_bytes)
+        width, height = rgb.size
+        all_boxes: list[BoundingBox] = []
+
+        if full_frame:
+            tensor, scale, pad_x, pad_y, fw, fh = _letterbox_pil(rgb, self.input_size)
+            all_boxes.extend(
+                self._run_tensor(
+                    tensor,
+                    scale=scale,
+                    pad_x=pad_x,
+                    pad_y=pad_y,
+                    original_width=fw,
+                    original_height=fh,
+                    confidence_threshold=effective,
+                )
+            )
+
+        for tile in generate_tiles(width, height, grid=grid, overlap=overlap):
+            crop = rgb.crop((tile.x0, tile.y0, tile.x1, tile.y1))
+            tensor, scale, pad_x, pad_y, tw, th = _letterbox_pil(crop, self.input_size)
+            tile_boxes = self._run_tensor(
+                tensor,
+                scale=scale,
+                pad_x=pad_x,
+                pad_y=pad_y,
+                original_width=tw,
+                original_height=th,
+                confidence_threshold=effective,
+            )
+            for box in tile_boxes:
+                all_boxes.append(map_tile_box_to_frame(box, tile, width, height))
+
+        merged = merge_nms_boxes(
+            all_boxes,
             iou_threshold=self.iou_threshold,
             max_entities=self.max_entities,
         )
         latency_ms = (time.perf_counter() - start) * 1000.0
-        return boxes, latency_ms
+        return merged, latency_ms
 
 
 @dataclass
@@ -425,6 +629,10 @@ class LightMLObjectDetector:
         self.confidence_threshold = confidence_threshold
         self.max_entities = max_entities
         self.posture_min_frames = config.elimination_min_frames if config else 3
+        self._tile_inference_default = bool(config.tile_inference) if config is not None else False
+        self._tile_grid = int(config.tile_grid) if config is not None else 2
+        self._tile_overlap = float(config.tile_overlap) if config is not None else 0.2
+        self._tile_full_frame = bool(config.tile_full_frame) if config is not None else True
         if pet_classifier is not None:
             self.pet_classifier: PetPostureClassifier | None = pet_classifier
         elif config is None or config.posture_detection:
@@ -441,16 +649,43 @@ class LightMLObjectDetector:
             input_size=config.input_size if config else 640,
             execution_provider=config.execution_provider if config else "auto",
             max_entities=max_entities,
+            tile_inference=self._tile_inference_default,
+            tile_grid=self._tile_grid,
+            tile_overlap=self._tile_overlap,
+            tile_full_frame=self._tile_full_frame,
         )
 
-    def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome:
+    def detect_outcome(
+        self,
+        frame_bytes: bytes,
+        *,
+        confidence_threshold: float | None = None,
+        tile_inference: bool | None = None,
+    ) -> DetectionOutcome:
         """Run the real detector and report a stable outcome without raising."""
         if self.config is not None and self.config.enabled is False:
             return DetectionOutcome([], 0.0, "unavailable", "detector_disabled")
 
+        effective_tile = self._tile_inference_default if tile_inference is None else tile_inference
         if self.onnx.available:
             try:
-                boxes, latency_ms = self.onnx.detect(frame_bytes)
+                try:
+                    boxes, latency_ms = self.onnx.detect(
+                        frame_bytes,
+                        confidence_threshold=confidence_threshold,
+                        tile_inference=effective_tile,
+                        tile_grid=self._tile_grid,
+                        tile_overlap=self._tile_overlap,
+                        tile_full_frame=self._tile_full_frame,
+                    )
+                except TypeError:
+                    # Compat for detector doubles that only accept legacy args.
+                    try:
+                        boxes, latency_ms = self.onnx.detect(
+                            frame_bytes, confidence_threshold=confidence_threshold
+                        )
+                    except TypeError:
+                        boxes, latency_ms = self.onnx.detect(frame_bytes)
             except ImageDecodeError as exc:
                 logger.debug("Local detector could not decode frame: %s", exc)
                 return DetectionOutcome([], 0.0, "onnx", "invalid_image")
@@ -467,12 +702,22 @@ class LightMLObjectDetector:
 
         return DetectionOutcome([], 0.0, "unavailable", self.onnx.unavailable_reason)
 
-    def detect_objects(self, frame_bytes: bytes) -> tuple[list[BoundingBox], float]:
+    def detect_objects(
+        self,
+        frame_bytes: bytes,
+        *,
+        confidence_threshold: float | None = None,
+        tile_inference: bool | None = None,
+    ) -> tuple[list[BoundingBox], float]:
         """Detect objects in raw image frame bytes, returning bounding boxes and latency."""
         if self.config is not None and self.config.enabled is False:
             return [], 0.0
 
-        outcome = self.detect_outcome(frame_bytes)
+        outcome = self.detect_outcome(
+            frame_bytes,
+            confidence_threshold=confidence_threshold,
+            tile_inference=tile_inference,
+        )
         if outcome.backend != "unavailable" and outcome.unavailable_reason != "invalid_image":
             return outcome.boxes, outcome.latency_ms
 
@@ -570,6 +815,8 @@ class LightMLObjectDetector:
         entity_matcher: Any = None,
         *,
         evidence_by_frame: Sequence[Sequence[EntityIdentityEvidence]] | None = None,
+        confidence_threshold: float | None = None,
+        tile_inference: bool | None = None,
         **_kwargs: Any,
     ) -> ClipAnalysisResult:
         """Analyze timestamped frames with the *real* backend and record observations.
@@ -603,7 +850,11 @@ class LightMLObjectDetector:
         max_consecutive_elimination = 0
 
         for index, frame in enumerate(frames):
-            outcome = self.detect_outcome(frame.data)
+            outcome = self.detect_outcome(
+                frame.data,
+                confidence_threshold=confidence_threshold,
+                tile_inference=tile_inference,
+            )
             if outcome.backend == "unavailable":
                 unavailable_reason = outcome.unavailable_reason
                 break
@@ -624,6 +875,7 @@ class LightMLObjectDetector:
                             frame_bytes=frame.data,
                             evidence=frame_evidence,
                             allow_singleton_match=False,
+                            camera_id=camera_id,
                         )
                     )
                 except Exception:  # noqa: BLE001 - matcher names are best effort
@@ -781,7 +1033,12 @@ class LightMLObjectDetector:
 
             # Entity catalog matching
             if matcher is not None and boxes:
-                _, m_names, _, _, _ = matcher.match_entities_for_boxes(boxes, frame_bytes=frame)
+                try:
+                    _, m_names, _, _, _ = matcher.match_entities_for_boxes(
+                        boxes, frame_bytes=frame, camera_id=camera_id
+                    )
+                except TypeError:
+                    _, m_names, _, _, _ = matcher.match_entities_for_boxes(boxes, frame_bytes=frame)
                 for name in m_names:
                     if name not in tracked_entities:
                         tracked_entities.append(name)

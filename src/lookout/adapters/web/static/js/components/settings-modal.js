@@ -2521,7 +2521,8 @@ export class SettingsModal {
       }
 
       this.cameraNotificationsContainer.innerHTML = "";
-      const eventTypes = ["motion", "sound", "person", "ding"];
+      const defaultEventTypes = ["motion", "sound", "person", "ding"];
+      const eventTypes = ["motion", "sound", "person", "ding", "pet_vocalization"];
       const threatLevels = [
         { value: "", label: "Global Default" },
         { value: "INFO", label: "INFO" },
@@ -2537,7 +2538,7 @@ export class SettingsModal {
 
         const enabled = cam.notifications_enabled !== false;
         const minThreat = cam.notification_min_threat || "";
-        const selectedTypes = new Set(cam.notification_event_types || eventTypes);
+        const selectedTypes = new Set(cam.notification_event_types || defaultEventTypes);
         const pass1 = cam.notify_pass1 !== false;
         const pass2 = cam.notify_pass2 !== false;
         const continuousRecording = cam.continuous_recording === true;
@@ -2575,7 +2576,7 @@ export class SettingsModal {
               </select>
             </label>
             <div class="cam-notif-flags">
-              ${eventTypes.map((t) => `<label><input type="checkbox" class="cam-notif-type" value="${t}" ${selectedTypes.has(t) ? "checked" : ""}><span>${t}</span></label>`).join("")}
+              ${eventTypes.map((t) => `<label><input type="checkbox" class="cam-notif-type" value="${t}" ${selectedTypes.has(t) ? "checked" : ""}><span>${t === "pet_vocalization" ? "pet vocalization" : t}</span></label>`).join("")}
             </div>
           </div>
           <div class="cam-notif-flags">

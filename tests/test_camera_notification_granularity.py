@@ -309,3 +309,291 @@ def test_pass2_does_not_renotify_previously_ignored_event() -> None:
     )
     assert service.should_notify(corrected, pass_num=2) is False
     assert service.should_notify(corrected, pass_num=1) is True
+
+
+def test_pet_vocalization_opt_in_sends_notification_with_label_confidence_and_clip_link() -> None:
+    """TR-1 (AC1): opted-in bark/whimper notifies with label/confidence and clip link."""
+    import asyncio
+
+    from lookout.adapters.ntfy import NtfyDispatcher
+
+    class _FakeResponse:
+        status_code = 200
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+            self.bodies: list[str] = []
+
+        async def post(self, url: str, **kwargs):  # type: ignore[no-untyped-def]
+            headers = kwargs.get("headers") or {}
+            self.calls.append({str(k).lower(): str(v) for k, v in headers.items()})
+            content = kwargs.get("content") or b""
+            if isinstance(content, bytes):
+                content = content.decode("utf-8", errors="replace")
+            self.bodies.append(str(content))
+            return _FakeResponse()
+
+    client = _FakeClient()
+    dispatcher = NtfyDispatcher(
+        destination="https://ntfy.sh/lookout",
+        deep_link_base_url="https://lookout.example.com",
+        client=client,
+    )
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam 1",
+                stream_url="rtsp://localhost/cam1",
+                notification_event_types=["motion", "sound", "person", "ding", "pet_vocalization"],
+            )
+        ]
+    )
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=dispatcher,
+        config=cfg,
+    )
+    event = CameraEvent(
+        id="evt-bark-1",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Dog bark detected",
+        metadata={
+            "trigger": "motion",
+            "audio_classification": {
+                "pet_vocalization": True,
+                "label": "dog_bark",
+                "confidence": 0.87,
+            },
+        },
+    )
+
+    assert service.should_notify(event, pass_num=1) is True
+    asyncio.run(service.process_event(event))
+
+    assert len(client.calls) == 1
+    headers = client.calls[0]
+    body = client.bodies[0]
+    click = headers.get("click", "")
+    actions = headers.get("actions", "")
+    combined = " ".join([body, click, actions]).lower()
+
+    assert "dog_bark" in body.lower()
+    assert "87%" in body
+    assert click  # clip link present
+    assert "rtsp://" not in combined
+    assert "rtsps://" not in combined
+    assert "password" not in combined
+    assert "token=" not in combined
+
+
+def test_pet_vocalization_default_off_and_filtered_camera_do_not_notify_bark() -> None:
+    """TR-2 (AC2): default/filtered cameras do not notify bark; motion/person unchanged."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="default_cam",
+                name="Default",
+                stream_url="rtsp://localhost/default",
+            ),
+            CameraConfig(
+                id="filtered_cam",
+                name="Filtered",
+                stream_url="rtsp://localhost/filtered",
+                notification_event_types=["sound", "ding", "person"],
+            ),
+        ]
+    )
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=MockNotificationAdapter(),
+        config=cfg,
+    )
+
+    bark_event_default = CameraEvent(
+        id="evt-bark-default",
+        camera_id="default_cam",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Dog bark detected",
+        metadata={
+            "trigger": "motion",
+            "audio_classification": {
+                "pet_vocalization": True,
+                "label": "dog_bark",
+                "confidence": 0.87,
+            },
+        },
+    )
+    whimper_event_filtered = CameraEvent(
+        id="evt-whimper-filtered",
+        camera_id="filtered_cam",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Dog whimper detected",
+        metadata={
+            "trigger": "motion",
+            "audio_classification": {
+                "pet_vocalization": True,
+                "label": "dog_whimper",
+                "confidence": 0.91,
+            },
+        },
+    )
+
+    # Default camera does not include pet_vocalization in allowlist (opt-out).
+    # The bark event is also a motion event; motion notification remains unchanged.
+    assert "pet_vocalization" in service.classify_event_types(bark_event_default)
+    assert "pet_vocalization" not in (cfg.cameras[0].notification_event_types or [])
+    assert service.should_notify(bark_event_default, pass_num=1) is True  # motion unchanged
+
+    # Filtered camera excludes motion and does not opt into pet_vocalization: no bark notification.
+    assert service.should_notify(whimper_event_filtered, pass_num=1) is False
+
+    # Motion/person unchanged for the filtered camera.
+    motion_event = CameraEvent(
+        id="evt-motion",
+        camera_id="filtered_cam",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Motion detected",
+        metadata={"trigger": "motion"},
+    )
+    person_event = CameraEvent(
+        id="evt-person",
+        camera_id="filtered_cam",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="Person detected",
+        metadata={"trigger": "motion", "detection_type": "person"},
+    )
+    assert service.should_notify(motion_event, pass_num=1) is False  # motion not allowed
+    assert service.should_notify(person_event, pass_num=1) is True  # person still allowed
+
+    # Default camera (motion allowed) still notifies plain motion as before.
+    plain_motion_default = CameraEvent(
+        id="evt-motion-default",
+        camera_id="default_cam",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Motion detected",
+        metadata={"trigger": "motion"},
+    )
+    assert service.should_notify(plain_motion_default, pass_num=1) is True
+
+
+def test_pet_vocalization_below_confidence_threshold_does_not_notify() -> None:
+    """TR-4 (AC4): below-threshold pet vocalization does not classify/notify."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam 1",
+                stream_url="rtsp://localhost/cam1",
+                # Opt in to pet_vocalization but exclude motion so only pet_vocalization can allow.
+                notification_event_types=["sound", "ding", "person", "pet_vocalization"],
+            )
+        ]
+    )
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=MockNotificationAdapter(),
+        config=cfg,
+    )
+    below = CameraEvent(
+        id="evt-bark-low",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Dog bark detected",
+        metadata={
+            "trigger": "motion",
+            "audio_classification": {
+                "pet_vocalization": True,
+                "label": "dog_bark",
+                "confidence": 0.2,
+            },
+        },
+    )
+    above = CameraEvent(
+        id="evt-bark-high",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Dog bark detected",
+        metadata={
+            "trigger": "motion",
+            "audio_classification": {
+                "pet_vocalization": True,
+                "label": "dog_bark",
+                "confidence": 0.87,
+            },
+        },
+    )
+
+    assert "pet_vocalization" not in service.classify_event_types(below)
+    assert service.should_notify(below, pass_num=1) is False
+    assert "pet_vocalization" in service.classify_event_types(above)
+    assert service.should_notify(above, pass_num=1) is True
+
+
+def test_classify_event_types_pet_vocalization_is_separate_from_acoustic_sound() -> None:
+    """TR-5 (AC4): benign pet vocalization is not classified as acoustic sound."""
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam 1",
+                stream_url="rtsp://localhost/cam1",
+                notification_event_types=["motion", "sound", "person", "ding", "pet_vocalization"],
+            )
+        ]
+    )
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=MockNotificationAdapter(),
+        config=cfg,
+    )
+    benign_bark = CameraEvent(
+        id="evt-bark",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ANIMAL_WILDLIFE,
+        threat_level=ThreatLevel.LOW,
+        summary="Dog bark detected",
+        metadata={
+            "trigger": "motion",
+            "audio_classification": {
+                "pet_vocalization": True,
+                "label": "dog_bark",
+                "confidence": 0.87,
+            },
+        },
+    )
+    acoustic = CameraEvent(
+        id="evt-glass",
+        camera_id="cam1",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.ACOUSTIC_ANOMALY,
+        threat_level=ThreatLevel.HIGH,
+        summary="Glass break detected",
+        metadata={"trigger": "motion"},
+    )
+
+    bark_types = service.classify_event_types(benign_bark)
+    assert "pet_vocalization" in bark_types
+    assert "sound" not in bark_types
+
+    acoustic_types = service.classify_event_types(acoustic)
+    assert "sound" in acoustic_types

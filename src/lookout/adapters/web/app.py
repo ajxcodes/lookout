@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
-from lookout.adapters.clip_audio import ClipAudioMuxer
+from lookout.adapters.clip_audio import ClipAudioMuxer, extract_audio_for_window
 from lookout.adapters.clip_frames import ClipFrameExtractor
 from lookout.adapters.config_store import AtomicConfigStore
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
@@ -652,6 +652,8 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
 
 def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
     """Build the native event poller from the app-state dependencies."""
+    from lookout.adapters.ffmpeg import FFmpegTranscoderAdapter
+
     config = getattr(app.state, "config", None)
     native_settings = getattr(app.state, "native_settings", None) or NativeConfig()
     runtime_health_config = (
@@ -684,6 +686,7 @@ def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
         clip_frame_extractor=lambda path, count: extractor.extract(path, count=count),
         clip_duration_probe=lambda path: extractor.probe_duration(path),
         story_frames_per_clip=frames_per_clip,
+        transcoder=FFmpegTranscoderAdapter(config=transcode),
         interval=getattr(
             native_settings,
             "poll_interval_seconds",
@@ -1154,6 +1157,42 @@ def create_app(
         else None
     )
 
+    continuous_audio_source = None
+    if active_config is not None and media_audio is not None:
+        transcode_cfg = getattr(active_config, "transcode", None)
+        ffmpeg_path = str(getattr(transcode_cfg, "ffmpeg_path", None) or "ffmpeg")
+        ffprobe_path = str(getattr(transcode_cfg, "ffprobe_path", None) or "ffprobe")
+        continuous_cfg = getattr(active_config, "continuous_recording", None)
+        seg_seconds = int(getattr(continuous_cfg, "segment_seconds", None) or 60)
+
+        def _segment_lookup(
+            base: str | Path, camera_id: str, segment_seconds: int
+        ) -> list[SegmentSpan]:
+            return collect_segments(base, camera_id=camera_id, segment_seconds=segment_seconds)
+
+        continuous_muxer = ClipAudioMuxer(
+            ffmpeg_path=ffmpeg_path,
+            ffprobe_path=ffprobe_path,
+            segment_seconds=seg_seconds,
+            segment_lookup=_segment_lookup,
+        )
+
+        async def _continuous_audio_source(
+            camera_id: str, window: TimeWindow, requested_duration_seconds: float | None
+        ) -> Any:
+            try:
+                return await extract_audio_for_window(
+                    media_audio,
+                    storage_base=Path(media_dir),
+                    camera_id=camera_id,
+                    window=window,
+                    muxer=continuous_muxer,
+                )
+            except Exception:  # noqa: BLE001 - fallback is best effort
+                return None
+
+        continuous_audio_source = _continuous_audio_source
+
     active_event_service: EventProcessingService = (
         event_service
         if event_service is not None
@@ -1164,6 +1203,7 @@ def create_app(
             face_recognition=active_faces,
             audio_classifier=active_audio,
             media_audio=media_audio,
+            continuous_audio_source=continuous_audio_source,
             notification_threshold=notify_threshold,
             notification_target=notify_target,
             light_ml_detector=LightMLObjectDetector(
@@ -1197,6 +1237,23 @@ def create_app(
 
     def _story_settings() -> Any:
         return getattr(active_config, "story", None)
+
+    def _story_detector_confidence_threshold(camera_id: str | None) -> float:
+        """Resolve effective Pass 2 detector floor (issue #318)."""
+        story_cfg = _story_settings()
+        story_floor_raw = getattr(story_cfg, "min_track_confidence", None)
+        story_floor = 0.35 if story_floor_raw is None else float(story_floor_raw)
+        light_cfg = getattr(active_config, "light_ml", None)
+        detector_floor_raw = getattr(light_cfg, "confidence_threshold", None)
+        detector_floor = 0.45 if detector_floor_raw is None else float(detector_floor_raw)
+        if camera_id and active_config is not None:
+            for camera in getattr(active_config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "light_ml_confidence_threshold", None)
+                    if override is not None:
+                        detector_floor = float(override)
+                    break
+        return min(detector_floor, story_floor)
 
     def _story_window_policy() -> WindowPolicy:
         recorder = getattr(app.state, "continuous_recorder", None)
@@ -1437,7 +1494,15 @@ def create_app(
         analyzer = getattr(detector, "analyze_timed_frames", None)
         if callable(analyzer) and timed:
             try:
-                result = analyzer(timed, camera_id=camera_id)
+                story_threshold = _story_detector_confidence_threshold(camera_id)
+                try:
+                    result = analyzer(
+                        timed,
+                        camera_id=camera_id,
+                        confidence_threshold=story_threshold,
+                    )
+                except TypeError:
+                    result = analyzer(timed, camera_id=camera_id)
                 if inspect.isawaitable(result):
                     result = await result
                 observations = list(getattr(result, "observations", []) or [])
@@ -1765,7 +1830,7 @@ def create_app(
                 try:
                     # Dispatch in-place notification update via X-Sequence-ID
                     target = active_event_service.notification_target or "default"
-                    message = f"[{updated.threat_level.name}] {updated.summary}"
+                    message = active_event_service.build_notification_message(updated)
                     delivered = await active_event_service.notification.send_notification(
                         event=updated, target=target, message=message
                     )

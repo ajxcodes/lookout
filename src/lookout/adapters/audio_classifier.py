@@ -8,6 +8,7 @@ capability reports an explicit unavailable reason and returns an empty label.
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import time
 from collections.abc import Callable, Sequence
@@ -32,6 +33,8 @@ __all__ = [
     "validate_yamnet_pair",
 ]
 
+logger = logging.getLogger(__name__)
+
 # AudioSet display-name -> Lookout taxonomy. Most-specific tokens come first so
 # "Car alarm" never flattens into the generic "alarm" bucket.
 AUDIOSET_LABEL_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -46,8 +49,11 @@ AUDIOSET_LABEL_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("scream",), "scream"),
     (("doorbell",), "doorbell"),
     (("speech", "conversation"), "speech"),
+    (("silence",), "silence"),
     (("alarm",), "alarm"),
 )
+
+_GENERIC_BACKGROUND_LABELS = frozenset({"silence", "other", "ambient"})
 
 _UNSUPPORTED_SUFFIXES = (".tflite",)
 _SUPPORTED_SUFFIXES = (".onnx",)
@@ -520,11 +526,50 @@ class YamnetAudioClassifierAdapter(AudioClassifierPort):
         class_names = tuple(getattr(self._model, "class_names", ()) or ())
         if not class_names:
             return "", 0.0
-        totals = [0.0] * len(class_names)
-        for row in rows:
+
+        best_specific: tuple[str, float, int] | None = None
+        best_generic: tuple[str, float, int] | None = None
+        confidence_threshold = float(getattr(self.config, "confidence_threshold", 0.5))
+        for window_index, row in enumerate(rows):
+            window_label_scores: dict[str, float] = {}
             for index, score in enumerate(row[: len(class_names)]):
+                label = audioset_label(class_names[index])
                 value = float(score)
-                if value > totals[index]:
-                    totals[index] = value
-        best = max(range(len(totals)), key=totals.__getitem__)
-        return audioset_label(class_names[best]), totals[best]
+                current = window_label_scores.get(label)
+                if current is None or value > current:
+                    window_label_scores[label] = value
+
+            for label, score in window_label_scores.items():
+                if label in _GENERIC_BACKGROUND_LABELS:
+                    if best_generic is None or score > best_generic[1]:
+                        best_generic = (label, score, window_index)
+                elif score >= confidence_threshold and (
+                    best_specific is None or score > best_specific[1]
+                ):
+                    best_specific = (label, score, window_index)
+
+        if best_specific is not None:
+            label, score, window_index = best_specific
+            logger.debug(
+                "YAMNet selected label=%s confidence=%.3f window=%s/%s rows=%s specific=%s",
+                label,
+                score,
+                window_index,
+                len(rows),
+                len(rows),
+                True,
+            )
+            return label, score
+        if best_generic is not None:
+            label, score, window_index = best_generic
+            logger.debug(
+                "YAMNet selected label=%s confidence=%.3f window=%s/%s rows=%s specific=%s",
+                label,
+                score,
+                window_index,
+                len(rows),
+                len(rows),
+                False,
+            )
+            return label, score
+        return "", 0.0

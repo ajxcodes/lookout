@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -21,17 +22,23 @@ from lookout.domain.audio import (
     wav_duration_seconds,
 )
 from lookout.domain.copy import (
+    UNVERIFIED_MOTION_SUMMARY_PREFIX,
     describe_pet_elimination,
     event_subject_names,
     neutral_subject_phrase_for_category,
     pet_name_for_event,
     resolve_zone_name,
     unknown_subject_phrase,
+    unverified_motion_summary,
 )
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
+    PERSON_LABELS,
+    has_qualifying_person,
     is_no_evidence_classification,
     is_no_evidence_vision_result,
+    is_unverified_person_fallback,
+    qualifying_label_boxes,
 )
 from lookout.domain.frame_window import (
     MediaBounds,
@@ -160,6 +167,10 @@ class EventProcessingService(EventIngressPort):
         config: Any = None,
         audio_config: AcousticConfigLike | None = None,
         media_audio: MediaAudioPort | None = None,
+        continuous_audio_source: Callable[
+            [str, TimeWindow, float | None], Awaitable[MediaAudioSample | None]
+        ]
+        | None = None,
     ) -> None:
         self.repository = repository
         self.notification = notification
@@ -180,11 +191,70 @@ class EventProcessingService(EventIngressPort):
             getattr(config, "audio_classifier", None) if config is not None else None
         )
         self.media_audio = media_audio
+        self._continuous_audio_source = continuous_audio_source
 
     @staticmethod
     def _is_unresolved(category: EventCategory) -> bool:
         """True only while a category has not been resolved by a trusted signal."""
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
+
+    @staticmethod
+    def _subject_summary(event: CameraEvent | SimpleNamespace) -> str:
+        """Build a normal subject-aware summary (no unverified/no-person-claim fallback)."""
+        camera_id = event.camera_id
+        category = event.category
+        boxes = event.metrics.bounding_boxes if event.metrics is not None else []
+        matched_entities = list(getattr(event, "matched_entities", None) or [])
+        subject_names = event_subject_names(boxes, category)
+        subject_phrase = unknown_subject_phrase(boxes, category)
+        if subject_names:
+            subject = ", ".join(subject_names)
+        elif subject_phrase is not None:
+            subject = subject_phrase
+        elif matched_entities:
+            subject = ", ".join(matched_entities)
+        else:
+            subject = neutral_subject_phrase_for_category(category) or category.value.replace(
+                "_", " "
+            )
+        return f"Detected {subject} on camera {camera_id}"
+
+    @staticmethod
+    def _person_box_confidence_max(boxes: list[BoundingBox] | None) -> float:
+        """Return the max confidence among person-labeled boxes (0.0 if none)."""
+        person_boxes = qualifying_label_boxes(boxes, PERSON_LABELS, threshold=0.0)
+        if not person_boxes:
+            return 0.0
+        return max(float(getattr(box, "confidence", 0.0)) for box in person_boxes)
+
+    @staticmethod
+    def _record_pass2_conflict(
+        event: CameraEvent | SimpleNamespace,
+        *,
+        source: str,
+        proposed_category: EventCategory,
+        kept_category: EventCategory,
+        reason: str,
+        person_box_confidence_max: float,
+        threshold: float,
+    ) -> None:
+        """Append an auditable Pass 2 conflict record to event metadata."""
+        if event.metadata is None:
+            event.metadata = {}
+        conflicts = event.metadata.get("pass2_conflicts")
+        if not isinstance(conflicts, list):
+            conflicts = []
+            event.metadata["pass2_conflicts"] = conflicts
+        conflicts.append(
+            {
+                "source": source,
+                "proposed_category": proposed_category.value,
+                "kept_category": kept_category.value,
+                "reason": reason,
+                "person_box_confidence_max": round(float(person_box_confidence_max), 6),
+                "threshold": float(threshold),
+            }
+        )
 
     def _audio_capability(self) -> tuple[bool, str | None, dict[str, Any]]:
         """Return ``(available, reason, status)`` for the wired audio classifier."""
@@ -484,6 +554,7 @@ class EventProcessingService(EventIngressPort):
         boxes: list[BoundingBox],
         frame_bytes: bytes,
         evidence: list[EntityIdentityEvidence],
+        camera_id: str | None = None,
     ) -> tuple[
         list[BoundingBox],
         list[str],
@@ -500,7 +571,15 @@ class EventProcessingService(EventIngressPort):
         matcher = self.entity_matcher
         detailed = getattr(matcher, "match_entities_detailed", None)
         if callable(detailed):
-            result = detailed(boxes, frame_bytes=frame_bytes, evidence=evidence)
+            try:
+                result = detailed(
+                    boxes,
+                    frame_bytes=frame_bytes,
+                    evidence=evidence,
+                    camera_id=camera_id,
+                )
+            except TypeError:
+                result = detailed(boxes, frame_bytes=frame_bytes, evidence=evidence)
             return (
                 result.annotated_boxes,
                 result.matched_names,
@@ -509,15 +588,59 @@ class EventProcessingService(EventIngressPort):
                 result.vehicle_id,
                 result.explanation,
             )
-        annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
-            boxes,
-            frame_bytes=frame_bytes,
-            evidence=evidence,
-        )
+        try:
+            annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
+                boxes,
+                frame_bytes=frame_bytes,
+                evidence=evidence,
+                camera_id=camera_id,
+            )
+        except TypeError:
+            annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
+                boxes,
+                frame_bytes=frame_bytes,
+                evidence=evidence,
+            )
         return annotated, names, resident_id, pet_id, vehicle_id, None
 
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
+
+    def _story_detector_confidence_threshold(self, camera_id: str | None) -> float:
+        """Resolve the effective Pass 2 detector floor (issue #318).
+
+        The story floor is the single source of truth for story admission: the
+        detector must not drop boxes the story is configured to accept. A
+        per-camera override may lower/raise the detector floor, but the
+        effective floor is clamped to min(detector_floor, story_floor).
+        """
+        story_cfg = self._story_settings()
+        story_floor_raw = getattr(story_cfg, "min_track_confidence", None)
+        story_floor = 0.35 if story_floor_raw is None else float(story_floor_raw)
+        light_cfg = getattr(self.config, "light_ml", None)
+        detector_floor_raw = getattr(light_cfg, "confidence_threshold", None)
+        detector_floor = 0.45 if detector_floor_raw is None else float(detector_floor_raw)
+        if camera_id and self.config is not None:
+            for camera in getattr(self.config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "light_ml_confidence_threshold", None)
+                    if override is not None:
+                        detector_floor = float(override)
+                    break
+        return min(detector_floor, story_floor)
+
+    def _story_detector_tile_inference(self, camera_id: str | None) -> bool:
+        """Resolve effective tiled-inference setting for a camera (issue #321)."""
+        light_cfg = getattr(self.config, "light_ml", None)
+        enabled = bool(getattr(light_cfg, "tile_inference", False))
+        if camera_id and self.config is not None:
+            for camera in getattr(self.config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "light_ml_tile_inference", None)
+                    if override is not None:
+                        enabled = bool(override)
+                    break
+        return enabled
 
     def _resolve_story_window(
         self,
@@ -724,7 +847,13 @@ class EventProcessingService(EventIngressPort):
 
             # Stage 1: Light ML Object Detector
             if self.light_ml_detector is not None and image_bytes:
-                boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
+                story_tile = self._story_detector_tile_inference(camera_id)
+                try:
+                    boxes, latency_ms = self.light_ml_detector.detect_objects(
+                        image_bytes, tile_inference=story_tile
+                    )
+                except TypeError:
+                    boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
                 metrics.bounding_boxes = boxes
                 metrics.total_latency_ms = latency_ms
 
@@ -796,7 +925,9 @@ class EventProcessingService(EventIngressPort):
                         p_id,
                         v_id,
                         explanation,
-                    ) = self._match_entities(boxes, image_bytes, identity_evidence)
+                    ) = self._match_entities(
+                        boxes, image_bytes, identity_evidence, camera_id=camera_id
+                    )
                     metrics.bounding_boxes = ann_boxes
                     matched_entities = list(m_names)
                     metrics.tracked_entities = list(m_names)
@@ -817,24 +948,54 @@ class EventProcessingService(EventIngressPort):
                         elif p_id:
                             category = EventCategory.KNOWN_PET
                         elif v_id:
-                            category = EventCategory.VEHICLE
+                            evidence_threshold = self._evidence_confidence_threshold()
+                            boxes = metrics.bounding_boxes
+                            if has_qualifying_person(boxes, threshold=evidence_threshold):
+                                self._record_pass2_conflict(
+                                    SimpleNamespace(metadata=metadata),
+                                    source="entity_matcher",
+                                    proposed_category=EventCategory.VEHICLE,
+                                    kept_category=category,
+                                    reason="person_subject_precedence",
+                                    person_box_confidence_max=self._person_box_confidence_max(
+                                        boxes
+                                    ),
+                                    threshold=evidence_threshold,
+                                )
+                            else:
+                                category = EventCategory.VEHICLE
 
             # Stage 2: Heavy VLM Cascade (only while the event is unresolved)
             if self.vision_inference is not None and image_bytes and self._is_unresolved(category):
                 vis_cat, vis_metrics, vis_prov = await self.vision_inference.analyze_scene(
                     image_bytes
                 )
-                category = vis_cat
-                if getattr(vis_prov, "abstain_reason", None):
-                    abstain_reason = vis_prov.abstain_reason
-                if not metrics.bounding_boxes:
-                    metrics = vis_metrics
+                evidence_threshold = self._evidence_confidence_threshold()
+                if vis_cat == EventCategory.VEHICLE and has_qualifying_person(
+                    metrics.bounding_boxes, threshold=evidence_threshold
+                ):
+                    self._record_pass2_conflict(
+                        SimpleNamespace(metadata=metadata),
+                        source="vision_cascade",
+                        proposed_category=EventCategory.VEHICLE,
+                        kept_category=category,
+                        reason="person_subject_precedence",
+                        person_box_confidence_max=self._person_box_confidence_max(
+                            metrics.bounding_boxes
+                        ),
+                        threshold=evidence_threshold,
+                    )
+                else:
+                    category = vis_cat
+                    if getattr(vis_prov, "abstain_reason", None):
+                        abstain_reason = vis_prov.abstain_reason
+                    if not metrics.bounding_boxes:
+                        metrics = vis_metrics
                 provenance.append(vis_prov)
 
                 # A false positive with no object evidence is an abstention, not
                 # a resolved rejection. Demoting it lets a meaningful provider
                 # tag (Pet/Person/Vehicle) resolve the event below.
-                evidence_threshold = self._evidence_confidence_threshold()
                 if is_no_evidence_vision_result(category, metrics, vis_prov, evidence_threshold):
                     category = EventCategory.ABSTAINED
                     abstain_reason = getattr(vis_prov, "abstain_reason", None) or "no_detections"
@@ -925,15 +1086,42 @@ class EventProcessingService(EventIngressPort):
             # A bare 'sound' trigger is not evidence of an acoustic anomaly: bark and
             # other benign sounds must not escalate an event.
             if self._is_unresolved(category) and ai_tags:
+                evidence_threshold = self._evidence_confidence_threshold()
+                boxes = metrics.bounding_boxes
+                has_qp = has_qualifying_person(boxes, threshold=evidence_threshold)
                 if "package" in ai_tags:
                     category = EventCategory.PACKAGE_EVENT
                 elif "vehicle" in ai_tags:
-                    category = EventCategory.VEHICLE
-                elif "pet" in ai_tags:
-                    category = EventCategory.KNOWN_PET
-                elif "person" in ai_tags:
+                    if has_qp:
+                        self._record_pass2_conflict(
+                            SimpleNamespace(metadata=metadata),
+                            source="ai_tags",
+                            proposed_category=EventCategory.VEHICLE,
+                            kept_category=category,
+                            reason="person_subject_precedence",
+                            person_box_confidence_max=self._person_box_confidence_max(boxes),
+                            threshold=evidence_threshold,
+                        )
+                    else:
+                        category = EventCategory.VEHICLE
+                if self._is_unresolved(category) and "pet" in ai_tags:
+                    if has_qp:
+                        self._record_pass2_conflict(
+                            SimpleNamespace(metadata=metadata),
+                            source="ai_tags",
+                            proposed_category=EventCategory.KNOWN_PET,
+                            kept_category=category,
+                            reason="person_subject_precedence",
+                            person_box_confidence_max=self._person_box_confidence_max(boxes),
+                            threshold=evidence_threshold,
+                        )
+                    else:
+                        category = EventCategory.KNOWN_PET
+                if self._is_unresolved(category) and "person" in ai_tags:
                     category = EventCategory.UNKNOWN_VISITOR
-                elif any(tag in ai_tags for tag in ("shadow", "wind", "leaves")):
+                if self._is_unresolved(category) and any(
+                    tag in ai_tags for tag in ("shadow", "wind", "leaves")
+                ):
                     category = EventCategory.FALSE_POSITIVE
             if (
                 (alarm_type == "sound" or trigger_type == "sound")
@@ -941,6 +1129,18 @@ class EventProcessingService(EventIngressPort):
                 and abstain_reason is None
             ):
                 abstain_reason = "sound_trigger_without_confident_audio"
+
+            unverified_fallback = is_unverified_person_fallback(
+                category,
+                abstain_reason=abstain_reason,
+                metrics=metrics,
+                metadata=metadata,
+            )
+            if unverified_fallback:
+                metadata["unverified"] = True
+                metadata["unverified_reason"] = "no_person_signal_no_detections"
+                if abstain_reason is not None:
+                    metadata["abstain_reason"] = abstain_reason
 
             threat_level = self._evaluate_threat_level(category)
 
@@ -965,6 +1165,8 @@ class EventProcessingService(EventIngressPort):
                 summary = describe_pet_elimination(pet_display_name, zone_name)
             elif category == EventCategory.ABSTAINED:
                 summary = f"Unclassified activity on camera {camera_id}"
+            elif unverified_fallback:
+                summary = unverified_motion_summary(camera_id)
             else:
                 subject_names = event_subject_names(metrics.bounding_boxes, category)
                 subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
@@ -1059,6 +1261,25 @@ class EventProcessingService(EventIngressPort):
         # bare sound trigger stays a motion event.
         if event.category == EventCategory.ACOUSTIC_ANOMALY:
             types.add("sound")
+
+        audio = meta.get("audio_classification")
+        if isinstance(audio, dict) and audio.get("pet_vocalization") is True:
+            notifications = getattr(self.config, "notifications", None)
+            threshold_raw = (
+                getattr(notifications, "pet_vocalization_min_confidence", 0.5)
+                if notifications is not None
+                else 0.5
+            )
+            try:
+                threshold = float(threshold_raw)
+            except (TypeError, ValueError):
+                threshold = 0.5
+            try:
+                confidence = float(audio.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if confidence >= threshold:
+                types.add("pet_vocalization")
 
         if (
             detection_type == "person"
@@ -1157,6 +1378,31 @@ class EventProcessingService(EventIngressPort):
 
         return True
 
+    def build_notification_message(self, event: CameraEvent) -> str:
+        """Build a notification message; include pet-vocalization label/confidence when present."""
+        message = f"[{event.threat_level.name}] {event.summary}"
+        meta = event.metadata if isinstance(event.metadata, dict) else {}
+        audio = meta.get("audio_classification")
+        if not isinstance(audio, dict) or not audio.get("pet_vocalization"):
+            return message
+        label = audio.get("label")
+        label_text = str(label).strip() if label is not None else ""
+        confidence = audio.get("confidence")
+        detail_parts: list[str] = []
+        if label_text:
+            detail_parts.append(label_text)
+        if confidence is not None:
+            try:
+                pct = round(float(confidence) * 100)
+                detail_parts.append(f"{pct}%")
+            except (TypeError, ValueError):
+                pass
+        if not detail_parts:
+            return message
+        if len(detail_parts) == 2:
+            return f"{message} (Label: {detail_parts[0]}, {detail_parts[1]})"
+        return f"{message} (Label: {detail_parts[0]})"
+
     async def process_event(self, event: CameraEvent) -> CameraEvent:
         """Persist event to repository and dispatch notification if threshold met."""
         await self.repository.save(event)
@@ -1165,7 +1411,7 @@ class EventProcessingService(EventIngressPort):
             delivered = await self.notification.send_notification(
                 event=event,
                 target=self.notification_target,
-                message=f"[{event.threat_level.name}] {event.summary}",
+                message=self.build_notification_message(event),
             )
             if delivered is False:
                 logger.debug("Notification for event %s was not delivered", event.id)
@@ -1311,6 +1557,7 @@ class EventProcessingService(EventIngressPort):
                             unavailable_reason=unavailable,
                         )
 
+            provider_had_audio = bool(sample.has_audio and sample.audio_bytes)
             audio_category, audio_reason = await self._apply_audio_classification(
                 event.metadata,
                 audio_bytes=sample.audio_bytes if sample.has_audio else None,
@@ -1323,6 +1570,65 @@ class EventProcessingService(EventIngressPort):
             )
             classification = event.metadata.get("audio_classification")
             label = classification.get("label") if isinstance(classification, dict) else None
+            source = "provider_clip"
+            fallback_attempted = False
+            fallback_reason: str | None = None
+
+            continuous_source = self._continuous_audio_source
+            provider_silent = (not provider_had_audio) or label in (None, "", "silence")
+            if continuous_source is not None and analysis_window is not None and provider_silent:
+                fallback_attempted = True
+                fallback_reason = (
+                    sample.reason or "no_audio_track" if not provider_had_audio else "silence"
+                )
+                try:
+                    fallback_sample = await continuous_source(
+                        event.camera_id,
+                        analysis_window,
+                        requested_seconds,
+                    )
+                except Exception:  # noqa: BLE001 - fallback is best effort
+                    fallback_sample = None
+                if (
+                    fallback_sample is not None
+                    and fallback_sample.has_audio
+                    and fallback_sample.audio_bytes
+                ):
+                    fallback_span = resolve_audio_span(
+                        window=analysis_window,
+                        media_bounds=media_bounds,
+                        audio_started_at=analysis_window.start,
+                        audio_duration_seconds=fallback_sample.duration_seconds,
+                        requested_duration_seconds=requested_seconds,
+                    )
+                    audio_category, audio_reason = await self._apply_audio_classification(
+                        event.metadata,
+                        audio_bytes=fallback_sample.audio_bytes,
+                        span=fallback_span,
+                        window=analysis_window,
+                        media_bounds=media_bounds,
+                        requested_duration_seconds=requested_seconds,
+                        provenance=event.provenance,
+                        camera_id=event.camera_id,
+                    )
+                    source = "continuous_segment"
+                    classification = event.metadata.get("audio_classification")
+                    label = (
+                        classification.get("label") if isinstance(classification, dict) else None
+                    )
+
+            if isinstance(classification, dict):
+                classification["source"] = source
+                classification["fallback_attempted"] = fallback_attempted
+                classification["fallback_reason"] = fallback_reason
+            logger.debug(
+                "event_id=%s camera_id=%s source=%s fallback_attempted=%s reason=%s",
+                event.id,
+                event.camera_id,
+                source,
+                fallback_attempted,
+                fallback_reason,
+            )
             if audio_category is not None and self._is_unresolved(event.category):
                 event.category = audio_category
                 event.threat_level = self._evaluate_threat_level(event.category)
@@ -1470,13 +1776,35 @@ class EventProcessingService(EventIngressPort):
             ]
 
         # The persisted clip is the source of truth: never analyse a sampled
-        # frame that lies outside the media that was actually saved.
+        # frame outside the saved media. Keep in-bounds frames as-is; clamp
+        # explicit/clip frames whose timestamp overshot a clamped window back
+        # onto the nearest media edge when the skew is plausible; drop only
+        # genuinely out-of-media frames.
+        # Skew limit for the clamped-window case: tolerate provider/event-clock
+        # skew and window-vs-clip overhang up to 2x clip duration, with a 120s
+        # floor for short clips; anything farther from the saved media edge is
+        # treated as genuinely out-of-media and rejected.
         if media_bounds is not None and effective_timed:
-            effective_timed = [
-                frame
-                for frame in effective_timed
-                if media_bounds.contains(frame.at, tolerance=0.05)
-            ]
+            bounded: list[TimedFrame] = []
+            clamp_skew_floor_seconds = 120.0
+            max_clamp_skew_seconds = max(
+                clamp_skew_floor_seconds, media_bounds.duration_seconds * 2.0
+            )
+            for timed_frame in effective_timed:
+                if media_bounds.contains(timed_frame.at, tolerance=0.05):
+                    bounded.append(timed_frame)
+                    continue
+                clamped_at = media_bounds.clamp_moment(timed_frame.at)
+                moment = (
+                    timed_frame.at.replace(tzinfo=UTC)
+                    if timed_frame.at.tzinfo is None
+                    else timed_frame.at.astimezone(UTC)
+                )
+                distance = abs((moment - clamped_at).total_seconds())
+                if distance <= max_clamp_skew_seconds:
+                    bounded.append(TimedFrame(at=clamped_at, data=timed_frame.data))
+                # else: genuinely out-of-media; drop it.
+            effective_timed = bounded
 
         timed_result: Any = None
         if effective_timed and story_enabled:
@@ -1487,17 +1815,42 @@ class EventProcessingService(EventIngressPort):
                 await self._identity_evidence(frame.data)
                 for frame in effective_timed[:story_frame_limit]
             ]
+            story_threshold = self._story_detector_confidence_threshold(event.camera_id)
+            story_tile = self._story_detector_tile_inference(event.camera_id)
             timed_fn = getattr(detector, "analyze_timed_frames", None)
             if callable(timed_fn):
                 try:
-                    timed_result = timed_fn(
-                        effective_timed,
-                        camera_id=event.camera_id,
-                        pet_classifier=self.pet_classifier,
-                        zone_evaluator=self.zone_evaluator,
-                        entity_matcher=self.entity_matcher,
-                        evidence_by_frame=evidence_by_frame,
-                    )
+                    try:
+                        timed_result = timed_fn(
+                            effective_timed,
+                            camera_id=event.camera_id,
+                            pet_classifier=self.pet_classifier,
+                            zone_evaluator=self.zone_evaluator,
+                            entity_matcher=self.entity_matcher,
+                            evidence_by_frame=evidence_by_frame,
+                            confidence_threshold=story_threshold,
+                            tile_inference=story_tile,
+                        )
+                    except TypeError:
+                        try:
+                            timed_result = timed_fn(
+                                effective_timed,
+                                camera_id=event.camera_id,
+                                pet_classifier=self.pet_classifier,
+                                zone_evaluator=self.zone_evaluator,
+                                entity_matcher=self.entity_matcher,
+                                evidence_by_frame=evidence_by_frame,
+                                confidence_threshold=story_threshold,
+                            )
+                        except TypeError:
+                            timed_result = timed_fn(
+                                effective_timed,
+                                camera_id=event.camera_id,
+                                pet_classifier=self.pet_classifier,
+                                zone_evaluator=self.zone_evaluator,
+                                entity_matcher=self.entity_matcher,
+                                evidence_by_frame=evidence_by_frame,
+                            )
                     if inspect.isawaitable(timed_result):
                         timed_result = await timed_result
                 except Exception as timed_err:  # noqa: BLE001 - story pass is best effort
@@ -1507,6 +1860,23 @@ class EventProcessingService(EventIngressPort):
         observations: list[FrameObservation] = []
         if timed_result is not None:
             observations = list(getattr(timed_result, "observations", []) or [])
+        if observations and event.metrics is not None and not event.metrics.bounding_boxes:
+            best_by_label: dict[str, FrameObservation] = {}
+            for obs in observations:
+                current = best_by_label.get(obs.label)
+                if current is None or obs.confidence > current.confidence:
+                    best_by_label[obs.label] = obs
+            event.metrics.bounding_boxes = [
+                BoundingBox(
+                    label=obs.label,
+                    confidence=obs.confidence,
+                    x_min=obs.bbox[0],
+                    y_min=obs.bbox[1],
+                    x_max=obs.bbox[2],
+                    y_max=obs.bbox[3],
+                )
+                for obs in best_by_label.values()
+            ]
         backend = str(getattr(timed_result, "backend", "unknown") or "unknown")
         frames_analyzed = int(getattr(timed_result, "frames_analyzed", 0) or 0)
         skip_reason: str | None = None
@@ -1649,7 +2019,20 @@ class EventProcessingService(EventIngressPort):
                 elif event.pet_id:
                     event.category = EventCategory.KNOWN_PET
                 elif event.vehicle_id:
-                    event.category = EventCategory.VEHICLE
+                    evidence_threshold = self._evidence_confidence_threshold()
+                    boxes = event.metrics.bounding_boxes if event.metrics else []
+                    if has_qualifying_person(boxes, threshold=evidence_threshold):
+                        self._record_pass2_conflict(
+                            event,
+                            source="entity_matcher",
+                            proposed_category=EventCategory.VEHICLE,
+                            kept_category=event.category,
+                            reason="person_subject_precedence",
+                            person_box_confidence_max=self._person_box_confidence_max(boxes),
+                            threshold=evidence_threshold,
+                        )
+                    else:
+                        event.category = EventCategory.VEHICLE
                 if not self._is_unresolved(event.category):
                     event.threat_level = self._evaluate_threat_level(event.category)
 
@@ -1660,6 +2043,7 @@ class EventProcessingService(EventIngressPort):
             and self._is_unresolved(event.category)
             and not event.matched_entities
         ):
+            evidence_threshold = self._evidence_confidence_threshold()
             key_frames: list[bytes] = []
             if len(frame_samples) <= 3:
                 key_frames = list(frame_samples)
@@ -1687,6 +2071,26 @@ class EventProcessingService(EventIngressPort):
                     if event.provenance is None:
                         event.provenance = []
                     event.provenance.append(vis_prov)
+                if (
+                    vis_cat == EventCategory.VEHICLE
+                    and self._is_unresolved(event.category)
+                    and has_qualifying_person(
+                        event.metrics.bounding_boxes if event.metrics else [],
+                        threshold=evidence_threshold,
+                    )
+                ):
+                    self._record_pass2_conflict(
+                        event,
+                        source="vision_cascade",
+                        proposed_category=EventCategory.VEHICLE,
+                        kept_category=event.category,
+                        reason="person_subject_precedence",
+                        person_box_confidence_max=self._person_box_confidence_max(
+                            event.metrics.bounding_boxes if event.metrics else []
+                        ),
+                        threshold=evidence_threshold,
+                    )
+                    continue
                 if event.metrics is None:
                     event.metrics = DetectionMetrics()
                 if (
@@ -1702,8 +2106,21 @@ class EventProcessingService(EventIngressPort):
                     and self._is_unresolved(event.category)
                 ):
                     event.category = vis_cat
+                    if vis_prov is not None and getattr(vis_prov, "abstain_reason", None):
+                        abstain_reason = vis_prov.abstain_reason
+                        event.metadata["abstain_reason"] = abstain_reason
                     event.threat_level = self._evaluate_threat_level(event.category)
-                    if event.matched_entities:
+                    unverified_fallback = is_unverified_person_fallback(
+                        event.category,
+                        abstain_reason=event.metadata.get("abstain_reason"),
+                        metrics=event.metrics,
+                        metadata=event.metadata,
+                    )
+                    if unverified_fallback:
+                        event.metadata["unverified"] = True
+                        event.metadata["unverified_reason"] = "no_person_signal_no_detections"
+                        event.summary = unverified_motion_summary(event.camera_id)
+                    elif event.matched_entities:
                         event.summary = (
                             f"Detected {', '.join(event.matched_entities)} "
                             f"on camera {event.camera_id}"
@@ -1766,7 +2183,7 @@ class EventProcessingService(EventIngressPort):
             event.summary,
             effective_story_summary,
         )
-        event.metadata["pass2"] = {
+        pass2_payload: dict[str, Any] = {
             "version": STORY_VERSION,
             "analyzed": skip_reason is None,
             "skip_reason": skip_reason,
@@ -1782,6 +2199,32 @@ class EventProcessingService(EventIngressPort):
             "partial": partial,
             "partial_reason": partial_reason,
         }
+        conflicts = event.metadata.get("pass2_conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            pass2_payload["conflicts"] = list(conflicts)
+        event.metadata["pass2"] = pass2_payload
+
+        unverified_fallback = is_unverified_person_fallback(
+            event.category,
+            abstain_reason=event.metadata.get("abstain_reason"),
+            metrics=event.metrics,
+            metadata=event.metadata,
+        )
+        was_unverified_fallback = (
+            event.metadata.get("unverified_reason") == "no_person_signal_no_detections"
+        )
+        if unverified_fallback:
+            event.metadata["unverified"] = True
+            event.metadata["unverified_reason"] = "no_person_signal_no_detections"
+            if "unknown person" in (event.summary or "").lower():
+                event.summary = unverified_motion_summary(event.camera_id)
+        elif was_unverified_fallback and not unverified_fallback:
+            # Person/provider evidence arrived without a category change; clear stale
+            # fallback markers and restore a normal subject-aware summary.
+            event.metadata.pop("unverified", None)
+            event.metadata.pop("unverified_reason", None)
+            if (event.summary or "").startswith(UNVERIFIED_MOTION_SUMMARY_PREFIX):
+                event.summary = self._subject_summary(event)
 
         if event.category == EventCategory.ABSTAINED:
             reason = abstain_reason or "no_classification_signal"

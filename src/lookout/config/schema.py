@@ -1,5 +1,6 @@
 """Pydantic configuration schemas with strict cross-field validation."""
 
+import logging
 from typing import Any, Literal, Self
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -13,6 +14,8 @@ from lookout.domain.acoustic import (
 )
 from lookout.domain.local_detection import DetectionMode
 from lookout.domain.models import EventCategory, ThreatLevel
+
+logger = logging.getLogger(__name__)
 
 RING_CONTINUOUS_UNSUPPORTED_REASON = (
     "Ring continuous recording is unsupported: Ring live bridge sessions "
@@ -45,6 +48,64 @@ class ResidentConfig(BaseModel):
         self.enrolled_faces = list(value or [])
 
 
+class EntityPhotoReferenceConfig(BaseModel):
+    """Structured reference photo metadata for a pet/vehicle entity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(..., description="Reference photo path or media URI")
+    camera_id: str | None = Field(
+        default=None, description="Camera this reference is scoped to (None = global)"
+    )
+    kind: Literal["color", "ir", "night", "unknown"] = Field(
+        default="unknown", description="Reference illumination/domain kind"
+    )
+
+    @field_validator("path")
+    @classmethod
+    def _strip_path(cls, value: str) -> str:
+        stripped = str(value).strip()
+        if not stripped:
+            raise ValueError("reference photo path must not be blank")
+        return stripped
+
+    @field_validator("camera_id", mode="before")
+    @classmethod
+    def _normalize_camera_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        stripped = str(value).strip()
+        return stripped or None
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _normalize_kind(cls, value: Any) -> str:
+        kind = str(value or "unknown").strip().lower()
+        if kind not in {"color", "ir", "night", "unknown"}:
+            return "unknown"
+        return kind
+
+
+def _normalize_photo_refs(
+    value: list[str | EntityPhotoReferenceConfig | dict[str, Any]] | None,
+) -> list[str | EntityPhotoReferenceConfig]:
+    normalized: list[str | EntityPhotoReferenceConfig] = []
+    for item in value or []:
+        if isinstance(item, EntityPhotoReferenceConfig):
+            normalized.append(item)
+        elif isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                normalized.append(stripped)
+        elif isinstance(item, dict):
+            normalized.append(EntityPhotoReferenceConfig.model_validate(item))
+        else:
+            stripped = str(item).strip()
+            if stripped:
+                normalized.append(stripped)
+    return normalized
+
+
 class PetConfig(BaseModel):
     """Configuration for an enrolled household pet."""
 
@@ -55,17 +116,28 @@ class PetConfig(BaseModel):
     species: str = Field(default="dog", description="Animal species (e.g., dog, cat)")
     breed: str | None = Field(default=None, description="Animal breed")
     color: str | None = Field(default=None, description="Coat color")
-    enrolled_photos: list[str] = Field(default_factory=list, description="List of reference photos")
+    enrolled_photos: list[str | EntityPhotoReferenceConfig] = Field(
+        default_factory=list, description="List of reference photos"
+    )
     emoji: str = Field(default="🐶", description="Display emoji for this catalog entity")
 
+    @field_validator("enrolled_photos", mode="before")
+    @classmethod
+    def _normalize_enrolled_photos(cls, value: Any) -> list[str | EntityPhotoReferenceConfig]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return _normalize_photo_refs(value)
+        return _normalize_photo_refs(list(value))
+
     @property
-    def enrolled_faces(self) -> list[str]:
+    def enrolled_faces(self) -> list[str | EntityPhotoReferenceConfig]:
         """Compatibility alias: pets use the canonical photo list."""
         return self.enrolled_photos
 
     @enrolled_faces.setter
-    def enrolled_faces(self, value: list[str]) -> None:
-        self.enrolled_photos = list(value or [])
+    def enrolled_faces(self, value: list[str | EntityPhotoReferenceConfig]) -> None:
+        self.enrolled_photos = _normalize_photo_refs(list(value or []))
 
 
 class VehicleConfig(BaseModel):
@@ -79,19 +151,28 @@ class VehicleConfig(BaseModel):
     model: str | None = Field(default=None, description="Vehicle model (e.g. Corolla)")
     color: str | None = Field(default=None, description="Vehicle color (e.g. silver)")
     license_plate: str | None = Field(default=None, description="License plate number")
-    enrolled_photos: list[str] = Field(
+    enrolled_photos: list[str | EntityPhotoReferenceConfig] = Field(
         default_factory=list, description="List of reference photo paths or filenames"
     )
     emoji: str = Field(default="🚗", description="Display emoji for this catalog entity")
 
+    @field_validator("enrolled_photos", mode="before")
+    @classmethod
+    def _normalize_enrolled_photos(cls, value: Any) -> list[str | EntityPhotoReferenceConfig]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return _normalize_photo_refs(value)
+        return _normalize_photo_refs(list(value))
+
     @property
-    def enrolled_faces(self) -> list[str]:
+    def enrolled_faces(self) -> list[str | EntityPhotoReferenceConfig]:
         """Compatibility alias: vehicles use the canonical photo list."""
         return self.enrolled_photos
 
     @enrolled_faces.setter
-    def enrolled_faces(self, value: list[str]) -> None:
-        self.enrolled_photos = list(value or [])
+    def enrolled_faces(self, value: list[str | EntityPhotoReferenceConfig]) -> None:
+        self.enrolled_photos = _normalize_photo_refs(list(value or []))
 
 
 class PolygonZoneConfig(BaseModel):
@@ -152,6 +233,32 @@ class LightMLConfig(BaseModel):
     ] = Field(
         default="auto",
         description="onnxruntime execution provider; auto prefers NPU/GPU providers then CPU",
+    )
+    tile_inference: bool = Field(
+        default=False,
+        description=(
+            "Run tiled inference (NxN overlapping crops plus optional full-frame pass) to "
+            "improve small/distant-subject recall. Opt-in; disabled preserves single-pass behavior."
+        ),
+    )
+    tile_grid: int = Field(
+        default=2,
+        ge=2,
+        le=3,
+        description="NxN tile grid when tile_inference is enabled (bounded: 4-9 tiles).",
+    )
+    tile_overlap: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=0.45,
+        description="Fractional overlap between adjacent tiles when tile_inference is enabled.",
+    )
+    tile_full_frame: bool = Field(
+        default=True,
+        description=(
+            "When tile_inference is enabled, also run one full-frame pass to avoid regressing "
+            "large/centered subjects."
+        ),
     )
 
 
@@ -499,6 +606,23 @@ class CameraConfig(BaseModel):
         default=True,
         description="Whether local candidates run AI classification or are stored unclassified",
     )
+    light_ml_confidence_threshold: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Optional per-camera Light ML detector confidence floor override for Pass 2 "
+            "story admission (None inherits light_ml.confidence_threshold). Use for "
+            "night/IR cameras where the global floor discards low-contrast boxes."
+        ),
+    )
+    light_ml_tile_inference: bool | None = Field(
+        default=None,
+        description=(
+            "Optional per-camera tiled-inference override (None inherits light_ml.tile_inference). "
+            "Enable to improve small/distant-subject recall on high-resolution cameras."
+        ),
+    )
     motion_tag_enabled: bool | None = Field(
         default=None,
         description=(
@@ -800,6 +924,9 @@ class TranscodeConfig(BaseModel):
     temp_dir: str = Field(
         default="/dev/shm", description="Temporary scratch directory for transcoding"
     )
+    gif_enabled: bool = Field(
+        default=True, description="Generate animated GIF previews for event clips"
+    )
     gif_fps: int = Field(default=6, ge=1, description="Frame rate for preview GIF generation")
     gif_width: int = Field(
         default=320, ge=16, description="Pixel width for preview GIF downscaling"
@@ -854,7 +981,7 @@ class NotificationTargetConfig(BaseModel):
         raise ValueError(f"Cannot parse threat level from {v}")
 
 
-NOTIFICATION_EVENT_TYPES = ("motion", "sound", "person", "ding")
+NOTIFICATION_EVENT_TYPES = ("motion", "sound", "person", "ding", "pet_vocalization")
 
 _TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
 
@@ -908,6 +1035,15 @@ class NotificationControlsConfig(BaseModel):
         ge=0.0,
         le=1.0,
         description="Minimum detection confidence required to push (0 = no gate)",
+    )
+    pet_vocalization_min_confidence: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum audio confidence required to notify for benign pet vocalizations "
+            "(dog bark/whimper/meow). Separate from acoustic-anomaly sound notifications."
+        ),
     )
 
     @field_validator("timezone")
@@ -1083,6 +1219,12 @@ class CascadeConfig(BaseModel):
             raise ValueError(
                 "fallback_category must be 'abstained' or 'unknown_visitor': "
                 "a neutral fallback must never claim a false positive"
+            )
+        if value is EventCategory.UNKNOWN_VISITOR:
+            logger.warning(
+                "cascade.fallback_category=unknown_visitor is aggressive: no-detection motion "
+                "without a person signal will be recorded as unverified motion (not a confirmed "
+                "person), while detections with person evidence still resolve normally"
             )
         return value
 
@@ -1477,6 +1619,30 @@ class LookoutConfig(BaseModel):
                     raise ValueError(
                         f"Resident '{resident.id}' references undefined "
                         f"notification target '{target}'"
+                    )
+
+        # 6. Story/Light ML threshold mismatch (issue #318): warn, do not reject.
+        if self.story and self.light_ml:
+            story_floor = float(self.story.min_track_confidence)
+            global_floor = float(self.light_ml.confidence_threshold)
+            if global_floor > story_floor:
+                logger.warning(
+                    "light_ml.confidence_threshold (%.3f) is above story.min_track_confidence "
+                    "(%.3f); Pass 2 clamps detector admission to min(detector, story) so "
+                    "story-floor boxes are not discarded (issue #318).",
+                    global_floor,
+                    story_floor,
+                )
+            for camera in self.cameras:
+                override = camera.light_ml_confidence_threshold
+                if override is not None and float(override) > story_floor:
+                    logger.warning(
+                        "Camera '%s' light_ml_confidence_threshold (%.3f) is above "
+                        "story.min_track_confidence (%.3f); Pass 2 clamps detector admission "
+                        "to min(detector, story) for this camera (issue #318).",
+                        camera.id,
+                        float(override),
+                        story_floor,
                     )
 
         return self

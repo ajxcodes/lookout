@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 _MEDIA_PREFIX = "/media/"
 
@@ -165,7 +166,7 @@ def media_path_candidates(uri: str | None, base_path: str | Path) -> list[Path]:
 
 
 def resolve_entity_reference(
-    media_root: str | Path, entity_id: str, reference: str | None
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
 ) -> Path | None:
     """Map one stored entity reference to its filesystem path.
 
@@ -177,6 +178,10 @@ def resolve_entity_reference(
     """
     if not reference:
         return None
+    if isinstance(reference, dict):
+        reference = reference.get("path")
+        if not reference:
+            return None
     raw = str(reference).split("?", 1)[0].split("#", 1)[0].strip()
     if not raw:
         return None
@@ -195,7 +200,7 @@ def resolve_entity_reference(
 
 
 def reference_media_url(
-    media_root: str | Path, entity_id: str, reference: str | None
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
 ) -> str | None:
     """Return the servable ``/media/...`` URL for a reference inside the media root.
 

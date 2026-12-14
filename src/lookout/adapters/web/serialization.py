@@ -70,7 +70,7 @@ def serialize_provenance(prov: InferenceProvenance) -> dict[str, Any]:
 def serialize_event(event: CameraEvent) -> dict[str, Any]:
     """Serialize CameraEvent aggregate root to JSON-compatible dictionary."""
     media_uri = event.media_uri
-    snapshot_uri = event.snapshot_uri or f"/media/{event.camera_id}/{event.id}.jpg"
+    snapshot_uri = event.snapshot_uri or None
     raw_metadata = event.metadata if isinstance(event.metadata, dict) else {}
     # The explanation is the only identity-decision surface; the raw stored key
     # never leaks into the serialized metadata.
@@ -79,6 +79,8 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         if "identity_match" in raw_metadata
         else raw_metadata
     )
+    gif_meta = metadata.get("gif_uri")
+    gif_url = event.gif_url or (gif_meta if isinstance(gif_meta, str) and gif_meta else None)
 
     return {
         "id": event.id,
@@ -95,6 +97,7 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "clip_url": media_uri,
         "snapshot_uri": snapshot_uri,
         "snapshot_url": snapshot_uri,
+        "gif_url": gif_url,
         "metadata": metadata,
         "match_explanation": public_payload(raw_metadata.get("identity_match")),
         "audio": event.metadata.get("audio_classification"),
