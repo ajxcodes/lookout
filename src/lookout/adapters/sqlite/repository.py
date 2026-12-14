@@ -308,6 +308,9 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
         logger.warning("Unknown stored event category %r; using ABSTAINED", raw_category)
         category = EventCategory.ABSTAINED
 
+    gif_uri = metadata.get("gif_uri")
+    gif_url = gif_uri if isinstance(gif_uri, str) and gif_uri else None
+
     return CameraEvent(
         id=row["id"],
         camera_id=row["camera_id"],
@@ -321,6 +324,7 @@ def _row_to_event(row: sqlite3.Row) -> CameraEvent:
         pet_id=row["pet_id"],
         media_uri=row["media_uri"],
         snapshot_uri=row["snapshot_uri"],
+        gif_url=gif_url,
         metadata=metadata,
         zone_id=zone_id,
         vehicle_id=vehicle_id,
@@ -1038,6 +1042,7 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
         event_id: str,
         new_media_uri: str | None,
         new_snapshot_uri: str | None = None,
+        new_gif_uri: str | None = None,
         new_tier: str = "archive",
     ) -> bool:
         """Update media URIs and record new storage tier in event metadata."""
@@ -1053,6 +1058,8 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
                 return False
             meta = json.loads(row["metadata_json"] or "{}")
             meta["storage_tier"] = new_tier
+            if new_gif_uri is not None:
+                meta["gif_uri"] = new_gif_uri
 
             med_uri = new_media_uri if new_media_uri is not None else row["media_uri"]
             snap_uri = new_snapshot_uri if new_snapshot_uri is not None else row["snapshot_uri"]
@@ -1089,6 +1096,7 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
                 return False
             meta = json.loads(row["metadata_json"] or "{}")
             meta["media_purged"] = True
+            meta.pop("gif_uri", None)
             if tombstone_metadata:
                 meta.update(tombstone_metadata)
 
@@ -1140,7 +1148,11 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
 
         def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             cursor = conn.cursor()
-            conditions: list[str] = ["(media_uri IS NOT NULL OR snapshot_uri IS NOT NULL)"]
+            conditions: list[str] = [
+                "(media_uri IS NOT NULL OR snapshot_uri IS NOT NULL "
+                "OR (json_extract(metadata_json, '$.gif_uri') IS NOT NULL "
+                "AND json_extract(metadata_json, '$.gif_uri') != ''))"
+            ]
             params: list[Any] = []
 
             if tier == "archive":

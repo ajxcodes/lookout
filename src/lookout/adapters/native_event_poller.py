@@ -29,6 +29,8 @@ _DEFAULT_EVENT_PUT_TIMEOUT_SECONDS = 30.0
 _DEFAULT_RING_HISTORY_LIMIT = 200
 _DEFAULT_WYZE_PAGE_LIMIT = 20
 _DEFAULT_WYZE_MAX_PAGES = 8
+_MAX_GIF_BYTES = 2_000_000
+_GIF_GENERATION_TIMEOUT_SECONDS = 30.0
 
 # Live-view / on-demand sessions are not events. They must never reach snapshot
 # capture, ingest, or clip recording, regardless of which adapter returned them.
@@ -956,6 +958,105 @@ class NativeEventPoller:
                     tmp.unlink()
             return None
 
+    async def _generate_event_gif(
+        self,
+        *,
+        clip_path: Path,
+        events_dir: Path,
+        name_stem: str,
+    ) -> str | None:
+        """Generate an animated GIF preview for a saved MP4 clip.
+
+        Returns the media URI on success, or None when generation is skipped/failed.
+        Never raises; cleans up temp files on all failure paths.
+        """
+        tmp_path = events_dir / f".{name_stem}.gif.tmp"
+        final_path = events_dir / f"{name_stem}.gif"
+        try:
+            transcode = getattr(getattr(self, "config", None), "transcode", None)
+            if transcode is None or not bool(getattr(transcode, "gif_enabled", True)):
+                return None
+
+            transcoder = getattr(self, "transcoder", None)
+            generate = getattr(transcoder, "generate_preview_gif", None)
+            if transcoder is None or not callable(generate):
+                return None
+
+            if not clip_path.exists() or not clip_path.is_file():
+                return None
+            try:
+                if clip_path.stat().st_size <= 0:
+                    return None
+            except OSError:
+                return None
+
+            gif_duration = float(getattr(transcode, "gif_duration", 2.5))
+            duration = gif_duration
+            probe = getattr(self, "clip_duration_probe", None)
+            if probe is not None:
+                try:
+                    probed = probe(str(clip_path))
+                except Exception:
+                    probed = None
+                if probed is not None and float(probed) > 0:
+                    probed_f = float(probed)
+                    if probed_f < 0.5:
+                        return None
+                    duration = min(gif_duration, probed_f)
+
+            fps = int(getattr(transcode, "gif_fps", 6))
+            width = int(getattr(transcode, "gif_width", 320))
+
+            try:
+                await asyncio.wait_for(
+                    generate(
+                        str(clip_path),
+                        output_path=str(tmp_path),
+                        duration_seconds=duration,
+                        fps=fps,
+                        width=width,
+                    ),
+                    timeout=_GIF_GENERATION_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 - preview generation is best-effort
+                logger.warning(
+                    "GIF preview generation failed for %s (%s): %s",
+                    name_stem,
+                    clip_path.name,
+                    redact_error(exc),
+                )
+                with contextlib.suppress(OSError):
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                with contextlib.suppress(OSError):
+                    if final_path.exists() and final_path.stat().st_size == 0:
+                        final_path.unlink()
+                return None
+
+            if not tmp_path.exists() or not tmp_path.is_file():
+                return None
+            try:
+                size = tmp_path.stat().st_size
+            except OSError:
+                size = 0
+            if size <= 0 or size > _MAX_GIF_BYTES:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                return None
+
+            os.replace(tmp_path, final_path)
+            return f"/media/events/{final_path.name}"
+        except Exception as exc:  # noqa: BLE001 - must never block clip ingest
+            logger.warning(
+                "GIF preview generation skipped for %s: %s",
+                name_stem,
+                redact_error(exc),
+            )
+            with contextlib.suppress(OSError):
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            return None
+
     async def _record_clip_background(
         self, camera_id: str, provider: str, event: Any, duration: float = 10.0
     ) -> None:
@@ -1007,6 +1108,7 @@ class NativeEventPoller:
             clip_path.write_bytes(clip_bytes)
 
             media_uri = f"/media/events/{name}"
+            gif_uri: str | None = None
             if suffix == ".mp4":
                 if isinstance(event, dict):
                     event["media_uri"] = media_uri
@@ -1020,11 +1122,30 @@ class NativeEventPoller:
                     )
                     if poster_uri:
                         self._set_event_snapshot_uri(event, poster_uri)
+                if clip_path.exists() and clip_path.stat().st_size > 0:
+                    gif_uri = await self._generate_event_gif(
+                        clip_path=clip_path,
+                        events_dir=events_dir,
+                        name_stem=f"{camera_id}_{stored_id}",
+                    )
             else:
                 if isinstance(event, dict):
                     event["snapshot_uri"] = media_uri
                 else:
                     event.snapshot_uri = media_uri
+
+            if gif_uri:
+                if isinstance(event, dict):
+                    event["gif_url"] = gif_uri
+                    meta = event.setdefault("metadata", {})
+                    if isinstance(meta, dict):
+                        meta["gif_uri"] = gif_uri
+                else:
+                    event.gif_url = gif_uri
+                    if isinstance(getattr(event, "metadata", None), dict):
+                        event.metadata["gif_uri"] = gif_uri
+                    else:
+                        event.metadata = {"gif_uri": gif_uri}
 
             self._attach_clip_context(
                 event,
