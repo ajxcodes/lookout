@@ -333,3 +333,64 @@ async def test_ntfy_prefers_gif_attachment_and_falls_back_to_snapshot() -> None:
     assert ok2 is True
     assert captured2.get("attach") == "https://example.local/media/events/front_evt2.jpg"
     assert str(captured2.get("filename", "")).endswith(".jpg")
+
+
+@pytest.mark.asyncio
+async def test_ntfy_attachment_precedence_gif_then_snapshot_then_clip() -> None:
+    """TR-335-4: ntfy prefers GIF, then JPEG snapshot, then MP4 clip."""
+
+    class FakeResponse:
+        status_code = 200
+        text = "ok"
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def make_client(captured: dict[str, str]) -> MagicMock:
+        async def fake_post(
+            url: str,
+            *,
+            content: bytes | str = b"",
+            headers: dict[str, str] | None = None,
+            **kwargs: object,
+        ) -> FakeResponse:
+            if headers:
+                captured.clear()
+                captured.update({k.lower(): str(v) for k, v in headers.items()})
+            return FakeResponse()
+
+        mock_client = MagicMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(side_effect=fake_post)
+        return mock_client
+
+    cases = [
+        ("gif", "/media/events/e.gif", "/media/events/e.jpg", "/media/events/e.mp4", ".gif"),
+        ("snap", None, "/media/events/e.jpg", "/media/events/e.mp4", ".jpg"),
+        ("clip", None, None, "/media/events/e.mp4", ".mp4"),
+    ]
+    for name, gif, snapshot, media, suffix in cases:
+        dispatcher = NtfyDispatcher(
+            topic="lookout-test",
+            server="https://ntfy.sh",
+            media_base_url="https://example.local",
+        )
+        event = CameraEvent(
+            id=f"evt-ntfy-{name}",
+            camera_id="front",
+            timestamp=datetime.now(UTC),
+            category=EventCategory.UNKNOWN_VISITOR,
+            threat_level=ThreatLevel.MEDIUM,
+            summary="visitor",
+            media_uri=media,
+            snapshot_uri=snapshot,
+            metadata={"gif_uri": gif} if gif else {},
+            gif_url=gif,
+        )
+        captured: dict[str, str] = {}
+        with patch("httpx.AsyncClient", return_value=make_client(captured)):
+            ok = await dispatcher.send_notification(event=event, target="default")
+        assert ok is True
+        assert str(captured.get("attach", "")).endswith(suffix), (name, captured)
+        assert str(captured.get("filename", "")).endswith(suffix), (name, captured)

@@ -334,6 +334,8 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
             filter_str,
             "-threads",
             str(self.config.max_threads),
+            "-f",
+            "gif",
             output_path,
         ]
         code, _, stderr = await self._run_command(cmd)
