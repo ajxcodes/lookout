@@ -652,6 +652,8 @@ def _build_continuous_recorder(app: FastAPI, config: Any, media_dir: Path) -> An
 
 def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
     """Build the native event poller from the app-state dependencies."""
+    from lookout.adapters.ffmpeg import FFmpegTranscoderAdapter
+
     config = getattr(app.state, "config", None)
     native_settings = getattr(app.state, "native_settings", None) or NativeConfig()
     runtime_health_config = (
@@ -684,6 +686,7 @@ def build_native_event_poller(app: FastAPI) -> NativeEventPoller:
         clip_frame_extractor=lambda path, count: extractor.extract(path, count=count),
         clip_duration_probe=lambda path: extractor.probe_duration(path),
         story_frames_per_clip=frames_per_clip,
+        transcoder=FFmpegTranscoderAdapter(config=transcode),
         interval=getattr(
             native_settings,
             "poll_interval_seconds",

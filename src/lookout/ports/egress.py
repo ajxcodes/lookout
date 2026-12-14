@@ -368,6 +368,16 @@ class MediaTranscoderPort(Protocol):
         """Normalize or remux video into standard faststart MP4; returns output path."""
         ...
 
+    async def extract_frame(
+        self,
+        input_path: str,
+        output_path: str,
+        *,
+        seek_seconds: float = 0.5,
+    ) -> str:
+        """Extract a single JPEG frame near seek_seconds; returns output path."""
+        ...
+
     async def generate_preview_gif(
         self,
         input_path: str,
