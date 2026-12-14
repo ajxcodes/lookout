@@ -1827,7 +1827,7 @@ def create_app(
                 try:
                     # Dispatch in-place notification update via X-Sequence-ID
                     target = active_event_service.notification_target or "default"
-                    message = f"[{updated.threat_level.name}] {updated.summary}"
+                    message = active_event_service.build_notification_message(updated)
                     delivered = await active_event_service.notification.send_notification(
                         event=updated, target=target, message=message
                     )

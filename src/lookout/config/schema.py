@@ -900,7 +900,7 @@ class NotificationTargetConfig(BaseModel):
         raise ValueError(f"Cannot parse threat level from {v}")
 
 
-NOTIFICATION_EVENT_TYPES = ("motion", "sound", "person", "ding")
+NOTIFICATION_EVENT_TYPES = ("motion", "sound", "person", "ding", "pet_vocalization")
 
 _TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
 
@@ -954,6 +954,15 @@ class NotificationControlsConfig(BaseModel):
         ge=0.0,
         le=1.0,
         description="Minimum detection confidence required to push (0 = no gate)",
+    )
+    pet_vocalization_min_confidence: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum audio confidence required to notify for benign pet vocalizations "
+            "(dog bark/whimper/meow). Separate from acoustic-anomaly sound notifications."
+        ),
     )
 
     @field_validator("timezone")

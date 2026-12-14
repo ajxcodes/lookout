@@ -1205,6 +1205,25 @@ class EventProcessingService(EventIngressPort):
         if event.category == EventCategory.ACOUSTIC_ANOMALY:
             types.add("sound")
 
+        audio = meta.get("audio_classification")
+        if isinstance(audio, dict) and audio.get("pet_vocalization") is True:
+            notifications = getattr(self.config, "notifications", None)
+            threshold_raw = (
+                getattr(notifications, "pet_vocalization_min_confidence", 0.5)
+                if notifications is not None
+                else 0.5
+            )
+            try:
+                threshold = float(threshold_raw)
+            except (TypeError, ValueError):
+                threshold = 0.5
+            try:
+                confidence = float(audio.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if confidence >= threshold:
+                types.add("pet_vocalization")
+
         if (
             detection_type == "person"
             or "person" in ai_tags
@@ -1302,6 +1321,31 @@ class EventProcessingService(EventIngressPort):
 
         return True
 
+    def build_notification_message(self, event: CameraEvent) -> str:
+        """Build a notification message; include pet-vocalization label/confidence when present."""
+        message = f"[{event.threat_level.name}] {event.summary}"
+        meta = event.metadata if isinstance(event.metadata, dict) else {}
+        audio = meta.get("audio_classification")
+        if not isinstance(audio, dict) or not audio.get("pet_vocalization"):
+            return message
+        label = audio.get("label")
+        label_text = str(label).strip() if label is not None else ""
+        confidence = audio.get("confidence")
+        detail_parts: list[str] = []
+        if label_text:
+            detail_parts.append(label_text)
+        if confidence is not None:
+            try:
+                pct = round(float(confidence) * 100)
+                detail_parts.append(f"{pct}%")
+            except (TypeError, ValueError):
+                pass
+        if not detail_parts:
+            return message
+        if len(detail_parts) == 2:
+            return f"{message} (Label: {detail_parts[0]}, {detail_parts[1]})"
+        return f"{message} (Label: {detail_parts[0]})"
+
     async def process_event(self, event: CameraEvent) -> CameraEvent:
         """Persist event to repository and dispatch notification if threshold met."""
         await self.repository.save(event)
@@ -1310,7 +1354,7 @@ class EventProcessingService(EventIngressPort):
             delivered = await self.notification.send_notification(
                 event=event,
                 target=self.notification_target,
-                message=f"[{event.threat_level.name}] {event.summary}",
+                message=self.build_notification_message(event),
             )
             if delivered is False:
                 logger.debug("Notification for event %s was not delivered", event.id)
