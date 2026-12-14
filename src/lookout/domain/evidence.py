@@ -45,6 +45,49 @@ def _abstain_reason_for(metadata: object) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
+def has_provider_person_signal(metadata: object) -> bool:
+    """Return True when provider metadata carries an explicit person signal.
+
+    Only explicit person evidence counts: a ``person`` tag in ``ai_tags`` or a
+    ``detection_type`` of ``person``. Generic motion/sound metadata is not a
+    person signal.
+    """
+    if not isinstance(metadata, dict):
+        return False
+    detection_type = metadata.get("detection_type")
+    if isinstance(detection_type, str) and detection_type.strip().lower() == "person":
+        return True
+    ai_tags = metadata.get("ai_tags")
+    if isinstance(ai_tags, list):
+        for tag in ai_tags:
+            if isinstance(tag, str) and tag.strip().lower() == "person":
+                return True
+    return False
+
+
+def is_unverified_person_fallback(
+    category: EventCategory,
+    *,
+    abstain_reason: str | None,
+    metrics: DetectionMetrics | None,
+    metadata: object = None,
+) -> bool:
+    """Return True for a fallback-promoted unknown visitor with no person evidence.
+
+    This captures the no-detection/unmapped local-edge fallback that was promoted
+    to ``UNKNOWN_VISITOR`` by operator config but carries no object evidence and no
+    provider person signal. Real person detections are excluded because they have
+    a person box or an explicit provider person signal.
+    """
+    if category is not EventCategory.UNKNOWN_VISITOR:
+        return False
+    if abstain_reason not in NO_EVIDENCE_ABSTAIN_REASONS:
+        return False
+    if has_object_evidence(metrics):
+        return False
+    return not has_provider_person_signal(metadata)
+
+
 def is_no_evidence_vision_result(
     category: EventCategory,
     metrics: DetectionMetrics | None,

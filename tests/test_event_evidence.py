@@ -10,6 +10,7 @@ from lookout.domain.evidence import (
     AI_DISABLED_ABSTAIN_REASON,
     NO_EVIDENCE_ABSTAIN_REASONS,
     is_no_evidence_classification,
+    is_unverified_person_fallback,
     should_persist_local_candidate,
 )
 from lookout.domain.models import (
@@ -96,3 +97,43 @@ def test_is_ignored_event_matches_the_ignored_chip() -> None:
     assert is_ignored_event(events[0]) is True
     for event in events[1:]:
         assert is_ignored_event(event) is False
+
+
+def test_is_unverified_person_fallback_requires_no_person_signal() -> None:
+    """TR-1: only no-evidence unknown-visitor fallbacks with no person signal qualify."""
+    empty = DetectionMetrics(confidence=0.5, bounding_boxes=[])
+    assert is_unverified_person_fallback(
+        EventCategory.UNKNOWN_VISITOR,
+        abstain_reason="no_detections",
+        metrics=empty,
+        metadata={},
+    )
+
+    # Provider person tag is an explicit person signal.
+    assert not is_unverified_person_fallback(
+        EventCategory.UNKNOWN_VISITOR,
+        abstain_reason="no_detections",
+        metrics=empty,
+        metadata={"ai_tags": ["person"]},
+    )
+    # Local person/object box is evidence.
+    assert not is_unverified_person_fallback(
+        EventCategory.UNKNOWN_VISITOR,
+        abstain_reason="no_detections",
+        metrics=DetectionMetrics(confidence=0.9, bounding_boxes=[_box()]),
+        metadata={},
+    )
+    # Non no-evidence reason does not qualify.
+    assert not is_unverified_person_fallback(
+        EventCategory.UNKNOWN_VISITOR,
+        abstain_reason="no_classification_signal",
+        metrics=empty,
+        metadata={},
+    )
+    # ABSTAINED is the default no-detection path, not an unverified person fallback.
+    assert not is_unverified_person_fallback(
+        EventCategory.ABSTAINED,
+        abstain_reason="no_detections",
+        metrics=empty,
+        metadata={},
+    )

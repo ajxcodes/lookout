@@ -13,6 +13,20 @@ from typing import Any
 from lookout.domain.models import EventCategory
 
 PET_ELIMINATION_TEXT = "Pet elimination detected"
+UNVERIFIED_MOTION_SUMMARY_PREFIX = "Unverified motion"
+
+
+def unverified_motion_summary(camera_id: str) -> str:
+    """Return a non-person-asserting summary for an unverified motion fallback.
+
+    The summary must not assert a detected or identified person; it marks the
+    event as provider-reported motion that lacked person evidence.
+    """
+    return (
+        f"{UNVERIFIED_MOTION_SUMMARY_PREFIX} on camera {camera_id} "
+        "(provider alert, no person detected)"
+    )
+
 
 # Detection labels classify catalog evidence without consulting entity names.
 _LABEL_TYPES: dict[str, str] = {

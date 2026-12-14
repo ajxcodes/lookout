@@ -564,3 +564,20 @@ def test_go2rtc_rtsp_fallback_default_is_documented() -> None:
     assert Go2RtcConfig().native_rtsp_port_auto_fallback is True
     example = load_config(Path(__file__).parent.parent / "config.example.yaml").go2rtc
     assert example.native_rtsp_port_auto_fallback is True
+
+
+def test_cascade_unknown_visitor_fallback_warns_but_remains_valid(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TR-5: aggressive fallback remains valid but warns about unverified motion."""
+    default = CascadeConfig()
+    assert default.fallback_category == EventCategory.ABSTAINED
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="lookout.config.schema"):
+        config = CascadeConfig(fallback_category=EventCategory.UNKNOWN_VISITOR)
+    assert config.fallback_category == EventCategory.UNKNOWN_VISITOR
+    assert any(
+        "unverified" in record.message.lower() and "person signal" in record.message.lower()
+        for record in caplog.records
+    )

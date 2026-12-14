@@ -22,12 +22,14 @@ from lookout.domain.audio import (
     wav_duration_seconds,
 )
 from lookout.domain.copy import (
+    UNVERIFIED_MOTION_SUMMARY_PREFIX,
     describe_pet_elimination,
     event_subject_names,
     neutral_subject_phrase_for_category,
     pet_name_for_event,
     resolve_zone_name,
     unknown_subject_phrase,
+    unverified_motion_summary,
 )
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
@@ -35,6 +37,7 @@ from lookout.domain.evidence import (
     has_qualifying_person,
     is_no_evidence_classification,
     is_no_evidence_vision_result,
+    is_unverified_person_fallback,
     qualifying_label_boxes,
 )
 from lookout.domain.frame_window import (
@@ -194,6 +197,27 @@ class EventProcessingService(EventIngressPort):
     def _is_unresolved(category: EventCategory) -> bool:
         """True only while a category has not been resolved by a trusted signal."""
         return category in (EventCategory.ABSTAINED, EventCategory.UNKNOWN_VISITOR)
+
+    @staticmethod
+    def _subject_summary(event: CameraEvent | SimpleNamespace) -> str:
+        """Build a normal subject-aware summary (no unverified/no-person-claim fallback)."""
+        camera_id = event.camera_id
+        category = event.category
+        boxes = event.metrics.bounding_boxes if event.metrics is not None else []
+        matched_entities = list(getattr(event, "matched_entities", None) or [])
+        subject_names = event_subject_names(boxes, category)
+        subject_phrase = unknown_subject_phrase(boxes, category)
+        if subject_names:
+            subject = ", ".join(subject_names)
+        elif subject_phrase is not None:
+            subject = subject_phrase
+        elif matched_entities:
+            subject = ", ".join(matched_entities)
+        else:
+            subject = neutral_subject_phrase_for_category(category) or category.value.replace(
+                "_", " "
+            )
+        return f"Detected {subject} on camera {camera_id}"
 
     @staticmethod
     def _person_box_confidence_max(boxes: list[BoundingBox] | None) -> float:
@@ -1087,6 +1111,18 @@ class EventProcessingService(EventIngressPort):
             ):
                 abstain_reason = "sound_trigger_without_confident_audio"
 
+            unverified_fallback = is_unverified_person_fallback(
+                category,
+                abstain_reason=abstain_reason,
+                metrics=metrics,
+                metadata=metadata,
+            )
+            if unverified_fallback:
+                metadata["unverified"] = True
+                metadata["unverified_reason"] = "no_person_signal_no_detections"
+                if abstain_reason is not None:
+                    metadata["abstain_reason"] = abstain_reason
+
             threat_level = self._evaluate_threat_level(category)
 
             # Targeted summary generation
@@ -1110,6 +1146,8 @@ class EventProcessingService(EventIngressPort):
                 summary = describe_pet_elimination(pet_display_name, zone_name)
             elif category == EventCategory.ABSTAINED:
                 summary = f"Unclassified activity on camera {camera_id}"
+            elif unverified_fallback:
+                summary = unverified_motion_summary(camera_id)
             else:
                 subject_names = event_subject_names(metrics.bounding_boxes, category)
                 subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
@@ -2049,8 +2087,21 @@ class EventProcessingService(EventIngressPort):
                     and self._is_unresolved(event.category)
                 ):
                     event.category = vis_cat
+                    if vis_prov is not None and getattr(vis_prov, "abstain_reason", None):
+                        abstain_reason = vis_prov.abstain_reason
+                        event.metadata["abstain_reason"] = abstain_reason
                     event.threat_level = self._evaluate_threat_level(event.category)
-                    if event.matched_entities:
+                    unverified_fallback = is_unverified_person_fallback(
+                        event.category,
+                        abstain_reason=event.metadata.get("abstain_reason"),
+                        metrics=event.metrics,
+                        metadata=event.metadata,
+                    )
+                    if unverified_fallback:
+                        event.metadata["unverified"] = True
+                        event.metadata["unverified_reason"] = "no_person_signal_no_detections"
+                        event.summary = unverified_motion_summary(event.camera_id)
+                    elif event.matched_entities:
                         event.summary = (
                             f"Detected {', '.join(event.matched_entities)} "
                             f"on camera {event.camera_id}"
@@ -2133,6 +2184,28 @@ class EventProcessingService(EventIngressPort):
         if isinstance(conflicts, list) and conflicts:
             pass2_payload["conflicts"] = list(conflicts)
         event.metadata["pass2"] = pass2_payload
+
+        unverified_fallback = is_unverified_person_fallback(
+            event.category,
+            abstain_reason=event.metadata.get("abstain_reason"),
+            metrics=event.metrics,
+            metadata=event.metadata,
+        )
+        was_unverified_fallback = (
+            event.metadata.get("unverified_reason") == "no_person_signal_no_detections"
+        )
+        if unverified_fallback:
+            event.metadata["unverified"] = True
+            event.metadata["unverified_reason"] = "no_person_signal_no_detections"
+            if "unknown person" in (event.summary or "").lower():
+                event.summary = unverified_motion_summary(event.camera_id)
+        elif was_unverified_fallback and not unverified_fallback:
+            # Person/provider evidence arrived without a category change; clear stale
+            # fallback markers and restore a normal subject-aware summary.
+            event.metadata.pop("unverified", None)
+            event.metadata.pop("unverified_reason", None)
+            if (event.summary or "").startswith(UNVERIFIED_MOTION_SUMMARY_PREFIX):
+                event.summary = self._subject_summary(event)
 
         if event.category == EventCategory.ABSTAINED:
             reason = abstain_reason or "no_classification_signal"

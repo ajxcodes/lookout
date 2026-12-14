@@ -1139,6 +1139,12 @@ class CascadeConfig(BaseModel):
                 "fallback_category must be 'abstained' or 'unknown_visitor': "
                 "a neutral fallback must never claim a false positive"
             )
+        if value is EventCategory.UNKNOWN_VISITOR:
+            logger.warning(
+                "cascade.fallback_category=unknown_visitor is aggressive: no-detection motion "
+                "without a person signal will be recorded as unverified motion (not a confirmed "
+                "person), while detections with person evidence still resolve normally"
+            )
         return value
 
 
