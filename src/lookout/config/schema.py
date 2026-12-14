@@ -924,6 +924,9 @@ class TranscodeConfig(BaseModel):
     temp_dir: str = Field(
         default="/dev/shm", description="Temporary scratch directory for transcoding"
     )
+    gif_enabled: bool = Field(
+        default=True, description="Generate animated GIF previews for event clips"
+    )
     gif_fps: int = Field(default=6, ge=1, description="Frame rate for preview GIF generation")
     gif_width: int = Field(
         default=320, ge=16, description="Pixel width for preview GIF downscaling"

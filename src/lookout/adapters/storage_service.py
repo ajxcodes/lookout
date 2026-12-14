@@ -622,7 +622,14 @@ class StorageService(StorageServicePort):
                 # Find physical files for this event
                 files_found: list[Path] = []
                 seen_files: set[Path] = set()
-                for p_str in (event.media_uri, event.snapshot_uri):
+                event_metadata = (
+                    event.metadata if isinstance(getattr(event, "metadata", None), dict) else {}
+                )
+                gif_uri = getattr(event, "gif_url", None) or event_metadata.get("gif_uri")
+                media_refs = [event.media_uri, event.snapshot_uri]
+                if isinstance(gif_uri, str) and gif_uri:
+                    media_refs.append(gif_uri)
+                for p_str in media_refs:
                     for candidate in media_path_candidates(p_str, loc_base):
                         if not candidate.is_file():
                             continue
@@ -638,9 +645,14 @@ class StorageService(StorageServicePort):
                     event_migrated_files = 0
                     new_media_uri = None
                     new_snap_uri = None
+                    new_gif_uri = None
                     moved_files: set[Path] = set()
 
-                    for p_str, is_snap in [(event.media_uri, False), (event.snapshot_uri, True)]:
+                    for p_str, kind in [
+                        (event.media_uri, "media"),
+                        (event.snapshot_uri, "snapshot"),
+                        (gif_uri, "gif"),
+                    ]:
                         p = next(
                             (
                                 candidate
@@ -658,7 +670,12 @@ class StorageService(StorageServicePort):
                         try:
                             rel = resolved.relative_to(loc_base)
                         except ValueError:
-                            sub = "snapshots" if is_snap else "recordings"
+                            if kind == "snapshot":
+                                sub = "snapshots"
+                            elif kind == "gif":
+                                sub = "events"
+                            else:
+                                sub = "recordings"
                             rel = Path(sub) / p.name
                         dest = arch_base / rel
                         try:
@@ -669,8 +686,10 @@ class StorageService(StorageServicePort):
                             event_migrated_files += 1
                             files_migrated += 1
                             bytes_migrated += f_size
-                            if is_snap:
+                            if kind == "snapshot":
                                 new_snap_uri = str(dest)
+                            elif kind == "gif":
+                                new_gif_uri = str(dest)
                             else:
                                 new_media_uri = str(dest)
                         except (OSError, shutil.Error) as err:
@@ -701,13 +720,14 @@ class StorageService(StorageServicePort):
                         new_media_uri = str(arch_base / archive_rel)
 
                     if event_migrated_files > 0 or (
-                        not files_found and (new_media_uri or new_snap_uri)
+                        not files_found and (new_media_uri or new_snap_uri or new_gif_uri)
                     ):
                         if hasattr(self.repository, "migrate_event_media"):
                             await self.repository.migrate_event_media(
                                 event_id=event.id,
                                 new_media_uri=new_media_uri,
                                 new_snapshot_uri=new_snap_uri,
+                                new_gif_uri=new_gif_uri,
                                 new_tier="archive",
                             )
                         reclaimed_local += event_moved_bytes
@@ -768,7 +788,14 @@ class StorageService(StorageServicePort):
                     event = cand.get("event", cand)
                     files_to_purge: list[Path] = []
                     seen_purge: set[Path] = set()
-                    for p_str in (event.media_uri, event.snapshot_uri):
+                    event_metadata = (
+                        event.metadata if isinstance(getattr(event, "metadata", None), dict) else {}
+                    )
+                    gif_uri = getattr(event, "gif_url", None) or event_metadata.get("gif_uri")
+                    purge_refs = [event.media_uri, event.snapshot_uri]
+                    if isinstance(gif_uri, str) and gif_uri:
+                        purge_refs.append(gif_uri)
+                    for p_str in purge_refs:
                         for candidate in media_path_candidates(p_str, archive_root):
                             if not candidate.is_file():
                                 continue

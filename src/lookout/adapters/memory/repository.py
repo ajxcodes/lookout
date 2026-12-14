@@ -467,6 +467,7 @@ class InMemoryEventRepository(EventRepositoryPort, StoryCorrectionPort):
         event_id: str,
         new_media_uri: str | None,
         new_snapshot_uri: str | None = None,
+        new_gif_uri: str | None = None,
         new_tier: str = "archive",
     ) -> bool:
         """Update media URIs and storage tier for in-memory event."""
@@ -477,6 +478,11 @@ class InMemoryEventRepository(EventRepositoryPort, StoryCorrectionPort):
             event.media_uri = new_media_uri
         if new_snapshot_uri is not None:
             event.snapshot_uri = new_snapshot_uri
+        if new_gif_uri is not None:
+            event.gif_url = new_gif_uri
+            if not isinstance(event.metadata, dict):
+                event.metadata = {}
+            event.metadata["gif_uri"] = new_gif_uri
         event.metadata["storage_tier"] = new_tier
         return True
 
@@ -491,7 +497,11 @@ class InMemoryEventRepository(EventRepositoryPort, StoryCorrectionPort):
             return False
         event.media_uri = None
         event.snapshot_uri = None
+        event.gif_url = None
+        if not isinstance(event.metadata, dict):
+            event.metadata = {}
         event.metadata["media_purged"] = True
+        event.metadata.pop("gif_uri", None)
         if tombstone_metadata:
             event.metadata.update(tombstone_metadata)
         return True
@@ -515,11 +525,14 @@ class InMemoryEventRepository(EventRepositoryPort, StoryCorrectionPort):
         """Retrieve candidates for eviction from in-memory events."""
         candidates: list[CameraEvent] = []
         for event in self._events.values():
-            if not event.media_uri and not event.snapshot_uri:
+            gif_uri = None
+            if isinstance(event.metadata, dict):
+                gif_uri = event.metadata.get("gif_uri")
+            if not event.media_uri and not event.snapshot_uri and not event.gif_url and not gif_uri:
                 continue
             if preserve_bookmarked and (event.bookmarked or event.metadata.get("bookmarked")):
                 continue
-            event_tier = event.metadata.get("storage_tier", "local")
+            event_tier = (event.metadata or {}).get("storage_tier", "local")
             if tier == "archive" and event_tier != "archive":
                 continue
             if tier == "local" and event_tier == "archive":

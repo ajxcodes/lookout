@@ -1535,3 +1535,378 @@ async def test_poller_poster_extraction_failure_is_non_fatal_and_leak_free(
     assert not list(events_dir.glob("*.poster.tmp.jpg"))
     # No poster file was created.
     assert not (events_dir / "door_evt-clip-317-fail.jpg").exists()
+
+
+async def test_native_clip_generates_gif_and_sets_metadata_before_clip_ready(
+    tmp_path: Any,
+) -> None:
+    """TR-315-1: real MP4 clip generates GIF and sets metadata before clip_ready."""
+    from pathlib import Path
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mdat" + b"clipdata" * 128
+
+    class GifTranscoder:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def generate_preview_gif(
+            self,
+            input_path: str,
+            output_path: str | None = None,
+            duration_seconds: float = 2.5,
+            fps: int = 6,
+            width: int = 320,
+        ) -> str | None:
+            self.calls.append(
+                {
+                    "input_path": input_path,
+                    "output_path": output_path,
+                    "duration_seconds": duration_seconds,
+                    "fps": fps,
+                    "width": width,
+                }
+            )
+            assert output_path is not None
+            Path(output_path).write_bytes(b"GIF89a-fake-preview")
+            return output_path
+
+    class ClipCapableAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(mp4_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-gif-1",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    transcoder = GifTranscoder()
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "evt-gif-1",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+            "metadata": {},
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=transcoder,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert len(transcoder.calls) == 1
+    call = transcoder.calls[0]
+    assert call["input_path"].endswith("door_evt-gif-1.mp4")
+    assert call["output_path"] is not None
+    assert call["output_path"].endswith("door_evt-gif-1.gif.tmp")
+    assert call["duration_seconds"] == cfg.transcode.gif_duration
+    assert call["fps"] == cfg.transcode.gif_fps
+    assert call["width"] == cfg.transcode.gif_width
+
+    events_dir = Path(tmp_path) / "events"
+    gif_path = events_dir / "door_evt-gif-1.gif"
+    assert gif_path.is_file()
+    assert gif_path.read_bytes() == b"GIF89a-fake-preview"
+    assert not list(events_dir.glob("*.gif.tmp"))
+
+    assert len(clip_ready_events) == 1
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] == "/media/events/door_evt-gif-1.mp4"
+    assert updated["gif_url"] == "/media/events/door_evt-gif-1.gif"
+    assert updated["metadata"]["gif_uri"] == "/media/events/door_evt-gif-1.gif"
+
+
+async def test_native_clip_skips_gif_when_disabled_or_no_mp4(tmp_path: Any) -> None:
+    """TR-315-2: disabled gif or non-mp4/missing/too-short probe skips cleanly."""
+    from pathlib import Path
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mdat" + b"clipdata" * 128
+
+    class GifTranscoder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_preview_gif(self, *args: Any, **kwargs: Any) -> str | None:
+            self.calls += 1
+            output_path = kwargs.get("output_path")
+            if output_path:
+                Path(output_path).write_bytes(b"GIF89a")
+            return output_path
+
+    # Disabled case
+    class ClipCapableAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(mp4_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    cfg.transcode.gif_enabled = False
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-gif-off",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    transcoder = GifTranscoder()
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "evt-gif-off",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+            "metadata": {},
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=transcoder,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+    assert transcoder.calls == 0
+    assert len(clip_ready_events) == 1
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] == "/media/events/door_evt-gif-off.mp4"
+    assert not updated.get("gif_url")
+    assert "gif_uri" not in (updated.get("metadata") or {})
+    assert not (Path(tmp_path) / "events" / "door_evt-gif-off.gif").exists()
+
+    # Non-MP4 / no-clip case: jpg clip should not generate gif
+    class JpegClipAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.jpg"
+            clip_file.write_bytes(b"\xff\xd8\xff\xe0fakejpg\xff\xd9")
+            return str(clip_file)
+
+    cfg2 = _config()
+    cfg2.storage.base_path = str(tmp_path)
+    transcoder2 = GifTranscoder()
+    clip_ready2: list[dict[str, Any]] = []
+    done2 = asyncio.Event()
+
+    async def ingest2(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "evt-jpg-1",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+            "metadata": {},
+        }
+
+    async def on_clip_ready2(evt: Any) -> None:
+        clip_ready2.append(evt)
+        done2.set()
+
+    poller2 = NativeEventPoller(
+        config=cfg2,
+        wyze=FakeAdapter(),
+        ring=JpegClipAdapter(
+            {
+                "door": [
+                    {
+                        "event_id": "evt-jpg-1",
+                        "camera_id": "door",
+                        "kind": "motion",
+                        "timestamp": "2026-01-01T00:00:01+00:00",
+                    }
+                ]
+            }
+        ),
+        ingest=ingest2,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready2,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=transcoder2,
+    )
+    await poller2._tick()
+    await asyncio.wait_for(done2.wait(), timeout=2.0)
+    assert transcoder2.calls == 0
+    assert len(clip_ready2) == 1
+    assert not clip_ready2[0].get("gif_url")
+
+
+async def test_native_clip_gif_failure_or_timeout_is_non_fatal(tmp_path: Any) -> None:
+    """TR-315-3: gif failure/timeout does not block clip_ready and leaves no temp files."""
+    from pathlib import Path
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mdat" + b"clipdata" * 128
+
+    class BoomGifTranscoder:
+        async def generate_preview_gif(self, *args: Any, **kwargs: Any) -> str | None:
+            raise RuntimeError("boom")
+
+    class SlowGifTranscoder:
+        async def generate_preview_gif(self, *args: Any, **kwargs: Any) -> str | None:
+            await asyncio.sleep(60)
+            return kwargs.get("output_path")
+
+    class ClipCapableAdapter(FakeAdapter):
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(mp4_bytes)
+            return str(clip_file)
+
+    async def _run_case(event_id: str, transcoder: Any) -> dict[str, Any]:
+        cfg = _config()
+        cfg.storage.base_path = str(tmp_path)
+        adapter = ClipCapableAdapter(
+            {
+                "door": [
+                    {
+                        "event_id": event_id,
+                        "camera_id": "door",
+                        "kind": "motion",
+                        "timestamp": "2026-01-01T00:00:00+00:00",
+                    }
+                ]
+            }
+        )
+        clip_ready_events: list[dict[str, Any]] = []
+        clip_done = asyncio.Event()
+
+        async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": event_id,
+                "camera_id": camera_id,
+                "media_uri": None,
+                "snapshot_uri": None,
+                "metadata": {},
+            }
+
+        async def on_clip_ready(evt: Any) -> None:
+            clip_ready_events.append(evt)
+            clip_done.set()
+
+        poller = NativeEventPoller(
+            config=cfg,
+            wyze=FakeAdapter(),
+            ring=adapter,
+            ingest=ingest,
+            on_event=lambda _e: None,
+            on_clip_ready=on_clip_ready,
+            stream_manager=None,
+            record_clip=True,
+            clip_duration=10.0,
+            storage_base_path=tmp_path,
+            transcoder=transcoder,
+        )
+        # Timeout case is patched below to keep the test fast.
+        await poller._tick()
+        await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+        assert len(clip_ready_events) == 1
+        return clip_ready_events[0]
+
+    updated = await _run_case("evt-gif-boom", BoomGifTranscoder())
+    assert updated["media_uri"] == "/media/events/door_evt-gif-boom.mp4"
+    assert not updated.get("gif_url")
+    assert "gif_uri" not in (updated.get("metadata") or {})
+    events_dir = Path(tmp_path) / "events"
+    assert not (events_dir / "door_evt-gif-boom.gif").exists()
+    assert not list(events_dir.glob("door_evt-gif-boom*.tmp"))
+
+    # Timeout case: patch timeout constant to keep test fast.
+    import lookout.adapters.native_event_poller as nep
+
+    old_timeout = nep._GIF_GENERATION_TIMEOUT_SECONDS
+    nep._GIF_GENERATION_TIMEOUT_SECONDS = 0.01
+    try:
+        updated2 = await _run_case("evt-gif-timeout", SlowGifTranscoder())
+    finally:
+        nep._GIF_GENERATION_TIMEOUT_SECONDS = old_timeout
+    assert updated2["media_uri"] == "/media/events/door_evt-gif-timeout.mp4"
+    assert not updated2.get("gif_url")
+    assert "gif_uri" not in (updated2.get("metadata") or {})
+    assert not (events_dir / "door_evt-gif-timeout.gif").exists()
+    assert not list(events_dir.glob("door_evt-gif-timeout*.tmp"))
+
+
+async def test_native_event_serialization_exposes_gif_url(tmp_path: Any) -> None:
+    """TR-315-6: serialization exposes gif_url from event field or metadata."""
+    from lookout.adapters.web.serialization import serialize_event
+    from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
+
+    evt = CameraEvent(
+        id="evt-ser-gif",
+        camera_id="door",
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="visitor",
+        metadata={"gif_uri": "/media/events/door_evt-ser-gif.gif"},
+        gif_url="/media/events/door_evt-ser-gif.gif",
+    )
+    payload = serialize_event(evt)
+    assert payload["gif_url"] == "/media/events/door_evt-ser-gif.gif"
+    assert payload["metadata"]["gif_uri"] == "/media/events/door_evt-ser-gif.gif"
+
+    evt2 = CameraEvent(
+        id="evt-ser-gif2",
+        camera_id="door",
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="visitor",
+        metadata={"gif_uri": "/media/events/door_evt-ser-gif2.gif"},
+        gif_url=None,
+    )
+    payload2 = serialize_event(evt2)
+    assert payload2["gif_url"] == "/media/events/door_evt-ser-gif2.gif"
+    assert payload2["metadata"]["gif_uri"] == "/media/events/door_evt-ser-gif2.gif"

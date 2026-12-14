@@ -251,3 +251,85 @@ async def test_ntfy_prefers_real_poster_over_clip_and_never_fabricates_snapshot(
     assert ok is True
     assert "attach" not in captured3
     assert all("/media/backyard/evt-317-3.jpg" not in v for v in captured3.values())
+
+
+@pytest.mark.asyncio
+async def test_ntfy_prefers_gif_attachment_and_falls_back_to_snapshot() -> None:
+    """TR-315-4: GIF attachment preferred; missing GIF falls back to JPEG snapshot."""
+
+    class FakeResponse:
+        status_code = 200
+        text = "ok"
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def make_client(captured: dict[str, str]) -> MagicMock:
+        async def fake_post(
+            url: str,
+            *,
+            content: bytes | str = b"",
+            headers: dict[str, str] | None = None,
+            **kwargs: object,
+        ) -> FakeResponse:
+            if headers:
+                captured.clear()
+                captured.update({k.lower(): str(v) for k, v in headers.items()})
+            return FakeResponse()
+
+        mock_client = MagicMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(side_effect=fake_post)
+        return mock_client
+
+    dispatcher = NtfyDispatcher(
+        topic="lookout-test",
+        server="https://ntfy.sh",
+        media_base_url="https://example.local",
+    )
+
+    # GIF preferred.
+    captured: dict[str, str] = {}
+    event = CameraEvent(
+        id="evt-gif-ntfy",
+        camera_id="front",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="visitor",
+        media_uri="/media/events/front_evt1.mp4",
+        snapshot_uri="/media/events/front_evt1.jpg",
+        metadata={"gif_uri": "/media/events/front_evt1.gif"},
+        gif_url="/media/events/front_evt1.gif",
+    )
+    with patch("httpx.AsyncClient", return_value=make_client(captured)):
+        ok = await dispatcher.send_notification(event=event, target="default")
+    assert ok is True
+    assert captured.get("attach") == "https://example.local/media/events/front_evt1.gif"
+    assert str(captured.get("filename", "")).endswith(".gif")
+
+    # Fallback to snapshot when GIF absent.
+    captured2: dict[str, str] = {}
+    dispatcher2 = NtfyDispatcher(
+        topic="lookout-test",
+        server="https://ntfy.sh",
+        media_base_url="https://example.local",
+    )
+    event_no_gif = CameraEvent(
+        id="evt-gif-ntfy-2",
+        camera_id="front",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.MEDIUM,
+        summary="visitor",
+        media_uri="/media/events/front_evt2.mp4",
+        snapshot_uri="/media/events/front_evt2.jpg",
+        metadata={},
+        gif_url=None,
+    )
+    with patch("httpx.AsyncClient", return_value=make_client(captured2)):
+        ok2 = await dispatcher2.send_notification(event=event_no_gif, target="default")
+    assert ok2 is True
+    assert captured2.get("attach") == "https://example.local/media/events/front_evt2.jpg"
+    assert str(captured2.get("filename", "")).endswith(".jpg")

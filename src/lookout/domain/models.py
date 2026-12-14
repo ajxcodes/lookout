@@ -93,6 +93,7 @@ class CameraEvent:
     pet_id: str | None = None
     media_uri: str | None = None
     snapshot_uri: str | None = None
+    gif_url: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     zone_id: str | None = None
     vehicle_id: str | None = None
