@@ -199,7 +199,7 @@ class EventProcessingService(EventIngressPort):
 
     @staticmethod
     def _record_pass2_conflict(
-        event: CameraEvent,
+        event: CameraEvent | SimpleNamespace,
         *,
         source: str,
         proposed_category: EventCategory,
