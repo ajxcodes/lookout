@@ -23,7 +23,7 @@ class HouseholdMember:
     name: str
     member_type: str = "resident"  # "resident", "pet", "vehicle", "thing"
     species: str | None = None
-    enrolled_photos: list[str] = field(default_factory=list)
+    enrolled_photos: list[str | dict[str, Any]] = field(default_factory=list)
     notification_targets: list[str] = field(default_factory=list)
     attributes: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -35,13 +35,13 @@ class HouseholdMember:
         name: str,
         member_type: str = "resident",
         species: str | None = None,
-        enrolled_photos: list[str] | None = None,
+        enrolled_photos: list[str | dict[str, Any]] | None = None,
         notification_targets: list[str] | None = None,
         attributes: dict[str, Any] | None = None,
         created_at: datetime | None = None,
         updated_at: datetime | None = None,
         *,
-        enrolled_faces: list[str] | None = None,
+        enrolled_faces: list[str | dict[str, Any]] | None = None,
     ) -> None:
         self.id = id
         self.name = name
@@ -56,16 +56,16 @@ class HouseholdMember:
         self.updated_at = updated_at or datetime.now(UTC)
 
     @property
-    def enrolled_faces(self) -> list[str]:
+    def enrolled_faces(self) -> list[str | dict[str, Any]]:
         """Legacy alias for :attr:`enrolled_photos`."""
         return self.enrolled_photos
 
     @enrolled_faces.setter
-    def enrolled_faces(self, value: list[str]) -> None:
+    def enrolled_faces(self, value: list[str | dict[str, Any]]) -> None:
         self.enrolled_photos = list(value or [])
 
 
-def _reference_list(dict_row: dict[str, Any]) -> list[str]:
+def _reference_list(dict_row: dict[str, Any]) -> list[str | dict[str, Any]]:
     """Prefer the canonical photo column, falling back to the legacy face column."""
     raw = dict_row.get("enrolled_photos_json")
     if raw is None:
@@ -74,7 +74,19 @@ def _reference_list(dict_row: dict[str, Any]) -> list[str]:
         parsed = json.loads(raw or "[]")
     except (TypeError, ValueError):
         return []
-    return [str(item) for item in parsed] if isinstance(parsed, list) else []
+    if not isinstance(parsed, list):
+        return []
+    refs: list[str | dict[str, Any]] = []
+    for item in parsed:
+        if isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                refs.append(stripped)
+        elif isinstance(item, dict):
+            path = item.get("path")
+            if isinstance(path, str) and path.strip():
+                refs.append(dict(item))
+    return refs
 
 
 def _row_to_member(row: sqlite3.Row) -> HouseholdMember:

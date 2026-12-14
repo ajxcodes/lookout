@@ -48,6 +48,64 @@ class ResidentConfig(BaseModel):
         self.enrolled_faces = list(value or [])
 
 
+class EntityPhotoReferenceConfig(BaseModel):
+    """Structured reference photo metadata for a pet/vehicle entity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(..., description="Reference photo path or media URI")
+    camera_id: str | None = Field(
+        default=None, description="Camera this reference is scoped to (None = global)"
+    )
+    kind: Literal["color", "ir", "night", "unknown"] = Field(
+        default="unknown", description="Reference illumination/domain kind"
+    )
+
+    @field_validator("path")
+    @classmethod
+    def _strip_path(cls, value: str) -> str:
+        stripped = str(value).strip()
+        if not stripped:
+            raise ValueError("reference photo path must not be blank")
+        return stripped
+
+    @field_validator("camera_id", mode="before")
+    @classmethod
+    def _normalize_camera_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        stripped = str(value).strip()
+        return stripped or None
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _normalize_kind(cls, value: Any) -> str:
+        kind = str(value or "unknown").strip().lower()
+        if kind not in {"color", "ir", "night", "unknown"}:
+            return "unknown"
+        return kind
+
+
+def _normalize_photo_refs(
+    value: list[str | EntityPhotoReferenceConfig | dict[str, Any]] | None,
+) -> list[str | EntityPhotoReferenceConfig]:
+    normalized: list[str | EntityPhotoReferenceConfig] = []
+    for item in value or []:
+        if isinstance(item, EntityPhotoReferenceConfig):
+            normalized.append(item)
+        elif isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                normalized.append(stripped)
+        elif isinstance(item, dict):
+            normalized.append(EntityPhotoReferenceConfig.model_validate(item))
+        else:
+            stripped = str(item).strip()
+            if stripped:
+                normalized.append(stripped)
+    return normalized
+
+
 class PetConfig(BaseModel):
     """Configuration for an enrolled household pet."""
 
@@ -58,17 +116,28 @@ class PetConfig(BaseModel):
     species: str = Field(default="dog", description="Animal species (e.g., dog, cat)")
     breed: str | None = Field(default=None, description="Animal breed")
     color: str | None = Field(default=None, description="Coat color")
-    enrolled_photos: list[str] = Field(default_factory=list, description="List of reference photos")
+    enrolled_photos: list[str | EntityPhotoReferenceConfig] = Field(
+        default_factory=list, description="List of reference photos"
+    )
     emoji: str = Field(default="🐶", description="Display emoji for this catalog entity")
 
+    @field_validator("enrolled_photos", mode="before")
+    @classmethod
+    def _normalize_enrolled_photos(cls, value: Any) -> list[str | EntityPhotoReferenceConfig]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return _normalize_photo_refs(value)
+        return _normalize_photo_refs(list(value))
+
     @property
-    def enrolled_faces(self) -> list[str]:
+    def enrolled_faces(self) -> list[str | EntityPhotoReferenceConfig]:
         """Compatibility alias: pets use the canonical photo list."""
         return self.enrolled_photos
 
     @enrolled_faces.setter
-    def enrolled_faces(self, value: list[str]) -> None:
-        self.enrolled_photos = list(value or [])
+    def enrolled_faces(self, value: list[str | EntityPhotoReferenceConfig]) -> None:
+        self.enrolled_photos = _normalize_photo_refs(list(value or []))
 
 
 class VehicleConfig(BaseModel):
@@ -82,19 +151,28 @@ class VehicleConfig(BaseModel):
     model: str | None = Field(default=None, description="Vehicle model (e.g. Corolla)")
     color: str | None = Field(default=None, description="Vehicle color (e.g. silver)")
     license_plate: str | None = Field(default=None, description="License plate number")
-    enrolled_photos: list[str] = Field(
+    enrolled_photos: list[str | EntityPhotoReferenceConfig] = Field(
         default_factory=list, description="List of reference photo paths or filenames"
     )
     emoji: str = Field(default="🚗", description="Display emoji for this catalog entity")
 
+    @field_validator("enrolled_photos", mode="before")
+    @classmethod
+    def _normalize_enrolled_photos(cls, value: Any) -> list[str | EntityPhotoReferenceConfig]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return _normalize_photo_refs(value)
+        return _normalize_photo_refs(list(value))
+
     @property
-    def enrolled_faces(self) -> list[str]:
+    def enrolled_faces(self) -> list[str | EntityPhotoReferenceConfig]:
         """Compatibility alias: vehicles use the canonical photo list."""
         return self.enrolled_photos
 
     @enrolled_faces.setter
-    def enrolled_faces(self, value: list[str]) -> None:
-        self.enrolled_photos = list(value or [])
+    def enrolled_faces(self, value: list[str | EntityPhotoReferenceConfig]) -> None:
+        self.enrolled_photos = _normalize_photo_refs(list(value or []))
 
 
 class PolygonZoneConfig(BaseModel):

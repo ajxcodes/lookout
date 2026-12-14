@@ -130,7 +130,7 @@ async def hydrate_entity_matcher_from_members(app: Any) -> int:
                     model=attributes.get("model"),
                     color=attributes.get("color"),
                     license_plate=attributes.get("license_plate"),
-                    enrolled_photos=list(member.enrolled_photos),
+                    enrolled_photos=list(member.enrolled_photos),  # type: ignore[arg-type]
                     emoji=emoji or "🚗",
                 )
             )
@@ -143,7 +143,7 @@ async def hydrate_entity_matcher_from_members(app: Any) -> int:
                     species=member.species or "dog",
                     breed=attributes.get("breed"),
                     color=attributes.get("color"),
-                    enrolled_photos=list(member.enrolled_photos),
+                    enrolled_photos=list(member.enrolled_photos),  # type: ignore[arg-type]
                     emoji=emoji or "🐶",
                 )
             )
@@ -404,6 +404,8 @@ async def upload_entity_photo(
     file: Annotated[UploadFile, File(...)],
     name: Annotated[str | None, Form()] = None,
     entity_type: Annotated[str | None, Form()] = None,
+    camera_id: Annotated[str | None, Form()] = None,
+    kind: Annotated[str | None, Form()] = None,
 ) -> dict[str, Any]:
     """Upload a reference photo, creating the resident when the id is unknown."""
     try:
@@ -458,7 +460,19 @@ async def upload_entity_photo(
         dest_path.unlink(missing_ok=True)
         raise
 
-    reference = canonical_entity_ref(safe_id, filename)
+    reference_path_value = canonical_entity_ref(safe_id, filename)
+    camera_id_norm = camera_id.strip() if isinstance(camera_id, str) and camera_id.strip() else None
+    kind_norm = kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
+    if kind_norm not in {None, "color", "ir", "night", "unknown"}:
+        kind_norm = "unknown"
+    if camera_id_norm or kind_norm:
+        reference: str | dict[str, Any] = {
+            "path": reference_path_value,
+            "camera_id": camera_id_norm,
+            "kind": kind_norm or "unknown",
+        }
+    else:
+        reference = reference_path_value
     try:
         photos = await add_reference(
             request.app,
@@ -474,7 +488,7 @@ async def upload_entity_photo(
     return {
         "status": "ok",
         "filename": filename,
-        "path": reference,
+        "path": reference_path_value,
         "enrolled_photos": photos,
     }
 

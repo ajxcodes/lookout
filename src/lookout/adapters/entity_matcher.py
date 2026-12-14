@@ -214,6 +214,8 @@ class EntityCatalogMatcher:
         boxes: list[BoundingBox],
         box_types: list[str | None],
         frame_bytes: bytes,
+        *,
+        camera_id: str | None = None,
     ) -> None:
         """Merge validated reference-photo scores into the per-box candidate map.
 
@@ -226,13 +228,23 @@ class EntityCatalogMatcher:
         detailed = getattr(self.photo_matcher, "match_boxes_detailed", None)
         if callable(detailed):
             try:
-                report = detailed(
-                    boxes,
-                    box_types,
-                    frame_bytes,
-                    pets=self.pets,
-                    vehicles=self.vehicles,
-                )
+                try:
+                    report = detailed(
+                        boxes,
+                        box_types,
+                        frame_bytes,
+                        pets=self.pets,
+                        vehicles=self.vehicles,
+                        camera_id=camera_id,
+                    )
+                except TypeError:
+                    report = detailed(
+                        boxes,
+                        box_types,
+                        frame_bytes,
+                        pets=self.pets,
+                        vehicles=self.vehicles,
+                    )
             except Exception:  # noqa: BLE001 - photo matching is best effort
                 logger.debug("Photo matcher failed", exc_info=True)
                 return
@@ -242,13 +254,23 @@ class EntityCatalogMatcher:
                 report_evaluated = raw_evaluated
         else:
             try:
-                photo_scores = self.photo_matcher.match_boxes(
-                    boxes,
-                    box_types,
-                    frame_bytes,
-                    pets=self.pets,
-                    vehicles=self.vehicles,
-                )
+                try:
+                    photo_scores = self.photo_matcher.match_boxes(
+                        boxes,
+                        box_types,
+                        frame_bytes,
+                        pets=self.pets,
+                        vehicles=self.vehicles,
+                        camera_id=camera_id,
+                    )
+                except TypeError:
+                    photo_scores = self.photo_matcher.match_boxes(
+                        boxes,
+                        box_types,
+                        frame_bytes,
+                        pets=self.pets,
+                        vehicles=self.vehicles,
+                    )
             except Exception:  # noqa: BLE001 - photo matching is best effort
                 logger.debug("Photo matcher failed", exc_info=True)
                 return
@@ -496,6 +518,7 @@ class EntityCatalogMatcher:
         allow_singleton_match: bool | None = None,
         min_confidence: float | None = None,
         ambiguity_margin: float | None = None,
+        camera_id: str | None = None,
     ) -> EntityMatchResult:
         """Match boxes and return the decision plus its read-only explanation.
 
@@ -515,7 +538,9 @@ class EntityCatalogMatcher:
         candidates = self._applicable_candidates(boxes, box_types, evidence_items)
         evaluated: dict[int, dict[str, _Candidate]] = {}
         if self.photo_matcher is not None and frame_bytes:
-            self._merge_photo_candidates(candidates, evaluated, boxes, box_types, frame_bytes)
+            self._merge_photo_candidates(
+                candidates, evaluated, boxes, box_types, frame_bytes, camera_id=camera_id
+            )
 
         annotated_boxes: list[BoundingBox] = []
         supports: list[tuple[str, str, float]] = []
@@ -629,6 +654,7 @@ class EntityCatalogMatcher:
         allow_singleton_match: bool | None = None,
         min_confidence: float | None = None,
         ambiguity_margin: float | None = None,
+        camera_id: str | None = None,
     ) -> tuple[list[BoundingBox], list[str], str | None, str | None, str | None]:
         """Match bounding boxes against enrolled entities using identity evidence.
 
@@ -652,6 +678,7 @@ class EntityCatalogMatcher:
             allow_singleton_match=allow_singleton_match,
             min_confidence=min_confidence,
             ambiguity_margin=ambiguity_margin,
+            camera_id=camera_id,
         )
         return (
             result.annotated_boxes,
