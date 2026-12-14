@@ -542,6 +542,19 @@ class EventProcessingService(EventIngressPort):
                     break
         return min(detector_floor, story_floor)
 
+    def _story_detector_tile_inference(self, camera_id: str | None) -> bool:
+        """Resolve effective tiled-inference setting for a camera (issue #321)."""
+        light_cfg = getattr(self.config, "light_ml", None)
+        enabled = bool(getattr(light_cfg, "tile_inference", False))
+        if camera_id and self.config is not None:
+            for camera in getattr(self.config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "light_ml_tile_inference", None)
+                    if override is not None:
+                        enabled = bool(override)
+                    break
+        return enabled
+
     def _resolve_story_window(
         self,
         payload: dict[str, Any] | None,
@@ -747,7 +760,13 @@ class EventProcessingService(EventIngressPort):
 
             # Stage 1: Light ML Object Detector
             if self.light_ml_detector is not None and image_bytes:
-                boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
+                story_tile = self._story_detector_tile_inference(camera_id)
+                try:
+                    boxes, latency_ms = self.light_ml_detector.detect_objects(
+                        image_bytes, tile_inference=story_tile
+                    )
+                except TypeError:
+                    boxes, latency_ms = self.light_ml_detector.detect_objects(image_bytes)
                 metrics.bounding_boxes = boxes
                 metrics.total_latency_ms = latency_ms
 
@@ -1533,6 +1552,7 @@ class EventProcessingService(EventIngressPort):
                 for frame in effective_timed[:story_frame_limit]
             ]
             story_threshold = self._story_detector_confidence_threshold(event.camera_id)
+            story_tile = self._story_detector_tile_inference(event.camera_id)
             timed_fn = getattr(detector, "analyze_timed_frames", None)
             if callable(timed_fn):
                 try:
@@ -1545,16 +1565,28 @@ class EventProcessingService(EventIngressPort):
                             entity_matcher=self.entity_matcher,
                             evidence_by_frame=evidence_by_frame,
                             confidence_threshold=story_threshold,
+                            tile_inference=story_tile,
                         )
                     except TypeError:
-                        timed_result = timed_fn(
-                            effective_timed,
-                            camera_id=event.camera_id,
-                            pet_classifier=self.pet_classifier,
-                            zone_evaluator=self.zone_evaluator,
-                            entity_matcher=self.entity_matcher,
-                            evidence_by_frame=evidence_by_frame,
-                        )
+                        try:
+                            timed_result = timed_fn(
+                                effective_timed,
+                                camera_id=event.camera_id,
+                                pet_classifier=self.pet_classifier,
+                                zone_evaluator=self.zone_evaluator,
+                                entity_matcher=self.entity_matcher,
+                                evidence_by_frame=evidence_by_frame,
+                                confidence_threshold=story_threshold,
+                            )
+                        except TypeError:
+                            timed_result = timed_fn(
+                                effective_timed,
+                                camera_id=event.camera_id,
+                                pet_classifier=self.pet_classifier,
+                                zone_evaluator=self.zone_evaluator,
+                                entity_matcher=self.entity_matcher,
+                                evidence_by_frame=evidence_by_frame,
+                            )
                     if inspect.isawaitable(timed_result):
                         timed_result = await timed_result
                 except Exception as timed_err:  # noqa: BLE001 - story pass is best effort

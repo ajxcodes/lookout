@@ -194,3 +194,9 @@ The Ring `push_event`/FCM transport remains out of scope. A doorbell camera
 covered by local detection produces a normal local motion event
 (`metadata["kind"] == "local_motion"`); no ding event is synthesized or
 claimed.
+
+## Tiled inference (opt-in)
+
+For the opt-in tiled local-detector mode (default off), its latency budget, and
+the measurement procedure, see
+[local-detection-tiled-inference.md](local-detection-tiled-inference.md).
