@@ -337,7 +337,9 @@ class YoloOnnxDetector:
     def resolved_model_path(self) -> Path | None:
         return self._resolved_model_path
 
-    def detect(self, frame_bytes: bytes) -> tuple[list[BoundingBox], float]:
+    def detect(
+        self, frame_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> tuple[list[BoundingBox], float]:
         """Run inference on a frame, returning mapped boxes and wall-clock latency."""
         if not self._available or self._session is None:
             raise DetectorUnavailableError(self._unavailable_reason or "inference_failed")
@@ -348,6 +350,11 @@ class YoloOnnxDetector:
         if not outputs:
             return [], (time.perf_counter() - start) * 1000.0
 
+        effective = (
+            self.confidence_threshold
+            if confidence_threshold is None
+            else float(confidence_threshold)
+        )
         boxes = postprocess_yolo_output(
             outputs[0][0],
             scale=scale,
@@ -355,7 +362,7 @@ class YoloOnnxDetector:
             pad_y=pad_y,
             original_width=width,
             original_height=height,
-            confidence_threshold=self.confidence_threshold,
+            confidence_threshold=effective,
             iou_threshold=self.iou_threshold,
             max_entities=self.max_entities,
         )
@@ -443,14 +450,21 @@ class LightMLObjectDetector:
             max_entities=max_entities,
         )
 
-    def detect_outcome(self, frame_bytes: bytes) -> DetectionOutcome:
+    def detect_outcome(
+        self, frame_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> DetectionOutcome:
         """Run the real detector and report a stable outcome without raising."""
         if self.config is not None and self.config.enabled is False:
             return DetectionOutcome([], 0.0, "unavailable", "detector_disabled")
 
         if self.onnx.available:
             try:
-                boxes, latency_ms = self.onnx.detect(frame_bytes)
+                try:
+                    boxes, latency_ms = self.onnx.detect(
+                        frame_bytes, confidence_threshold=confidence_threshold
+                    )
+                except TypeError:
+                    boxes, latency_ms = self.onnx.detect(frame_bytes)
             except ImageDecodeError as exc:
                 logger.debug("Local detector could not decode frame: %s", exc)
                 return DetectionOutcome([], 0.0, "onnx", "invalid_image")
@@ -570,6 +584,7 @@ class LightMLObjectDetector:
         entity_matcher: Any = None,
         *,
         evidence_by_frame: Sequence[Sequence[EntityIdentityEvidence]] | None = None,
+        confidence_threshold: float | None = None,
         **_kwargs: Any,
     ) -> ClipAnalysisResult:
         """Analyze timestamped frames with the *real* backend and record observations.
@@ -603,7 +618,7 @@ class LightMLObjectDetector:
         max_consecutive_elimination = 0
 
         for index, frame in enumerate(frames):
-            outcome = self.detect_outcome(frame.data)
+            outcome = self.detect_outcome(frame.data, confidence_threshold=confidence_threshold)
             if outcome.backend == "unavailable":
                 unavailable_reason = outcome.unavailable_reason
                 break

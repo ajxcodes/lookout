@@ -1198,6 +1198,23 @@ def create_app(
     def _story_settings() -> Any:
         return getattr(active_config, "story", None)
 
+    def _story_detector_confidence_threshold(camera_id: str | None) -> float:
+        """Resolve effective Pass 2 detector floor (issue #318)."""
+        story_cfg = _story_settings()
+        story_floor_raw = getattr(story_cfg, "min_track_confidence", None)
+        story_floor = 0.35 if story_floor_raw is None else float(story_floor_raw)
+        light_cfg = getattr(active_config, "light_ml", None)
+        detector_floor_raw = getattr(light_cfg, "confidence_threshold", None)
+        detector_floor = 0.45 if detector_floor_raw is None else float(detector_floor_raw)
+        if camera_id and active_config is not None:
+            for camera in getattr(active_config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "light_ml_confidence_threshold", None)
+                    if override is not None:
+                        detector_floor = float(override)
+                    break
+        return min(detector_floor, story_floor)
+
     def _story_window_policy() -> WindowPolicy:
         recorder = getattr(app.state, "continuous_recorder", None)
         if recorder is not None:
@@ -1437,7 +1454,15 @@ def create_app(
         analyzer = getattr(detector, "analyze_timed_frames", None)
         if callable(analyzer) and timed:
             try:
-                result = analyzer(timed, camera_id=camera_id)
+                story_threshold = _story_detector_confidence_threshold(camera_id)
+                try:
+                    result = analyzer(
+                        timed,
+                        camera_id=camera_id,
+                        confidence_threshold=story_threshold,
+                    )
+                except TypeError:
+                    result = analyzer(timed, camera_id=camera_id)
                 if inspect.isawaitable(result):
                     result = await result
                 observations = list(getattr(result, "observations", []) or [])

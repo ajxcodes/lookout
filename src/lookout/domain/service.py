@@ -519,6 +519,29 @@ class EventProcessingService(EventIngressPort):
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
 
+    def _story_detector_confidence_threshold(self, camera_id: str | None) -> float:
+        """Resolve the effective Pass 2 detector floor (issue #318).
+
+        The story floor is the single source of truth for story admission: the
+        detector must not drop boxes the story is configured to accept. A
+        per-camera override may lower/raise the detector floor, but the
+        effective floor is clamped to min(detector_floor, story_floor).
+        """
+        story_cfg = self._story_settings()
+        story_floor_raw = getattr(story_cfg, "min_track_confidence", None)
+        story_floor = 0.35 if story_floor_raw is None else float(story_floor_raw)
+        light_cfg = getattr(self.config, "light_ml", None)
+        detector_floor_raw = getattr(light_cfg, "confidence_threshold", None)
+        detector_floor = 0.45 if detector_floor_raw is None else float(detector_floor_raw)
+        if camera_id and self.config is not None:
+            for camera in getattr(self.config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "light_ml_confidence_threshold", None)
+                    if override is not None:
+                        detector_floor = float(override)
+                    break
+        return min(detector_floor, story_floor)
+
     def _resolve_story_window(
         self,
         payload: dict[str, Any] | None,
@@ -1509,17 +1532,29 @@ class EventProcessingService(EventIngressPort):
                 await self._identity_evidence(frame.data)
                 for frame in effective_timed[:story_frame_limit]
             ]
+            story_threshold = self._story_detector_confidence_threshold(event.camera_id)
             timed_fn = getattr(detector, "analyze_timed_frames", None)
             if callable(timed_fn):
                 try:
-                    timed_result = timed_fn(
-                        effective_timed,
-                        camera_id=event.camera_id,
-                        pet_classifier=self.pet_classifier,
-                        zone_evaluator=self.zone_evaluator,
-                        entity_matcher=self.entity_matcher,
-                        evidence_by_frame=evidence_by_frame,
-                    )
+                    try:
+                        timed_result = timed_fn(
+                            effective_timed,
+                            camera_id=event.camera_id,
+                            pet_classifier=self.pet_classifier,
+                            zone_evaluator=self.zone_evaluator,
+                            entity_matcher=self.entity_matcher,
+                            evidence_by_frame=evidence_by_frame,
+                            confidence_threshold=story_threshold,
+                        )
+                    except TypeError:
+                        timed_result = timed_fn(
+                            effective_timed,
+                            camera_id=event.camera_id,
+                            pet_classifier=self.pet_classifier,
+                            zone_evaluator=self.zone_evaluator,
+                            entity_matcher=self.entity_matcher,
+                            evidence_by_frame=evidence_by_frame,
+                        )
                     if inspect.isawaitable(timed_result):
                         timed_result = await timed_result
                 except Exception as timed_err:  # noqa: BLE001 - story pass is best effort

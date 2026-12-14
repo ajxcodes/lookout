@@ -1,5 +1,6 @@
 """Pydantic configuration schemas with strict cross-field validation."""
 
+import logging
 from typing import Any, Literal, Self
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -13,6 +14,8 @@ from lookout.domain.acoustic import (
 )
 from lookout.domain.local_detection import DetectionMode
 from lookout.domain.models import EventCategory, ThreatLevel
+
+logger = logging.getLogger(__name__)
 
 RING_CONTINUOUS_UNSUPPORTED_REASON = (
     "Ring continuous recording is unsupported: Ring live bridge sessions "
@@ -498,6 +501,16 @@ class CameraConfig(BaseModel):
     detection_ai_enabled: bool = Field(
         default=True,
         description="Whether local candidates run AI classification or are stored unclassified",
+    )
+    light_ml_confidence_threshold: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Optional per-camera Light ML detector confidence floor override for Pass 2 "
+            "story admission (None inherits light_ml.confidence_threshold). Use for "
+            "night/IR cameras where the global floor discards low-contrast boxes."
+        ),
     )
     motion_tag_enabled: bool | None = Field(
         default=None,
@@ -1477,6 +1490,30 @@ class LookoutConfig(BaseModel):
                     raise ValueError(
                         f"Resident '{resident.id}' references undefined "
                         f"notification target '{target}'"
+                    )
+
+        # 6. Story/Light ML threshold mismatch (issue #318): warn, do not reject.
+        if self.story and self.light_ml:
+            story_floor = float(self.story.min_track_confidence)
+            global_floor = float(self.light_ml.confidence_threshold)
+            if global_floor > story_floor:
+                logger.warning(
+                    "light_ml.confidence_threshold (%.3f) is above story.min_track_confidence "
+                    "(%.3f); Pass 2 clamps detector admission to min(detector, story) so "
+                    "story-floor boxes are not discarded (issue #318).",
+                    global_floor,
+                    story_floor,
+                )
+            for camera in self.cameras:
+                override = camera.light_ml_confidence_threshold
+                if override is not None and float(override) > story_floor:
+                    logger.warning(
+                        "Camera '%s' light_ml_confidence_threshold (%.3f) is above "
+                        "story.min_track_confidence (%.3f); Pass 2 clamps detector admission "
+                        "to min(detector, story) for this camera (issue #318).",
+                        camera.id,
+                        float(override),
+                        story_floor,
                     )
 
         return self
