@@ -420,7 +420,11 @@ class NtfyDispatcher(NotificationPort):
         gif_uri = getattr(event, "gif_url", None) or (
             event.metadata.get("gif_uri") if event.metadata else None
         )
-        media_uri = gif_uri or event.snapshot_uri or event.media_uri
+        candidates = (gif_uri, event.snapshot_uri, event.media_uri)
+        media_uri = next(
+            (value for value in candidates if isinstance(value, str) and value.strip()),
+            None,
+        )
         if (
             media_uri
             and not _is_url(media_uri)

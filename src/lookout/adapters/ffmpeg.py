@@ -271,6 +271,40 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
             Path(output_path).touch()
         return output_path
 
+    async def extract_frame(
+        self,
+        input_path: str,
+        output_path: str,
+        *,
+        seek_seconds: float = 0.5,
+    ) -> str:
+        """Extract a single JPEG frame near the requested seek position."""
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.config.ffmpeg_path,
+            "-y",
+            "-ss",
+            str(max(0.0, float(seek_seconds))),
+            "-i",
+            input_path,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            "-threads",
+            "1",
+            str(output),
+        ]
+        code, _, stderr = await self._run_command(cmd)
+        if code != 0:
+            raise TranscodeError(
+                f"Frame extraction failed with code {code}: {stderr.decode(errors='replace')}"
+            )
+        if not output.exists() or output.stat().st_size == 0:
+            raise TranscodeError("Frame extraction produced no output file")
+        return str(output)
+
     async def generate_preview_gif(
         self,
         input_path: str,

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import os
 import re
 import uuid
 from collections import OrderedDict
@@ -155,6 +156,7 @@ class NativeEventPoller:
         clip_frame_extractor: Callable[[str, int], list[bytes]] | None = None,
         story_frames_per_clip: int = 12,
         clip_duration_probe: Callable[[str | Path], float | None] | None = None,
+        transcoder: Any | None = None,
     ) -> None:
         self.config = config
         self.wyze = wyze
@@ -165,6 +167,7 @@ class NativeEventPoller:
         self.clip_frame_extractor = clip_frame_extractor
         self.story_frames_per_clip = max(1, int(story_frames_per_clip))
         self.clip_duration_probe = clip_duration_probe
+        self.transcoder = transcoder
         native = getattr(config, "native", None)
         self.interval = float(
             self._resolve_setting(
@@ -890,6 +893,69 @@ class NativeEventPoller:
                 event.metadata = metadata
             metadata.update(payload)
 
+    @staticmethod
+    def _event_snapshot_uri(event: Any) -> str | None:
+        """Read snapshot_uri from a dict or object event payload."""
+        if isinstance(event, dict):
+            value = event.get("snapshot_uri")
+        else:
+            value = getattr(event, "snapshot_uri", None)
+        if isinstance(value, str) and value.strip():
+            return value
+        return None
+
+    @staticmethod
+    def _set_event_snapshot_uri(event: Any, uri: str) -> None:
+        """Set snapshot_uri on a dict or object event payload."""
+        if isinstance(event, dict):
+            event["snapshot_uri"] = uri
+        else:
+            event.snapshot_uri = uri
+
+    async def _derive_clip_poster(
+        self,
+        *,
+        clip_path: Path,
+        events_dir: Path,
+        name_stem: str,
+    ) -> str | None:
+        """Best-effort JPEG poster derivation from a saved clip."""
+        transcoder = self.transcoder
+        extract_frame = getattr(transcoder, "extract_frame", None)
+        if transcoder is None or not callable(extract_frame):
+            return None
+
+        target = events_dir / f"{name_stem}.jpg"
+        tmp = events_dir / f".{name_stem}.poster.tmp.jpg"
+
+        async def _attempt(seek_seconds: float) -> bool:
+            try:
+                await extract_frame(str(clip_path), str(tmp), seek_seconds=seek_seconds)
+            except Exception:
+                return False
+            return tmp.exists() and tmp.stat().st_size > 0
+
+        try:
+            ok = await _attempt(0.5)
+            if not ok:
+                with contextlib.suppress(OSError):
+                    if tmp.exists():
+                        tmp.unlink()
+                ok = await _attempt(0.0)
+            if not ok:
+                with contextlib.suppress(OSError):
+                    if tmp.exists():
+                        tmp.unlink()
+                return None
+            os.replace(tmp, target)
+            return f"/media/events/{target.name}"
+        except Exception as exc:  # noqa: BLE001 - poster derivation is best-effort
+            logger.debug("Clip poster extraction failed for %s: %s", clip_path, exc)
+            with contextlib.suppress(OSError):
+                if tmp.exists():
+                    tmp.unlink()
+            return None
+
     async def _record_clip_background(
         self, camera_id: str, provider: str, event: Any, duration: float = 10.0
     ) -> None:
@@ -946,6 +1012,14 @@ class NativeEventPoller:
                     event["media_uri"] = media_uri
                 else:
                     event.media_uri = media_uri
+                if not self._event_snapshot_uri(event):
+                    poster_uri = await self._derive_clip_poster(
+                        clip_path=clip_path,
+                        events_dir=events_dir,
+                        name_stem=f"{camera_id}_{stored_id}",
+                    )
+                    if poster_uri:
+                        self._set_event_snapshot_uri(event, poster_uri)
             else:
                 if isinstance(event, dict):
                     event["snapshot_uri"] = media_uri

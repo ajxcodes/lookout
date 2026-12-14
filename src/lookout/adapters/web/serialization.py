@@ -70,7 +70,7 @@ def serialize_provenance(prov: InferenceProvenance) -> dict[str, Any]:
 def serialize_event(event: CameraEvent) -> dict[str, Any]:
     """Serialize CameraEvent aggregate root to JSON-compatible dictionary."""
     media_uri = event.media_uri
-    snapshot_uri = event.snapshot_uri or f"/media/{event.camera_id}/{event.id}.jpg"
+    snapshot_uri = event.snapshot_uri or None
     raw_metadata = event.metadata if isinstance(event.metadata, dict) else {}
     # The explanation is the only identity-decision surface; the raw stored key
     # never leaks into the serialized metadata.

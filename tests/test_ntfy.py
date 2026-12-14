@@ -151,3 +151,103 @@ async def test_process_event_invokes_dispatcher_exactly_once() -> None:
 
     assert len(client.posts) == 1
     assert client.posts[0] == "http://ntfy.local:8089/cameras"
+
+
+@pytest.mark.asyncio
+async def test_ntfy_prefers_real_poster_over_clip_and_never_fabricates_snapshot() -> None:
+    """TR-4: attach uses real poster, then real clip, never a fabricated snapshot."""
+
+    class FakeResponse:
+        status_code = 200
+        text = "ok"
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def make_client(captured: dict[str, str]) -> MagicMock:
+        async def fake_post(
+            url: str,
+            *,
+            content: bytes | str = b"",
+            headers: dict[str, str] | None = None,
+            **kwargs: object,
+        ) -> FakeResponse:
+            if headers:
+                captured.clear()
+                captured.update({k.lower(): str(v) for k, v in headers.items()})
+            return FakeResponse()
+
+        mock_client = MagicMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(side_effect=fake_post)
+        return mock_client
+
+    # Case 1: real poster preferred over clip.
+    captured: dict[str, str] = {}
+    dispatcher = NtfyDispatcher(
+        topic="lookout-test",
+        server="https://ntfy.sh",
+        media_base_url="https://example.local",
+    )
+    event = CameraEvent(
+        id="evt-317",
+        camera_id="backyard",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="x",
+        media_uri="/media/events/backyard_1.mp4",
+        snapshot_uri="/media/events/backyard_1.jpg",
+    )
+    with patch("httpx.AsyncClient", return_value=make_client(captured)):
+        ok = await dispatcher.send_notification(event=event, target="default")
+    assert ok is True
+    assert captured.get("attach") == "https://example.local/media/events/backyard_1.jpg"
+    assert "placeholder" not in captured.get("attach", "")
+
+    # Case 2: no snapshot, real clip attached.
+    captured2: dict[str, str] = {}
+    dispatcher2 = NtfyDispatcher(
+        topic="lookout-test",
+        server="https://ntfy.sh",
+        media_base_url="https://example.local",
+    )
+    event2 = CameraEvent(
+        id="evt-317-2",
+        camera_id="backyard",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="x",
+        media_uri="/media/events/backyard_1.mp4",
+        snapshot_uri=None,
+    )
+    with patch("httpx.AsyncClient", return_value=make_client(captured2)):
+        ok = await dispatcher2.send_notification(event=event2, target="default")
+    assert ok is True
+    assert captured2.get("attach") == "https://example.local/media/events/backyard_1.mp4"
+    assert "/media/backyard/evt-317-2.jpg" not in captured2.get("attach", "")
+
+    # Case 3: no snapshot and no media -> no attachment, no fabricated URL.
+    captured3: dict[str, str] = {}
+    dispatcher3 = NtfyDispatcher(
+        topic="lookout-test",
+        server="https://ntfy.sh",
+        media_base_url="https://example.local",
+    )
+    event3 = CameraEvent(
+        id="evt-317-3",
+        camera_id="backyard",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="x",
+        media_uri=None,
+        snapshot_uri=None,
+    )
+    with patch("httpx.AsyncClient", return_value=make_client(captured3)):
+        ok = await dispatcher3.send_notification(event=event3, target="default")
+    assert ok is True
+    assert "attach" not in captured3
+    assert all("/media/backyard/evt-317-3.jpg" not in v for v in captured3.values())

@@ -708,3 +708,26 @@ def test_settings_audio_reports_unavailable_capability(tmp_path: Path) -> None:
     assert payload["status"]["available"] is False
     assert payload["status"]["reason"] == "model_not_found"
     assert payload["config"]["model_path"] == "models/yamnet.onnx"
+
+
+def test_serialize_event_does_not_fabricate_missing_snapshot_url() -> None:
+    """TR-3: serializer must not invent a missing snapshot URL."""
+    from lookout.adapters.web.serialization import serialize_event
+
+    event = CameraEvent(
+        id="e1",
+        camera_id="backyard",
+        timestamp=datetime.now(UTC),
+        category=EventCategory.UNKNOWN_VISITOR,
+        threat_level=ThreatLevel.LOW,
+        summary="x",
+        media_uri="/media/events/backyard_1.mp4",
+        snapshot_uri=None,
+    )
+
+    data = serialize_event(event)
+
+    assert data["snapshot_uri"] is None
+    assert data["snapshot_url"] is None
+    assert data["media_uri"] == "/media/events/backyard_1.mp4"
+    assert "/media/backyard/e1.jpg" not in str(data)

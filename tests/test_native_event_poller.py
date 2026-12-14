@@ -1343,3 +1343,195 @@ async def test_poller_uses_probed_clip_duration_for_window_and_frame_times(tmp_p
     times = [datetime.fromisoformat(value) for value in event["clip_frame_times"]]
     assert times[-1] == started + timedelta(seconds=8.45)
     assert event["clip_partial"] is True
+
+
+async def test_poller_derives_poster_when_clip_saved_without_snapshot(
+    tmp_path: Any,
+) -> None:
+    """TR-1: mp4 clip without snapshot gets a real poster next to the clip."""
+    from pathlib import Path
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mdat" + b"clipdata" * 128
+
+    class PosterTranscoder:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, float]] = []
+
+        async def extract_frame(
+            self, input_path: str, output_path: str, *, seek_seconds: float = 0.5
+        ) -> str:
+            self.calls.append((input_path, output_path, seek_seconds))
+            # Write a real JPEG so dimensions are plausible (>1x1).
+            try:
+                from PIL import Image
+
+                img = Image.new("RGB", (64, 36), color=(10, 20, 30))
+                img.save(output_path, format="JPEG")
+            except Exception:
+                Path(output_path).write_bytes(b"\xff\xd8\xff\xe0" + b"jpeg" * 32 + b"\xff\xd9")
+            return output_path
+
+    class ClipCapableAdapter(FakeAdapter):
+        def __init__(self, events: dict[str, list[dict[str, Any]]]) -> None:
+            super().__init__(events)
+            self.record_calls: list[tuple[str, float]] = []
+
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            self.record_calls.append((camera_id, duration_seconds))
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(mp4_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-clip-317",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    transcoder = PosterTranscoder()
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # No ingest-time snapshot.
+        return {
+            "id": "evt-clip-317",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=transcoder,
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert len(clip_ready_events) == 1
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] == "/media/events/door_evt-clip-317.mp4"
+    assert updated["snapshot_uri"] == "/media/events/door_evt-clip-317.jpg"
+
+    poster = Path(tmp_path) / "events" / "door_evt-clip-317.jpg"
+    assert poster.exists()
+    assert poster.stat().st_size > 0
+    try:
+        from PIL import Image
+
+        with Image.open(poster) as img:
+            assert img.width > 1
+            assert img.height > 1
+    except Exception:
+        # Fallback: JPEG signature/size check.
+        data = poster.read_bytes()
+        assert data.startswith(b"\xff\xd8")
+        assert len(data) > 10
+
+    # Poster extraction was attempted against the saved mp4.
+    assert transcoder.calls
+    assert transcoder.calls[0][0].endswith("door_evt-clip-317.mp4")
+
+
+async def test_poller_poster_extraction_failure_is_non_fatal_and_leak_free(
+    tmp_path: Any,
+) -> None:
+    """TR-2: poster extraction failure keeps clip ingest intact and leaves no temp."""
+    from pathlib import Path
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mdat" + b"clipdata" * 128
+
+    class FailingTranscoder:
+        async def extract_frame(
+            self, input_path: str, output_path: str, *, seek_seconds: float = 0.5
+        ) -> str:
+            # Simulate ffmpeg failure and also leave behind a temp-like file sometimes.
+            raise RuntimeError("boom")
+
+    class ClipCapableAdapter(FakeAdapter):
+        def __init__(self, events: dict[str, list[dict[str, Any]]]) -> None:
+            super().__init__(events)
+
+        async def record_clip(self, camera_id: str, duration_seconds: float = 10.0) -> str:
+            clip_file = Path(tmp_path) / f"temp_{camera_id}.mp4"
+            clip_file.write_bytes(mp4_bytes)
+            return str(clip_file)
+
+    cfg = _config()
+    cfg.storage.base_path = str(tmp_path)
+    adapter = ClipCapableAdapter(
+        {
+            "door": [
+                {
+                    "event_id": "evt-clip-317-fail",
+                    "camera_id": "door",
+                    "kind": "motion",
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+        }
+    )
+    clip_ready_events: list[dict[str, Any]] = []
+    clip_done = asyncio.Event()
+
+    async def ingest(camera_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "evt-clip-317-fail",
+            "camera_id": camera_id,
+            "media_uri": None,
+            "snapshot_uri": None,
+        }
+
+    async def on_clip_ready(evt: Any) -> None:
+        clip_ready_events.append(evt)
+        clip_done.set()
+
+    poller = NativeEventPoller(
+        config=cfg,
+        wyze=FakeAdapter(),
+        ring=adapter,
+        ingest=ingest,
+        on_event=lambda _e: None,
+        on_clip_ready=on_clip_ready,
+        stream_manager=None,
+        record_clip=True,
+        clip_duration=10.0,
+        storage_base_path=tmp_path,
+        transcoder=FailingTranscoder(),
+    )
+
+    await poller._tick()
+    await asyncio.wait_for(clip_done.wait(), timeout=2.0)
+
+    assert len(clip_ready_events) == 1
+    updated = clip_ready_events[0]
+    assert updated["media_uri"] == "/media/events/door_evt-clip-317-fail.mp4"
+    assert updated.get("snapshot_uri") in (None, "")
+
+    events_dir = Path(tmp_path) / "events"
+    assert (events_dir / "door_evt-clip-317-fail.mp4").is_file()
+    assert not list(events_dir.glob("*.poster.tmp.jpg"))
+    # No poster file was created.
+    assert not (events_dir / "door_evt-clip-317-fail.jpg").exists()
