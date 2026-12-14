@@ -567,3 +567,163 @@ def test_multiple_enrolled_pets_are_distinguished_and_unknown_stays_unknown(
     )
     assert unknown_matched == []
     assert unknown_pet_id is None
+
+
+# TR-1 / AC1, AC4 - achromatic IR query matches same-camera IR ref, not unrelated.
+def test_achromatic_query_matches_desaturated_ir_reference_for_same_camera(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    silver_ir = SILVER.convert("L").convert("RGB")
+    red_ir = RED.convert("L").convert("RGB")
+    silver_ref = _write_ref(root, "vehicle-silver", "ref-ir.png", _png(silver_ir))
+    red_ref = _write_ref(root, "vehicle-red", "ref-ir.png", _png(red_ir))
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[{"path": silver_ref, "camera_id": "backyard", "kind": "ir"}],
+            ),
+            VehicleConfig(
+                id="vehicle-red",
+                name="Red Pickup",
+                enrolled_photos=[{"path": red_ref, "camera_id": "backyard", "kind": "ir"}],
+            ),
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+
+    annotated, matched, _resident, _pet, vehicle_id = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=silver_ir), camera_id="backyard"
+    )
+
+    assert matched == ["Silver Sedan"]
+    assert vehicle_id == "vehicle-silver"
+    assert annotated[0].entity_name == "Silver Sedan"
+
+    _annotated, matched_other, _resident, _pet, other_id = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=red_ir), camera_id="backyard"
+    )
+    # The red IR crop should not match the silver sedan; it matches red pickup instead.
+    assert "Silver Sedan" not in matched_other
+    assert other_id != "vehicle-silver"
+
+
+# TR-2 / AC2 - daylight colour matching is preserved when IR refs are added.
+def test_color_query_still_matches_color_reference_when_ir_reference_added(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    silver_ir = SILVER.convert("L").convert("RGB")
+    color_ref = _write_ref(root, "vehicle-silver", "ref-color.png", _png(SILVER))
+    ir_ref = _write_ref(root, "vehicle-silver", "ref-ir.png", _png(silver_ir))
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[
+                    {"path": color_ref, "camera_id": "front-door", "kind": "color"},
+                    {"path": ir_ref, "camera_id": "backyard", "kind": "ir"},
+                ],
+            )
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+
+    annotated, matched, _resident, _pet, vehicle_id = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=SILVER), camera_id="front-door"
+    )
+
+    assert matched == ["Silver Sedan"]
+    assert vehicle_id == "vehicle-silver"
+    assert annotated[0].entity_id == "vehicle-silver"
+
+
+# TR-3 / AC3 - per-camera reference selection is honoured.
+def test_per_camera_reference_selection_is_honoured(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    silver_ir = SILVER.convert("L").convert("RGB")
+    backyard = _write_ref(root, "vehicle-silver", "backyard-ir.png", _png(silver_ir))
+    front = _write_ref(root, "vehicle-silver", "front-color.png", _png(SILVER))
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[
+                    {"path": backyard, "camera_id": "backyard", "kind": "ir"},
+                    {"path": front, "camera_id": "front-door", "kind": "color"},
+                ],
+            )
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+
+    backyard_match = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=silver_ir), camera_id="backyard"
+    )
+    front_miss = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=silver_ir), camera_id="front-door"
+    )
+
+    assert backyard_match[1] == ["Silver Sedan"]
+    assert backyard_match[4] == "vehicle-silver"
+    assert front_miss[1] == []
+    assert front_miss[4] is None
+
+
+# TR-4 / AC4 - different entity at night stays below threshold with explanation.
+def test_different_entity_ir_crop_stays_below_threshold_with_explanation(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    silver_ir = SILVER.convert("L").convert("RGB")
+    red_ir = RED.convert("L").convert("RGB")
+    silver_ref = _write_ref(root, "vehicle-silver", "ref-ir.png", _png(silver_ir))
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[{"path": silver_ref, "camera_id": "backyard", "kind": "ir"}],
+            )
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+
+    result = matcher.match_entities_detailed(
+        [CAR_BOX], frame_bytes=_frame_with(reference=red_ir), camera_id="backyard"
+    )
+
+    assert result.matched_names == []
+    assert result.vehicle_id is None
+    assert result.explanation is not None
+    assert result.explanation.boxes
+    box = result.explanation.boxes[0]
+    assert box.status == "unknown"
+    assert box.reason == "below_threshold"
+    assert box.entity_name is None
+
+
+# TR-5 - matcher forwards camera_id to photo matcher (duck-typed).
+def test_matcher_forwards_camera_id_to_photo_matcher(tmp_path: Path) -> None:
+    class _StubPhotoMatcher:
+        min_similarity = 0.85
+        available = True
+        unavailable_reason = None
+
+        def __init__(self) -> None:
+            self.camera_ids: list[str | None] = []
+
+        def match_boxes_detailed(
+            self, boxes, box_types, frame_bytes, *, pets, vehicles, camera_id=None
+        ):
+            self.camera_ids.append(camera_id)
+            return SimpleNamespace(matches={}, evaluated={})
+
+    stub = _StubPhotoMatcher()
+    matcher = EntityCatalogMatcher(
+        vehicles=[_vehicle("vehicle-silver", "Silver Sedan", None)],
+        photo_matcher=stub,
+    )
+
+    matcher.match_entities_for_boxes([CAR_BOX], frame_bytes=b"not-empty", camera_id="backyard")
+    matcher.match_entities_for_boxes([CAR_BOX], frame_bytes=b"not-empty")
+
+    assert stub.camera_ids == ["backyard", None]

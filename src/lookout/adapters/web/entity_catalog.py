@@ -57,9 +57,54 @@ def sanitize_entity_id(value: str) -> str:
     return raw
 
 
-def photo_filename(value: str) -> str:
+def reference_path(value: Any) -> str:
+    """Extract the path string from a legacy/structured reference value."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        raw = value.get("path")
+        return str(raw) if raw is not None else ""
+    raw = getattr(value, "path", None)
+    if raw is not None:
+        return str(raw)
+    return str(value or "")
+
+
+def reference_metadata(value: Any) -> dict[str, Any] | None:
+    """Return normalized metadata for a structured reference, else None."""
+    if isinstance(value, Mapping):
+        path = str(value.get("path") or "").strip()
+        if not path:
+            return None
+        camera_id = value.get("camera_id")
+        camera_id_norm = str(camera_id).strip() if camera_id is not None else None
+        camera_id_norm = camera_id_norm or None
+        kind = str(value.get("kind") or "unknown").strip().lower() or "unknown"
+        if kind not in {"color", "ir", "night", "unknown"}:
+            kind = "unknown"
+        if camera_id_norm is None and kind == "unknown":
+            return None
+        return {"path": path, "camera_id": camera_id_norm, "kind": kind}
+    path_attr = getattr(value, "path", None)
+    if path_attr is None or isinstance(value, str):
+        return None
+    path = str(path_attr).strip()
+    if not path:
+        return None
+    camera_id = getattr(value, "camera_id", None)
+    camera_id_norm = str(camera_id).strip() if camera_id is not None else None
+    camera_id_norm = camera_id_norm or None
+    kind = str(getattr(value, "kind", "unknown") or "unknown").strip().lower() or "unknown"
+    if kind not in {"color", "ir", "night", "unknown"}:
+        kind = "unknown"
+    if camera_id_norm is None and kind == "unknown":
+        return None
+    return {"path": path, "camera_id": camera_id_norm, "kind": kind}
+
+
+def photo_filename(value: Any) -> str:
     """Return the basename of a stored reference, rejecting traversal values."""
-    clean = str(value or "").split("?", 1)[0].split("#", 1)[0].strip()
+    clean = reference_path(value).split("?", 1)[0].split("#", 1)[0].strip()
     name = Path(clean).name
     if not name or name in (".", ".."):
         raise ValueError("photo reference must have a valid filename")
@@ -107,17 +152,36 @@ def entity_photos_dir(config: Any, entity_id: str) -> Path:
     return directory
 
 
-def union_references(*groups: Iterable[str]) -> list[str]:
-    """Union reference groups preserving order and deduping exact strings."""
-    ordered: list[str] = []
-    seen: set[str] = set()
+def _reference_identity(value: Any) -> tuple[str, str | None, str] | None:
+    path = reference_path(value).strip()
+    if not path:
+        return None
+    meta = reference_metadata(value)
+    if meta is None:
+        return (path, None, "unknown")
+    camera_id = meta.get("camera_id")
+    kind = str(meta.get("kind") or "unknown")
+    return (path, str(camera_id) if camera_id else None, kind)
+
+
+def union_references(*groups: Iterable[Any]) -> list[Any]:
+    """Union reference groups preserving order and deduping by identity."""
+    ordered: list[Any] = []
+    seen: set[tuple[str, str | None, str]] = set()
     for group in groups:
         for item in group or ():
-            reference = str(item).strip()
-            if not reference or reference in seen:
+            ident = _reference_identity(item)
+            if ident is None or ident in seen:
                 continue
-            seen.add(reference)
-            ordered.append(reference)
+            seen.add(ident)
+            meta = reference_metadata(item)
+            if meta is None:
+                if isinstance(item, str):
+                    ordered.append(item.strip())
+                else:
+                    ordered.append(reference_path(item).strip())
+            else:
+                ordered.append(meta)
     return ordered
 
 
@@ -145,7 +209,7 @@ def _public_attributes(attributes: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _entry_refs(entity_type: str, entry: Any) -> list[str]:
+def _entry_refs(entity_type: str, entry: Any) -> list[Any]:
     if entity_type == "resident":
         return list(getattr(entry, "enrolled_faces", []) or [])
     return list(getattr(entry, "enrolled_photos", []) or [])
@@ -472,14 +536,14 @@ def _persist_config(app: Any) -> None:
 async def replace_references(
     app: Any,
     entity_id: str,
-    references: list[str],
+    references: list[Any],
     *,
     name: str | None = None,
     entity_type: str = "resident",
     species: str | None = None,
     attributes: dict[str, Any] | None = None,
     persist_config: bool = True,
-) -> list[str]:
+) -> list[Any]:
     """Replace every reference for one entity across all catalog projections."""
     safe_id = sanitize_entity_id(entity_id)
     config = _config(app)
@@ -615,21 +679,24 @@ def _unlink_if_inside(path: Path, media_root: Path) -> bool:
 async def add_reference(
     app: Any,
     entity_id: str,
-    reference: str,
+    reference: str | dict[str, Any],
     *,
     name: str | None = None,
     entity_type: str = "resident",
-) -> list[str]:
+) -> list[Any]:
     """Add one reference, deduping by basename and unlinking a superseded file."""
     safe_id = sanitize_entity_id(entity_id)
     record = await catalog_record(app, safe_id)
     current = list(record.get("enrolled_photos") or []) if record is not None else []
     filename = photo_filename(reference)
+    meta = reference_metadata(reference)
+    ref_path = reference_path(reference).strip()
+    stored_reference: str | dict[str, Any] = meta if meta is not None else ref_path
 
     superseded = [
         existing
         for existing in current
-        if _safe_filename(existing) == filename and existing != reference
+        if _safe_filename(existing) == filename and reference_path(existing).strip() != ref_path
     ]
     kept = [existing for existing in current if _safe_filename(existing) != filename]
     resolved_type = (
@@ -644,7 +711,7 @@ async def add_reference(
     updated = await replace_references(
         app,
         safe_id,
-        [*kept, reference],
+        [*kept, stored_reference],
         name=resolved_name,
         entity_type=resolved_type,
         species=resolved_species,
@@ -652,9 +719,9 @@ async def add_reference(
     )
 
     media_root = _media_root(app)
-    new_path = resolve_entity_reference(media_root, safe_id, reference)
+    new_path = resolve_entity_reference(media_root, safe_id, ref_path)
     for old_reference in superseded:
-        old_path = resolve_entity_reference(media_root, safe_id, old_reference)
+        old_path = resolve_entity_reference(media_root, safe_id, reference_path(old_reference))
         if old_path is None:
             continue
         if new_path is not None and old_path.resolve() == new_path.resolve():

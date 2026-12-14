@@ -554,6 +554,7 @@ class EventProcessingService(EventIngressPort):
         boxes: list[BoundingBox],
         frame_bytes: bytes,
         evidence: list[EntityIdentityEvidence],
+        camera_id: str | None = None,
     ) -> tuple[
         list[BoundingBox],
         list[str],
@@ -570,7 +571,15 @@ class EventProcessingService(EventIngressPort):
         matcher = self.entity_matcher
         detailed = getattr(matcher, "match_entities_detailed", None)
         if callable(detailed):
-            result = detailed(boxes, frame_bytes=frame_bytes, evidence=evidence)
+            try:
+                result = detailed(
+                    boxes,
+                    frame_bytes=frame_bytes,
+                    evidence=evidence,
+                    camera_id=camera_id,
+                )
+            except TypeError:
+                result = detailed(boxes, frame_bytes=frame_bytes, evidence=evidence)
             return (
                 result.annotated_boxes,
                 result.matched_names,
@@ -579,11 +588,19 @@ class EventProcessingService(EventIngressPort):
                 result.vehicle_id,
                 result.explanation,
             )
-        annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
-            boxes,
-            frame_bytes=frame_bytes,
-            evidence=evidence,
-        )
+        try:
+            annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
+                boxes,
+                frame_bytes=frame_bytes,
+                evidence=evidence,
+                camera_id=camera_id,
+            )
+        except TypeError:
+            annotated, names, resident_id, pet_id, vehicle_id = matcher.match_entities_for_boxes(
+                boxes,
+                frame_bytes=frame_bytes,
+                evidence=evidence,
+            )
         return annotated, names, resident_id, pet_id, vehicle_id, None
 
     def _story_settings(self) -> Any:
@@ -908,7 +925,9 @@ class EventProcessingService(EventIngressPort):
                         p_id,
                         v_id,
                         explanation,
-                    ) = self._match_entities(boxes, image_bytes, identity_evidence)
+                    ) = self._match_entities(
+                        boxes, image_bytes, identity_evidence, camera_id=camera_id
+                    )
                     metrics.bounding_boxes = ann_boxes
                     matched_entities = list(m_names)
                     metrics.tracked_entities = list(m_names)

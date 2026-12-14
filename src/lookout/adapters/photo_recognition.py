@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -89,6 +89,72 @@ class PhotoMatchReport:
     evaluated: dict[int, dict[str, PhotoMatch]]
 
 
+_REFERENCE_KINDS = {"color", "ir", "night", "unknown"}
+_ACHROMATIC_SATURATION_MAX = 0.08
+
+
+@dataclass(frozen=True)
+class PhotoReference:
+    """Normalized reference-photo metadata.
+
+    ``camera_id`` and ``kind`` are optional selection hints. Legacy string refs
+    normalize to a global, kind-unknown reference so existing behavior is kept.
+    """
+
+    path: str
+    camera_id: str | None = None
+    kind: str = "unknown"
+
+
+def _normalize_kind(value: Any) -> str:
+    kind = str(value or "unknown").strip().lower()
+    return kind if kind in _REFERENCE_KINDS else "unknown"
+
+
+def normalize_photo_reference(value: Any) -> PhotoReference | None:
+    """Normalize a legacy string or structured reference into ``PhotoReference``."""
+    if isinstance(value, PhotoReference):
+        path = str(value.path).strip()
+        if not path:
+            return None
+        camera_id = str(value.camera_id).strip() if value.camera_id is not None else None
+        return PhotoReference(
+            path=path,
+            camera_id=camera_id or None,
+            kind=_normalize_kind(value.kind),
+        )
+    if isinstance(value, str):
+        path = value.strip()
+        return PhotoReference(path=path) if path else None
+    if isinstance(value, Mapping):
+        raw_path = value.get("path")
+        if raw_path is None:
+            return None
+        path = str(raw_path).strip()
+        if not path:
+            return None
+        raw_camera = value.get("camera_id")
+        camera_id = str(raw_camera).strip() if raw_camera is not None else None
+        return PhotoReference(
+            path=path,
+            camera_id=camera_id or None,
+            kind=_normalize_kind(value.get("kind", "unknown")),
+        )
+    path_attr = getattr(value, "path", None)
+    if path_attr is not None:
+        path = str(path_attr).strip()
+        if not path:
+            return None
+        raw_camera = getattr(value, "camera_id", None)
+        camera_id = str(raw_camera).strip() if raw_camera is not None else None
+        return PhotoReference(
+            path=path,
+            camera_id=camera_id or None,
+            kind=_normalize_kind(getattr(value, "kind", "unknown")),
+        )
+    return None
+
+
 class PhotoDescriptorBackend(Protocol):
     """Pluggable image descriptor encoder."""
 
@@ -133,6 +199,26 @@ def _center_crop(image: Image.Image, ratio: float) -> Image.Image:
     return image.crop((left, top, left + crop_width, top + crop_height))
 
 
+def _mean_saturation(image: Image.Image) -> float:
+    """Return mean HSV saturation in [0, 1] for illumination heuristics."""
+    try:
+        hsv = image.convert("HSV")
+        stat = ImageStat.Stat(hsv)
+        return float(stat.mean[1]) / 255.0
+    except Exception:  # noqa: BLE001 - heuristic must never break matching
+        return 1.0
+
+
+def _is_achromatic(image: Image.Image) -> bool:
+    """True when the image is effectively grayscale/IR (low colour saturation)."""
+    return _mean_saturation(image) <= _ACHROMATIC_SATURATION_MAX
+
+
+def _to_grayscale_rgb(image: Image.Image) -> Image.Image:
+    """Return a 3-channel grayscale image for domain-aligned comparison."""
+    return image.convert("L").convert("RGB")
+
+
 def _chroma_histogram(image: Image.Image) -> tuple[float, ...] | None:
     """Return the normalized soft-binned chromaticity histogram."""
     resized = image.resize((_CHROMA_SIZE, _CHROMA_SIZE), Image.Resampling.BILINEAR)
@@ -174,6 +260,31 @@ def _chroma_histogram(image: Image.Image) -> tuple[float, ...] | None:
     if norm <= 0.0:
         return None
     return tuple(value / norm for value in histogram)
+
+
+def _luma_histogram(image: Image.Image) -> tuple[float, ...] | None:
+    """Return a spatial luminance grid for achromatic/IR images.
+
+    Grayscale frames carry no usable chroma; a 4x4 luminance grid preserves
+    coarse brightness/contrast layout while keeping descriptor shape.
+    """
+    gray = image.convert("L").resize((_CHROMA_SIZE, _CHROMA_SIZE), Image.Resampling.BILINEAR)
+    raw = gray.tobytes()
+    cell = _CHROMA_SIZE // _CHROMA_BINS
+    grid: list[float] = []
+    for row in range(_CHROMA_BINS):
+        for col in range(_CHROMA_BINS):
+            total = 0.0
+            count = 0
+            for y in range(row * cell, (row + 1) * cell):
+                base = y * _CHROMA_SIZE
+                for x in range(col * cell, (col + 1) * cell):
+                    total += float(raw[base + x])
+                    count += 1
+            grid.append(((total / count) / 255.0) if count else 0.0)
+    if not any(v > 0.0 for v in grid):
+        return None
+    return tuple(grid)
 
 
 def _average_hash(image: Image.Image) -> int:
@@ -253,7 +364,7 @@ class PillowAppearanceBackend:
             rgb = image.convert("RGB")
             if _is_flat(rgb):
                 return None
-            chroma = _chroma_histogram(rgb)
+            chroma = _luma_histogram(rgb) if _is_achromatic(rgb) else _chroma_histogram(rgb)
             if chroma is None:
                 return None
             return PhotoDescriptor(
@@ -280,7 +391,7 @@ class PhotoRecognitionAdapter:
         self.media_root = Path(media_root)
         self.min_similarity = float(min_similarity)
         self.backend: PhotoDescriptorBackend = backend or PillowAppearanceBackend()
-        self._cache: dict[tuple[str, int, int, float], PhotoDescriptor | None] = {}
+        self._cache: dict[tuple[str, int, int, float, str], PhotoDescriptor | None] = {}
         self._unavailable_logged = False
 
     @property
@@ -294,17 +405,21 @@ class PhotoRecognitionAdapter:
         reason = getattr(self.backend, "unavailable_reason", None)
         return str(reason) if reason else None
 
-    def _resolve_path(self, value: str, entity_id: str) -> Path | None:
+    def _resolve_path(self, value: str | PhotoReference, entity_id: str) -> Path | None:
         """Map a stored reference to a local file through the shared resolver."""
-        return resolve_entity_reference(self.media_root, entity_id, value)
+        raw = value.path if isinstance(value, PhotoReference) else str(value)
+        return resolve_entity_reference(self.media_root, entity_id, raw)
 
-    def _reference_descriptor(self, path: Path, variant: float) -> PhotoDescriptor | None:
-        """Return the cached descriptor for one reference/variant."""
+    def _reference_descriptor(
+        self, path: Path, variant: float, *, desaturated: bool = False
+    ) -> PhotoDescriptor | None:
+        """Return the cached descriptor for one reference/variant/domain."""
         try:
             stat = path.stat()
         except OSError:
             return None
-        key = (str(path), stat.st_mtime_ns, stat.st_size, variant)
+        domain = "gray" if desaturated else "color"
+        key = (str(path), stat.st_mtime_ns, stat.st_size, variant, domain)
         if key in self._cache:
             return self._cache[key]
 
@@ -314,6 +429,8 @@ class PhotoRecognitionAdapter:
             image = _decode_image(data)
             if image is not None:
                 cropped = _center_crop(image, variant)
+                if desaturated:
+                    cropped = _to_grayscale_rgb(cropped)
                 try:
                     descriptor = self.backend.describe(cropped)
                 except Exception:  # noqa: BLE001 - backend failure is box-local
@@ -328,18 +445,26 @@ class PhotoRecognitionAdapter:
         return descriptor
 
     @staticmethod
-    def _similarity(left: PhotoDescriptor, right: PhotoDescriptor) -> float:
-        """Blend chroma, average-hash, and saturation-layout agreement."""
-        dot = sum(a * b for a, b in zip(left.chroma, right.chroma, strict=False))
-        left_norm = math.sqrt(sum(value * value for value in left.chroma))
-        right_norm = math.sqrt(sum(value * value for value in right.chroma))
-        cosine = dot / (left_norm * right_norm) if left_norm and right_norm else 0.0
+    def _similarity(
+        left: PhotoDescriptor, right: PhotoDescriptor, *, achromatic: bool = False
+    ) -> float:
+        """Blend chroma/luma, average-hash, and spatial-layout agreement."""
         bits = min(left.bits, right.bits) or 1
         hamming = (left.ahash ^ right.ahash).bit_count()
         hash_score = 1.0 - (hamming / bits)
         layout_score = PhotoRecognitionAdapter._layout_similarity(
             left.color_layout, right.color_layout
         )
+        if achromatic:
+            # Grayscale domain: compare absolute luminance grid (magnitude matters).
+            n = max(len(left.chroma), 1)
+            mean_abs = sum(abs(a - b) for a, b in zip(left.chroma, right.chroma, strict=False)) / n
+            luma_sim = max(0.0, min(1.0, 1.0 - 6.0 * mean_abs))
+            return 0.65 * luma_sim + 0.10 * hash_score + 0.25 * layout_score
+        dot = sum(a * b for a, b in zip(left.chroma, right.chroma, strict=False))
+        left_norm = math.sqrt(sum(value * value for value in left.chroma))
+        right_norm = math.sqrt(sum(value * value for value in right.chroma))
+        cosine = dot / (left_norm * right_norm) if left_norm and right_norm else 0.0
         return 0.35 * cosine + 0.15 * hash_score + 0.50 * layout_score
 
     @staticmethod
@@ -383,7 +508,7 @@ class PhotoRecognitionAdapter:
         return covariance / denominator if denominator else 0.0
 
     @staticmethod
-    def _reference_hint(entity_id: str, photo: str) -> str | None:
+    def _reference_hint(entity_id: str, photo: Any) -> str | None:
         """Return a media-route hint for the enrolled file that produced a score.
 
         Enrolled uploads are already stored as ``/media/...`` URIs. A legacy bare
@@ -392,7 +517,12 @@ class PhotoRecognitionAdapter:
         else is reported as-is; serialization verifies it against the media root
         before emitting a URL.
         """
-        raw = str(photo).strip()
+        if isinstance(photo, PhotoReference):
+            raw = photo.path.strip()
+        elif isinstance(photo, Mapping):
+            raw = str(photo.get("path", "")).strip()
+        else:
+            raw = str(photo).strip()
         if not raw:
             return None
         if raw.startswith("/media/"):
@@ -402,21 +532,52 @@ class PhotoRecognitionAdapter:
             return None
         return f"/media/entities/{entity_id}/{name}"
 
+    @staticmethod
+    def _reference_eligible(
+        ref: PhotoReference, *, camera_id: str | None, is_achromatic: bool
+    ) -> bool:
+        if ref.camera_id is not None and ref.camera_id != camera_id:
+            return False
+        if is_achromatic:
+            return ref.kind in {"ir", "night", "unknown"}
+        return ref.kind in {"color", "unknown"}
+
     def _match_entity(
-        self, query: PhotoDescriptor, entity: PetConfig | VehicleConfig
+        self,
+        *,
+        query_color: PhotoDescriptor | None,
+        query_gray: PhotoDescriptor | None,
+        is_achromatic: bool,
+        camera_id: str | None,
+        entity: PetConfig | VehicleConfig,
     ) -> PhotoMatch | None:
-        """Return the best variant score for one entity, with its reference."""
+        """Return the best eligible variant score for one entity, with its reference."""
         best: PhotoMatch | None = None
-        for photo in entity.enrolled_photos:
-            path = self._resolve_path(photo, entity.id)
+        for raw_photo in entity.enrolled_photos:
+            ref = normalize_photo_reference(raw_photo)
+            if ref is None:
+                continue
+            if not self._reference_eligible(ref, camera_id=camera_id, is_achromatic=is_achromatic):
+                continue
+            path = self._resolve_path(ref, entity.id)
             if path is None:
                 continue
-            reference = self._reference_hint(entity.id, photo)
+            reference = self._reference_hint(entity.id, ref)
             for variant in _REFERENCE_VARIANTS:
-                descriptor = self._reference_descriptor(path, variant)
-                if descriptor is None:
-                    continue
-                score = self._similarity(query, descriptor)
+                if is_achromatic:
+                    if query_gray is None:
+                        continue
+                    descriptor = self._reference_descriptor(path, variant, desaturated=True)
+                    if descriptor is None:
+                        continue
+                    score = self._similarity(query_gray, descriptor, achromatic=True)
+                else:
+                    if query_color is None:
+                        continue
+                    descriptor = self._reference_descriptor(path, variant, desaturated=False)
+                    if descriptor is None:
+                        continue
+                    score = self._similarity(query_color, descriptor, achromatic=False)
                 if best is None or score > best.score:
                     best = PhotoMatch(
                         entity_id=entity.id,
@@ -434,6 +595,7 @@ class PhotoRecognitionAdapter:
         *,
         pets: Sequence[PetConfig],
         vehicles: Sequence[VehicleConfig],
+        camera_id: str | None = None,
     ) -> PhotoMatchReport:
         """Return the gated decision scores plus every evaluated score.
 
@@ -494,18 +656,33 @@ class PhotoRecognitionAdapter:
                 logger.debug("Could not crop detection box for photo matching", exc_info=True)
                 continue
 
+            is_achromatic = _is_achromatic(crop)
+            query_color: PhotoDescriptor | None = None
+            query_gray: PhotoDescriptor | None = None
             try:
-                query = self.backend.describe(crop)
+                if is_achromatic:
+                    query_gray = self.backend.describe(_to_grayscale_rgb(crop))
+                else:
+                    query_color = self.backend.describe(crop)
             except Exception:  # noqa: BLE001 - backend failure is box-local
                 logger.debug("Photo descriptor backend failed on a box", exc_info=True)
-                query = None
-            if query is None:
+                query_color = None
+                query_gray = None
+            if (is_achromatic and query_gray is None) or (
+                not is_achromatic and query_color is None
+            ):
                 continue
 
             scores: dict[str, float] = {}
             matches_by_id: dict[str, PhotoMatch] = {}
             for entity in catalog:
-                match = self._match_entity(query, entity)
+                match = self._match_entity(
+                    query_color=query_color,
+                    query_gray=query_gray,
+                    is_achromatic=is_achromatic,
+                    camera_id=camera_id,
+                    entity=entity,
+                )
                 if match is None or not math.isfinite(match.score):
                     continue
                 scores[entity.id] = match.score
@@ -526,6 +703,7 @@ class PhotoRecognitionAdapter:
         *,
         pets: Sequence[PetConfig],
         vehicles: Sequence[VehicleConfig],
+        camera_id: str | None = None,
     ) -> dict[int, dict[str, float]]:
         """Return ``{box_index: {entity_id: score}}`` for pet/vehicle boxes.
 
@@ -539,5 +717,6 @@ class PhotoRecognitionAdapter:
             frame_bytes,
             pets=pets,
             vehicles=vehicles,
+            camera_id=camera_id,
         )
         return report.matches

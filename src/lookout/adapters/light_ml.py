@@ -875,6 +875,7 @@ class LightMLObjectDetector:
                             frame_bytes=frame.data,
                             evidence=frame_evidence,
                             allow_singleton_match=False,
+                            camera_id=camera_id,
                         )
                     )
                 except Exception:  # noqa: BLE001 - matcher names are best effort
@@ -1032,7 +1033,12 @@ class LightMLObjectDetector:
 
             # Entity catalog matching
             if matcher is not None and boxes:
-                _, m_names, _, _, _ = matcher.match_entities_for_boxes(boxes, frame_bytes=frame)
+                try:
+                    _, m_names, _, _, _ = matcher.match_entities_for_boxes(
+                        boxes, frame_bytes=frame, camera_id=camera_id
+                    )
+                except TypeError:
+                    _, m_names, _, _, _ = matcher.match_entities_for_boxes(boxes, frame_bytes=frame)
                 for name in m_names:
                     if name not in tracked_entities:
                         tracked_entities.append(name)
