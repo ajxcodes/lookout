@@ -517,3 +517,60 @@ def test_multiple_targets_keep_public_url_links_and_ha_precedence() -> None:
     assert asyncio.run(ingress_runtime.send_notification(_event("evt-links"))) is True
     for client in clients.values():
         assert "https://ha.example.com/api/hassio_ingress/abc" in client.calls[0]["click"]
+
+
+def test_pet_vocalization_notifications_dedupe_within_configured_cooldown() -> None:
+    """TR-3 (AC3): repeated bark events within cooldown dedupe to one notification."""
+    target, client = _target("bark")
+    runtime = NotificationRuntime(
+        targets=[target],
+        controls=NotificationControlsConfig(cooldown_seconds=60.0),
+        timezone="UTC",
+    )
+    cfg = LookoutConfig(
+        cameras=[
+            CameraConfig(
+                id="cam1",
+                name="Cam 1",
+                stream_url="rtsp://localhost/cam1",
+                notification_event_types=["motion", "sound", "person", "ding", "pet_vocalization"],
+            )
+        ],
+        notifications=NotificationControlsConfig(cooldown_seconds=60.0),
+    )
+    service = EventProcessingService(
+        repository=InMemoryEventRepository(),
+        notification=runtime,
+        config=cfg,
+    )
+
+    def _bark(event_id: str) -> CameraEvent:
+        return CameraEvent(
+            id=event_id,
+            camera_id="cam1",
+            timestamp=datetime.now(UTC),
+            category=EventCategory.ANIMAL_WILDLIFE,
+            threat_level=ThreatLevel.LOW,
+            summary="Dog bark detected",
+            metadata={
+                "trigger": "motion",
+                "audio_classification": {
+                    "pet_vocalization": True,
+                    "label": "dog_bark",
+                    "confidence": 0.87,
+                },
+            },
+        )
+
+    first = _bark("evt-bark-1")
+    second = _bark("evt-bark-2")
+
+    assert service.should_notify(first, pass_num=1) is True
+    assert asyncio.run(service.process_event(first)) is first
+    assert asyncio.run(service.process_event(second)) is second
+
+    assert len(client.posts) == 1
+    second_entries = second.metadata["notification_delivery"]
+    assert len(second_entries) == 1
+    assert second_entries[0]["status"] == "suppressed"
+    assert second_entries[0]["reason"] == "cooldown"
