@@ -156,6 +156,32 @@ class LightMLConfig(BaseModel):
         default="auto",
         description="onnxruntime execution provider; auto prefers NPU/GPU providers then CPU",
     )
+    tile_inference: bool = Field(
+        default=False,
+        description=(
+            "Run tiled inference (NxN overlapping crops plus optional full-frame pass) to "
+            "improve small/distant-subject recall. Opt-in; disabled preserves single-pass behavior."
+        ),
+    )
+    tile_grid: int = Field(
+        default=2,
+        ge=2,
+        le=3,
+        description="NxN tile grid when tile_inference is enabled (bounded: 4-9 tiles).",
+    )
+    tile_overlap: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=0.45,
+        description="Fractional overlap between adjacent tiles when tile_inference is enabled.",
+    )
+    tile_full_frame: bool = Field(
+        default=True,
+        description=(
+            "When tile_inference is enabled, also run one full-frame pass to avoid regressing "
+            "large/centered subjects."
+        ),
+    )
 
 
 class PtzPresetConfig(BaseModel):
@@ -510,6 +536,13 @@ class CameraConfig(BaseModel):
             "Optional per-camera Light ML detector confidence floor override for Pass 2 "
             "story admission (None inherits light_ml.confidence_threshold). Use for "
             "night/IR cameras where the global floor discards low-contrast boxes."
+        ),
+    )
+    light_ml_tile_inference: bool | None = Field(
+        default=None,
+        description=(
+            "Optional per-camera tiled-inference override (None inherits light_ml.tile_inference). "
+            "Enable to improve small/distant-subject recall on high-resolution cameras."
         ),
     )
     motion_tag_enabled: bool | None = Field(
