@@ -34,6 +34,7 @@ from lookout.domain.copy import (
 from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
     PERSON_LABELS,
+    has_provider_person_signal,
     has_qualifying_person,
     is_no_evidence_classification,
     is_no_evidence_vision_result,
@@ -1965,6 +1966,15 @@ class EventProcessingService(EventIngressPort):
             }
 
         corrected = bool(event.metadata.get("corrected", False))
+        # An aggressive-fallback Pass 1 unknown_visitor row has no provider person
+        # signal and no Pass 1 boxes. Story observations may already have populated
+        # event.metrics.bounding_boxes, so decide from the stored Pass 1 snapshot
+        # and metadata rather than re-evaluating is_unverified_person_fallback.
+        pass1_unverified_fallback = (
+            stored_pass1.get("category") == EventCategory.UNKNOWN_VISITOR.value
+            and event.metadata.get("unverified_reason") == "no_person_signal_no_detections"
+            and not has_provider_person_signal(event.metadata)
+        )
         if skip_reason is None and timed_result is not None and story is not None:
             correction = decide_correction(
                 stored_pass1.get("category", pass1_state["category"]),
@@ -1977,6 +1987,7 @@ class EventProcessingService(EventIngressPort):
                     or (getattr(analysis, "sustained_elimination", False) if analysis else False)
                 ),
                 backend=backend,
+                unverified_fallback=pass1_unverified_fallback,
             )
             if correction is not None:
                 correction_payload = correction.to_dict()
@@ -2003,6 +2014,15 @@ class EventProcessingService(EventIngressPort):
                     event.category = corrected_category
                     event.threat_level = self._evaluate_threat_level(event.category)
                     event.summary = correction.summary
+                elif pass1_unverified_fallback:
+                    event.threat_level = self._evaluate_threat_level(event.category)
+                    event.summary = correction.summary
+                if pass1_unverified_fallback:
+                    # A repaired fallback row must not retain stale person-fallback
+                    # markers or the aggressive-fallback abstain reason.
+                    event.metadata.pop("unverified", None)
+                    event.metadata.pop("unverified_reason", None)
+                    event.metadata.pop("abstain_reason", None)
 
         # The enrolled catalog is authoritative in Pass 2 as well: annotate the event
         # from sampled frames and resolve its category before any VLM re-classification.

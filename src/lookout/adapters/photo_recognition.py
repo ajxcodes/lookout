@@ -91,6 +91,11 @@ class PhotoMatchReport:
 
 _REFERENCE_KINDS = {"color", "ir", "night", "unknown"}
 _ACHROMATIC_SATURATION_MAX = 0.08
+# Normalized mean luminance (0..1) at or below which a crop is treated as a
+# night/IR-domain query even when colour remains. Live night evidence measured
+# ~33/255 (0.129); 0.20 (51/255) captures dark colour night frames without
+# classifying ordinary daylight colour frames as night.
+_NIGHT_LUMA_MAX = 0.20
 
 
 @dataclass(frozen=True)
@@ -209,9 +214,25 @@ def _mean_saturation(image: Image.Image) -> float:
         return 1.0
 
 
+def _mean_luma(image: Image.Image) -> float:
+    """Return normalized mean grayscale luminance in [0, 1]."""
+    try:
+        stat = ImageStat.Stat(image.convert("L"))
+        return float(stat.mean[0]) / 255.0
+    except Exception:  # noqa: BLE001 - heuristic must never break matching
+        return 1.0
+
+
 def _is_achromatic(image: Image.Image) -> bool:
-    """True when the image is effectively grayscale/IR (low colour saturation)."""
-    return _mean_saturation(image) <= _ACHROMATIC_SATURATION_MAX
+    """True when the image is grayscale/IR or genuinely dark night footage.
+
+    Low colour saturation identifies grayscale/IR frames; low mean luminance
+    additionally classifies dark colour night frames into the night/IR domain.
+    """
+    return (
+        _mean_saturation(image) <= _ACHROMATIC_SATURATION_MAX
+        or _mean_luma(image) <= _NIGHT_LUMA_MAX
+    )
 
 
 def _to_grayscale_rgb(image: Image.Image) -> Image.Image:
