@@ -45,6 +45,41 @@ def test_entity_create_dom_harness() -> None:
     assert "PASS:" in result.stdout
 
 
+# TR-3 / AC1 — reference metadata selectors and targeted multipart fields.
+def test_entity_photo_metadata_controls_are_wired() -> None:
+    js = (_JS_DIR / "components" / "settings-modal.js").read_text(encoding="utf-8")
+    css = (_JS_DIR.parent / "css" / "viewer.css").read_text(encoding="utf-8")
+
+    # Keep the pinned photo and create-form imports byte-identical.
+    assert 'import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";' in js
+    assert 'import { slugifyEntityId } from "../utils/entity-form.js";' in js
+    assert "entityPhotoMetadata" in js
+    assert "entityPhotoMetadata(photo)" in js
+
+    # Existing photo wiring remains intact.
+    assert "_renderEntityPhotos(row, ent)" in js
+    assert "api/entities/${encodeURIComponent(ent.id)}/photos" in js
+    assert "/photos/${encodeURIComponent(filename)}" in js
+    assert ".entity-photos" in css
+    assert ".entity-photo-badge" in css
+
+    # Stable selectors/data attributes and metadata badges are rendered.
+    assert "data-entity-photo-camera" in js
+    assert "data-entity-photo-kind" in js
+    assert 'dataset.entityPhotoCamera = "1"' in js
+    assert 'dataset.entityPhotoKind = "1"' in js
+    assert 'dataset.entityPhotoBadge = "camera"' in js
+    assert 'dataset.entityPhotoBadge = "kind"' in js
+    assert "entity-photo-badges" in js
+    assert "entity-photo-badges" in css
+
+    # Upload sends targeted form fields only when selected; defaults stay legacy.
+    assert 'formData.append("file", file)' in js
+    assert 'if (cameraId) formData.append("camera_id", cameraId)' in js
+    assert 'if (kind !== "unknown") formData.append("kind", kind)' in js
+    assert "this._rowEntityPhotoMetadata(row)" in js
+
+
 # TR-11
 def test_entity_create_form_is_wired() -> None:
     html = _INDEX.read_text(encoding="utf-8")

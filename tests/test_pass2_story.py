@@ -7,12 +7,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from lookout.adapters.clip_frames import ClipFrameExtractor, split_jpeg_stream
 from lookout.adapters.continuous_recorder import ClipWindowInfo
 from lookout.adapters.light_ml import ClipAnalysisResult
 from lookout.adapters.memory import InMemoryEventRepository
 from lookout.adapters.web.app import create_app
-from lookout.config.schema import CameraConfig, LookoutConfig
+from lookout.config.schema import CameraConfig, CascadeConfig, LookoutConfig
 from lookout.domain.frame_window import MediaBounds, TimeWindow, WindowPolicy, resolve_window
 from lookout.domain.models import CameraEvent, EventCategory, ThreatLevel
 from lookout.domain.story import (
@@ -20,6 +22,7 @@ from lookout.domain.story import (
     Story,
     StoryAction,
     TimedFrame,
+    Track,
     activity_times,
     build_timeline,
     build_tracks,
@@ -236,9 +239,12 @@ def _event_without_frames(event_id: str, *, anchor: datetime = ANCHOR) -> Camera
     )
 
 
-def _app_with(detector: Any) -> tuple[Any, InMemoryEventRepository, Recorder]:
+def _app_with(
+    detector: Any, *, fallback_category: EventCategory = EventCategory.ABSTAINED
+) -> tuple[Any, InMemoryEventRepository, Recorder]:
     config = LookoutConfig(
-        cameras=[CameraConfig(id="cam1", name="Cam", stream_url="rtsp://127.0.0.1/cam1")]
+        cameras=[CameraConfig(id="cam1", name="Cam", stream_url="rtsp://127.0.0.1/cam1")],
+        cascade=CascadeConfig(fallback_category=fallback_category),
     )
     repo = InMemoryEventRepository()
     app = create_app(config=config, repository=repo)
@@ -1343,3 +1349,262 @@ async def test_clamped_window_real_matcher_identifies_mochi_end_to_end(tmp_path:
     assert mochi["source"] == "reference_photo"
     assert mochi["threshold"] == 0.85
     assert mochi["reference"] == "/media/entities/mochi/mochi-ref.jpg"
+
+
+def _vehicle_track_observations(frames: list[TimedFrame]) -> list[FrameObservation]:
+    return [
+        FrameObservation(
+            at=frame.at,
+            entity="vehicle-1",
+            label="car",
+            confidence=0.9,
+            bbox=(0.5, 0.2, 0.9, 0.7),
+        )
+        for frame in frames[:3]
+    ]
+
+
+def _person_track_observations(frames: list[TimedFrame]) -> list[FrameObservation]:
+    return [
+        FrameObservation(
+            at=frame.at,
+            entity="person-1",
+            label="person",
+            confidence=0.85,
+            bbox=(0.1, 0.1, 0.3, 0.8),
+        )
+        for frame in frames[:3]
+    ]
+
+
+def _ring_motion_event(
+    event_id: str,
+    *,
+    category: EventCategory,
+    summary: str,
+) -> CameraEvent:
+    event = _event(
+        event_id,
+        category=category,
+        summary=summary,
+        frame_count=3,
+    )
+    event.metadata.update(
+        {
+            "kind": "motion",
+            "detection_type": "motion",
+            "cv_properties": {"person_detected": None},
+            "abstain_reason": "no_detections",
+        }
+    )
+    if category == EventCategory.UNKNOWN_VISITOR:
+        event.metadata["unverified"] = True
+        event.metadata["unverified_reason"] = "no_person_signal_no_detections"
+    else:
+        event.threat_level = ThreatLevel.INFO
+    return event
+
+
+# TR-10 / AC4 — unverified fallback repair gate and person precedence.
+def test_decide_correction_repairs_unverified_fallback_and_keeps_person_precedence() -> None:
+    anchor = datetime(2026, 1, 1, tzinfo=UTC)
+    vehicle = [
+        FrameObservation(
+            anchor + timedelta(seconds=index), "vehicle-1", "car", 0.9, (0.5, 0.2, 0.9, 0.7)
+        )
+        for index in range(3)
+    ]
+    person = [
+        FrameObservation(
+            anchor + timedelta(seconds=index), "person-1", "person", 0.85, (0.1, 0.1, 0.3, 0.8)
+        )
+        for index in range(3)
+    ]
+    pet = [
+        FrameObservation(
+            anchor + timedelta(seconds=index), "pet-1", "dog", 0.8, (0.2, 0.4, 0.4, 0.7)
+        )
+        for index in range(3)
+    ]
+
+    def track(entity: str, label: str, observations: list[FrameObservation]) -> Track:
+        return Track(
+            entity=entity,
+            label=label,
+            first_at=observations[0].at,
+            last_at=observations[-1].at,
+            frame_count=len(observations),
+            max_confidence=max(observation.confidence for observation in observations),
+            zones=(),
+            first_bbox=observations[0].bbox,
+            last_bbox=observations[-1].bbox,
+            observations=tuple(observations),
+            track_id=f"t-{entity}",
+        )
+
+    correction = decide_correction(
+        "unknown_visitor",
+        vehicle,
+        [track("vehicle-1", "car", vehicle)],
+        [],
+        posture_min_frames=3,
+        sustained_elimination=False,
+        unverified_fallback=True,
+    )
+    assert correction is not None
+    assert correction.category == "vehicle"
+    assert correction.reason == "sustained_object_detection"
+    assert correction.provenance is not None
+    assert correction.provenance["entity"] == "vehicle-1"
+
+    plain = decide_correction(
+        "unknown_visitor",
+        vehicle,
+        [track("vehicle-1", "car", vehicle)],
+        [],
+        posture_min_frames=3,
+        sustained_elimination=False,
+    )
+    assert plain is None
+
+    mixed = decide_correction(
+        "unknown_visitor",
+        person + pet + vehicle,
+        [
+            track("vehicle-1", "car", vehicle),
+            track("pet-1", "dog", pet),
+            track("person-1", "person", person),
+        ],
+        [],
+        posture_min_frames=3,
+        sustained_elimination=False,
+        unverified_fallback=True,
+    )
+    assert mixed is not None
+    assert mixed.category == "unknown_visitor"
+    assert mixed.provenance is not None
+    assert mixed.provenance["entity"] == "person-1"
+
+
+# TR-11 / AC4/AC5 — Ring-motion vehicle track repairs default and aggressive rows.
+@pytest.mark.asyncio
+async def test_ring_motion_vehicle_track_corrects_default_and_aggressive_rows() -> None:
+    detector = StoryDetector(factory=_vehicle_track_observations)
+
+    app, repo, _recorder = _app_with(detector)
+    assert app.state.config.cascade.fallback_category == EventCategory.ABSTAINED
+    default_event = _ring_motion_event(
+        "evt-ring-default",
+        category=EventCategory.ABSTAINED,
+        summary="Unclassified activity on camera cam1",
+    )
+    stored_default = await _run(app, repo, default_event)
+    assert stored_default.category == EventCategory.VEHICLE
+    assert stored_default.metadata["corrected"] is True
+    assert "unverified" not in (stored_default.summary or "").lower()
+    assert "unknown person" not in (stored_default.summary or "").lower()
+    correction_default = stored_default.metadata["pass2_correction"]
+    assert correction_default["original"]["category"] == EventCategory.ABSTAINED.value
+    assert correction_default["provenance"]["entity"] == "vehicle-1"
+    assert correction_default["provenance"]["frames"] == 3
+    history_default = stored_default.metadata["pass2_corrections"]
+    assert isinstance(history_default, list) and len(history_default) == 1
+    assert history_default[0] == correction_default
+
+    aggressive_app, aggressive_repo, _recorder = _app_with(
+        detector, fallback_category=EventCategory.UNKNOWN_VISITOR
+    )
+    assert aggressive_app.state.config.cascade.fallback_category == (EventCategory.UNKNOWN_VISITOR)
+    aggressive_summary = "Unverified motion on camera cam1 (provider alert, no person detected)"
+    aggressive_event = _ring_motion_event(
+        "evt-ring-aggressive",
+        category=EventCategory.UNKNOWN_VISITOR,
+        summary=aggressive_summary,
+    )
+    stored_aggressive = await _run(aggressive_app, aggressive_repo, aggressive_event)
+    assert stored_aggressive.category == EventCategory.VEHICLE
+    assert stored_aggressive.metadata["corrected"] is True
+    assert stored_aggressive.metadata.get("unverified") is None
+    assert stored_aggressive.metadata.get("unverified_reason") is None
+    assert stored_aggressive.metadata.get("abstain_reason") is None
+    assert "unverified" not in (stored_aggressive.summary or "").lower()
+    assert "unknown person" not in (stored_aggressive.summary or "").lower()
+    correction_aggressive = stored_aggressive.metadata["pass2_correction"]
+    assert correction_aggressive["original"]["category"] == EventCategory.UNKNOWN_VISITOR.value
+    assert correction_aggressive["original"]["summary"] == aggressive_summary
+    assert correction_aggressive["provenance"]["entity"] == "vehicle-1"
+    assert stored_aggressive.metadata["pass1_state"]["category"] == (
+        EventCategory.UNKNOWN_VISITOR.value
+    )
+    history_aggressive = stored_aggressive.metadata["pass2_corrections"]
+    assert isinstance(history_aggressive, list) and len(history_aggressive) == 1
+    assert history_aggressive[0] == correction_aggressive
+
+
+# TR-12 / AC4/AC5 — no local detections never produce person copy.
+@pytest.mark.asyncio
+async def test_ring_motion_without_local_detections_stays_non_person() -> None:
+    detector = EmptyDetector()
+
+    app, repo, _recorder = _app_with(detector)
+    default_event = _ring_motion_event(
+        "evt-ring-empty-default",
+        category=EventCategory.ABSTAINED,
+        summary="Unclassified activity on camera cam1",
+    )
+    stored_default = await _run(app, repo, default_event)
+    assert stored_default.category == EventCategory.ABSTAINED
+    assert stored_default.metadata.get("unverified") is not True
+    assert "unknown person" not in (stored_default.summary or "").lower()
+    assert "detected unknown person" not in (stored_default.summary or "").lower()
+
+    aggressive_app, aggressive_repo, _recorder = _app_with(
+        detector, fallback_category=EventCategory.UNKNOWN_VISITOR
+    )
+    aggressive_summary = "Unverified motion on camera cam1 (provider alert, no person detected)"
+    aggressive_event = _ring_motion_event(
+        "evt-ring-empty-aggressive",
+        category=EventCategory.UNKNOWN_VISITOR,
+        summary=aggressive_summary,
+    )
+    stored_aggressive = await _run(aggressive_app, aggressive_repo, aggressive_event)
+    assert stored_aggressive.category == EventCategory.UNKNOWN_VISITOR
+    assert stored_aggressive.metadata.get("unverified") is True
+    assert stored_aggressive.metadata.get("unverified_reason") == ("no_person_signal_no_detections")
+    assert (stored_aggressive.summary or "").lower().startswith("unverified motion")
+    assert "unknown person" not in (stored_aggressive.summary or "").lower()
+    assert "detected unknown person" not in (stored_aggressive.summary or "").lower()
+
+
+# TR-13 / AC4 — sustained person track keeps precedence and clears markers.
+@pytest.mark.asyncio
+async def test_unverified_fallback_person_track_keeps_person_precedence_and_clears_markers() -> (
+    None
+):
+    detector = StoryDetector(factory=_person_track_observations)
+    app, repo, _recorder = _app_with(detector, fallback_category=EventCategory.UNKNOWN_VISITOR)
+    aggressive_summary = "Unverified motion on camera cam1 (provider alert, no person detected)"
+    event = _ring_motion_event(
+        "evt-ring-person",
+        category=EventCategory.UNKNOWN_VISITOR,
+        summary=aggressive_summary,
+    )
+    stored = await _run(app, repo, event)
+
+    assert stored.category == EventCategory.UNKNOWN_VISITOR
+    assert stored.metadata["corrected"] is True
+    assert stored.metadata.get("unverified") is None
+    assert stored.metadata.get("unverified_reason") is None
+    assert stored.metadata.get("abstain_reason") is None
+    assert stored.summary == "Person activity confirmed by sustained object detection"
+    assert "unverified" not in (stored.summary or "").lower()
+    assert "no person detected" not in (stored.summary or "").lower()
+    correction = stored.metadata["pass2_correction"]
+    assert correction["original"]["category"] == EventCategory.UNKNOWN_VISITOR.value
+    assert correction["original"]["summary"] == aggressive_summary
+    assert correction["provenance"]["entity"] == "person-1"
+    assert stored.metadata["pass1_state"]["category"] == EventCategory.UNKNOWN_VISITOR.value
+    assert stored.metadata["pass1_state"]["summary"] == aggressive_summary
+    history = stored.metadata["pass2_corrections"]
+    assert isinstance(history, list) and len(history) == 1
+    assert history[0] == correction

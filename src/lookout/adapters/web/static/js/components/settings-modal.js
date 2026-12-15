@@ -10,6 +10,7 @@ import { NativeDiscoveryPanel } from "./native-discovery.js";
 import { emojiInputMarkup, normalizeEmoji } from "../utils/emoji.js";
 import { slugifyEntityId } from "../utils/entity-form.js";
 import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
+import { entityPhotoMetadata } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 import {
   AUDIO_CLASS_MAP_ACCEPT,
@@ -53,6 +54,7 @@ export class SettingsModal {
     this.toastCenter = toastCenter;
     this.confirmFn = confirmFn;
     this.fetchImpl = fetchImpl;
+    this._entityCameraIds = null;
 
     this.focusControlsToggle = this.modal ? this.modal.querySelector("#setting-focus-controls-overlay") : null;
     this.acousticModeSelect = this.modal ? this.modal.querySelector("#setting-acoustic-mode") : null;
@@ -971,9 +973,29 @@ export class SettingsModal {
     if (wrap) wrap.style.display = "none";
   }
 
+  async _ensureEntityCameraIds() {
+    if (Array.isArray(this._entityCameraIds)) return this._entityCameraIds;
+    try {
+      const res = await fetch(resolveUrl("/api/cameras"));
+      if (!res || !res.ok) {
+        this._entityCameraIds = [];
+        return this._entityCameraIds;
+      }
+      const data = await res.json();
+      const cameras = Array.isArray(data.cameras) ? data.cameras : [];
+      this._entityCameraIds = cameras
+        .map((camera) => String((camera && camera.id) || "").trim())
+        .filter(Boolean);
+    } catch (_err) {
+      this._entityCameraIds = [];
+    }
+    return this._entityCameraIds;
+  }
+
   async loadEntities() {
     if (!this.entitiesContainer) return;
     try {
+      await this._ensureEntityCameraIds();
       const res = await fetch(resolveUrl("/api/entities"));
       if (!res.ok) return;
       const data = await res.json();
@@ -1169,6 +1191,7 @@ export class SettingsModal {
       const card = document.createElement("div");
       card.className = "face-card";
       const photoUrl = resolveUrl(entityPhotoUrl(ent.id, photo));
+      const metadata = entityPhotoMetadata(photo);
 
       const img = document.createElement("img");
       img.className = "face-img";
@@ -1211,11 +1234,77 @@ export class SettingsModal {
         if (result.ok) await this.loadEntities();
       });
 
+      if (metadata.cameraId || metadata.kind !== "unknown") {
+        const badges = document.createElement("div");
+        badges.className = "entity-photo-badges";
+        if (metadata.cameraId) {
+          const cameraBadge = document.createElement("span");
+          cameraBadge.className = "entity-photo-badge";
+          cameraBadge.dataset.entityPhotoBadge = "camera";
+          cameraBadge.textContent = metadata.cameraId;
+          badges.appendChild(cameraBadge);
+        }
+        if (metadata.kind !== "unknown") {
+          const kindBadge = document.createElement("span");
+          kindBadge.className = "entity-photo-badge";
+          kindBadge.dataset.entityPhotoBadge = "kind";
+          kindBadge.textContent = metadata.kind;
+          badges.appendChild(kindBadge);
+        }
+        card.appendChild(badges);
+      }
+
       card.appendChild(img);
       card.appendChild(view);
       card.appendChild(del);
       grid.appendChild(card);
     });
+
+    const controls = document.createElement("div");
+    controls.className = "entity-photo-controls";
+
+    const cameraLabel = document.createElement("label");
+    cameraLabel.className = "entity-photo-control";
+    cameraLabel.textContent = "Camera";
+    const cameraSelect = document.createElement("select");
+    cameraSelect.className = "input-control entity-photo-camera";
+    cameraSelect.title = "Reference camera scope";
+    cameraSelect.dataset.entityPhotoCamera = "1";
+    const globalOption = document.createElement("option");
+    globalOption.value = "";
+    globalOption.textContent = "Global / any camera";
+    cameraSelect.appendChild(globalOption);
+    const cameraIds = Array.isArray(this._entityCameraIds) ? [...this._entityCameraIds] : [];
+    photos.forEach((photo) => {
+      const cameraId = entityPhotoMetadata(photo).cameraId;
+      if (cameraId && !cameraIds.includes(cameraId)) cameraIds.push(cameraId);
+    });
+    cameraIds.forEach((cameraId) => {
+      const option = document.createElement("option");
+      option.value = cameraId;
+      option.textContent = cameraId;
+      cameraSelect.appendChild(option);
+    });
+    cameraLabel.appendChild(cameraSelect);
+
+    const kindLabel = document.createElement("label");
+    kindLabel.className = "entity-photo-control";
+    kindLabel.textContent = "Kind";
+    const kindSelect = document.createElement("select");
+    kindSelect.className = "input-control entity-photo-kind";
+    kindSelect.title = "Reference lighting domain";
+    kindSelect.dataset.entityPhotoKind = "1";
+    ["unknown", "color", "ir", "night"].forEach((kind) => {
+      const option = document.createElement("option");
+      option.value = kind;
+      option.textContent = kind;
+      kindSelect.appendChild(option);
+    });
+    kindSelect.value = "unknown";
+    kindLabel.appendChild(kindSelect);
+
+    controls.appendChild(cameraLabel);
+    controls.appendChild(kindLabel);
 
     const addBtn = document.createElement("button");
     addBtn.className = "btn";
@@ -1233,7 +1322,7 @@ export class SettingsModal {
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
       if (!file) return;
-      await this._uploadEntityPhoto(ent, file);
+      await this._uploadEntityPhoto(ent, file, this._rowEntityPhotoMetadata(row));
       input.value = "";
     });
 
@@ -1248,18 +1337,37 @@ export class SettingsModal {
       event.preventDefault();
       row.classList.remove("dragover");
       const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
-      if (file) await this._uploadEntityPhoto(ent, file);
+      if (file) await this._uploadEntityPhoto(ent, file, this._rowEntityPhotoMetadata(row));
     });
 
     wrap.appendChild(grid);
+    wrap.appendChild(controls);
     wrap.appendChild(addBtn);
     wrap.appendChild(input);
     row.appendChild(wrap);
   }
 
-  async _uploadEntityPhoto(ent, file) {
+  _rowEntityPhotoMetadata(row) {
+    const cameraSelect = row ? row.querySelector("[data-entity-photo-camera]") : null;
+    const kindSelect = row ? row.querySelector("[data-entity-photo-kind]") : null;
+    const cameraValue = cameraSelect ? String(cameraSelect.value || "").trim() : "";
+    const kindValue = kindSelect ? String(kindSelect.value || "unknown").trim().toLowerCase() : "";
+    return {
+      cameraId: cameraValue || null,
+      kind: kindValue || "unknown",
+    };
+  }
+
+  async _uploadEntityPhoto(ent, file, metadata = {}) {
     const formData = new FormData();
     formData.append("file", file);
+    const meta = metadata && typeof metadata === "object" ? metadata : {};
+    const rawCamera = meta.cameraId ?? meta.camera_id;
+    const cameraId = rawCamera == null ? "" : String(rawCamera).trim();
+    const rawKind = meta.kind == null ? "unknown" : String(meta.kind).trim().toLowerCase();
+    const kind = rawKind || "unknown";
+    if (cameraId) formData.append("camera_id", cameraId);
+    if (kind !== "unknown") formData.append("kind", kind);
     const result = await runMutation({
       label: `Upload ${ent.name} photo`,
       path: `api/entities/${encodeURIComponent(ent.id)}/photos`,

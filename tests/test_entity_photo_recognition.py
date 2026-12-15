@@ -15,7 +15,13 @@ from pydantic import ValidationError
 from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.light_ml import LightMLObjectDetector
 from lookout.adapters.memory import InMemoryEventRepository
-from lookout.adapters.photo_recognition import PhotoRecognitionAdapter
+from lookout.adapters.photo_recognition import (
+    _NIGHT_LUMA_MAX,
+    PhotoRecognitionAdapter,
+    _is_achromatic,
+    _mean_luma,
+    _mean_saturation,
+)
 from lookout.adapters.sqlite.members import HouseholdMember, HouseholdMembersRepository
 from lookout.adapters.web.app import create_app
 from lookout.adapters.web.routes.entities import hydrate_entity_matcher_from_members
@@ -727,3 +733,222 @@ def test_matcher_forwards_camera_id_to_photo_matcher(tmp_path: Path) -> None:
     matcher.match_entities_for_boxes([CAR_BOX], frame_bytes=b"not-empty")
 
     assert stub.camera_ids == ["backyard", None]
+
+
+def _night_color(image: Image.Image) -> Image.Image:
+    return image.point(lambda value: max(0, int(value * 0.12)))
+
+
+def _render_truck(body: tuple[int, int, int], accent: tuple[int, int, int]) -> Image.Image:
+    image = Image.new("RGB", (220, 220), (232, 236, 240))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle([10, 20, 90, 200], fill=body)
+    draw.rectangle([100, 120, 210, 200], fill=accent)
+    draw.ellipse([30, 170, 70, 210], fill=(25, 25, 25))
+    draw.ellipse([150, 170, 190, 210], fill=(25, 25, 25))
+    return image
+
+
+# TR-5 / AC2 — documented night luminance classification.
+def test_night_luma_threshold_classifies_dark_and_daylight_frames() -> None:
+    night = _night_color(SILVER)
+    daylight = SILVER
+
+    assert _NIGHT_LUMA_MAX == 0.20
+    assert _mean_luma(night) <= _NIGHT_LUMA_MAX
+    assert _mean_saturation(night) > 0.08, "night fixture must stay chromatic"
+    assert _is_achromatic(night) is True
+    assert _mean_luma(daylight) > _NIGHT_LUMA_MAX
+    assert _is_achromatic(daylight) is False
+
+
+# TR-6 / AC2 — dark colour query matches same-camera night/IR ref at 0.85.
+def test_dark_color_night_query_matches_night_reference_for_same_camera(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "data"
+    night = _night_color(SILVER)
+    ref_path = _write_ref(
+        root,
+        "vehicle-silver",
+        "night.png",
+        _png(night.convert("L").convert("RGB")),
+    )
+    adapter = PhotoRecognitionAdapter(root)
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[{"path": ref_path, "camera_id": "backyard", "kind": "night"}],
+            )
+        ],
+        photo_matcher=adapter,
+    )
+
+    annotated, matched, _resident, _pet, vehicle_id = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=night), camera_id="backyard"
+    )
+
+    assert adapter.min_similarity == 0.85
+    assert matched == ["Silver Sedan"]
+    assert vehicle_id == "vehicle-silver"
+    assert annotated[0].entity_name == "Silver Sedan"
+
+
+# TR-7 / AC2 — unrelated night vehicle, wrong camera, and colour refs reject.
+def test_dark_color_night_query_rejects_unrelated_vehicle_and_wrong_camera(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "data"
+    night = _night_color(SILVER)
+    other_night = _night_color(_render_truck((200, 20, 20), (20, 20, 20)))
+    ref_path = _write_ref(
+        root,
+        "vehicle-silver",
+        "night.png",
+        _png(night.convert("L").convert("RGB")),
+    )
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[{"path": ref_path, "camera_id": "backyard", "kind": "night"}],
+            )
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+
+    rejected = matcher.match_entities_detailed(
+        [CAR_BOX],
+        frame_bytes=_frame_with(reference=other_night),
+        camera_id="backyard",
+    )
+    assert rejected.matched_names == []
+    assert rejected.vehicle_id is None
+    assert rejected.explanation is not None
+    assert rejected.explanation.boxes
+    assert rejected.explanation.boxes[0].reason == "below_threshold"
+
+    wrong_camera = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=night), camera_id="front-door"
+    )
+    assert wrong_camera[1] == []
+    assert wrong_camera[4] is None
+
+    color_ref_path = _write_ref(root, "vehicle-color-only", "color.png", _png(night))
+    color_matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-color-only",
+                name="Color Only",
+                enrolled_photos=[
+                    {"path": color_ref_path, "camera_id": "backyard", "kind": "color"}
+                ],
+            )
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+    color_miss = color_matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=night), camera_id="backyard"
+    )
+    assert color_miss[1] == []
+    assert color_miss[4] is None
+
+
+# TR-8 / AC2 — daylight colour query behavior is unchanged by night threshold.
+def test_daylight_color_query_behavior_unchanged_by_night_threshold(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "data"
+    night_ref_image = _night_color(SILVER).convert("L").convert("RGB")
+    color_ref = _write_ref(root, "vehicle-silver", "color.png", _png(SILVER))
+    night_ref = _write_ref(root, "vehicle-silver", "night.png", _png(night_ref_image))
+    adapter = PhotoRecognitionAdapter(root)
+    matcher = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-silver",
+                name="Silver Sedan",
+                enrolled_photos=[
+                    {"path": color_ref, "camera_id": "front-door", "kind": "color"},
+                    {"path": night_ref, "camera_id": "backyard", "kind": "night"},
+                ],
+            )
+        ],
+        photo_matcher=adapter,
+    )
+
+    matched = matcher.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=SILVER), camera_id="front-door"
+    )
+    assert adapter.min_similarity == 0.85
+    assert matched[1] == ["Silver Sedan"]
+
+    unrelated = matcher.match_entities_detailed(
+        [CAR_BOX], frame_bytes=_frame_with(reference=RED), camera_id="front-door"
+    )
+    assert unrelated.matched_names == []
+    assert unrelated.explanation is not None
+    assert unrelated.explanation.boxes
+    assert unrelated.explanation.boxes[0].reason == "below_threshold"
+
+    night_only_path = _write_ref(root, "vehicle-night-only", "night.png", _png(night_ref_image))
+    night_only = EntityCatalogMatcher(
+        vehicles=[
+            VehicleConfig(
+                id="vehicle-night-only",
+                name="Night Only",
+                enrolled_photos=[
+                    {"path": night_only_path, "camera_id": "front-door", "kind": "ir"}
+                ],
+            )
+        ],
+        photo_matcher=PhotoRecognitionAdapter(root),
+    )
+    night_miss = night_only.match_entities_for_boxes(
+        [CAR_BOX], frame_bytes=_frame_with(reference=SILVER), camera_id="front-door"
+    )
+    assert night_miss[1] == []
+    assert night_miss[4] is None
+
+
+# TR-9 / AC3 — API stores/uploads/returns/deletes a structured night reference.
+def test_upload_camera_scoped_night_reference_stored_and_returned_by_catalog(
+    client: TestClient,
+) -> None:
+    _create_entity(client, "vehicle-subaru", "Subaru", "vehicle")
+    night_payload = _png(_night_color(SILVER))
+    legacy_payload = _png(RED)
+
+    uploaded = client.post(
+        "/api/entities/vehicle-subaru/photos",
+        files={"file": ("night.png", night_payload, "image/png")},
+        data={"camera_id": "backyard", "kind": "night"},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    legacy = client.post(
+        "/api/entities/vehicle-subaru/photos",
+        files={"file": ("day.png", legacy_payload, "image/png")},
+    )
+    assert legacy.status_code == 200, legacy.text
+
+    entity = client.get("/api/entities/vehicle-subaru")
+    assert entity.status_code == 200, entity.text
+    photos = entity.json()["enrolled_photos"]
+    assert {
+        "path": "/media/entities/vehicle-subaru/night.png",
+        "camera_id": "backyard",
+        "kind": "night",
+    } in photos, photos
+    assert "/media/entities/vehicle-subaru/day.png" in photos
+    assert client.get("/media/entities/vehicle-subaru/night.png").status_code == 200
+    assert client.get("/media/entities/vehicle-subaru/day.png").content == legacy_payload
+
+    deleted = client.delete("/api/entities/vehicle-subaru/photos/night.png")
+    assert deleted.status_code == 200, deleted.text
+    remaining = client.get("/api/entities/vehicle-subaru").json()["enrolled_photos"]
+    assert remaining == ["/media/entities/vehicle-subaru/day.png"]
+    assert client.get("/media/entities/vehicle-subaru/night.png").status_code == 404
+    assert client.get("/media/entities/vehicle-subaru/day.png").status_code == 200

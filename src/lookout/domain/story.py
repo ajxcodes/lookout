@@ -1534,8 +1534,15 @@ def decide_correction(
     posture_min_frames: int,
     sustained_elimination: bool,
     backend: str | None = None,
+    unverified_fallback: bool = False,
 ) -> StoryCorrection | None:
-    """Decide whether temporal evidence justifies an additive correction."""
+    """Decide whether temporal evidence justifies an additive correction.
+
+    ``unverified_fallback`` marks an aggressive-fallback ``unknown_visitor`` row
+    that carried no provider person signal or local person detection; only then
+    may sustained local tracks repair it. A plain ``unknown_visitor`` row is
+    never demoted.
+    """
     if not observations:
         return None
     # A single frame is never enough to overturn Pass 1.
@@ -1576,10 +1583,14 @@ def decide_correction(
             evidence_frames=consecutive,
         )
 
-    # An ignored (false positive) or abstained row is repaired only by sustained
-    # multi-frame object evidence. The row is never deleted: the caller records
-    # the correction additively and keeps the immutable Pass 1 snapshot.
-    if category in ("false_positive", "abstained"):
+    # An ignored (false positive), abstained, or unverified aggressive-fallback
+    # row is repaired only by sustained multi-frame object evidence. The row is
+    # never deleted: the caller records the correction additively and keeps the
+    # immutable Pass 1 snapshot. A plain unknown_visitor row is never demoted.
+    repairable = category in ("false_positive", "abstained") or (
+        category == "unknown_visitor" and unverified_fallback
+    )
+    if repairable:
         sustained_tracks = [track for track in tracks if track.frame_count >= 2]
         if len(observations) < 2 or not sustained_tracks:
             return None
@@ -1605,12 +1616,19 @@ def decide_correction(
             if target is None:
                 continue
             corrected_category, corrected_threat, corrected_summary = target
+            if category == "unknown_visitor":
+                original_threat = "MEDIUM"
+                original_summary = "Unverified motion"
+            elif category == "false_positive":
+                original_threat = "INFO"
+                original_summary = "False positive"
+            else:
+                original_threat = "INFO"
+                original_summary = "Unclassified activity"
             return StoryCorrection(
                 original_category=category,
-                original_threat="INFO",
-                original_summary=(
-                    "False positive" if category == "false_positive" else "Unclassified activity"
-                ),
+                original_threat=original_threat,
+                original_summary=original_summary,
                 category=corrected_category,
                 threat=corrected_threat,
                 summary=corrected_summary,
