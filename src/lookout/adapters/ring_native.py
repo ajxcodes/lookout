@@ -1226,7 +1226,11 @@ class RingNativeAdapter(VideoRecorderPort):
                 oldest_id: int | None = None
                 for item in rows:
                     raw_id = str(item.get("id") or item.get("ding_id") or "")
-                    if page_all_seen and (not raw_id or raw_id not in seen_event_ids):
+                    if (
+                        page_all_seen
+                        and seen_event_ids is not None
+                        and (not raw_id or raw_id not in seen_event_ids)
+                    ):
                         page_all_seen = False
                     if raw_id and raw_id in seen_raw_ids:
                         continue
