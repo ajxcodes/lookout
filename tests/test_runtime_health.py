@@ -1182,3 +1182,26 @@ async def test_health_storage_block_is_best_effort() -> None:
     fallback = await _collect(broken, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
     assert "storage" not in fallback.get("checks", {})
     assert fallback["status"] in {"ok", "degraded", "unhealthy"}
+
+
+async def test_health_reports_stream_manager_consumer_counts() -> None:
+    """TR-8: /health reports cached consumer counts and defaults safely."""
+    now = datetime.now(UTC)
+    manager = _rtsp_manager(consumer_status=lambda: {"per_stream": {"door": 5}, "total": 5})
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=manager,
+    )
+    payload = await _collect(state, now=now)
+    assert payload["checks"]["stream_manager"]["consumer_counts"] == {"door": 5}
+    assert payload["checks"]["stream_manager"]["consumer_total"] == 5
+
+    default_state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=_rtsp_manager(),
+    )
+    default_payload = await _collect(default_state, now=now)
+    assert default_payload["checks"]["stream_manager"]["consumer_counts"] == {}
+    assert default_payload["checks"]["stream_manager"]["consumer_total"] == 0

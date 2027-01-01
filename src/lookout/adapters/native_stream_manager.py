@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -48,6 +49,15 @@ _ERROR_SOURCE_RE = re.compile(
 _ERROR_LOG_KEY = "stream="
 _DEFAULT_RECONNECT_BACKOFF = 30.0
 _MAX_RECONNECT_BACKOFF = 300.0
+MAX_RECONNECT_BACKOFF = _MAX_RECONNECT_BACKOFF
+MAX_BACKOFF_EXPONENT = 20
+MAX_STREAM_CONSUMERS = 16
+MAX_TOTAL_CONSUMERS = 128
+CONSUMER_SUSTAINED_CHECKS = 2
+STREAM_RECYCLE_COOLDOWN_SECONDS = 60.0
+PROCESS_RESTART_COOLDOWN_SECONDS = 600.0
+CONSUMER_MAINTENANCE_INTERVAL_SECONDS = 15.0
+_CONSUMER_REFRESH_TIMEOUT_SECONDS = 5.0
 _LOG_TAIL_LINES = 200
 
 # Embedded go2rtc RTSP port allocation. 8554 is commonly owned by a legacy
@@ -103,6 +113,68 @@ def rtsp_diagnostics(manager: Any) -> dict[str, Any]:
         "last_bind_error": redact_error(raw_error) or None,
         "rtsp_url": f"rtsp://127.0.0.1:{port}" if port else None,
     }
+
+
+def compute_reconnect_backoff(base: float, consecutive_failures: int) -> float:
+    """Return a bounded exponential reconnect delay without huge exponents."""
+    try:
+        base_value = float(base)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(base_value) or base_value <= 0:
+        return 0.0
+    try:
+        failures = int(consecutive_failures)
+    except (TypeError, ValueError):
+        failures = 0
+    exponent = min(max(failures - 1, 0), MAX_BACKOFF_EXPONENT)
+    try:
+        delay = base_value * (2.0**exponent)
+    except OverflowError:
+        return MAX_RECONNECT_BACKOFF
+    if not math.isfinite(delay):
+        return MAX_RECONNECT_BACKOFF
+    return min(MAX_RECONNECT_BACKOFF, delay)
+
+
+def parse_consumer_counts(payload: Any) -> dict[str, int]:
+    """Extract per-stream numeric consumer counts from a go2rtc streams map."""
+    counts: dict[str, int] = {}
+    if not isinstance(payload, dict):
+        return counts
+    for raw_name, entry in payload.items():
+        name = str(raw_name)
+        count = 0
+        if isinstance(entry, dict):
+            consumers = entry.get("consumers")
+            if isinstance(consumers, (list, tuple, dict, set)):
+                count = len(consumers)
+            elif isinstance(consumers, int) and not isinstance(consumers, bool) and consumers >= 0:
+                count = consumers
+        counts[name] = max(0, int(count))
+    return counts
+
+
+def consumer_diagnostics(manager: Any) -> dict[str, Any]:
+    """Return cached go2rtc consumer telemetry for status and health payloads."""
+    per_stream: dict[str, int] = {}
+    total = 0
+    getter = getattr(manager, "consumer_status", None)
+    if callable(getter):
+        try:
+            status = getter()
+        except Exception:  # noqa: BLE001 - telemetry is best effort
+            status = None
+        if isinstance(status, dict):
+            raw_counts = status.get("per_stream")
+            if isinstance(raw_counts, dict):
+                for key, value in raw_counts.items():
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        per_stream[str(key)] = max(0, value)
+            raw_total = status.get("total")
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+                total = max(0, raw_total)
+    return {"consumer_counts": per_stream, "consumer_total": total}
 
 
 class Go2RtcUnavailableError(RuntimeError):
@@ -206,6 +278,28 @@ class NativeStreamManager(VideoRecorderPort):
         self._stream_health: dict[str, dict[str, Any]] = {}
         self._next_retry: dict[str, float] = {}
         self._last_cooldown_log: dict[str, float] = {}
+        # Cached go2rtc consumer telemetry and bounded maintenance state.
+        self._consumer_counts: dict[str, int] = {}
+        self._consumer_total: int = 0
+        self._consumer_last_refresh: float | None = None
+        self._consumer_high_streak: dict[str, int] = {}
+        self._stream_recycle_until: dict[str, float] = {}
+        self._last_process_restart_at: float | None = None
+        self._consumer_stream_recycles: int = 0
+        self._consumer_process_restarts: int = 0
+        self._consumer_warning_at: dict[str, float] = {}
+        self._maintenance_lock = asyncio.Lock()
+        self._maintenance_stop = asyncio.Event()
+        self._maintenance_task: asyncio.Task[None] | None = None
+        self.consumer_maintenance_interval = float(
+            kwargs.get("consumer_maintenance_interval", CONSUMER_MAINTENANCE_INTERVAL_SECONDS)
+        )
+        self.stream_recycle_cooldown_seconds = float(
+            kwargs.get("stream_recycle_cooldown_seconds", STREAM_RECYCLE_COOLDOWN_SECONDS)
+        )
+        self.process_restart_cooldown_seconds = float(
+            kwargs.get("process_restart_cooldown_seconds", PROCESS_RESTART_COOLDOWN_SECONDS)
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -554,6 +648,7 @@ class NativeStreamManager(VideoRecorderPort):
         if camera_id:
             await self.remove_stream(str(camera_id))
             return {"status": "ok", "camera_id": str(camera_id)}
+        await self.stop_maintenance()
         async with self._lock:
             await self._stop_process_locked(clear_streams=True)
         return {"status": "ok"}
@@ -586,6 +681,211 @@ class NativeStreamManager(VideoRecorderPort):
     async def close(self) -> None:
         """Alias for :meth:`stop` used by application shutdown."""
         await self.stop()
+
+    # ------------------------------------------------------------------
+    # Consumer observability / recovery
+    # ------------------------------------------------------------------
+    def _log_consumer_warning(self, key: str, cooldown: float, message: str, *args: Any) -> None:
+        now = time.monotonic()
+        last = self._consumer_warning_at.get(key)
+        if last is not None and now - last < max(1.0, cooldown):
+            return
+        self._consumer_warning_at[key] = now
+        logger.warning(message, *args)
+
+    async def refresh_consumer_counts(self) -> dict[str, int]:
+        """Refresh the cached per-stream consumer counts from one API call."""
+        if not self.running or not self._api_url:
+            self._consumer_counts = {}
+            self._consumer_total = 0
+            self._consumer_last_refresh = time.monotonic()
+            return {}
+        client = await self._get_client()
+        try:
+            resp = await client.get(
+                f"{self._api_url}/api/streams",
+                timeout=_CONSUMER_REFRESH_TIMEOUT_SECONDS,
+            )
+            if resp.status_code != 200:
+                return dict(self._consumer_counts)
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001 - observability is best effort
+            logger.debug("Consumer count refresh failed: %s", exc)
+            return dict(self._consumer_counts)
+        counts = parse_consumer_counts(payload)
+        self._consumer_counts = counts
+        self._consumer_total = sum(counts.values())
+        self._consumer_last_refresh = time.monotonic()
+        return dict(counts)
+
+    def consumer_status(self) -> dict[str, Any]:
+        """Return cached consumer telemetry and recovery counters."""
+        return {
+            "per_stream": dict(self._consumer_counts),
+            "total": int(self._consumer_total),
+            "stream_recycles": int(self._consumer_stream_recycles),
+            "process_restarts": int(self._consumer_process_restarts),
+        }
+
+    async def _recycle_stream_locked(self, camera_id: str) -> bool:
+        """Delete and re-register a wedged stream while preserving self.streams."""
+        if not self.running or not self._api_url:
+            return False
+        source = self.streams.get(camera_id)
+        if not source:
+            return False
+        client = await self._get_client()
+        try:
+            await client.delete(
+                f"{self._api_url}/api/streams",
+                params={"src": camera_id},
+            )
+        except Exception as exc:  # noqa: BLE001 - bounded recovery attempt
+            self.record_stream_error(camera_id, exc)
+            logger.debug("Failed to delete stream '%s' during recycle: %s", camera_id, exc)
+            return False
+        try:
+            await self._ensure_stream_locked(camera_id, source)
+        except Exception as exc:  # noqa: BLE001 - bounded recovery attempt
+            self.record_stream_error(camera_id, exc)
+            logger.debug("Failed to re-register stream '%s' during recycle: %s", camera_id, exc)
+            return False
+        return True
+
+    async def _restart_for_consumers_locked(self, now: float) -> None:
+        """Restart the embedded go2rtc process and reset cached consumer state."""
+        await self._restart_process_locked()
+        self._consumer_counts = {}
+        self._consumer_total = 0
+        self._consumer_high_streak.clear()
+        self._consumer_last_refresh = now
+        self._last_process_restart_at = now
+        self._consumer_process_restarts += 1
+        logger.warning(
+            "Embedded go2rtc restarted after high consumer count (restart #%d)",
+            self._consumer_process_restarts,
+        )
+
+    async def check_stream_consumers(self) -> dict[str, Any]:
+        """Refresh consumer counts and perform one bounded, rate-limited recovery."""
+        async with self._maintenance_lock:
+            counts = await self.refresh_consumer_counts()
+            now = time.monotonic()
+            for name in list(self._consumer_high_streak):
+                if name not in counts:
+                    self._consumer_high_streak.pop(name, None)
+            for name, count in counts.items():
+                if count >= MAX_STREAM_CONSUMERS:
+                    self._consumer_high_streak[name] = self._consumer_high_streak.get(name, 0) + 1
+                else:
+                    self._consumer_high_streak[name] = 0
+
+            if not self.running:
+                return self.consumer_status()
+
+            if self._consumer_total >= MAX_TOTAL_CONSUMERS:
+                last_restart = self._last_process_restart_at
+                if (
+                    last_restart is None
+                    or now >= last_restart + self.process_restart_cooldown_seconds
+                ):
+                    async with self._lock:
+                        try:
+                            await self._restart_for_consumers_locked(now)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - loop must survive
+                            self._log_consumer_warning(
+                                "process_restart",
+                                self.process_restart_cooldown_seconds,
+                                "Failed to restart embedded go2rtc for consumer recovery: %s",
+                                exc,
+                            )
+                    return self.consumer_status()
+                self._log_consumer_warning(
+                    "process_restart",
+                    self.process_restart_cooldown_seconds,
+                    "Embedded go2rtc has %d consumers; restart cooldown is active",
+                    self._consumer_total,
+                )
+                return self.consumer_status()
+
+            candidate: str | None = None
+            for name, streak in self._consumer_high_streak.items():
+                if streak < CONSUMER_SUSTAINED_CHECKS:
+                    continue
+                until = self._stream_recycle_until.get(name)
+                if until is not None and now < until:
+                    continue
+                if name not in self.streams:
+                    continue
+                candidate = name
+                break
+            if candidate is not None:
+                async with self._lock:
+                    try:
+                        recycled = await self._recycle_stream_locked(candidate)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - loop must survive
+                        recycled = False
+                        logger.debug("Stream recycle failed for '%s': %s", candidate, exc)
+                if recycled:
+                    self._stream_recycle_until[candidate] = (
+                        now + self.stream_recycle_cooldown_seconds
+                    )
+                    self._consumer_stream_recycles += 1
+                    self._consumer_high_streak[candidate] = 0
+                    self._consumer_counts.pop(candidate, None)
+                    self._consumer_total = max(0, sum(self._consumer_counts.values()))
+                    logger.warning(
+                        "Recycled go2rtc stream '%s' after high consumer count (recycle #%d)",
+                        candidate,
+                        self._consumer_stream_recycles,
+                    )
+                else:
+                    self._log_consumer_warning(
+                        f"stream_recycle:{candidate}",
+                        self.stream_recycle_cooldown_seconds,
+                        "Failed to recycle go2rtc stream '%s' after high consumer count",
+                        candidate,
+                    )
+            return self.consumer_status()
+
+    def start_maintenance(self) -> None:
+        """Start the single consumer-maintenance task (idempotent)."""
+        task = self._maintenance_task
+        if task is not None and not task.done():
+            return
+        self._maintenance_stop.clear()
+        self._maintenance_task = asyncio.create_task(self._maintenance_loop())
+
+    async def stop_maintenance(self) -> None:
+        """Cancel and await the consumer-maintenance task."""
+        self._maintenance_stop.set()
+        task, self._maintenance_task = self._maintenance_task, None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def _maintenance_loop(self) -> None:
+        interval = max(0.05, float(self.consumer_maintenance_interval))
+        while not self._maintenance_stop.is_set():
+            try:
+                await self.check_stream_consumers()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - maintenance must not die
+                self._log_consumer_warning(
+                    "maintenance_loop",
+                    interval,
+                    "Consumer maintenance check failed: %s",
+                    exc,
+                )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._maintenance_stop.wait(), timeout=interval)
 
     # ------------------------------------------------------------------
     # Stream management
@@ -1032,7 +1332,7 @@ class NativeStreamManager(VideoRecorderPort):
         health["last_error"] = redact_error(error)
         health["last_error_at"] = datetime.now(UTC).isoformat()
         base = self._backoff_base(cam_id)
-        delay = min(_MAX_RECONNECT_BACKOFF, base * (2 ** (failures - 1))) if base > 0 else 0.0
+        delay = compute_reconnect_backoff(base, failures)
         health["retry_after_seconds"] = float(delay)
         self._next_retry[cam_id] = time.monotonic() + delay
 
@@ -1122,6 +1422,7 @@ class NativeStreamManager(VideoRecorderPort):
             "retry_after_seconds": float(
                 health.get("retry_after_seconds") or self.retry_after(cam_id)
             ),
+            "consumers": int(self._consumer_counts.get(cam_id, 0)),
             "recommendation": recommendation,
         }
 
@@ -1168,6 +1469,7 @@ class NativeStreamManager(VideoRecorderPort):
             "error": self.last_error,
         }
         base.update(rtsp_diagnostics(self))
+        base.update(consumer_diagnostics(self))
         if self.running:
             with contextlib.suppress(Exception):
                 client = await self._get_client()

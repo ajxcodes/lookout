@@ -51,6 +51,7 @@ _MOTION_THUMBNAIL_SIZE = (64, 64)
 _DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
 _DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
 _DEFAULT_CAMERA_SENSITIVITY = 0.5
+_SAMPLER_GATE_SLEEP_SECONDS = 1.0
 
 # Slack within which a now-anchored clip is re-timed to the requested span. The
 # discrete sample grid costs up to one sampling interval, so an exact span
@@ -541,6 +542,7 @@ class ContinuousRecorderService:
         self._healthy_ids: set[str] = set()
         self._rings: dict[str, FrameRing] = {}
         self._samplers: dict[str, asyncio.Task[None]] = {}
+        self._sampler_blocked: set[str] = set()
         self._candidate_tasks: set[asyncio.Task[None]] = set()
         self._motion_gates: dict[str, MotionGate] = {}
         self._motion_gate_signatures: dict[str, tuple[float, int, float]] = {}
@@ -1028,6 +1030,25 @@ class ContinuousRecorderService:
         metrics.last_successful_sample_at = now
         return streak
 
+    def _sampling_gate(self, camera_id: str, cam: Any) -> tuple[str | None, float]:
+        """Return ``(block_reason, sleep_seconds)`` when sampling must pause."""
+        if self._is_ring(cam):
+            return (None, 0.0)
+        if self._is_recorded(cam):
+            state = self._state.get(str(camera_id), {})
+            if state.get("state") != "recording" or state.get("healthy") is False:
+                return ("recorder_unhealthy", _SAMPLER_GATE_SLEEP_SECONDS)
+        manager = self.native_stream_manager
+        retry_after = getattr(manager, "retry_after", None)
+        if callable(retry_after):
+            try:
+                remaining = float(retry_after(camera_id) or 0.0)
+            except Exception:  # noqa: BLE001 - gate must fail open
+                remaining = 0.0
+            if remaining > 0:
+                return ("stream_backoff", _SAMPLER_GATE_SLEEP_SECONDS)
+        return (None, 0.0)
+
     async def _sample_loop(self, camera_id: str) -> None:
         """Sample frames from the camera's provider into its ring."""
         cam = self._camera_by_id(camera_id)
@@ -1061,6 +1082,19 @@ class ContinuousRecorderService:
                     sleep_after = sampling_interval(base_interval, pressure=pressure)
             if failures:
                 sleep_after = min(sleep_after * 2 ** min(failures, 4), 30.0)
+            blocked_reason, gate_delay = self._sampling_gate(camera_id, cam)
+            if blocked_reason is not None:
+                if camera_id not in self._sampler_blocked:
+                    self._sampler_blocked.add(camera_id)
+                    logger.debug("Frame sampling paused for %s: %s", camera_id, blocked_reason)
+                try:
+                    await asyncio.sleep(gate_delay)
+                except asyncio.CancelledError:
+                    raise
+                continue
+            if camera_id in self._sampler_blocked:
+                self._sampler_blocked.discard(camera_id)
+                logger.debug("Frame sampling resumed for %s", camera_id)
             try:
                 result = provider(camera_id)
                 frame = await result if inspect.isawaitable(result) else result
@@ -1124,6 +1158,7 @@ class ContinuousRecorderService:
         self._samplers[camera_id] = asyncio.create_task(self._sample_loop(camera_id))
 
     async def _stop_sampler(self, camera_id: str) -> None:
+        self._sampler_blocked.discard(str(camera_id))
         task = self._samplers.pop(camera_id, None)
         if task is None:
             return
@@ -1729,6 +1764,7 @@ class ContinuousRecorderService:
         if state.get("enabled") and state.get("supported"):
             logger.warning("Continuous recording unhealthy for camera %s: %s", camera_id, error)
         self._healthy_ids.discard(camera_id)
+        await self._stop_sampler(camera_id)
         self._refresh_segment_stats(camera_id)
         await terminate_and_reap(terminate_proc, cleanup_group=True)
         self._processes.pop(camera_id, None)
@@ -2109,7 +2145,11 @@ class ContinuousRecorderService:
 
         # Detection sampling is independent of a healthy continuous segment:
         # detection-only cameras and Ring snapshot cameras own only a sampler.
+        # Recorded cameras start their sampler once the supervisor observes a
+        # healthy stream.
         for cam in self.cameras:
+            if self._is_recorded(cam):
+                continue
             if self._buffer_eligible(cam):
                 self._start_sampler(self._camera_id(cam))
 

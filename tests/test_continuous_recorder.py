@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -891,3 +892,116 @@ async def test_recorder_reaches_recording_healthy_with_effective_port_when_bound
     assert status["failure_reason"] is None
     assert observed
     assert any("rtsp://127.0.0.1:19554/cam1" in " ".join(cmd) for cmd in observed)
+
+
+@pytest.mark.asyncio
+async def test_sample_loop_does_not_poll_during_unhealthy_or_stream_backoff(tmp_path) -> None:
+    """TR-3: sampler pauses while unhealthy or in stream backoff, then resumes."""
+
+    class _FakeManager:
+        def __init__(self) -> None:
+            self.cooldown = 60.0
+
+        def retry_after(self, camera_id: str) -> float:
+            return self.cooldown
+
+    calls = 0
+
+    async def provider(_camera_id: str) -> bytes:
+        nonlocal calls
+        calls += 1
+        return b"\xff\xd8\xff\xe0" + b"x" * 64
+
+    cam = _Cam("office_cam", enabled=True, cr=True, native_provider="wyze")
+    cfg = LookoutConfig(
+        continuous_recording={
+            "enabled": True,
+            "buffer_fps": 4.0,
+            "buffer_enabled": True,
+        }
+    )
+    manager = _FakeManager()
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=[cam],
+        storage_base_path=str(tmp_path),
+        frame_provider=provider,
+        native_stream_manager=manager,
+    )
+    recorder._state["office_cam"] = recorder._new_state(
+        "office_cam", enabled=True, supported=True, unsupported_reason=None
+    )
+    recorder._state["office_cam"]["state"] = "unhealthy"
+    recorder._state["office_cam"]["healthy"] = False
+    recorder._ensure_ring("office_cam")
+    task = asyncio.create_task(recorder._sample_loop("office_cam"))
+    try:
+        await asyncio.sleep(0.2)
+        assert calls == 0
+        assert recorder._metrics_for("office_cam").sampling_errors == 0
+        recorder._state["office_cam"]["state"] = "recording"
+        recorder._state["office_cam"]["healthy"] = True
+        await asyncio.sleep(0.2)
+        assert calls == 0
+        manager.cooldown = 0.0
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while calls == 0 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        assert calls >= 1
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_ring_sampler_ignores_stream_manager_backoff(tmp_path) -> None:
+    """TR-9: Ring snapshot cadence is unaffected by the stream backoff gate."""
+
+    class _FakeManager:
+        def retry_after(self, camera_id: str) -> float:
+            return 60.0
+
+    calls = 0
+
+    async def snapshot_provider(_camera_id: str) -> bytes:
+        nonlocal calls
+        calls += 1
+        return b"\xff\xd8\xff\xe0" + b"x" * 64
+
+    cam = _Cam(
+        "ring1",
+        enabled=True,
+        cr=None,
+        native_provider="ring",
+        provider="ring",
+        detection_mode="local",
+        detection_interval_seconds=0.05,
+    )
+    cfg = LookoutConfig(
+        continuous_recording={
+            "enabled": True,
+            "buffer_enabled": True,
+        }
+    )
+    recorder = ContinuousRecorderService(
+        config=cfg,
+        cameras=[cam],
+        storage_base_path=str(tmp_path),
+        snapshot_provider=snapshot_provider,
+        native_stream_manager=_FakeManager(),
+    )
+    recorder._state["ring1"] = recorder._new_state(
+        "ring1", enabled=True, supported=False, unsupported_reason="ring"
+    )
+    recorder._ensure_ring("ring1")
+    task = asyncio.create_task(recorder._sample_loop("ring1"))
+    try:
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while calls == 0 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        assert calls >= 1
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

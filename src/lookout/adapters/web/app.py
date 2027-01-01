@@ -1029,6 +1029,13 @@ def create_app(
         # always builds a fresh one instead of reusing a stopped instance.
         app.state.native_event_poller = None
         await activate_native_runtime(app)
+        if (
+            native_manager is not None
+            and getattr(native_manager, "running", False)
+            and callable(getattr(native_manager, "start_maintenance", None))
+        ):
+            with suppress(Exception):
+                native_manager.start_maintenance()
 
         # Continuous recorder service (start if enabled).
         recorder = getattr(app.state, "continuous_recorder", None)
@@ -1100,6 +1107,10 @@ def create_app(
             with suppress(Exception):
                 await ring_device_settings.close()
         if native_manager is not None:
+            stop_maintenance = getattr(native_manager, "stop_maintenance", None)
+            if callable(stop_maintenance):
+                with suppress(Exception):
+                    await stop_maintenance()
             with suppress(Exception):
                 await native_manager.stop()
         shutdown_notification = getattr(app.state, "notification_runtime", None)
