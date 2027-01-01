@@ -312,6 +312,8 @@ class OllamaVisionProvider:
     async def analyze(
         self, image_bytes: bytes, prompt: str | None = None
     ) -> tuple[EventCategory, DetectionMetrics, InferenceProvenance]:
+        if not str(self.config.host or "").strip():
+            raise ValueError("Ollama host is not configured")
         start = time.perf_counter()
         image_bytes = _downscale_image(image_bytes)
         b64_image = base64.b64encode(image_bytes).decode("ascii")
@@ -339,7 +341,9 @@ class OllamaVisionProvider:
             tokens_used = data.get("eval_count")
 
         latency_ms = (time.perf_counter() - start) * 1000.0
-        category, metrics, _, abstain_reason = StructuredOutputParser.parse_detailed(raw_response)
+        category, metrics, summary, abstain_reason = StructuredOutputParser.parse_detailed(
+            raw_response
+        )
 
         provenance = InferenceProvenance(
             provider="ollama",
@@ -349,6 +353,7 @@ class OllamaVisionProvider:
             tokens_used=tokens_used,
             raw_output=raw_response,
             abstain_reason=abstain_reason,
+            summary=summary,
         )
         return category, metrics, provenance
 
@@ -424,7 +429,9 @@ class OpenCodeVisionProvider:
         tokens_used = usage.get("total_tokens", usage.get("prompt_tokens"))
 
         latency_ms = (time.perf_counter() - start) * 1000.0
-        category, metrics, _, abstain_reason = StructuredOutputParser.parse_detailed(raw_content)
+        category, metrics, summary, abstain_reason = StructuredOutputParser.parse_detailed(
+            raw_content
+        )
 
         provenance = InferenceProvenance(
             provider=self.provider_id,
@@ -434,6 +441,7 @@ class OpenCodeVisionProvider:
             tokens_used=tokens_used,
             raw_output=raw_content,
             abstain_reason=abstain_reason,
+            summary=summary,
         )
         return category, metrics, provenance
 
@@ -494,7 +502,9 @@ class GeminiVisionProvider:
         tokens_used = usage_meta.get("totalTokenCount", usage_meta.get("promptTokenCount"))
 
         latency_ms = (time.perf_counter() - start) * 1000.0
-        category, metrics, _, abstain_reason = StructuredOutputParser.parse_detailed(raw_content)
+        category, metrics, summary, abstain_reason = StructuredOutputParser.parse_detailed(
+            raw_content
+        )
 
         provenance = InferenceProvenance(
             provider="gemini",
@@ -504,6 +514,7 @@ class GeminiVisionProvider:
             tokens_used=tokens_used,
             raw_output=raw_content,
             abstain_reason=abstain_reason,
+            summary=summary,
         )
         return category, metrics, provenance
 
@@ -656,6 +667,11 @@ class OfflineVisionFallbackProvider:
         return self.fallback_category, metrics, provenance
 
 
+TIER_STATUS_ACTIVE = "active"
+TIER_STATUS_NOT_CONFIGURED = "not_configured"
+TIER_STATUS_DISABLED = "disabled"
+TIER_STATUS_DEGRADED = "degraded"
+
 _KEY_VALUE_PATTERN = re.compile(r"(?i)\b(key|token|api_key|apikey|password|secret)=([^\s&'\"]+)")
 
 _REDACT_TIER_PATTERNS = (
@@ -772,20 +788,36 @@ class CascadeHealth:
     def record_disabled(self, tier: str) -> None:
         self._tier(tier)
 
+    def record_not_configured(self, tier: str) -> None:
+        self._tier(tier)
+
     def record_serving(self, tier: str) -> None:
         self.serving_tier = tier
 
-    def snapshot(self, active_tiers: Sequence[tuple[str, bool]], mode: str) -> dict[str, Any]:
+    def snapshot(self, active_tiers: Sequence[tuple[str, bool, bool]], mode: str) -> dict[str, Any]:
         tiers: dict[str, dict[str, Any]] = {}
         degraded_tiers: list[str] = []
-        for tier, enabled in active_tiers:
+        statuses: dict[str, str] = {}
+        metadata: dict[str, tuple[bool, bool]] = {}
+        for tier, enabled, configured in active_tiers:
             entry = self.tiers.get(tier) or _TierHealth()
-            degraded = enabled and entry.consecutive_failures >= self.failure_threshold
-            if degraded:
+            if not enabled:
+                status = TIER_STATUS_DISABLED
+            elif not configured:
+                status = TIER_STATUS_NOT_CONFIGURED
+            elif entry.consecutive_failures >= self.failure_threshold:
+                status = TIER_STATUS_DEGRADED
+            else:
+                status = TIER_STATUS_ACTIVE
+            statuses[tier] = status
+            metadata[tier] = (enabled, configured)
+            if status == TIER_STATUS_DEGRADED:
                 degraded_tiers.append(tier)
             tiers[tier] = {
                 "enabled": enabled,
-                "ok": not degraded,
+                "configured": configured,
+                "status": status,
+                "ok": status != TIER_STATUS_DEGRADED,
                 "attempts": entry.attempts,
                 "successes": entry.successes,
                 "failures": entry.failures,
@@ -800,12 +832,25 @@ class CascadeHealth:
                 ),
             }
 
+        remote_names = [
+            tier
+            for tier, _enabled, _configured in active_tiers
+            if tier not in ("local_edge", "offline")
+        ]
+        escalation = {
+            "tiers": remote_names,
+            "active": [tier for tier in remote_names if statuses[tier] == TIER_STATUS_ACTIVE],
+            "configured": [tier for tier in remote_names if metadata[tier][1]],
+            "enabled": [tier for tier in remote_names if metadata[tier][0]],
+        }
         degraded = bool(degraded_tiers)
         return {
             "ok": not degraded,
             "degraded": degraded,
             "mode": mode,
             "failure_threshold": self.failure_threshold,
+            "primary_tier": active_tiers[0][0] if active_tiers else None,
+            "escalation": escalation,
             "serving_tier": self.serving_tier,
             "last_success_tier": self.last_success_tier,
             "last_success_at": (self.last_success_at.isoformat() if self.last_success_at else None),
@@ -862,22 +907,51 @@ class CascadeVisionAdapter(VisionInferencePort):
         """Return the current runtime AI cascade mode."""
         return self._runtime_mode
 
-    def _active_tiers(self) -> list[tuple[str, bool]]:
-        """Return the currently active tiers and their configured enabled state."""
-        active: list[tuple[str, bool]] = []
+    @staticmethod
+    def _non_blank(value: Any) -> bool:
+        if value is None:
+            return False
+        return bool(str(value).strip())
+
+    def _tier_configuration(
+        self, tier_name: str, provider: TierVisionProvider
+    ) -> tuple[bool, bool]:
+        """Return ``(enabled, configured)`` using local attribute checks only."""
+        if tier_name == "offline":
+            return True, True
+        if tier_name == "local_edge":
+            enabled = bool(self.light_ml_config.enabled)
+            configured = self._non_blank(self.light_ml_config.model_path)
+            return enabled, configured
+        config = getattr(provider, "config", None)
+        if config is None:
+            return True, True
+        enabled = bool(getattr(config, "enabled", True))
+        configured = True
+        if hasattr(config, "host") and not self._non_blank(getattr(config, "host", None)):
+            configured = False
+        if hasattr(config, "api_key") and not self._non_blank(getattr(config, "api_key", None)):
+            configured = False
+        if hasattr(config, "api_url") and not self._non_blank(getattr(config, "api_url", None)):
+            configured = False
+        if hasattr(config, "model"):
+            if not self._non_blank(getattr(config, "model", None)):
+                configured = False
+        elif hasattr(provider, "model_name") and not self._non_blank(
+            getattr(provider, "model_name", None)
+        ):
+            configured = False
+        return enabled, configured
+
+    def _active_tiers(self) -> list[tuple[str, bool, bool]]:
+        """Return the current tiers with their enabled and configured state."""
+        active: list[tuple[str, bool, bool]] = []
         for tier_name in self.cascade_config.tiers:
             provider = self._providers.get(tier_name)
             if provider is None:
                 continue
-            if tier_name == "local_edge":
-                enabled = bool(self.light_ml_config.enabled)
-            elif tier_name == "offline":
-                enabled = True
-            elif hasattr(provider, "config") and hasattr(provider.config, "enabled"):
-                enabled = bool(provider.config.enabled)
-            else:
-                enabled = True
-            active.append((tier_name, enabled))
+            enabled, configured = self._tier_configuration(tier_name, provider)
+            active.append((tier_name, enabled, configured))
         return active
 
     def health(self) -> dict[str, Any]:
@@ -889,15 +963,15 @@ class CascadeVisionAdapter(VisionInferencePort):
         mode_lower = mode.lower()
         if mode_lower == "auto":
             self.cascade_config.tiers = [
+                "local_edge",
                 "ollama",
                 "opencode_go",
                 "gemini",
                 "opencode_free",
-                "local_edge",
                 "offline",
             ]
         elif mode_lower == "local_only":
-            self.cascade_config.tiers = ["ollama", "local_edge", "offline"]
+            self.cascade_config.tiers = ["local_edge", "ollama", "offline"]
         elif mode_lower == "gemini_only":
             self.cascade_config.tiers = ["gemini", "offline"]
         elif mode_lower == "off":
@@ -918,13 +992,12 @@ class CascadeVisionAdapter(VisionInferencePort):
             if provider is None:
                 continue
 
-            # Check if provider is enabled
-            if (
-                hasattr(provider, "config")
-                and hasattr(provider.config, "enabled")
-                and not provider.config.enabled
-            ):
+            enabled, configured = self._tier_configuration(tier_name, provider)
+            if not enabled:
                 self._health.record_disabled(tier_name)
+                continue
+            if not configured:
+                self._health.record_not_configured(tier_name)
                 continue
 
             tier_start = time.perf_counter()
@@ -943,7 +1016,8 @@ class CascadeVisionAdapter(VisionInferencePort):
                     timeout=timeout_sec,
                 )
                 elapsed_ms = (time.perf_counter() - tier_start) * 1000.0
-                cumulative_latency_ms += elapsed_ms
+                if tier_name != "offline":
+                    cumulative_latency_ms += elapsed_ms
 
                 # An unavailable local detector must cascade even when its
                 # abstention confidence sits exactly at min_confidence, so this
@@ -969,7 +1043,8 @@ class CascadeVisionAdapter(VisionInferencePort):
 
             except Exception as exc:
                 elapsed_ms = (time.perf_counter() - tier_start) * 1000.0
-                cumulative_latency_ms += elapsed_ms
+                if tier_name != "offline":
+                    cumulative_latency_ms += elapsed_ms
                 self._health.record_failure(tier_name, exc, elapsed_ms)
                 continue
 

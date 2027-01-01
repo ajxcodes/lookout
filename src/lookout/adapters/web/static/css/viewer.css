@@ -2019,6 +2019,62 @@
   color: var(--text-muted);
 }
 
+.ai-tier-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  font-size: 0.8125rem;
+}
+
+.ai-tier-primary {
+  font-weight: 600;
+}
+
+.ai-tier-escalation {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.ai-tier-status-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.ai-tier-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-2xs) var(--space-xs);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 0.75rem;
+}
+
+.ai-tier-name {
+  font-weight: 600;
+}
+
+.ai-tier-status {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-tier-status[data-status="active"] {
+  color: var(--status-success-fg);
+}
+
+.ai-tier-status[data-status="degraded"] {
+  color: var(--status-error-fg);
+}
+
+.ai-tier-status[data-status="disabled"],
+.ai-tier-status[data-status="not_configured"] {
+  color: var(--text-muted);
+}
+
 /* Face Gallery Grid */
 .faces-grid {
   display: grid;

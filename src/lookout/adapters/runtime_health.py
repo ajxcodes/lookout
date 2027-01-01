@@ -283,15 +283,20 @@ class RuntimeHealthProbe:
 
     def _shallow_with_notifications(self) -> dict[str, Any]:
         payload = self._shallow()
-        snapshot = self._notification_status()
-        if snapshot is None:
-            return payload
-        checks = payload.setdefault("checks", {})
-        checks["notifications"] = snapshot
         reasons = list(payload.get("reasons") or [])
-        for reason in snapshot.get("reasons") or []:
-            if reason not in reasons:
-                reasons.append(reason)
+        snapshot = self._notification_status()
+        if snapshot is not None:
+            checks = payload.setdefault("checks", {})
+            checks["notifications"] = snapshot
+            for reason in snapshot.get("reasons") or []:
+                if reason not in reasons:
+                    reasons.append(reason)
+        ai_health = self._ai_health() if getattr(self.state, "config", None) is not None else None
+        if isinstance(ai_health, dict):
+            checks = payload.setdefault("checks", {})
+            checks["ai"] = ai_health
+            if ai_health.get("degraded") is True and REASON_AI_CASCADE_DEGRADED not in reasons:
+                reasons.append(REASON_AI_CASCADE_DEGRADED)
         if reasons:
             payload["reasons"] = reasons
             if payload.get("status") == "ok":

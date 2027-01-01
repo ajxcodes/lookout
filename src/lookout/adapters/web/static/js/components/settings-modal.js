@@ -32,6 +32,7 @@ import {
   renderCorrectionSummary,
 } from "../utils/story-corrections.js";
 import { formatBytes, formatRetentionForecast } from "../utils/recordings.js";
+import { renderAiTierStatus } from "../utils/ai-tier-status.js";
 
 export class SettingsModal {
   constructor({
@@ -62,6 +63,9 @@ export class SettingsModal {
 
     this.aiSelect = this.modal ? this.modal.querySelector("#setting-ai-mode") : null;
     this.aiFeedback = this.modal ? this.modal.querySelector("#ai-mode-feedback") : null;
+    this.aiPrimaryTier = this.modal ? this.modal.querySelector("#ai-primary-tier") : null;
+    this.aiEscalationConfig = this.modal ? this.modal.querySelector("#ai-escalation-config") : null;
+    this.aiTierStatusList = this.modal ? this.modal.querySelector("#ai-tier-status-list") : null;
     this.themeSelect = this.modal ? this.modal.querySelector("#setting-theme-mode") : null;
     this._aiMode = "auto";
     this.dropzone = this.modal ? this.modal.querySelector("#face-dropzone") : null;
@@ -1585,6 +1589,14 @@ export class SettingsModal {
           this.aiSelect.value = data.active_mode;
           this._aiMode = data.active_mode;
         }
+        renderAiTierStatus(
+          {
+            primaryEl: this.aiPrimaryTier,
+            escalationEl: this.aiEscalationConfig,
+            listEl: this.aiTierStatusList,
+          },
+          data
+        );
       }
     } catch (err) {
       console.warn("Could not load AI mode setting:", err);

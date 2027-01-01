@@ -332,14 +332,21 @@ storage:
 
 cascade:
   tiers:
+    - "local_edge"
     - "ollama"
     - "opencode_go"
     - "gemini"
     - "opencode_free"
-    - "local_edge"
     - "offline"
   total_timeout_seconds: 25.0
   fallback_category: "abstained"
+
+ollama:
+  # Blank host skips Ollama as not_configured; set a LAN URL to opt in.
+  host: ""
+  model: "moondream"
+  timeout_seconds: 5.0
+  enabled: true
 
 light_ml:
   enabled: true
@@ -367,11 +374,14 @@ cameras:
     tier: "standard"
 ```
 
-The cascade's `local_edge` tier runs a YOLOv8 ONNX model in-process, so it needs no
-cloud account or network access. Provision `models/yolov8n.onnx` (or point
-`light_ml.model_path` at a mounted file such as `/data/models/yolov8n.onnx`); when the
-model or the `ml` runtime extra is missing, the tier abstains with a stable reason
-instead of guessing `false_positive`.
+The cascade's `local_edge` tier is the default primary tier and runs a YOLOv8 ONNX
+model in-process, so it needs no cloud account or network access. Provision
+`models/yolov8n.onnx` (or point `light_ml.model_path` at a mounted file such as
+`/data/models/yolov8n.onnx`); when the model or the `ml` runtime extra is missing, the
+tier abstains with a stable reason instead of guessing `false_positive`. Remote VLM
+tiers (`ollama`, `opencode_go`, `gemini`, `opencode_free`) escalate only when
+explicitly configured and enabled: a blank `ollama.host` or missing/blank cloud
+`api_key` marks the tier `not_configured` and skips it with no HTTP calls.
 
 ### Acoustic classification (barking, glass break, alarms, sirens)
 

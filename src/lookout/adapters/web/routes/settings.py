@@ -527,15 +527,34 @@ async def select_audio_model(payload: AudioModelSelectRequest, request: Request)
     )
 
 
+def _vision_health_snapshot(request: Request) -> dict[str, Any] | None:
+    """Return the cascade adapter's health snapshot without ever raising."""
+    vision_adapter = getattr(request.app.state, "vision_adapter", None)
+    health = getattr(vision_adapter, "health", None)
+    if not callable(health):
+        return None
+    try:
+        snapshot = health()
+    except Exception:  # noqa: BLE001 - settings telemetry is best effort
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
 @router.get("/settings/ai-mode")
 async def get_ai_mode(request: Request) -> dict[str, Any]:
-    """Retrieve active runtime AI cascade inference mode."""
+    """Retrieve active runtime AI cascade inference mode and tier statuses."""
     vision_adapter = getattr(request.app.state, "vision_adapter", None)
     if vision_adapter is not None and hasattr(vision_adapter, "get_runtime_mode"):
         active_mode = vision_adapter.get_runtime_mode()
     else:
         active_mode = "auto"
-    return {"active_mode": active_mode}
+    health = _vision_health_snapshot(request)
+    return {
+        "active_mode": active_mode,
+        "primary_tier": health.get("primary_tier") if health else None,
+        "escalation": health.get("escalation") if health else {},
+        "tiers": health.get("tiers") if health else {},
+    }
 
 
 @router.post("/settings/ai-mode")
