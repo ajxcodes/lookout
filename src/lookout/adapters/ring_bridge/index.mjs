@@ -2,7 +2,6 @@ import { RingApi } from "ring-client-api";
 
 function parseArgs(argv) {
   let cameraId = "";
-  let refreshToken = process.env.RING_REFRESH_TOKEN || "";
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -11,15 +10,10 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg.startsWith("--camera-id=")) {
       cameraId = arg.slice("--camera-id=".length);
-    } else if (arg === "--refresh-token" && i + 1 < argv.length) {
-      refreshToken = argv[i + 1];
-      i += 1;
-    } else if (arg.startsWith("--refresh-token=")) {
-      refreshToken = arg.slice("--refresh-token=".length);
     }
   }
 
-  return { cameraId, refreshToken };
+  return { cameraId, refreshToken: process.env.RING_REFRESH_TOKEN || "" };
 }
 
 async function main() {
@@ -29,7 +23,7 @@ async function main() {
     process.exit(1);
   }
   if (!refreshToken) {
-    console.error("Missing required --refresh-token argument or RING_REFRESH_TOKEN env var");
+    console.error("Missing required RING_REFRESH_TOKEN environment variable");
     process.exit(1);
   }
 

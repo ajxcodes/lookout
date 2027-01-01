@@ -165,6 +165,38 @@ def media_path_candidates(uri: str | None, base_path: str | Path) -> list[Path]:
     return candidates
 
 
+def media_file_size(uri: str | None, base_path: str | Path | None) -> int:
+    """Return the size in bytes of the file behind ``uri``, or ``0``.
+
+    When a storage root is supplied the URI is resolved with
+    :func:`media_path_candidates`; otherwise only an existing absolute
+    filesystem path (or ``file://`` URI) is considered. Symlinks, non-files,
+    missing paths, and filesystem errors all yield ``0``.
+    """
+    if not uri:
+        return 0
+    candidates: list[Path]
+    if base_path is not None:
+        candidates = media_path_candidates(uri, base_path)
+    else:
+        raw = uri[7:] if uri.startswith("file://") else uri
+        raw = raw.strip()
+        if not raw or raw.startswith(_MEDIA_PREFIX):
+            return 0
+        path = Path(raw)
+        if not path.is_absolute():
+            return 0
+        candidates = [path]
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            return int(candidate.stat().st_size)
+        except OSError:
+            continue
+    return 0
+
+
 def resolve_entity_reference(
     media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
 ) -> Path | None:

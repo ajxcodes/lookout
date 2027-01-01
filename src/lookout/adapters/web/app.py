@@ -59,6 +59,7 @@ from lookout.adapters.runtime_health import (
 from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
+from lookout.adapters.sqlite.retention import MediaRetentionWorker
 from lookout.adapters.sqlite.saved_searches import SqliteSavedSearchRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.audio_provisioning import AudioModelProvisioner
@@ -117,6 +118,7 @@ from lookout.domain.story import TimedFrame, activity_times, evenly_spaced_times
 from lookout.media_paths import media_path_candidates
 from lookout.ports.egress import EventRepositoryPort, SavedSearchRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
+from lookout.providers.wyze.authenticator import configure_wyze_sdk_logging
 from lookout.storage_paths import resolve_lookout_storage
 
 logger = logging.getLogger(__name__)
@@ -982,6 +984,11 @@ def create_app(
     except PermissionError:
         logger.warning("Could not create media directory at %s due to permissions", media_dir)
 
+    set_media_base_path = getattr(active_repo, "set_media_base_path", None)
+    if callable(set_media_base_path):
+        with suppress(Exception):
+            set_media_base_path(media_dir)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         log_level_name = os.getenv("LOOKOUT_LOG_LEVEL", "INFO").upper()
@@ -991,6 +998,7 @@ def create_app(
             logging.basicConfig(level=log_level, format="%(levelname)s:     %(name)s - %(message)s")
         else:
             logging.getLogger().setLevel(log_level)
+        configure_wyze_sdk_logging()
 
         logger.info("Lookout web application starting up (log_level=%s)", log_level_name)
         if app.state.config is not None:
@@ -1000,6 +1008,14 @@ def create_app(
                 logger.warning("Sidecar configuration synchronization error: %s", exc)
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             app.state.storage_service.start()
+
+        retention_worker = getattr(app.state, "media_retention_worker", None)
+        if retention_worker is not None:
+            try:
+                await retention_worker.backfill_media_assets()
+            except Exception as exc:  # noqa: BLE001 - backfill must not block startup
+                logger.warning("Media retention startup backfill failed: %s", exc)
+            retention_worker.start()
 
         try:
             hydrated = await hydrate_entity_matcher_from_members(app)
@@ -1117,6 +1133,10 @@ def create_app(
         if shutdown_notification is not None:
             with suppress(Exception):
                 shutdown_notification.close()
+        shutdown_retention = getattr(app.state, "media_retention_worker", None)
+        if shutdown_retention is not None:
+            with suppress(Exception):
+                await shutdown_retention.stop()
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             await app.state.storage_service.stop()
         ha_sync_shutdown = getattr(app.state, "ha_sync", None)
@@ -2387,6 +2407,25 @@ def create_app(
     ):
         audit_db = active_config.storage.database_path
     app.state.audit_logger = AuditLogger(db_path=audit_db)
+
+    app.state.media_retention_worker = None
+    sqlite_repository_type = (
+        SqliteEventRepository if isinstance(SqliteEventRepository, type) else None
+    )
+    if sqlite_repository_type is not None and isinstance(active_repo, sqlite_repository_type):
+        retention_storage = (
+            active_config.storage
+            if (active_config is not None and getattr(active_config, "storage", None) is not None)
+            else StorageConfig()
+        )
+        app.state.media_retention_worker = MediaRetentionWorker(
+            repository=active_repo,
+            routine_retention_days=retention_storage.routine_retention_days,
+            critical_retention_days=retention_storage.critical_retention_days,
+            audit_logger=app.state.audit_logger,
+            check_interval_seconds=retention_storage.cleanup_interval_seconds,
+            base_path=media_dir,
+        )
 
     # Native ingestion: one embedded go2rtc manager shared by all native adapters.
     native_manager = NativeStreamManager(config=active_config)

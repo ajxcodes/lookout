@@ -267,6 +267,7 @@ class NativeStreamManager(VideoRecorderPort):
         self._process: Any | None = None
         self._log_handle: Any | None = None
         self._api_url: str | None = None
+        self._ring_refresh_token: str | None = None
         self._lock = asyncio.Lock()
         self._started = False
         self.last_error: str | None = None
@@ -423,6 +424,10 @@ class NativeStreamManager(VideoRecorderPort):
         except TypeError:
             self.recorded_cameras = {str(cameras)} if cameras is not None else set()
 
+    def set_ring_refresh_token(self, token: str | None) -> None:
+        """Store the Ring refresh token passed to go2rtc children via the environment."""
+        self._ring_refresh_token = str(token) if token else None
+
     def _write_config(self) -> None:
         self._ensure_runtime_dir()
         config_path = self.runtime_dir / "go2rtc.yaml"
@@ -471,6 +476,15 @@ class NativeStreamManager(VideoRecorderPort):
         with contextlib.suppress(OSError):
             os.chmod(log_path, 0o600)
         self._log_handle = os.fdopen(fd, "ab")
+        env = os.environ.copy()
+        token = self._ring_refresh_token
+        if not token:
+            ring_cfg = getattr(self.config, "ring", None)
+            token = getattr(ring_cfg, "refresh_token", None) or getattr(
+                ring_cfg, "auth_token", None
+            )
+        if token:
+            env["RING_REFRESH_TOKEN"] = str(token)
         return await asyncio.create_subprocess_exec(
             binary,
             "-c",
@@ -479,6 +493,7 @@ class NativeStreamManager(VideoRecorderPort):
             stdout=self._log_handle,
             stderr=self._log_handle,
             start_new_session=True,
+            env=env,
         )
 
     async def _get_client(self) -> httpx.AsyncClient:

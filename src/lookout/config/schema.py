@@ -1479,10 +1479,10 @@ class NativeConfig(BaseModel):
         ),
     )
     ring_history_limit: int = Field(
-        default=200, ge=1, le=1000, description="Events requested per Ring history page"
+        default=50, ge=1, le=1000, description="Events requested per Ring history page"
     )
     ring_history_max_pages: int = Field(
-        default=3, ge=1, le=10, description="Maximum Ring history pages fetched per poll"
+        default=2, ge=1, le=10, description="Maximum Ring history pages fetched per poll"
     )
     wyze_page_limit: int = Field(
         default=20, ge=1, le=20, description="Wyze events.list page size (SDK cap is 20)"
