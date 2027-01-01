@@ -422,11 +422,11 @@ async def test_unknown_event_copy_uses_neutral_subject_for_pet_and_vehicle() -> 
     ("vision_category", "boxes", "expected_phrase"),
     [
         (EventCategory.KNOWN_PET, [], "unknown pet"),
-        (EventCategory.KNOWN_PET, [box("dog")], "unknown pet"),
+        (EventCategory.KNOWN_PET, [box("dog")], "unknown pet (dog)"),
         (EventCategory.VERIFIED_RESIDENT, [], "unknown person"),
         (EventCategory.VERIFIED_RESIDENT, [box("person")], "unknown person"),
         (EventCategory.VEHICLE, [], "unknown vehicle"),
-        (EventCategory.VEHICLE, [box("car")], "unknown vehicle"),
+        (EventCategory.VEHICLE, [box("car")], "unknown vehicle (car)"),
     ],
 )
 async def test_unresolved_vlm_reclassification_stays_neutral(

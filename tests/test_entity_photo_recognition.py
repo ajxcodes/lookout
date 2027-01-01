@@ -452,7 +452,7 @@ async def test_photo_match_drives_known_vehicle_event_copy(tmp_path: Path) -> No
         },
     )
     assert unknown.matched_entities == []
-    assert unknown.summary == "Detected unknown vehicle on camera cam1"
+    assert unknown.summary == "Detected unknown vehicle (car) on camera cam1"
 
 
 # TR-14 / AC4 — the timed story uses the same photo decision.
