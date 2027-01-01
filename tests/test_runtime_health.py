@@ -1098,6 +1098,64 @@ async def test_health_maps_recorder_port_conflict_reason() -> None:
     )
 
 
+class _RecoveryFieldsRecorder:
+    def status(self) -> dict[str, Any]:
+        return {
+            "cam1": {
+                "enabled": True,
+                "supported": True,
+                "state": "unhealthy",
+                "running": False,
+                "restart_count": 3,
+                "backoff_seconds": 4.0,
+                "next_retry_at": "2027-01-01T00:00:05+00:00",
+                "last_recovery_at": "2027-01-01T00:00:01+00:00",
+                "circuit_state": "closed",
+            },
+            "cam2": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+            },
+        }
+
+
+def test_health_exposes_recorder_recovery_fields() -> None:
+    now = datetime.now(UTC)
+    config = LookoutConfig(
+        cameras=[
+            CameraConfig(id="cam1", name="Cam 1", stream_url="rtsp://x/cam1"),
+            CameraConfig(id="cam2", name="Cam 2", stream_url="rtsp://x/cam2"),
+        ]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    app.state.continuous_recorder = _RecoveryFieldsRecorder()
+    app.state.runtime_health_probe = RuntimeHealthProbe(
+        config=config.runtime_health,
+        state=app.state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        clock=lambda: now,
+        process_reader=_healthy_metrics,
+    )
+
+    response = TestClient(app).get("/health")
+    assert response.status_code in (200, 503)
+    cameras = response.json()["checks"]["recording"]["cameras"]
+    cam1 = cameras["cam1"]
+    assert cam1["restart_count"] == 3
+    assert cam1["backoff_seconds"] == 4.0
+    assert cam1["next_retry_at"] == "2027-01-01T00:00:05+00:00"
+    assert cam1["last_recovery_at"] == "2027-01-01T00:00:01+00:00"
+    assert cam1["circuit_state"] == "closed"
+    cam2 = cameras["cam2"]
+    assert cam2["restart_count"] == 0
+    assert cam2["backoff_seconds"] is None
+    assert cam2["next_retry_at"] is None
+    assert cam2["last_recovery_at"] is None
+    assert cam2["circuit_state"] == "closed"
+
+
 async def test_health_exposes_audio_capability() -> None:
     """TR-13 (AC3): an unavailable acoustic model is visible without a hard reason."""
     now = datetime.now(UTC)

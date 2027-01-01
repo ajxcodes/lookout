@@ -1066,6 +1066,53 @@ class NativeStreamManager(VideoRecorderPort):
         # A successful (re)registration clears any previous failure cooldown.
         self._clear_stream_failure(cam_id)
 
+    async def recycle_stream(self, camera_id: str) -> bool:
+        """Delete and re-register a camera stream, single-flight under self._lock."""
+        cam_id = str(camera_id)
+        source = self.streams.get(cam_id)
+        if not source or not self.running:
+            return False
+        async with self._lock:
+            source = self.streams.get(cam_id)
+            if not source or not self.running or not self._api_url:
+                return False
+            try:
+                now = time.monotonic()
+                until = self._stream_recycle_until.get(cam_id)
+                if until is not None and now < until:
+                    await self._ensure_stream_locked(cam_id, source)
+                else:
+                    if not await self._recycle_stream_locked(cam_id):
+                        return False
+                    self._stream_recycle_until[cam_id] = now + self.stream_recycle_cooldown_seconds
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - bounded recovery attempt
+                self.record_stream_error(cam_id, exc)
+                return False
+            self._clear_stream_failure(cam_id)
+            return True
+
+    async def probe_stream(self, camera_id: str) -> bool:
+        """Probe one stream, re-registering it if go2rtc dropped it, under self._lock."""
+        cam_id = str(camera_id)
+        source = self.streams.get(cam_id)
+        if not source or not self.running:
+            return False
+        async with self._lock:
+            source = self.streams.get(cam_id)
+            if not source or not self.running or not self._api_url:
+                return False
+            try:
+                await self._ensure_stream_locked(cam_id, source)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - bounded recovery attempt
+                self.record_stream_error(cam_id, exc)
+                return False
+            self._clear_stream_failure(cam_id)
+            return True
+
     async def ensure_h264_stream(self, camera_id: Any, source: Any = None) -> None:
         """Register (or update) a transcoded H.264 stream for a camera.
 
