@@ -238,7 +238,9 @@ class LightMLConfig(BaseModel):
         default=False,
         description=(
             "Run tiled inference (NxN overlapping crops plus optional full-frame pass) to "
-            "improve small/distant-subject recall. Opt-in; disabled preserves single-pass behavior."
+            "improve small/distant-subject recall. Opt-in; bounded to single-frame/Pass 1 "
+            "analysis (multi-frame Pass 2 falls back to one single-pass run per frame to "
+            "respect the i5-3339Y CPU budget). Disabled preserves single-pass behavior."
         ),
     )
     tile_grid: int = Field(
@@ -669,6 +671,13 @@ class CameraConfig(BaseModel):
         description=(
             "Optional per-camera tiled-inference override (None inherits light_ml.tile_inference). "
             "Enable to improve small/distant-subject recall on high-resolution cameras."
+        ),
+    )
+    suppress_stationary_objects: bool | None = Field(
+        default=None,
+        description=(
+            "Optional per-camera override for parked/stationary vehicle suppression "
+            "(None inherits story.suppress_stationary_objects)"
         ),
     )
     motion_tag_enabled: bool | None = Field(
@@ -1532,6 +1541,13 @@ class StoryConfig(BaseModel):
         description=(
             "Whether Pass 2 temporal evidence may review an ignored (false positive) event "
             "and correct it additively; the row is never deleted"
+        ),
+    )
+    suppress_stationary_objects: bool = Field(
+        default=True,
+        description=(
+            "Suppress parked/stationary vehicle Pass 2 timeline actions, corrections, and "
+            "push alerts; configurable per camera"
         ),
     )
 

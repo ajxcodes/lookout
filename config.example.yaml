@@ -52,6 +52,15 @@ cameras:
     detection_cooldown_seconds: null
     detection_clip_seconds: null
     detection_ai_enabled: true
+    # Parked/stationary vehicle suppression override; null inherits the global
+    # story.suppress_stationary_objects default (true).
+    # suppress_stationary_objects: null
+
+# Pass 2 temporal story controls. suppress_stationary_objects (default true)
+# suppresses parked/stationary vehicle timeline actions, corrections, and push
+# alerts; per-camera overrides can disable it for a specific camera.
+story:
+  suppress_stationary_objects: true
 
 notification_targets:
   - name: "ntfy-cameras"

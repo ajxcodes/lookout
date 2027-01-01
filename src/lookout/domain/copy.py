@@ -11,6 +11,14 @@ from __future__ import annotations
 from typing import Any
 
 from lookout.domain.models import EventCategory
+from lookout.domain.object_labels import (
+    ANIMAL_LABELS,
+    PACKAGE_LABELS,
+    PERSON_LABELS,
+    PET_LABELS,
+    VEHICLE_LABELS,
+    specific_sublabel,
+)
 
 PET_ELIMINATION_TEXT = "Pet elimination detected"
 UNVERIFIED_MOTION_SUMMARY_PREFIX = "Unverified motion"
@@ -29,21 +37,13 @@ def unverified_motion_summary(camera_id: str) -> str:
 
 
 # Detection labels classify catalog evidence without consulting entity names.
-_LABEL_TYPES: dict[str, str] = {
-    "dog": "pet",
-    "cat": "pet",
-    "pet": "pet",
+_LEGACY_LABEL_TYPES: dict[str, str] = {
     "animal": "pet",
-    "vehicle": "vehicle",
-    "car": "vehicle",
-    "truck": "vehicle",
-    "person": "resident",
+    "human": "resident",
     "resident": "resident",
     "face": "resident",
-    "package": "courier",
-    "box": "courier",
-    "courier": "courier",
     "delivery": "courier",
+    "courier": "courier",
 }
 
 
@@ -51,7 +51,18 @@ def entity_type_for_label(label: str | None) -> str | None:
     """Map a detection label to its catalog entity type, or ``None``."""
     if not isinstance(label, str):
         return None
-    return _LABEL_TYPES.get(label.strip().lower())
+    lowered = label.strip().lower()
+    if not lowered:
+        return None
+    if lowered in VEHICLE_LABELS:
+        return "vehicle"
+    if lowered in PET_LABELS or lowered in ANIMAL_LABELS:
+        return "pet"
+    if lowered in PACKAGE_LABELS:
+        return "courier"
+    if lowered in PERSON_LABELS:
+        return "resident"
+    return _LEGACY_LABEL_TYPES.get(lowered)
 
 
 _CATEGORY_SUBJECT_TYPES: dict[str, str] = {
@@ -108,6 +119,9 @@ def unknown_subject_phrase(boxes: list[Any], category: Any) -> str | None:
     ``None`` means the event has no detection box of its subject class (for
     example a face-only event), so the caller may keep its existing copy.
     """
+    value = getattr(category, "value", category)
+    if isinstance(value, str) and value.lower() in ("animal_wildlife", "package_event"):
+        return None
     subject_type = _subject_type_for_category(category)
     if subject_type is None:
         subject_type = _subject_type_for_boxes(boxes)
@@ -116,6 +130,38 @@ def unknown_subject_phrase(boxes: list[Any], category: Any) -> str | None:
     if not any(entity_type_for_label(getattr(box, "label", None)) == subject_type for box in boxes):
         return None
     return _UNKNOWN_SUBJECT_PHRASES[subject_type]
+
+
+def subject_sublabel(boxes: list[Any], category: Any) -> str | None:
+    """Return the first specific sub-label matching the event's subject type.
+
+    Generic canonical labels (``vehicle``, ``pet``, ``package``, ``object``) are
+    ignored so callers only append real COCO detail such as ``car`` or ``dog``.
+    """
+    value = getattr(category, "value", category)
+    if not isinstance(value, str):
+        return None
+    subject_type = {
+        "vehicle": "vehicle",
+        "known_pet": "pet",
+        "pet_elimination": "pet",
+        "animal_wildlife": "pet",
+        "package_event": "courier",
+        "unknown_visitor": "resident",
+        "verified_resident": "resident",
+    }.get(value.lower())
+    if subject_type is None:
+        return None
+    for box in boxes:
+        label = getattr(box, "label", None)
+        if entity_type_for_label(label) != subject_type:
+            continue
+        if not isinstance(label, str):
+            continue
+        sublabel = specific_sublabel(label)
+        if sublabel is not None:
+            return sublabel
+    return None
 
 
 def neutral_subject_phrase_for_category(category: Any) -> str | None:

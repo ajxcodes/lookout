@@ -32,6 +32,7 @@ from lookout.domain.models import (
     EventCategory,
     InferenceProvenance,
 )
+from lookout.domain.object_labels import COCO_LABELS, label_category
 from lookout.ports.egress import VisionInferencePort
 
 logger = logging.getLogger(__name__)
@@ -528,21 +529,28 @@ LOCAL_EDGE_UNAVAILABLE_REASONS = frozenset(
     {"model_not_found", "onnxruntime_unavailable", "inference_failed", "detector_disabled"}
 )
 
+_LOCAL_EDGE_LEGACY_LABELS: tuple[str, ...] = (
+    "human",
+    "vehicle",
+    "pet",
+    "animal",
+    "package",
+    "box",
+    "parcel",
+)
+
 LOCAL_EDGE_LABEL_CATEGORIES: dict[str, EventCategory] = {
-    "person": EventCategory.UNKNOWN_VISITOR,
-    "human": EventCategory.UNKNOWN_VISITOR,
-    "vehicle": EventCategory.VEHICLE,
-    "car": EventCategory.VEHICLE,
-    "truck": EventCategory.VEHICLE,
-    "dog": EventCategory.KNOWN_PET,
-    "cat": EventCategory.KNOWN_PET,
-    "pet": EventCategory.KNOWN_PET,
+    label: category
+    for label in (*COCO_LABELS, *_LOCAL_EDGE_LEGACY_LABELS)
+    if (category := label_category(label)) is not None
 }
 
 _LOCAL_EDGE_CATEGORY_PRECEDENCE = (
     EventCategory.UNKNOWN_VISITOR,
     EventCategory.VEHICLE,
     EventCategory.KNOWN_PET,
+    EventCategory.ANIMAL_WILDLIFE,
+    EventCategory.PACKAGE_EVENT,
 )
 
 

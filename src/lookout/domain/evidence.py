@@ -18,17 +18,15 @@ from lookout.domain.models import (
     EventCategory,
     InferenceProvenance,
 )
+from lookout.domain.object_labels import PERSON_LABELS as PERSON_LABELS
+from lookout.domain.object_labels import PET_LABELS as PET_LABELS
+from lookout.domain.object_labels import VEHICLE_LABELS as VEHICLE_LABELS
 
 #: Abstain marker used when a camera's AI classification is explicitly disabled.
 AI_DISABLED_ABSTAIN_REASON = "ai_disabled_for_camera"
 
 #: Local-edge abstain reasons that mean "motion, but no object evidence".
 NO_EVIDENCE_ABSTAIN_REASONS = frozenset({"no_detections", "unmapped_detections"})
-
-#: Canonical subject labels used by Pass 2 precedence (person > pet > vehicle).
-PERSON_LABELS = frozenset({"person"})
-PET_LABELS = frozenset({"pet", "dog", "cat"})
-VEHICLE_LABELS = frozenset({"vehicle", "car", "truck", "bus", "motorcycle"})
 
 
 def has_object_evidence(metrics: DetectionMetrics | None) -> bool:

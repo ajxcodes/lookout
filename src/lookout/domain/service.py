@@ -28,6 +28,7 @@ from lookout.domain.copy import (
     neutral_subject_phrase_for_category,
     pet_name_for_event,
     resolve_zone_name,
+    subject_sublabel,
     unknown_subject_phrase,
     unverified_motion_summary,
 )
@@ -65,6 +66,7 @@ from lookout.domain.models import (
     InferenceProvenance,
     ThreatLevel,
 )
+from lookout.domain.object_labels import is_vehicle_label
 from lookout.domain.story import (
     STORY_VERSION,
     FrameObservation,
@@ -223,12 +225,15 @@ class EventProcessingService(EventIngressPort):
         matched_entities = list(getattr(event, "matched_entities", None) or [])
         subject_names = event_subject_names(boxes, category)
         subject_phrase = unknown_subject_phrase(boxes, category)
+        sublabel = subject_sublabel(boxes, category)
         if subject_names:
             subject = ", ".join(subject_names)
         elif subject_phrase is not None:
-            subject = subject_phrase
+            subject = f"{subject_phrase} ({sublabel})" if sublabel is not None else subject_phrase
         elif matched_entities:
             subject = ", ".join(matched_entities)
+        elif sublabel is not None:
+            subject = sublabel
         else:
             subject = neutral_subject_phrase_for_category(category) or category.value.replace(
                 "_", " "
@@ -621,6 +626,19 @@ class EventProcessingService(EventIngressPort):
 
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
+
+    def _stationary_suppression_enabled(self, camera_id: str | None) -> bool:
+        """Resolve the effective parked/stationary suppression toggle for a camera."""
+        story_cfg = self._story_settings()
+        enabled = bool(getattr(story_cfg, "suppress_stationary_objects", True))
+        if camera_id and self.config is not None:
+            for camera in getattr(self.config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "suppress_stationary_objects", None)
+                    if override is not None:
+                        enabled = bool(override)
+                    break
+        return enabled
 
     def _story_detector_confidence_threshold(self, camera_id: str | None) -> float:
         """Resolve the effective Pass 2 detector floor (issue #318).
@@ -1190,12 +1208,18 @@ class EventProcessingService(EventIngressPort):
             else:
                 subject_names = event_subject_names(metrics.bounding_boxes, category)
                 subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
+                sublabel = subject_sublabel(metrics.bounding_boxes, category)
                 if subject_names:
                     summary = f"Detected {', '.join(subject_names)} on camera {camera_id}"
                 elif subject_phrase is not None:
-                    summary = f"Detected {subject_phrase} on camera {camera_id}"
+                    subject = (
+                        f"{subject_phrase} ({sublabel})" if sublabel is not None else subject_phrase
+                    )
+                    summary = f"Detected {subject} on camera {camera_id}"
                 elif matched_entities:
                     summary = f"Detected {', '.join(matched_entities)} on camera {camera_id}"
+                elif sublabel is not None:
+                    summary = f"Detected {sublabel} on camera {camera_id}"
                 else:
                     subject = neutral_subject_phrase_for_category(
                         category
@@ -1345,6 +1369,15 @@ class EventProcessingService(EventIngressPort):
         # the per-camera checks below still require the event type and threat.
         if event.category == EventCategory.PET_ELIMINATION and not getattr(
             self.config, "pet_elimination_notifications", False
+        ):
+            return False
+        if (
+            event.category == EventCategory.VEHICLE
+            and (
+                metadata.get("stationary_vehicle") is True
+                or metadata.get("motion_state") == "parked"
+            )
+            and self._stationary_suppression_enabled(event.camera_id)
         ):
             return False
 
@@ -1931,8 +1964,29 @@ class EventProcessingService(EventIngressPort):
         tracks: list[Any] = []
         actions: tuple[Any, ...] = ()
         scene_id: str | None = None
+        suppress_stationary = self._stationary_suppression_enabled(event.camera_id)
         if skip_reason is None and timed_result is not None:
             tracks = build_tracks(observations, bounds=media_bounds)
+            parked_tracks = [track for track in tracks if getattr(track, "parked", False)]
+            if parked_tracks:
+                event.metadata["stationary_objects"] = [
+                    {
+                        "track_id": track.track_id,
+                        "label": track.label,
+                        "stationary": True,
+                        "parked": True,
+                        "last_bbox": [round(float(v), 4) for v in track.last_bbox],
+                    }
+                    for track in parked_tracks
+                ]
+                vehicle_tracks = [
+                    track for track in tracks if is_vehicle_label(str(getattr(track, "label", "")))
+                ]
+                if vehicle_tracks and all(
+                    getattr(track, "parked", False) for track in vehicle_tracks
+                ):
+                    event.metadata["motion_state"] = "parked"
+                    event.metadata["stationary_vehicle"] = True
             relationships = build_story_relationships(tracks)
             actions = build_timeline(
                 tracks,
@@ -1941,6 +1995,7 @@ class EventProcessingService(EventIngressPort):
                 window_end=story_window.end,
                 sample_times=[frame.at for frame in effective_timed],
                 relationships=relationships,
+                suppress_stationary=suppress_stationary,
             )
             summary = summarize_story(actions, tracks)
             merge_seconds = float(getattr(story_cfg, "scene_merge_seconds", 120.0) or 120.0)
@@ -2007,6 +2062,7 @@ class EventProcessingService(EventIngressPort):
                 ),
                 backend=backend,
                 unverified_fallback=pass1_unverified_fallback,
+                suppress_stationary=suppress_stationary,
             )
             if correction is not None:
                 correction_payload = correction.to_dict()
@@ -2174,10 +2230,17 @@ class EventProcessingService(EventIngressPort):
                         boxes = event.metrics.bounding_boxes if event.metrics is not None else []
                         subject_names = event_subject_names(boxes, event.category)
                         subject_phrase = unknown_subject_phrase(boxes, event.category)
+                        sublabel = subject_sublabel(boxes, event.category)
                         if subject_names:
                             subject = ", ".join(subject_names)
                         elif subject_phrase is not None:
-                            subject = subject_phrase
+                            subject = (
+                                f"{subject_phrase} ({sublabel})"
+                                if sublabel is not None
+                                else subject_phrase
+                            )
+                        elif sublabel is not None:
+                            subject = sublabel
                         else:
                             subject = neutral_subject_phrase_for_category(
                                 event.category
