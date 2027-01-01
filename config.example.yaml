@@ -212,8 +212,8 @@ go2rtc:
 native:
   poll_interval_seconds: 15.0
   lookback_seconds: 600.0
-  ring_history_limit: 200
-  ring_history_max_pages: 3
+  ring_history_limit: 50
+  ring_history_max_pages: 2
   wyze_page_limit: 20
   wyze_max_pages: 8
   event_queue_size: 100

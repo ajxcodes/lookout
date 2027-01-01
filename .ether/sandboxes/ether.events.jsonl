@@ -1,7 +1,0 @@
-{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_INITIALIZED","timestamp":"2027-01-01T20:12:14.083Z","duration_ms":0,"detail":null}
-{"schema_version":1,"sandbox_id":"ether","kind":"IMAGE_VERIFIED","timestamp":"2027-01-01T20:12:14.902Z","duration_ms":819,"detail":null}
-{"schema_version":1,"sandbox_id":"ether","kind":"CONTAINER_STARTED","timestamp":"2027-01-01T20:12:15.127Z","duration_ms":1044,"detail":null}
-{"schema_version":1,"sandbox_id":"ether","kind":"HEALTHCHECK_PASSED","timestamp":"2027-01-01T20:12:18.536Z","duration_ms":4453,"detail":null}
-{"schema_version":1,"sandbox_id":"ether","kind":"SEED_COMPLETED","timestamp":"2027-01-01T20:12:18.536Z","duration_ms":4453,"detail":null}
-{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_STOPPED","timestamp":"2027-01-01T20:12:56.702Z","duration_ms":1885,"detail":null}
-{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_PRUNED","timestamp":"2027-01-01T20:12:56.992Z","duration_ms":288,"detail":null}

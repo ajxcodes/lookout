@@ -280,7 +280,8 @@ def test_ring_resolve_source_uses_h264_bridge_for_live_stream() -> None:
     assert live_source.startswith("exec:node ")
     assert "ring_bridge/index.mjs" in live_source
     assert "--camera-id 123" in live_source
-    assert "--refresh-token tok" in live_source
+    assert "--refresh-token" not in live_source
+    assert "tok" not in live_source
     assert adapter._resolve_source("ring_front", snapshot=True) == (
         "ring:?camera_id=123&device_id=abc&refresh_token=tok&snapshot"
     )
