@@ -1,8 +1,10 @@
 """Unit tests for biometric face recognition and gallery matching."""
 
 import json
+from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from lookout.adapters.face_recognition import (
     FaceRecognitionAdapter,
@@ -10,6 +12,14 @@ from lookout.adapters.face_recognition import (
 )
 from lookout.config.schema import FaceRecognitionConfig, ResidentConfig
 from lookout.ports.egress import FaceRecognitionPort
+
+
+class _FakeFacePipeline:
+    available = True
+    unavailable_reason = None
+
+    def detect_and_embed(self, image_bytes: bytes) -> list[list[float]]:
+        return [[1.0, 0.0, 0.0]]
 
 
 @pytest.mark.asyncio
@@ -73,17 +83,27 @@ def test_face_recognition_implements_face_recognition_port() -> None:
     assert isinstance(adapter, FaceRecognitionPort)
 
 
-@pytest.mark.asyncio
-async def test_face_recognition_initialization_from_residents() -> None:
-    """Verify enrolled faces from ResidentConfig are registered on initialization."""
+def test_face_recognition_initialization_from_residents(tmp_path: Path) -> None:
+    """Enrolled ResidentConfig faces are embedded from real reference files."""
+    root = tmp_path / "data"
+    refs = []
+    for name in ("alice1.png", "alice2.png"):
+        path = root / "entities" / "alice" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (24, 24), (180, 120, 90)).save(path)
+        refs.append(f"/media/entities/alice/{name}")
     residents = [
         ResidentConfig(
             id="alice",
             name="Alice",
-            enrolled_faces=["/faces/alice1.jpg", "/faces/alice2.jpg"],
+            enrolled_faces=refs,
         )
     ]
-    adapter = FaceRecognitionAdapter(residents=residents)
+    adapter = FaceRecognitionAdapter(
+        residents=residents,
+        media_root=root,
+        pipeline=_FakeFacePipeline(),
+    )
     assert "alice" in adapter.gallery
     assert len(adapter.gallery["alice"]) == 2
 

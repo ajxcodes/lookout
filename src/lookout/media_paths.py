@@ -231,6 +231,75 @@ def resolve_entity_reference(
     return root / path
 
 
+def reference_crop_path(
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
+) -> Path | None:
+    """Return the contained auto-crop sidecar path for one entity reference.
+
+    Sidecars live under ``<media_root>/crops/<relative original path>``. The
+    original path is derived through :func:`resolve_entity_reference` and must
+    resolve strictly inside the media root with no symlink components or
+    traversal; otherwise ``None`` is returned.
+    """
+    resolved = resolve_entity_reference(media_root, entity_id, reference)
+    if resolved is None:
+        return None
+    try:
+        root = Path(media_root)
+        root_resolved = root.resolve()
+        target = resolved.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if target != root_resolved and root_resolved not in target.parents:
+        return None
+    try:
+        relative = target.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if not relative.parts or any(part in ("", ".", "..") for part in relative.parts):
+        return None
+    # Reject symlinks anywhere along the original path below the media root.
+    cursor = root_resolved
+    for part in relative.parts:
+        cursor = cursor / part
+        try:
+            if cursor.is_symlink():
+                return None
+        except OSError:
+            return None
+    return _resolve_contained(root_resolved, Path("crops") / relative)
+
+
+def resolve_reference_for_recognition(
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
+) -> Path | None:
+    """Resolve the file recognition should score: crop sidecar else original."""
+    crop = reference_crop_path(media_root, entity_id, reference)
+    if crop is not None:
+        try:
+            if crop.is_file() and not crop.is_symlink():
+                return crop
+        except OSError:
+            pass
+    return resolve_entity_reference(media_root, entity_id, reference)
+
+
+def unlink_reference_crop(
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
+) -> bool:
+    """Delete a contained auto-crop sidecar if present; never raise."""
+    crop = reference_crop_path(media_root, entity_id, reference)
+    if crop is None:
+        return False
+    try:
+        if not crop.is_file() or crop.is_symlink():
+            return False
+        crop.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def reference_media_url(
     media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
 ) -> str | None:
