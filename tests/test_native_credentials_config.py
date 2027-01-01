@@ -393,3 +393,20 @@ def test_native_status_exposes_rtsp_diagnostics_without_secrets(tmp_path: Path) 
     assert body["rtsp_port_conflict"] is True
     assert body["last_bind_error"] is not None
     assert "SECRET123" not in response.text
+
+
+def test_native_status_reports_go2rtc_consumer_counts(tmp_path: Path) -> None:
+    """TR-7: /api/native/status exposes cached per-stream and total consumer counts."""
+    client, app = _client(tmp_path)
+    manager = app.state.native_stream_manager
+    manager.streams = {"office_cam": "wyze://office"}
+    manager._consumer_counts = {"office_cam": 7}
+    manager._consumer_total = 7
+
+    response = client.get("/api/native/status")
+
+    assert response.status_code == 200
+    stream_manager = response.json()["stream_manager"]
+    assert stream_manager["consumer_counts"] == {"office_cam": 7}
+    assert stream_manager["consumer_total"] == 7
+    assert stream_manager["stream_health"]["office_cam"]["consumers"] == 7

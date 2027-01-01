@@ -1,0 +1,17 @@
+{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_INITIALIZED","timestamp":"2027-01-01T18:59:39.259Z","duration_ms":0,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"IMAGE_VERIFIED","timestamp":"2027-01-01T18:59:43.201Z","duration_ms":3942,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"CONTAINER_STARTED","timestamp":"2027-01-01T18:59:43.436Z","duration_ms":4177,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"HEALTHCHECK_PASSED","timestamp":"2027-01-01T18:59:46.873Z","duration_ms":7614,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SEED_COMPLETED","timestamp":"2027-01-01T18:59:46.873Z","duration_ms":7614,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_INITIALIZED","timestamp":"2027-01-01T19:00:23.703Z","duration_ms":0,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"IMAGE_VERIFIED","timestamp":"2027-01-01T19:00:24.559Z","duration_ms":856,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"CONTAINER_STARTED","timestamp":"2027-01-01T19:00:24.687Z","duration_ms":984,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"HEALTHCHECK_PASSED","timestamp":"2027-01-01T19:00:24.690Z","duration_ms":987,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SEED_COMPLETED","timestamp":"2027-01-01T19:00:24.690Z","duration_ms":987,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_INITIALIZED","timestamp":"2027-01-01T19:00:30.039Z","duration_ms":0,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"IMAGE_VERIFIED","timestamp":"2027-01-01T19:00:30.908Z","duration_ms":869,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"CONTAINER_STARTED","timestamp":"2027-01-01T19:00:31.007Z","duration_ms":968,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"HEALTHCHECK_PASSED","timestamp":"2027-01-01T19:00:31.010Z","duration_ms":971,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SEED_COMPLETED","timestamp":"2027-01-01T19:00:31.010Z","duration_ms":971,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_STOPPED","timestamp":"2027-01-01T19:00:55.676Z","duration_ms":1985,"detail":null}
+{"schema_version":1,"sandbox_id":"ether","kind":"SANDBOX_PRUNED","timestamp":"2027-01-01T19:00:56.037Z","duration_ms":356,"detail":null}

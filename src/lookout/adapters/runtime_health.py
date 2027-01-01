@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from lookout import __version__
-from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
+from lookout.adapters.native_stream_manager import (
+    consumer_diagnostics,
+    redact_error,
+    rtsp_diagnostics,
+)
 from lookout.config.compat import CONFIG_LOAD_FAILED_REASON
 from lookout.config.schema import RuntimeHealthConfig
 from lookout.domain.local_detection import uses_cloud_events
@@ -996,7 +1000,10 @@ class RuntimeHealthProbe:
         if notification_status is not None:
             payload["checks"]["notifications"] = notification_status
         if manager is not None:
-            payload["checks"]["stream_manager"] = rtsp_diagnostics(manager)
+            payload["checks"]["stream_manager"] = {
+                **rtsp_diagnostics(manager),
+                **consumer_diagnostics(manager),
+            }
         if isinstance(ai_health, dict):
             payload["checks"]["ai"] = ai_health
         if isinstance(audio_health, dict):

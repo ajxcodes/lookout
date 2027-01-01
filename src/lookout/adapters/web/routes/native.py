@@ -13,7 +13,11 @@ import yaml
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
-from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
+from lookout.adapters.native_stream_manager import (
+    consumer_diagnostics,
+    redact_error,
+    rtsp_diagnostics,
+)
 from lookout.adapters.runtime_health import camera_silence
 from lookout.adapters.web.helpers import build_camera_card_data, infer_camera_icon
 from lookout.config.native_adoption import (
@@ -498,6 +502,7 @@ async def native_status(request: Request) -> dict[str, Any]:
     if manager is not None:
         from lookout.adapters.web.app import _redact_source
 
+        consumer_snapshot = consumer_diagnostics(manager)
         stream_health: dict[str, Any] = {}
         if hasattr(manager, "stream_health"):
             for cam_id in getattr(manager, "streams", {}) or {}:
@@ -514,9 +519,13 @@ async def native_status(request: Request) -> dict[str, Any]:
                         "codecs",
                         "consecutive_failures",
                         "retry_after_seconds",
+                        "consumers",
                         "recommendation",
                     )
                 }
+                stream_health[str(cam_id)]["consumers"] = consumer_snapshot["consumer_counts"].get(
+                    str(cam_id), 0
+                )
         stream_manager = {
             "running": bool(getattr(manager, "running", False)),
             "api_url": getattr(manager, "api_url", None),
@@ -527,6 +536,8 @@ async def native_status(request: Request) -> dict[str, Any]:
             "binary": getattr(manager, "binary_path", None),
             "stream_health": stream_health,
             **rtsp_diagnostics(manager),
+            "consumer_counts": consumer_snapshot["consumer_counts"],
+            "consumer_total": consumer_snapshot["consumer_total"],
         }
     poller = getattr(request.app.state, "native_event_poller", None)
     # #64: auth state + per-camera auth-required list.

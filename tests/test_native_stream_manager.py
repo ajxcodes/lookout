@@ -13,10 +13,17 @@ import pytest
 import yaml
 
 from lookout.adapters.native_stream_manager import (
+    CONSUMER_SUSTAINED_CHECKS,
+    MAX_BACKOFF_EXPONENT,
+    MAX_RECONNECT_BACKOFF,
+    MAX_STREAM_CONSUMERS,
+    MAX_TOTAL_CONSUMERS,
     Go2RtcUnavailableError,
     MediaCaptureError,
     NativeAwareRecorder,
     NativeStreamManager,
+    compute_reconnect_backoff,
+    parse_consumer_counts,
 )
 from lookout.config.schema import CameraConfig, Go2RtcConfig, LookoutConfig
 
@@ -1135,6 +1142,132 @@ async def test_frame_records_error_when_go2rtc_api_unreachable(tmp_path: Any) ->
         health = manager.stream_health("cam1")
         assert health["consecutive_failures"] == 1
         assert health["error"]
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+def test_compute_reconnect_backoff_caps_exponent_for_large_failure_counts() -> None:
+    """TR-1: huge failure counts never raise and stay bounded."""
+    assert compute_reconnect_backoff(30.0, 1213) == MAX_RECONNECT_BACKOFF
+    assert compute_reconnect_backoff(30.0, 2000) == MAX_RECONNECT_BACKOFF
+    assert compute_reconnect_backoff(30.0, 10000) == MAX_RECONNECT_BACKOFF
+    small = compute_reconnect_backoff(0.0001, 10000)
+    assert small == min(MAX_RECONNECT_BACKOFF, 0.0001 * (2**MAX_BACKOFF_EXPONENT))
+    assert small <= MAX_RECONNECT_BACKOFF
+
+
+def test_record_stream_error_handles_consecutive_failures_above_2000_and_10000(
+    tmp_path: Any,
+) -> None:
+    """TR-2: record_stream_error stays finite past 2,000 and 10,000 failures."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    manager._stream_health["office_cam"] = {"consecutive_failures": 1999}
+    manager.record_stream_error("office_cam", MediaCaptureError("Snapshot failed"))
+    health = manager.stream_health("office_cam")
+    assert health["consecutive_failures"] == 2000
+    assert health["retry_after_seconds"] <= MAX_RECONNECT_BACKOFF
+    assert manager.retry_after("office_cam") > 0
+
+    manager._stream_health["office_cam"] = {"consecutive_failures": 9999}
+    manager.record_stream_error("office_cam", MediaCaptureError("Snapshot failed"))
+    health = manager.stream_health("office_cam")
+    assert health["consecutive_failures"] == 10000
+    assert health["retry_after_seconds"] <= MAX_RECONNECT_BACKOFF
+    assert manager.retry_after("office_cam") > 0
+
+
+def test_parse_consumer_counts_handles_v1914_and_legacy_shapes() -> None:
+    """TR-4: consumer parsing supports v1.9.14 objects and legacy lists."""
+    assert parse_consumer_counts(
+        {
+            "wyze_a": {
+                "producers": [{"url": "wyze://x"}],
+                "consumers": [{"id": 1}, {"id": 2}],
+            },
+            "wyze_b": ["wyze://y"],
+            "ring_c": {"producers": []},
+        }
+    ) == {"wyze_a": 2, "wyze_b": 0, "ring_c": 0}
+
+
+def _consumer_handler(api: FakeGo2Rtc, consumers: dict[str, int]) -> Any:
+    original = api.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/streams" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    name: {
+                        "producers": [{"url": src}],
+                        "consumers": [{"id": index} for index in range(consumers.get(name, 0))],
+                    }
+                    for name, src in api.streams.items()
+                },
+            )
+        return original(request)
+
+    return handler
+
+
+async def test_consumer_maintenance_recycles_wedged_stream_and_rate_limits(
+    tmp_path: Any,
+) -> None:
+    """TR-5: sustained per-stream consumer count triggers one rate-limited recycle."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    consumers = {"cam1": MAX_STREAM_CONSUMERS}
+    client._transport = httpx.MockTransport(_consumer_handler(api, consumers))
+    try:
+        await manager.start()
+        await manager.ensure_stream("cam1", "rtsp://example/cam1")
+        puts_before = len(api.puts)
+        for _ in range(CONSUMER_SUSTAINED_CHECKS):
+            await manager.check_stream_consumers()
+        assert len(api.puts) == puts_before + 1
+        assert manager.streams["cam1"] == "rtsp://example/cam1"
+        assert manager.consumer_status()["stream_recycles"] == 1
+        assert manager.consumer_status()["total"] == 0
+
+        await manager.check_stream_consumers()
+        assert manager.consumer_status()["stream_recycles"] == 1
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_consumer_maintenance_restarts_go2rtc_above_total_ceiling_with_rate_limit(
+    tmp_path: Any,
+) -> None:
+    """TR-6: total consumer ceiling restarts go2rtc once per cooldown."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    factory_calls = 0
+
+    async def tracking_factory(*_args: Any) -> FakeProcess:
+        nonlocal factory_calls
+        factory_calls += 1
+        return FakeProcess()
+
+    manager._process_factory = tracking_factory
+    client._transport = httpx.MockTransport(_consumer_handler(api, {"cam1": MAX_TOTAL_CONSUMERS}))
+    try:
+        await manager.start()
+        await manager.ensure_stream("cam1", "rtsp://example/cam1")
+        assert factory_calls == 1
+
+        await manager.check_stream_consumers()
+        assert factory_calls == 2
+        status = manager.consumer_status()
+        assert status["process_restarts"] == 1
+        assert status["total"] == 0
+        assert manager.streams["cam1"] == "rtsp://example/cam1"
+
+        await manager.check_stream_consumers()
+        assert factory_calls == 2
+        assert manager.consumer_status()["process_restarts"] == 1
     finally:
         await manager.stop()
         await client.aclose()
