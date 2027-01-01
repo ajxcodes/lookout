@@ -383,6 +383,45 @@ class ContinuousRecordingConfig(BaseModel):
         ge=1,
         description="Hours to retain finished continuous-recording exports",
     )
+    restart_backoff_min_seconds: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=3600.0,
+        description="Minimum delay before restarting a failed continuous recorder FFmpeg process",
+    )
+    restart_backoff_max_seconds: float = Field(
+        default=120.0,
+        gt=0.0,
+        le=3600.0,
+        description="Maximum delay for jittered exponential recorder restart backoff",
+    )
+    restart_jitter_fraction: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description="Fractional jitter applied around the exponential restart backoff delay",
+    )
+    restart_circuit_failure_threshold: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description="Consecutive rapid recorder failures that open the per-camera circuit breaker",
+    )
+    restart_circuit_probe_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        le=3600.0,
+        description="Interval between stream probes while a camera's restart circuit is open",
+    )
+    restart_stream_recycle_threshold: int = Field(
+        default=2,
+        ge=1,
+        le=100,
+        description=(
+            "Consecutive recorder failures before recycling the go2rtc stream registration "
+            "prior to the next FFmpeg restart"
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_buffer_coverage(self) -> Self:
@@ -391,6 +430,15 @@ class ContinuousRecordingConfig(BaseModel):
         ):
             raise ValueError(
                 "buffer_seconds must cover window_pre_seconds + window_max_side_seconds"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_restart_backoff_bounds(self) -> Self:
+        if self.restart_backoff_max_seconds < self.restart_backoff_min_seconds:
+            raise ValueError(
+                "restart_backoff_max_seconds must be greater than or equal to "
+                "restart_backoff_min_seconds"
             )
         return self
 

@@ -141,6 +141,16 @@ continuous_recording:
   export_max_range_seconds: 21600
   export_max_bytes: 4294967296
   export_retention_hours: 24
+  # Auto-recovery for supervised stream recordings: bounded jittered exponential
+  # backoff, a per-camera circuit breaker with periodic stream probes, and
+  # go2rtc stream recycle/re-registration after consecutive failures. Ring
+  # cameras remain unsupported and are never supervised or restarted.
+  restart_backoff_min_seconds: 1.0
+  restart_backoff_max_seconds: 120.0
+  restart_jitter_fraction: 0.2
+  restart_circuit_failure_threshold: 5
+  restart_circuit_probe_seconds: 60.0
+  restart_stream_recycle_threshold: 2
 
 # Per-camera opt-in example:
 # cameras:

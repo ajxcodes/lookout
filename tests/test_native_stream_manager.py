@@ -54,6 +54,7 @@ class FakeGo2Rtc:
     def __init__(self) -> None:
         self.streams: dict[str, str] = {}
         self.puts: list[tuple[str, str]] = []
+        self.deletes: list[str] = []
         self.frame_bytes = JPEG
         self.clip_bytes = MP4
         self.frame_status = 200
@@ -68,6 +69,7 @@ class FakeGo2Rtc:
             self.streams[name] = src
             return httpx.Response(200, json={})
         if path == "/api/streams" and request.method == "DELETE":
+            self.deletes.append(request.url.params["src"])
             self.streams.pop(request.url.params["src"], None)
             return httpx.Response(200, json={})
         if path == "/api/streams":
@@ -1270,4 +1272,75 @@ async def test_consumer_maintenance_restarts_go2rtc_above_total_ceiling_with_rat
         assert manager.consumer_status()["process_restarts"] == 1
     finally:
         await manager.stop()
+        await client.aclose()
+
+
+async def test_recycle_stream_deletes_and_reregisters_preserving_source(
+    tmp_path: Any,
+) -> None:
+    """TR-8: recycle_stream deletes and re-registers while preserving the source."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        source = "rtsp://example/cam1"
+        await manager.ensure_stream("cam1", source)
+        assert api.puts == [("cam1", source)]
+        manager.record_stream_error("cam1", RuntimeError("transient stream failure"))
+        assert manager.stream_health("cam1")["consecutive_failures"] == 1
+
+        assert await manager.recycle_stream("cam1") is True
+        assert api.deletes == ["cam1"]
+        assert api.puts == [("cam1", source), ("cam1", source)]
+        assert manager.streams["cam1"] == source
+        assert api.streams["cam1"] == source
+        assert manager.stream_health("cam1")["consecutive_failures"] == 0
+
+        puts_before = len(api.puts)
+        deletes_before = len(api.deletes)
+        assert await manager.recycle_stream("unknown") is False
+        assert len(api.puts) == puts_before
+        assert len(api.deletes) == deletes_before
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_recycle_stream_single_flight_across_concurrent_callers(tmp_path: Any) -> None:
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        source = "rtsp://example/cam1"
+        await manager.ensure_stream("cam1", source)
+        results = await asyncio.gather(
+            manager.recycle_stream("cam1"),
+            manager.recycle_stream("cam1"),
+        )
+        assert results == [True, True]
+        assert api.deletes == ["cam1"]
+        assert manager.streams["cam1"] == source
+        assert api.streams["cam1"] == source
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_probe_stream_reregisters_missing_stream_and_fails_when_stopped(
+    tmp_path: Any,
+) -> None:
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        source = "rtsp://example/cam1"
+        await manager.ensure_stream("cam1", source)
+        api.streams.pop("cam1", None)
+        assert await manager.probe_stream("cam1") is True
+        assert api.streams["cam1"] == source
+        assert manager.streams["cam1"] == source
+        assert await manager.probe_stream("unknown") is False
+        await manager.stop()
+        assert await manager.probe_stream("cam1") is False
+    finally:
         await client.aclose()

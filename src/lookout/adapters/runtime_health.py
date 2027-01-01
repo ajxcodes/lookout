@@ -624,6 +624,11 @@ class RuntimeHealthProbe:
                 "sampling_status": local.get("sampling_status"),
                 "sampling_status_detail": local.get("sampling_status_detail"),
                 "record_audio": entry.get("record_audio"),
+                "restart_count": int(entry.get("restart_count") or 0),
+                "backoff_seconds": entry.get("backoff_seconds"),
+                "next_retry_at": entry.get("next_retry_at"),
+                "last_recovery_at": entry.get("last_recovery_at"),
+                "circuit_state": entry.get("circuit_state") or "closed",
             }
             total_bytes += buffer_bytes
             total_candidates += candidates
