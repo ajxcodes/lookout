@@ -245,6 +245,7 @@ def _serialize_provenance(provenance_list: list[InferenceProvenance]) -> str:
                 "confidence": p.confidence,
                 "tokens_used": p.tokens_used,
                 "raw_output": p.raw_output,
+                "summary": p.summary,
                 "timestamp": p.timestamp.isoformat(),
             }
             for p in provenance_list
@@ -268,6 +269,7 @@ def _deserialize_provenance(raw_json: str) -> list[InferenceProvenance]:
                 confidence=float(p["confidence"]),
                 tokens_used=p.get("tokens_used"),
                 raw_output=p.get("raw_output"),
+                summary=p.get("summary"),
                 timestamp=ts,
             )
         )

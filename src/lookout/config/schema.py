@@ -1192,7 +1192,12 @@ class OllamaConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    host: str = Field(default="http://localhost:11434", description="Ollama server endpoint")
+    host: str = Field(
+        default="",
+        description=(
+            "Ollama server endpoint; empty means the Ollama tier is not_configured and skipped"
+        ),
+    )
     model: str = Field(default="moondream", description="Ollama vision model tag")
     timeout_seconds: float = Field(default=5.0, gt=0.0, description="Request timeout in seconds")
     enabled: bool = Field(default=True, description="Whether Ollama inference is active")
@@ -1237,11 +1242,11 @@ class CascadeConfig(BaseModel):
 
     tiers: list[str] = Field(
         default_factory=lambda: [
+            "local_edge",
             "ollama",
             "opencode_go",
             "gemini",
             "opencode_free",
-            "local_edge",
             "offline",
         ],
         description="Ordered sequence of inference tier identifiers",

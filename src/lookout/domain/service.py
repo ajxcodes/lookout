@@ -94,6 +94,21 @@ from lookout.ports.ingress import EventIngressPort
 
 logger = logging.getLogger(__name__)
 
+_UNSAFE_VISION_SUMMARY_MARKERS = ("unverified", "unknown person")
+
+
+def _safe_vision_summary(summary: Any) -> str | None:
+    """Return a stripped, non-empty remote VLM summary safe to store verbatim."""
+    if not isinstance(summary, str):
+        return None
+    cleaned = summary.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _UNSAFE_VISION_SUMMARY_MARKERS):
+        return None
+    return cleaned
+
 
 def _round_seconds(value: float | None) -> float | None:
     """Round an optional seconds value for stable metadata output."""
@@ -803,6 +818,7 @@ class EventProcessingService(EventIngressPort):
         vehicle_id: str | None = None
         matched_entities: list[str] = []
         summary = ""
+        vision_summary: str | None = None
 
         # Local candidates may explicitly bypass AI (camera detection_ai_enabled
         # false). Only a local payload can carry the flag; provider payloads are
@@ -971,6 +987,7 @@ class EventProcessingService(EventIngressPort):
                 vis_cat, vis_metrics, vis_prov = await self.vision_inference.analyze_scene(
                     image_bytes
                 )
+                vision_summary = _safe_vision_summary(getattr(vis_prov, "summary", None))
                 evidence_threshold = self._evidence_confidence_threshold()
                 if vis_cat == EventCategory.VEHICLE and has_qualifying_person(
                     metrics.bounding_boxes, threshold=evidence_threshold
@@ -1168,6 +1185,8 @@ class EventProcessingService(EventIngressPort):
                 summary = f"Unclassified activity on camera {camera_id}"
             elif unverified_fallback:
                 summary = unverified_motion_summary(camera_id)
+            elif vision_summary:
+                summary = vision_summary
             else:
                 subject_names = event_subject_names(metrics.bounding_boxes, category)
                 subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
@@ -2087,6 +2106,7 @@ class EventProcessingService(EventIngressPort):
                     )
                 except Exception:  # pragma: no cover - best effort
                     continue
+                frame_vision_summary = _safe_vision_summary(getattr(vis_prov, "summary", None))
                 if vis_prov is not None and hasattr(vis_prov, "provider"):
                     if event.provenance is None:
                         event.provenance = []
@@ -2140,6 +2160,8 @@ class EventProcessingService(EventIngressPort):
                         event.metadata["unverified"] = True
                         event.metadata["unverified_reason"] = "no_person_signal_no_detections"
                         event.summary = unverified_motion_summary(event.camera_id)
+                    elif frame_vision_summary:
+                        event.summary = frame_vision_summary
                     elif event.matched_entities:
                         event.summary = (
                             f"Detected {', '.join(event.matched_entities)} "

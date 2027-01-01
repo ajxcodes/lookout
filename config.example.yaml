@@ -241,17 +241,21 @@ transcode:
 
 cascade:
   tiers:
+    # local_edge (in-process LightML / YOLOv8n ONNX) is the primary tier.
+    # Remote VLM tiers escalate only when explicitly configured and enabled.
+    - "local_edge"
     - "ollama"
     - "opencode_go"
     - "gemini"
     - "opencode_free"
-    - "local_edge"
     - "offline"
   total_timeout_seconds: 25.0
   fallback_category: "abstained"
 
 ollama:
-  host: "http://localhost:11434"
+  # Leave host blank to skip Ollama as not_configured; set it to opt in, e.g.
+  # host: "http://your-lan-host:11434"
+  host: ""
   model: "moondream"
   timeout_seconds: 5.0
   enabled: true

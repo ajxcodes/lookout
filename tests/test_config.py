@@ -315,7 +315,7 @@ def test_ai_inference_config_validation() -> None:
     config = load_config(example_path)
 
     assert config.ollama.model == "moondream"
-    assert config.ollama.host == "http://localhost:11434"
+    assert config.ollama.host == ""
     assert config.ollama.timeout_seconds == 5.0
     assert config.opencode.model_go == "deepseek-v4.1-flash"
     assert config.opencode.model_free == "deepseek-v4.1-flash-free"
@@ -329,11 +329,11 @@ def test_cascade_tiers_validation() -> None:
 
     assert len(config.cascade.tiers) == 6
     assert config.cascade.tiers == [
+        "local_edge",
         "ollama",
         "opencode_go",
         "gemini",
         "opencode_free",
-        "local_edge",
         "offline",
     ]
     assert config.cascade.total_timeout_seconds == 25.0

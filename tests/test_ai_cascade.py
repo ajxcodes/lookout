@@ -103,7 +103,7 @@ async def test_ollama_tier1_inference_success() -> None:
         )
     )
 
-    provider = OllamaVisionProvider(OllamaConfig())
+    provider = OllamaVisionProvider(OllamaConfig(host="http://localhost:11434"))
     category, metrics, provenance = await provider.analyze(b"test image")
 
     assert category == EventCategory.COURIER_DELIVERY
@@ -126,7 +126,7 @@ async def test_ollama_records_profiling_metadata() -> None:
         )
     )
 
-    provider = OllamaVisionProvider(OllamaConfig())
+    provider = OllamaVisionProvider(OllamaConfig(host="http://localhost:11434"))
     _, _, provenance = await provider.analyze(b"test image")
 
     assert provenance.tokens_used == 42
@@ -152,7 +152,11 @@ async def test_cascade_failover_on_ollama_timeout() -> None:
         )
     )
 
-    adapter = CascadeVisionAdapter()
+    adapter = CascadeVisionAdapter(
+        cascade_config=CascadeConfig(tiers=["ollama", "opencode_go", "offline"]),
+        ollama_config=OllamaConfig(host="http://localhost:11434"),
+        opencode_config=OpenCodeConfig(api_key="test-key"),
+    )
     category, metrics, provenance = await adapter.analyze_scene(b"image bytes")
 
     assert category == EventCategory.COURIER_DELIVERY
@@ -171,7 +175,8 @@ async def test_cascade_failover_on_opencode_rate_limit() -> None:
         return_value=Response(429, text="Rate limit exceeded")
     )
     respx.post(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-3.5-flash-lite:generateContent?key=test-key"
     ).mock(
         return_value=Response(
             200,
@@ -195,7 +200,12 @@ async def test_cascade_failover_on_opencode_rate_limit() -> None:
         )
     )
 
-    adapter = CascadeVisionAdapter()
+    adapter = CascadeVisionAdapter(
+        cascade_config=CascadeConfig(tiers=["ollama", "opencode_go", "gemini", "offline"]),
+        ollama_config=OllamaConfig(host="http://localhost:11434"),
+        opencode_config=OpenCodeConfig(api_key="test-key"),
+        gemini_config=GeminiConfig(api_key="test-key"),
+    )
     category, metrics, provenance = await adapter.analyze_scene(b"image bytes")
 
     assert category == EventCategory.ANIMAL_WILDLIFE
@@ -209,7 +219,8 @@ async def test_cascade_failover_to_opencode_free() -> None:
     """TR-10: Cascade fails over to OpenCode Free when Ollama, OpenCode Go, and Gemini fail."""
     respx.post("http://localhost:11434/api/generate").mock(return_value=Response(500))
     respx.post(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-3.5-flash-lite:generateContent?key=test-key"
     ).mock(return_value=Response(500))
 
     # First call (Go tier) fails with 429, second call (Free tier) succeeds with 200
@@ -228,7 +239,14 @@ async def test_cascade_failover_to_opencode_free() -> None:
         ]
     )
 
-    adapter = CascadeVisionAdapter()
+    adapter = CascadeVisionAdapter(
+        cascade_config=CascadeConfig(
+            tiers=["ollama", "opencode_go", "gemini", "opencode_free", "offline"]
+        ),
+        ollama_config=OllamaConfig(host="http://localhost:11434"),
+        opencode_config=OpenCodeConfig(api_key="test-key"),
+        gemini_config=GeminiConfig(api_key="test-key"),
+    )
     category, metrics, provenance = await adapter.analyze_scene(b"image bytes")
 
     assert category == EventCategory.VEHICLE
@@ -579,7 +597,7 @@ async def test_ollama_downscales_large_image() -> None:
 
     respx.post("http://localhost:11434/api/generate").mock(side_effect=handler)
 
-    provider = OllamaVisionProvider(OllamaConfig())
+    provider = OllamaVisionProvider(OllamaConfig(host="http://localhost:11434"))
     await provider.analyze(original)
 
     assert len(captured["decoded"]) < len(original)

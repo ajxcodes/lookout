@@ -419,12 +419,21 @@
             <label class="setting-label" for="setting-ai-mode">Runtime AI Inference Mode</label>
             <p class="setting-desc">Switch active model cascade dynamically without restarting background services.</p>
             <select class="select-control" id="setting-ai-mode">
-              <option value="auto">Auto (Tiered Cascade: Ollama → Cloud → Edge)</option>
-              <option value="local_only">Local Only (Private LAN Ollama + Edge CPU)</option>
+              <option value="auto">Auto (Local Edge Primary → Configured Remote Escalation → Offline)</option>
+              <option value="local_only">Local Only (Local Edge + Configured LAN Ollama)</option>
               <option value="gemini_only">Google Gemini Only (Direct Cloud Vision)</option>
               <option value="off">Off (Zero-compute Fallback)</option>
             </select>
             <div id="ai-mode-feedback" class="setting-feedback" role="status" aria-live="polite" hidden></div>
+          </div>
+          <div class="setting-group" id="ai-tier-status-group">
+            <label class="setting-label">AI Tier Status</label>
+            <p class="setting-desc">Local Edge (LightML / YOLOv8n ONNX) is the default primary tier; remote VLM tiers escalate only when explicitly configured and enabled. Unconfigured tiers are skipped without HTTP calls.</p>
+            <div class="ai-tier-summary">
+              <div>Primary tier: <span id="ai-primary-tier" class="ai-tier-primary">local_edge</span></div>
+              <div id="ai-escalation-config" class="ai-tier-escalation">Escalation: waiting for status</div>
+            </div>
+            <div id="ai-tier-status-list" class="ai-tier-status-list" role="status" aria-live="polite"></div>
           </div>
         </section>
 

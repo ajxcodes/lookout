@@ -63,6 +63,7 @@ def serialize_provenance(prov: InferenceProvenance) -> dict[str, Any]:
         "confidence": prov.confidence,
         "tokens_used": prov.tokens_used,
         "raw_output": prov.raw_output,
+        "summary": prov.summary,
         "timestamp": prov.timestamp.isoformat(),
     }
 
