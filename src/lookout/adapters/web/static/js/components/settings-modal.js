@@ -66,6 +66,12 @@ export class SettingsModal {
     this.aiPrimaryTier = this.modal ? this.modal.querySelector("#ai-primary-tier") : null;
     this.aiEscalationConfig = this.modal ? this.modal.querySelector("#ai-escalation-config") : null;
     this.aiTierStatusList = this.modal ? this.modal.querySelector("#ai-tier-status-list") : null;
+    this.faceRecognitionStatus = this.modal
+      ? this.modal.querySelector("#face-recognition-status")
+      : null;
+    this.photoRecognitionStatus = this.modal
+      ? this.modal.querySelector("#photo-recognition-status")
+      : null;
     this.themeSelect = this.modal ? this.modal.querySelector("#setting-theme-mode") : null;
     this._aiMode = "auto";
     this.dropzone = this.modal ? this.modal.querySelector("#face-dropzone") : null;
@@ -1600,6 +1606,35 @@ export class SettingsModal {
       }
     } catch (err) {
       console.warn("Could not load AI mode setting:", err);
+    }
+    try {
+      const visionRes = await this.fetchImpl("api/settings/vision");
+      if (visionRes && visionRes.ok && typeof visionRes.json === "function") {
+        const vision = await visionRes.json();
+        const face = vision && typeof vision.face === "object" ? vision.face : {};
+        const photo = vision && typeof vision.photo === "object" ? vision.photo : {};
+        if (this.faceRecognitionStatus) {
+          const parts = [
+            `Face recognition: ${face.available ? "available" : "unavailable"}`,
+          ];
+          if (face.backend) parts.push(`backend ${face.backend}`);
+          if (face.reason) parts.push(`reason ${face.reason}`);
+          this.faceRecognitionStatus.textContent = parts.join(" · ");
+          this.faceRecognitionStatus.classList.toggle("is-error", !face.available);
+        }
+        if (this.photoRecognitionStatus) {
+          const parts = [
+            `Photo recognition: ${photo.available ? "available" : "unavailable"}`,
+          ];
+          if (photo.backend) parts.push(`backend ${photo.backend}`);
+          if (photo.fallback_reason) parts.push(`fallback ${photo.fallback_reason}`);
+          else if (photo.reason) parts.push(`reason ${photo.reason}`);
+          this.photoRecognitionStatus.textContent = parts.join(" · ");
+          this.photoRecognitionStatus.classList.toggle("is-error", !photo.available);
+        }
+      }
+    } catch (_err) {
+      // Identity status is informational telemetry; AI mode remains usable.
     }
   }
 

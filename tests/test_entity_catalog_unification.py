@@ -30,6 +30,22 @@ def _png(color: tuple[int, int, int]) -> bytes:
     return buffer.getvalue()
 
 
+class _FakeFacePipeline:
+    available = True
+    unavailable_reason = None
+
+    def detect_and_embed(self, image_bytes: bytes) -> list[list[float]]:
+        return [[1.0, 0.0, 0.0]]
+
+
+def _use_fake_face_pipeline(client: TestClient) -> None:
+    adapter = client.app.state.face_recognition
+    adapter._pipeline = _FakeFacePipeline()
+    service_adapter = getattr(client.app.state.event_service, "face_recognition", None)
+    if service_adapter is not None and service_adapter is not adapter:
+        service_adapter._pipeline = _FakeFacePipeline()
+
+
 def _config(tmp_path: Path) -> LookoutConfig:
     data = tmp_path / "data"
     return LookoutConfig(
@@ -179,6 +195,7 @@ def test_remove_reference_updates_catalog_config_matcher_and_removes_file(
     config_path = tmp_path / "config.yaml"
     payload = _png((120, 30, 200))
     with TestClient(create_app(config=config, config_path=config_path)) as client:
+        _use_fake_face_pipeline(client)
         uploaded = client.post(
             "/api/entities/resident-alice/photos",
             files={"file": ("alice.png", payload, "image/png")},
@@ -235,8 +252,9 @@ def test_face_gallery_migration_preserves_and_is_idempotent(tmp_path: Path) -> N
         assert client.get("/api/entities/alice").json()["enrolled_photos"] == []
 
 
-# TR-14 / AC2 — a resident upload drives the live deterministic face gallery.
+# TR-14 / AC2 — a resident upload drives the live face gallery.
 def test_resident_photo_updates_face_adapter_gallery(client: TestClient) -> None:
+    _use_fake_face_pipeline(client)
     response = client.post(
         "/api/entities/resident-alice/photos",
         files={"file": ("alice.png", _png((90, 90, 220)), "image/png")},
@@ -250,6 +268,19 @@ def test_resident_photo_updates_face_adapter_gallery(client: TestClient) -> None
     removed = client.delete("/api/entities/resident-alice/photos/alice.png")
     assert removed.status_code == 200, removed.text
     assert "resident-alice" not in adapter.gallery
+
+
+def test_resident_photo_abstains_without_face_model(client: TestClient) -> None:
+    response = client.post(
+        "/api/entities/resident-alice/photos",
+        files={"file": ("alice.png", _png((90, 90, 220)), "image/png")},
+        data={"name": "Alice", "entity_type": "resident"},
+    )
+    assert response.status_code == 200, response.text
+
+    adapter = client.app.state.event_service.face_recognition
+    assert "resident-alice" not in adapter.gallery
+    assert response.json()["enrolled_photos"] == ["/media/entities/resident-alice/alice.png"]
 
 
 # TR-15 / AC2 — one resolver backs both the matcher and the served media URL.

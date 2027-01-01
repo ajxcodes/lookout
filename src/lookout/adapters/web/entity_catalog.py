@@ -11,9 +11,12 @@ gallery are projections rebuilt at startup and after every mutation.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
+import os
 import shutil
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,12 @@ from typing import Any
 from lookout.adapters.sqlite.members import HouseholdMember, HouseholdMembersRepository
 from lookout.config.schema import PetConfig, ResidentConfig, VehicleConfig
 from lookout.domain.models import CameraEvent
-from lookout.media_paths import reference_media_url, resolve_entity_reference
+from lookout.media_paths import (
+    reference_crop_path,
+    reference_media_url,
+    resolve_entity_reference,
+    unlink_reference_crop,
+)
 from lookout.providers.config_io import atomic_write_config
 
 logger = logging.getLogger(__name__)
@@ -676,6 +684,76 @@ def _unlink_if_inside(path: Path, media_root: Path) -> bool:
         return False
 
 
+async def generate_reference_crop(
+    app: Any,
+    entity_id: str,
+    reference: str | dict[str, Any] | None,
+    source_path: str | Path,
+    entity_type: str,
+) -> bool:
+    """Generate and atomically install an auto-crop sidecar for a reference.
+
+    The original upload is never modified. Returns ``True`` only when a crop
+    sidecar was written; any unavailable cropper, missing subject, or failure
+    removes a stale sidecar and returns ``False`` without raising.
+    """
+    media_root = _media_root(app)
+    try:
+        safe_id = sanitize_entity_id(entity_id)
+    except ValueError:
+        return False
+    crop_path = reference_crop_path(media_root, safe_id, reference)
+
+    def _remove_stale() -> None:
+        with contextlib.suppress(Exception):
+            unlink_reference_crop(media_root, safe_id, reference)
+
+    if crop_path is None:
+        return False
+
+    cropper = getattr(getattr(app, "state", None), "reference_cropper", None)
+    crop_fn = getattr(cropper, "crop_for_entity", None)
+    if cropper is None or not callable(crop_fn) or not bool(getattr(cropper, "available", False)):
+        _remove_stale()
+        return False
+    try:
+        image_bytes = Path(source_path).read_bytes()
+    except OSError:
+        _remove_stale()
+        return False
+
+    try:
+        crop_bytes = await asyncio.to_thread(crop_fn, image_bytes, entity_type)
+    except Exception:  # noqa: BLE001 - crop failure falls back to original
+        logger.debug("Reference auto-crop failed for %s", safe_id, exc_info=True)
+        _remove_stale()
+        return False
+    if not isinstance(crop_bytes, (bytes, bytearray)) or not crop_bytes:
+        _remove_stale()
+        return False
+
+    tmp_path: str | None = None
+    try:
+        crop_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(crop_path.parent), prefix=f".{crop_path.name}.", suffix=".tmp"
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(bytes(crop_bytes))
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, crop_path)
+        tmp_path = None
+        return True
+    except Exception:  # noqa: BLE001 - upload flow must never fail on cropping
+        logger.debug("Could not write reference crop for %s", safe_id, exc_info=True)
+        _remove_stale()
+        return False
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
 async def add_reference(
     app: Any,
     entity_id: str,
@@ -727,6 +805,7 @@ async def add_reference(
         if new_path is not None and old_path.resolve() == new_path.resolve():
             continue
         _unlink_if_inside(old_path, media_root)
+        unlink_reference_crop(media_root, safe_id, reference_path(old_reference))
     return updated
 
 
@@ -770,6 +849,7 @@ async def remove_references_by_filename(
         resolved = resolve_entity_reference(media_root, safe_id, reference)
         if resolved is not None and _unlink_if_inside(resolved, media_root):
             deleted = True
+        unlink_reference_crop(media_root, safe_id, reference)
 
     for directory in (
         media_root / "entities" / safe_id,
@@ -799,7 +879,12 @@ async def delete_entity_references(app: Any, entity_id: str) -> bool:
         deleted = deleted or removed
 
     media_root = _media_root(app)
-    for directory in (media_root / "entities" / safe_id, media_root / "faces" / safe_id):
+    for directory in (
+        media_root / "entities" / safe_id,
+        media_root / "faces" / safe_id,
+        media_root / "crops" / "entities" / safe_id,
+        media_root / "crops" / "faces" / safe_id,
+    ):
         if not directory.is_dir():
             continue
         for path in directory.iterdir():

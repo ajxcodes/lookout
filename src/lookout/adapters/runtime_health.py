@@ -297,6 +297,14 @@ class RuntimeHealthProbe:
             checks["ai"] = ai_health
             if ai_health.get("degraded") is True and REASON_AI_CASCADE_DEGRADED not in reasons:
                 reasons.append(REASON_AI_CASCADE_DEGRADED)
+        face_health = self._face_health()
+        if isinstance(face_health, dict):
+            checks = payload.setdefault("checks", {})
+            checks["face_recognition"] = face_health
+        photo_health = self._photo_health()
+        if isinstance(photo_health, dict):
+            checks = payload.setdefault("checks", {})
+            checks["photo_recognition"] = photo_health
         if reasons:
             payload["reasons"] = reasons
             if payload.get("status") == "ok":
@@ -359,6 +367,68 @@ class RuntimeHealthProbe:
             "class_map_path": snapshot.get("class_map_path"),
             "class_count": snapshot.get("class_count"),
             "last_validation": last_validation,
+        }
+
+    def _face_health(self) -> dict[str, Any] | None:
+        """Return face-recognition status; never raise into ``/health``."""
+        if getattr(self.state, "config", None) is None:
+            return None
+        adapter = getattr(self.state, "face_recognition", None)
+        status_fn = getattr(adapter, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            snapshot = status_fn()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        enabled = bool(snapshot.get("enabled", True))
+        available = bool(snapshot.get("available", False))
+        return {
+            "ok": bool(available or not enabled),
+            "enabled": enabled,
+            "available": available,
+            "backend": snapshot.get("backend"),
+            "reason": snapshot.get("reason"),
+            "model_name": snapshot.get("model_name"),
+            "detector_model_path": snapshot.get("detector_model_path"),
+            "embedding_model_path": snapshot.get("embedding_model_path"),
+            "detector_available": snapshot.get("detector_available"),
+            "embedding_available": snapshot.get("embedding_available"),
+            "detector_reason": snapshot.get("detector_reason"),
+            "embedding_reason": snapshot.get("embedding_reason"),
+            "execution_provider": snapshot.get("execution_provider"),
+            "gallery_embeddings": snapshot.get("gallery_embeddings"),
+        }
+
+    def _photo_health(self) -> dict[str, Any] | None:
+        """Return photo-recognition backend status; never raise into ``/health``."""
+        if getattr(self.state, "config", None) is None:
+            return None
+        adapter = getattr(self.state, "photo_matcher", None)
+        status_fn = getattr(adapter, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            snapshot = status_fn()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        enabled = bool(snapshot.get("enabled", True))
+        available = bool(snapshot.get("available", False))
+        return {
+            "ok": bool(available or not enabled),
+            "enabled": enabled,
+            "available": available,
+            "backend": snapshot.get("backend"),
+            "reason": snapshot.get("reason"),
+            "onnx_available": snapshot.get("onnx_available"),
+            "fallback_reason": snapshot.get("fallback_reason"),
+            "model_path": snapshot.get("model_path"),
+            "similarity_threshold": snapshot.get("similarity_threshold"),
+            "execution_provider": snapshot.get("execution_provider"),
         }
 
     def _native_required(self, cameras: list[Any]) -> bool:
@@ -920,6 +990,8 @@ class RuntimeHealthProbe:
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
         audio_health = self._audio_health()
+        face_health = self._face_health()
+        photo_health = self._photo_health()
         storage_health = await self._storage_health(getattr(self.state, "storage_service", None))
         if isinstance(storage_health, dict):
             for camera_id in storage_health.get("over_quota_cameras") or []:
@@ -1018,6 +1090,10 @@ class RuntimeHealthProbe:
             payload["checks"]["ai"] = ai_health
         if isinstance(audio_health, dict):
             payload["checks"]["audio"] = audio_health
+        if isinstance(face_health, dict):
+            payload["checks"]["face_recognition"] = face_health
+        if isinstance(photo_health, dict):
+            payload["checks"]["photo_recognition"] = photo_health
         if isinstance(storage_health, dict):
             payload["checks"]["storage"] = storage_health
         return payload

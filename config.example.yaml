@@ -304,9 +304,27 @@ light_ml:
 
 face_recognition:
   similarity_threshold: 0.6
-  model_name: "facenet-light"
+  model_name: "mobilefacenet"
+  # CPU-only micro-footprint ONNX models; relative paths resolve under
+  # $LOOKOUT_MODEL_DIR, then $LOOKOUT_DATA_DIR/models, then <data root>/models.
+  # Missing weights abstain (reason "not_configured") instead of matching.
+  detector_model_path: "models/yunet.onnx"
+  embedding_model_path: "models/mobilefacenet.onnx"
+  detector_input_size: 320
+  embedding_input_size: 112
+  min_face_confidence: 0.6
+  max_faces: 5
+  max_reference_embeddings: 8
   gallery_dir: "./data/faces"
   enabled: true
+
+photo_recognition:
+  # auto tries the ONNX visual embedding model and falls back to the documented
+  # Pillow appearance baseline when weights/runtime are unavailable.
+  enabled: true
+  backend: "auto"
+  model_path: "models/mobilenetv3_small.onnx"
+  input_size: 224
 
 entity_matching:
   # Identity is evidence-only: a box is named only when recognition evidence

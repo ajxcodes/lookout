@@ -1299,9 +1299,72 @@ class FaceRecognitionConfig(BaseModel):
     similarity_threshold: float = Field(
         default=0.6, ge=0.0, le=1.0, description="Cosine similarity threshold for resident match"
     )
-    model_name: str = Field(default="facenet-light", description="Face embedding model identifier")
+    model_name: str = Field(default="mobilefacenet", description="Face embedding model identifier")
+    detector_model_path: str = Field(
+        default="models/yunet.onnx",
+        description="Micro-footprint ONNX face detector (YuNet) model path",
+    )
+    embedding_model_path: str = Field(
+        default="models/mobilefacenet.onnx",
+        description="Micro-footprint ONNX face embedding model path",
+    )
+    detector_input_size: int = Field(
+        default=320,
+        ge=160,
+        le=640,
+        description="Square detector input size for the YuNet ONNX export",
+    )
+    embedding_input_size: int = Field(
+        default=112,
+        ge=64,
+        le=224,
+        description="Square face-crop input size for the embedding export",
+    )
+    min_face_confidence: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Minimum face detection confidence before embedding",
+    )
+    max_faces: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum faces processed per frame",
+    )
+    max_reference_embeddings: int = Field(
+        default=8,
+        ge=1,
+        le=64,
+        description="Maximum reference embeddings stored per resident",
+    )
     gallery_dir: str | None = Field(default=None, description="Optional local directory for faces")
     enabled: bool = Field(default=True, description="Whether face recognition is active")
+
+
+class PhotoRecognitionConfig(BaseModel):
+    """Configuration for pet/vehicle reference-photo recognition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether reference-photo recognition is active")
+    backend: Literal["auto", "onnx", "pillow"] = Field(
+        default="auto",
+        description=(
+            "Descriptor backend: auto tries ONNX then falls back to Pillow, "
+            "onnx prefers the ONNX embedding model, pillow forces the baseline"
+        ),
+    )
+    model_path: str = Field(
+        default="models/mobilenetv3_small.onnx",
+        description="Micro-footprint ONNX visual embedding model path",
+    )
+    input_size: int = Field(
+        default=224,
+        ge=64,
+        le=640,
+        description="Square ONNX input size for visual embeddings",
+    )
 
 
 class EntityMatchingConfig(BaseModel):
@@ -1593,6 +1656,7 @@ class LookoutConfig(BaseModel):
     opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     face_recognition: FaceRecognitionConfig = Field(default_factory=FaceRecognitionConfig)
+    photo_recognition: PhotoRecognitionConfig = Field(default_factory=PhotoRecognitionConfig)
     entity_matching: EntityMatchingConfig = Field(default_factory=EntityMatchingConfig)
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
     audio_classifier: AudioClassifierConfig = Field(default_factory=AudioClassifierConfig)

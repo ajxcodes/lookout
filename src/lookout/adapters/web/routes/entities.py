@@ -21,6 +21,7 @@ from lookout.adapters.web.entity_catalog import (
     catalog_record,
     delete_entity_references,
     entity_photos_dir,
+    generate_reference_crop,
     photo_filename,
     remove_references_by_filename,
     replace_references,
@@ -484,6 +485,14 @@ async def upload_entity_photo(
     except Exception:
         dest_path.unlink(missing_ok=True)
         raise
+
+    await generate_reference_crop(
+        request.app,
+        safe_id,
+        reference_path_value,
+        dest_path,
+        resolved_type,
+    )
 
     return {
         "status": "ok",

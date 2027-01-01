@@ -10,6 +10,10 @@ from lookout.adapters.immich import ImmichGalleryAdapter, ImmichSyncResult, _joi
 from lookout.config.schema import ImmichConfig
 
 
+def _face_adapter_with_extractor() -> FaceRecognitionAdapter:
+    return FaceRecognitionAdapter(extractor=lambda _bytes: [[1.0, 0.0]])
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_immich_gallery_sync_named_persons() -> None:
@@ -37,7 +41,7 @@ async def test_immich_gallery_sync_named_persons() -> None:
         return_value=Response(200, content=b"bob-crop-bytes")
     )
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283"))
     result = await adapter.sync_gallery(face_adapter)
     sync_count = result.count
@@ -68,7 +72,7 @@ async def test_immich_gallery_sync_filter_include_persons() -> None:
         return_value=Response(200, content=b"alice-crop-bytes")
     )
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(
         ImmichConfig(url="http://localhost:2283", include_persons=["Alice"])
     )
@@ -91,7 +95,7 @@ async def test_immich_gallery_sync_network_failure_fallback() -> None:
         side_effect=httpx.ConnectError("Connection to Immich host refused")
     )
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283"))
     result = await adapter.sync_gallery(face_adapter)
     sync_success = result.success
@@ -104,7 +108,7 @@ async def test_immich_gallery_sync_network_failure_fallback() -> None:
 @pytest.mark.asyncio
 async def test_immich_gallery_sync_disabled_noop() -> None:
     """Verify disabled Immich adapter performs no sync operations."""
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(enabled=False))
     result = await adapter.sync_gallery(face_adapter)
 
@@ -171,7 +175,7 @@ async def test_immich_entity_ingress_people_and_pet_albums() -> None:
     respx.get("http://localhost:2283/api/albums").mock(return_value=Response(404))
     respx.get("http://localhost:2283/api/album").mock(return_value=Response(200, json=[]))
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283"))
     result = await adapter.sync_gallery(face_adapter)
 
@@ -202,7 +206,7 @@ async def test_immich_modern_v2_v3_endpoints() -> None:
     )
     respx.get("http://localhost:2283/api/album").mock(return_value=Response(404))
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283"))
     result = await adapter.sync_gallery(face_adapter)
 
@@ -233,7 +237,7 @@ async def test_immich_modern_people_with_legacy_thumbnail_fallback() -> None:
         return_value=Response(200, content=b"elena-legacy-thumb-bytes")
     )
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283"))
     result = await adapter.sync_gallery(face_adapter)
 
@@ -267,6 +271,29 @@ def test_immich_join_url_helper() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_immich_gallery_sync_abstains_without_face_extractor() -> None:
+    """A face target without real embeddings skips the person entirely."""
+    respx.get("http://localhost:2283/api/people").mock(
+        return_value=Response(200, json=[{"id": "person-1", "name": "Alice"}])
+    )
+    respx.get("http://localhost:2283/api/people/person-1/thumbnail").mock(
+        return_value=Response(200, content=b"alice-crop-bytes")
+    )
+    face_adapter = FaceRecognitionAdapter(
+        extractor=lambda _bytes: [],
+        pipeline=None,
+    )
+    adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283"))
+    result = await adapter.sync_gallery(face_adapter)
+
+    assert result.success is True
+    assert result.count == 0
+    assert result.synced_names == []
+    assert face_adapter.gallery == {}
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_immich_gallery_sync_with_subpath_base_url() -> None:
     """Verify Immich synchronization respects base URLs with subpaths and trailing slashes."""
     respx.get("http://localhost:2283/immich/api/people").mock(
@@ -285,7 +312,7 @@ async def test_immich_gallery_sync_with_subpath_base_url() -> None:
     respx.get("http://localhost:2283/immich/api/albums").mock(return_value=Response(200, json=[]))
     respx.get("http://localhost:2283/immich/api/album").mock(return_value=Response(404))
 
-    face_adapter = FaceRecognitionAdapter()
+    face_adapter = _face_adapter_with_extractor()
     adapter = ImmichGalleryAdapter(ImmichConfig(url="http://localhost:2283/immich/"))
     result = await adapter.sync_gallery(face_adapter)
 

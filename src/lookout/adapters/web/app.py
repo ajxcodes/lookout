@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -26,6 +26,7 @@ from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.face_recognition import FaceRecognitionAdapter
 from lookout.adapters.go2rtc import Go2RtcAdapter
 from lookout.adapters.go2rtc_ptz import Go2RtcPtzAdapter
+from lookout.adapters.immich import ImmichGalleryAdapter
 from lookout.adapters.light_ml import (
     LightMLObjectDetector,
     PetPostureClassifier,
@@ -65,6 +66,7 @@ from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.audio_provisioning import AudioModelProvisioner
 from lookout.adapters.web.broadcast import SSEBroadcastHub
 from lookout.adapters.web.diagnostics_log import DiagnosticsLogBuffer
+from lookout.adapters.web.enrollment import build_reference_cropper
 from lookout.adapters.web.entity_catalog import hydrate_catalog_references
 from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
@@ -833,6 +835,21 @@ async def activate_native_runtime(app: FastAPI) -> dict[str, Any]:
     }
 
 
+def _build_immich_gallery_adapter(config: LookoutConfig) -> ImmichGalleryAdapter | None:
+    """Build an Immich adapter only for an enabled, valid http(s) config with a key."""
+    immich = getattr(config, "immich", None)
+    if immich is None or not bool(getattr(immich, "enabled", False)):
+        return None
+    raw_url = str(getattr(immich, "url", "") or "").strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    api_key = getattr(immich, "api_key", None)
+    if not isinstance(api_key, str) or not api_key.strip():
+        return None
+    return ImmichGalleryAdapter(immich)
+
+
 def create_app(
     config: LookoutConfig | None = None,
     repository: EventRepositoryPort | None = None,
@@ -1001,6 +1018,34 @@ def create_app(
         configure_wyze_sdk_logging()
 
         logger.info("Lookout web application starting up (log_level=%s)", log_level_name)
+        immich_sync_task: asyncio.Task[Any] | None = None
+        immich_adapter = getattr(app.state, "immich_gallery", None)
+        if immich_adapter is not None:
+            config_obj = getattr(app.state, "config", None)
+            immich_cfg = getattr(config_obj, "immich", None)
+            try:
+                interval_hours = float(getattr(immich_cfg, "sync_interval_hours", 24) or 24)
+            except (TypeError, ValueError):
+                interval_hours = 24.0
+            sync_interval = max(1.0, interval_hours * 3600.0)
+            face_target = getattr(app.state, "face_recognition", None)
+
+            async def _immich_sync_loop() -> None:
+                while True:
+                    try:
+                        await immich_adapter.sync_gallery(face_target)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - background sync is best effort
+                        logger.warning("Immich gallery synchronization failed: %s", exc)
+                    try:
+                        await asyncio.sleep(sync_interval)
+                    except asyncio.CancelledError:
+                        raise
+
+            immich_sync_task = asyncio.create_task(_immich_sync_loop())
+            app.state.immich_sync_task = immich_sync_task
+
         if app.state.config is not None:
             try:
                 SidecarConfigSynchronizer().sync_all(app.state.config)
@@ -1099,6 +1144,14 @@ def create_app(
 
         yield
         logger.info("Lookout web application shutting down")
+        shutdown_immich = getattr(app.state, "immich_sync_task", None)
+        if shutdown_immich is None:
+            shutdown_immich = immich_sync_task
+        if shutdown_immich is not None:
+            shutdown_immich.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await shutdown_immich
+        app.state.immich_sync_task = None
         shutdown_log = getattr(app.state, "diagnostics_log", None)
         if shutdown_log is not None:
             logging.getLogger("lookout").removeHandler(shutdown_log)
@@ -1173,9 +1226,10 @@ def create_app(
     active_faces = (
         FaceRecognitionAdapter(
             config=active_config.face_recognition,
-            residents=active_config.residents if active_config else None,
+            residents=active_config.residents,
+            media_root=media_dir,
         )
-        if (active_config and active_config.face_recognition.enabled)
+        if active_config
         else FaceRecognitionAdapter()
     )
 
@@ -1183,9 +1237,21 @@ def create_app(
         PhotoRecognitionAdapter(
             media_dir,
             min_similarity=active_config.entity_matching.photo_similarity_threshold,
+            config=active_config.photo_recognition,
         )
         if active_config
         else None
+    )
+
+    reference_cropper: Any = None
+    if active_config is not None:
+        try:
+            reference_cropper = build_reference_cropper(active_config)
+        except Exception as exc:  # noqa: BLE001 - cropping is optional
+            logger.warning("Reference auto-cropper unavailable: %s", exc)
+            reference_cropper = None
+    immich_gallery = (
+        _build_immich_gallery_adapter(active_config) if active_config is not None else None
     )
 
     continuous_audio_source = None
@@ -2372,6 +2438,9 @@ def create_app(
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
     app.state.face_recognition = active_faces
+    app.state.photo_matcher = active_photo_matcher
+    app.state.reference_cropper = reference_cropper
+    app.state.immich_gallery = immich_gallery
     app.state.audio_classifier = active_audio
     app.state.audio_provisioner = audio_provisioner
     app.state.audio_validation = (
@@ -2862,6 +2931,24 @@ def create_app(
                         payload["reasons"] = reasons
                         if payload.get("status") == "ok":
                             payload["status"] = "degraded"
+            face_status = getattr(probe, "_face_health", None)
+            if callable(face_status):
+                try:
+                    live_face = face_status()
+                except Exception:  # noqa: BLE001 - health telemetry is best effort
+                    live_face = None
+                if isinstance(live_face, dict):
+                    checks["face_recognition"] = live_face
+                    payload["checks"] = checks
+            photo_status = getattr(probe, "_photo_health", None)
+            if callable(photo_status):
+                try:
+                    live_photo = photo_status()
+                except Exception:  # noqa: BLE001 - health telemetry is best effort
+                    live_photo = None
+                if isinstance(live_photo, dict):
+                    checks["photo_recognition"] = live_photo
+                    payload["checks"] = checks
         payload["storage_root"] = storage_root
         if payload.get("status") == "unhealthy":
             return JSONResponse(status_code=503, content=payload)

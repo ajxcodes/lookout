@@ -435,6 +435,12 @@
             </div>
             <div id="ai-tier-status-list" class="ai-tier-status-list" role="status" aria-live="polite"></div>
           </div>
+          <div class="setting-group" id="identity-recognition-status-group">
+            <label class="setting-label">Identity Recognition</label>
+            <p class="setting-desc">CPU-only ONNX face and photo recognition status. Model weights are provisioned under LOOKOUT_MODEL_DIR or the data root's models directory; missing weights abstain rather than guessing.</p>
+            <div class="cam-notif-status" id="face-recognition-status" role="status" aria-live="polite">Face recognition: loading status</div>
+            <div class="cam-notif-status" id="photo-recognition-status" role="status" aria-live="polite">Photo recognition: loading status</div>
+          </div>
         </section>
 
         <!-- Acoustic model provisioning and per-camera classification -->
