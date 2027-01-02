@@ -464,7 +464,7 @@ async def upload_entity_photo(
     reference_path_value = canonical_entity_ref(safe_id, filename)
     camera_id_norm = camera_id.strip() if isinstance(camera_id, str) and camera_id.strip() else None
     kind_norm = kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
-    if kind_norm not in {None, "color", "ir", "night", "unknown"}:
+    if kind_norm not in {None, "color", "day", "ir", "night", "unknown"}:
         kind_norm = "unknown"
     if camera_id_norm or kind_norm:
         reference: str | dict[str, Any] = {

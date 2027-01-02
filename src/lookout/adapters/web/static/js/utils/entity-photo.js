@@ -7,7 +7,7 @@
  * resolve either shape to a browser URL without changing the catalog reference.
  */
 
-const PHOTO_KINDS = new Set(["color", "ir", "night", "unknown"]);
+const PHOTO_KINDS = new Set(["color", "day", "ir", "night", "unknown"]);
 
 /** Extract the stored path string from a legacy or structured photo reference. */
 function photoPath(photo) {

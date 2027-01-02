@@ -23,31 +23,6 @@ RING_CONTINUOUS_UNSUPPORTED_REASON = (
 )
 
 
-class ResidentConfig(BaseModel):
-    """Configuration for an enrolled household resident."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(..., description="Unique resident identifier")
-    name: str = Field(..., description="Full or display name")
-    notification_targets: list[str] = Field(
-        default_factory=list, description="Target names to alert for this resident"
-    )
-    enrolled_faces: list[str] = Field(
-        default_factory=list, description="List of face embedding or reference image paths"
-    )
-    emoji: str = Field(default="👤", description="Display emoji for this catalog entity")
-
-    @property
-    def enrolled_photos(self) -> list[str]:
-        """Compatibility alias: residents store their reference images as faces."""
-        return self.enrolled_faces
-
-    @enrolled_photos.setter
-    def enrolled_photos(self, value: list[str]) -> None:
-        self.enrolled_faces = list(value or [])
-
-
 class EntityPhotoReferenceConfig(BaseModel):
     """Structured reference photo metadata for a pet/vehicle entity."""
 
@@ -57,7 +32,7 @@ class EntityPhotoReferenceConfig(BaseModel):
     camera_id: str | None = Field(
         default=None, description="Camera this reference is scoped to (None = global)"
     )
-    kind: Literal["color", "ir", "night", "unknown"] = Field(
+    kind: Literal["color", "day", "ir", "night", "unknown"] = Field(
         default="unknown", description="Reference illumination/domain kind"
     )
 
@@ -81,7 +56,7 @@ class EntityPhotoReferenceConfig(BaseModel):
     @classmethod
     def _normalize_kind(cls, value: Any) -> str:
         kind = str(value or "unknown").strip().lower()
-        if kind not in {"color", "ir", "night", "unknown"}:
+        if kind not in {"color", "day", "ir", "night", "unknown"}:
             return "unknown"
         return kind
 
@@ -104,6 +79,40 @@ def _normalize_photo_refs(
             if stripped:
                 normalized.append(stripped)
     return normalized
+
+
+class ResidentConfig(BaseModel):
+    """Configuration for an enrolled household resident."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., description="Unique resident identifier")
+    name: str = Field(..., description="Full or display name")
+    notification_targets: list[str] = Field(
+        default_factory=list, description="Target names to alert for this resident"
+    )
+    enrolled_faces: list[str | EntityPhotoReferenceConfig] = Field(
+        default_factory=list, description="List of face embedding or reference image paths"
+    )
+    emoji: str = Field(default="👤", description="Display emoji for this catalog entity")
+
+    @field_validator("enrolled_faces", mode="before")
+    @classmethod
+    def _normalize_enrolled_faces(cls, value: Any) -> list[str | EntityPhotoReferenceConfig]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return _normalize_photo_refs(value)
+        return _normalize_photo_refs(list(value))
+
+    @property
+    def enrolled_photos(self) -> list[str | EntityPhotoReferenceConfig]:
+        """Compatibility alias: residents store their reference images as faces."""
+        return self.enrolled_faces
+
+    @enrolled_photos.setter
+    def enrolled_photos(self, value: list[str | EntityPhotoReferenceConfig]) -> None:
+        self.enrolled_faces = _normalize_photo_refs(list(value or []))
 
 
 class PetConfig(BaseModel):

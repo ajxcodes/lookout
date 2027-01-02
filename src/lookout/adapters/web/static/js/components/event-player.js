@@ -2,7 +2,7 @@
  * Recorded event video player and dedicated snapshot card presentation component.
  */
 import { resolveUrl } from "../utils/url.js";
-import { apiFetch } from "../utils/api.js";
+import { apiFetch, readErrorDetail } from "../utils/api.js";
 import {
   eventTimeWithLocalHint,
   formatInDisplayZone,
@@ -33,6 +33,11 @@ import {
   matchExplanationState,
   renderMatchExplanation,
 } from "../utils/match-explanation.js";
+import {
+  buildAssignEntityPayload,
+  buildFalsePositivePayload,
+  boundingBoxesForEvent,
+} from "../utils/event-assignment.js";
 
 export class EventPlayer {
   constructor({
@@ -47,6 +52,8 @@ export class EventPlayer {
     onTimeUpdate,
     onEnded,
     onOpenCatalog = null,
+    fetchImpl = apiFetch,
+    onEventUpdated = null,
   }) {
     this.video = videoElement;
     this.controller = controller;
@@ -62,6 +69,8 @@ export class EventPlayer {
     this.onTimeUpdate = onTimeUpdate;
     this.onEnded = onEnded;
     this.onOpenCatalog = onOpenCatalog;
+    this.fetchImpl = fetchImpl;
+    this.onEventUpdated = onEventUpdated;
     this.currentSpeed = 1.0;
     this.isLooping = false;
     this.currentEvent = null;
@@ -85,6 +94,25 @@ export class EventPlayer {
     this.storyExplanation = document.getElementById("player-story-match-explanation");
     this.storyModel = null;
     this._storyOpen = false;
+    this.reviewActions = document.getElementById("event-review-actions");
+    this.identifyButton = document.getElementById("event-identify-btn");
+    this.falsePositiveButton = document.getElementById("event-false-positive-btn");
+    this.reviewPanel = document.getElementById("event-review-panel");
+    this.reviewClose = document.getElementById("event-review-close");
+    this.assignForm = document.getElementById("event-assign-form");
+    this.assignEntity = document.getElementById("event-assign-entity");
+    this.assignBbox = document.getElementById("event-assign-bbox");
+    this.assignKind = document.getElementById("event-assign-kind");
+    this.assignReviewer = document.getElementById("event-assign-reviewer");
+    this.assignNote = document.getElementById("event-assign-note");
+    this.assignStatus = document.getElementById("event-assign-status");
+    this.falsePositiveForm = document.getElementById("event-false-positive-form");
+    this.falsePositiveReason = document.getElementById("event-false-positive-reason");
+    this.falsePositiveReviewer = document.getElementById("event-false-positive-reviewer");
+    this.falsePositiveStatus = document.getElementById("event-false-positive-status");
+    this._reviewOpen = false;
+    this._entityTypes = new Map();
+    this._entitiesLoading = null;
     this._lastCorrectionId = null;
     this._populateCorrectionActions();
     this._restoreReviewer();
@@ -95,6 +123,7 @@ export class EventPlayer {
 
   bindEvents() {
     this.bindStoryEvents();
+    this.bindReviewEvents();
     if (!this.video) return;
 
     this.video.addEventListener("timeupdate", () => {
@@ -157,6 +186,227 @@ export class EventPlayer {
     }
     if (this.storyReviewerInput) {
       this.storyReviewerInput.addEventListener("change", () => this._rememberReviewer());
+    }
+  }
+
+  bindReviewEvents() {
+    if (this.identifyButton) {
+      this.identifyButton.addEventListener("click", () => {
+        void this.openReviewPanel({ focus: "entity" });
+      });
+    }
+    if (this.falsePositiveButton) {
+      this.falsePositiveButton.addEventListener("click", () => {
+        void this.openReviewPanel({ focus: "reason" });
+      });
+    }
+    if (this.reviewClose) {
+      this.reviewClose.addEventListener("click", () => this.setReviewOpen(false));
+    }
+    if (this.reviewPanel) {
+      this.reviewPanel.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        if (!this._reviewOpen) return;
+        event.stopPropagation();
+        this.setReviewOpen(false);
+      });
+    }
+    if (this.assignForm) {
+      this.assignForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void this.submitEntityAssignment();
+      });
+    }
+    if (this.falsePositiveForm) {
+      this.falsePositiveForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void this.markFalsePositive();
+      });
+    }
+  }
+
+  _populateReviewBboxOptions(eventItem) {
+    if (!this.assignBbox || typeof document.createElement !== "function") return;
+    this.assignBbox.innerHTML = "";
+    const whole = document.createElement("option");
+    whole.value = "";
+    whole.textContent = "Whole frame";
+    this.assignBbox.appendChild(whole);
+    for (const box of boundingBoxesForEvent(eventItem)) {
+      const option = document.createElement("option");
+      option.value = String(box.index);
+      let label = `#${box.index} ${box.label || "detection"}`;
+      if (box.confidence) label += ` (${Math.round(box.confidence * 100)}%)`;
+      if (box.entityName) label += ` — ${box.entityName}`;
+      option.textContent = label;
+      this.assignBbox.appendChild(option);
+    }
+  }
+
+  async _ensureEntityOptions() {
+    if (!this.assignEntity || typeof document.createElement !== "function") return;
+    if (this._entitiesLoading) return this._entitiesLoading;
+    this._entitiesLoading = (async () => {
+      const previous = String(this.assignEntity.value || "");
+      this.assignEntity.innerHTML = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Choose entity";
+      this.assignEntity.appendChild(placeholder);
+      this._entityTypes = new Map();
+      try {
+        const response = await this.fetchImpl("/api/entities");
+        if (!response || !response.ok) return;
+        const data = await response.json();
+        const entities = data && Array.isArray(data.entities) ? data.entities : [];
+        for (const entity of entities) {
+          if (!entity || !entity.id) continue;
+          const entityType = String(entity.entity_type || "resident");
+          if (!["resident", "pet", "vehicle"].includes(entityType)) continue;
+          const option = document.createElement("option");
+          option.value = String(entity.id);
+          option.textContent = `${entity.name || entity.id} (${entityType})`;
+          this.assignEntity.appendChild(option);
+          this._entityTypes.set(String(entity.id), entityType);
+        }
+        if (previous) this.assignEntity.value = previous;
+      } catch (_error) {
+        // Keep the placeholder option; the user can retry opening the panel.
+      }
+    })();
+    try {
+      await this._entitiesLoading;
+    } finally {
+      this._entitiesLoading = null;
+    }
+  }
+
+  /** Open the fix/review panel for the loaded event and focus its target. */
+  async openReviewPanel({ focus = "entity" } = {}) {
+    if (!this.currentEvent) return false;
+    this._populateReviewBboxOptions(this.currentEvent);
+    this.setReviewOpen(true);
+    await this._ensureEntityOptions();
+    if (focus === "reason") {
+      if (this.falsePositiveReason && typeof this.falsePositiveReason.focus === "function") {
+        this.falsePositiveReason.focus();
+      }
+    } else if (this.assignEntity && typeof this.assignEntity.focus === "function") {
+      this.assignEntity.focus();
+    }
+    return true;
+  }
+
+  setReviewOpen(open) {
+    const next = Boolean(open);
+    this._reviewOpen = next;
+    if (this.reviewPanel) this.reviewPanel.hidden = !next;
+    for (const button of [this.identifyButton, this.falsePositiveButton]) {
+      if (button) button.setAttribute("aria-expanded", next ? "true" : "false");
+    }
+    return next;
+  }
+
+  _announceAssign(message) {
+    if (this.assignStatus) this.assignStatus.textContent = message;
+  }
+
+  _announceFalsePositive(message) {
+    if (this.falsePositiveStatus) this.falsePositiveStatus.textContent = message;
+  }
+
+  /** Merge the server's updated event into the player and re-render its cards. */
+  _applyEventUpdate(updated) {
+    if (!updated || typeof updated !== "object") return;
+    if (this.currentEvent) {
+      Object.assign(this.currentEvent, updated);
+    } else {
+      this.currentEvent = updated;
+    }
+    const eventItem = this.currentEvent;
+    this.renderStory(eventItem);
+    this.updateAiDetailsCard(eventItem);
+    if (this.isSnapshotOnly()) {
+      this.renderSnapshotCard(eventItem);
+    }
+    if (typeof this.onEventUpdated === "function") {
+      this.onEventUpdated(this.currentEvent);
+    }
+  }
+
+  /** POST the selected entity/bbox/kind to the assign-entity endpoint. */
+  async submitEntityAssignment() {
+    if (!this.currentEvent) return null;
+    const entityId = this.assignEntity ? String(this.assignEntity.value || "") : "";
+    if (!entityId) {
+      this._announceAssign("Choose an entity to assign first.");
+      return null;
+    }
+    const bboxValue = this.assignBbox ? String(this.assignBbox.value ?? "") : "";
+    const payload = buildAssignEntityPayload({
+      entityId,
+      entityType: this._entityTypes.get(entityId),
+      bboxIndex: bboxValue === "" ? undefined : bboxValue,
+      kind: this.assignKind ? String(this.assignKind.value || "auto") : "auto",
+      reviewer: this.assignReviewer ? String(this.assignReviewer.value || "") : "",
+      note: this.assignNote ? String(this.assignNote.value || "") : "",
+    });
+    try {
+      const response = await this.fetchImpl(
+        `/api/events/${encodeURIComponent(this.currentEvent.id)}/assign-entity`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!response.ok) {
+        const detail = await readErrorDetail(response);
+        this._announceAssign(detail || "Could not assign entity.");
+        return null;
+      }
+      const data = await response.json();
+      if (data && data.event) this._applyEventUpdate(data.event);
+      const name =
+        (data && data.assignment && data.assignment.entity_name) || entityId;
+      this._announceAssign(`Assigned ${name}.`);
+      return data;
+    } catch (_error) {
+      this._announceAssign("Could not assign entity.");
+      return null;
+    }
+  }
+
+  /** POST a false-positive mark and announce the outcome. */
+  async markFalsePositive() {
+    if (!this.currentEvent) return null;
+    const payload = buildFalsePositivePayload({
+      reason: this.falsePositiveReason ? String(this.falsePositiveReason.value || "") : "",
+      reviewer: this.falsePositiveReviewer
+        ? String(this.falsePositiveReviewer.value || "")
+        : "",
+    });
+    try {
+      const response = await this.fetchImpl(
+        `/api/events/${encodeURIComponent(this.currentEvent.id)}/mark-false-positive`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!response.ok) {
+        const detail = await readErrorDetail(response);
+        this._announceFalsePositive(detail || "Could not mark false positive.");
+        return null;
+      }
+      const data = await response.json();
+      if (data && data.event) this._applyEventUpdate(data.event);
+      this._announceFalsePositive("Marked false positive.");
+      return data;
+    } catch (_error) {
+      this._announceFalsePositive("Could not mark false positive.");
+      return null;
     }
   }
 
@@ -513,7 +763,14 @@ export class EventPlayer {
     }
     this.storyModel = null;
     this.setStoryOpen(false);
+    this.setReviewOpen(false);
     if (this.storyButton) this.storyButton.hidden = true;
+    if (this.reviewActions) this.reviewActions.hidden = true;
+    if (this.identifyButton) this.identifyButton.hidden = true;
+    if (this.falsePositiveButton) this.falsePositiveButton.hidden = true;
+    if (this.assignBbox) this.assignBbox.innerHTML = "";
+    this._announceAssign("");
+    this._announceFalsePositive("");
     if (this.storySummary) this.storySummary.textContent = "";
     if (this.storyTimeline) {
       this.storyTimeline.innerHTML = "";
@@ -604,6 +861,13 @@ export class EventPlayer {
 
   loadEvent(eventItem) {
     this.currentEvent = eventItem;
+    if (this.reviewActions) this.reviewActions.hidden = false;
+    if (this.identifyButton) this.identifyButton.hidden = false;
+    if (this.falsePositiveButton) this.falsePositiveButton.hidden = false;
+    this._populateReviewBboxOptions(eventItem);
+    this.setReviewOpen(false);
+    this._announceAssign("");
+    this._announceFalsePositive("");
     this.renderStory(eventItem);
     this.updateAiDetailsCard(eventItem);
 
