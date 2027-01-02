@@ -40,7 +40,11 @@ from lookout.adapters.web.entity_catalog import (
     union_references,
 )
 from lookout.config.compat import inspect_config_document
-from lookout.config.deep_links import normalize_public_url, resolve_deep_link
+from lookout.config.deep_links import (
+    home_assistant_link_base,
+    normalize_public_url,
+    resolve_deep_link,
+)
 from lookout.config.schema import (
     AudioClassifierConfig,
     FaceRecognitionConfig,
@@ -74,6 +78,7 @@ class LinksSettingsRequest(BaseModel):
     """Payload for the shared notification/media link base."""
 
     public_url: str | None = None
+    companion_app_links: bool | None = None
 
 
 def _links_snapshot(config: Any) -> dict[str, Any]:
@@ -83,6 +88,10 @@ def _links_snapshot(config: Any) -> dict[str, Any]:
         "public_url": getattr(config, "public_url", None) if config is not None else None,
         "deep_link_base": base,
         "deep_link_source": source,
+        "companion_app_links": bool(
+            getattr(config, "companion_app_links", True) if config is not None else True
+        ),
+        "companion_app_available": home_assistant_link_base(config) is not None,
     }
 
 
@@ -640,7 +649,7 @@ async def get_links_settings(request: Request) -> dict[str, Any]:
 
 @router.put("/settings/links")
 async def update_links_settings(payload: LinksSettingsRequest, request: Request) -> dict[str, Any]:
-    """Persist only ``public_url`` and rebind the notification dispatcher."""
+    """Persist link settings and rebind the notification dispatcher atomically."""
     config = getattr(request.app.state, "config", None)
     if config is None:
         raise HTTPException(status_code=404, detail="Not configured")
@@ -649,6 +658,13 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
         value = normalize_public_url(payload.public_url)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    fields_set = payload.model_fields_set
+    public_provided = "public_url" in fields_set or payload.public_url is not None
+    companion_provided = "companion_app_links" in fields_set
+    companion_value = (
+        bool(payload.companion_app_links) if payload.companion_app_links is not None else True
+    )
 
     config_path = getattr(request.app.state, "config_path", None)
     if config_path is None:
@@ -667,7 +683,10 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
                 ),
             ) from err
         candidate = dict(existing)
-        candidate["public_url"] = value
+        if public_provided:
+            candidate["public_url"] = value
+        if companion_provided:
+            candidate["companion_app_links"] = companion_value
         compatibility = inspect_config_document(candidate)
         if compatibility.unknown_fields:
             raise HTTPException(
@@ -686,13 +705,19 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
                     f"Configuration at {path} failed validation ({reason}); refusing to overwrite"
                 ),
             )
-        preserved = [key for key in existing if key != "public_url"]
+        preserved = [key for key in existing if key not in {"public_url", "companion_app_links"}]
     else:
         candidate = config.model_dump(mode="json")
-        candidate["public_url"] = value
+        if public_provided:
+            candidate["public_url"] = value
+        if companion_provided:
+            candidate["companion_app_links"] = companion_value
 
     atomic_write_document(candidate, path, preserved_blocks=preserved)
-    config.public_url = value
+    if public_provided:
+        config.public_url = value
+    if companion_provided:
+        config.companion_app_links = companion_value
 
     from lookout.adapters.web.app import rebind_notification
 

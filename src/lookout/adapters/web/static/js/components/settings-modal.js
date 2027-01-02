@@ -12,6 +12,7 @@ import { slugifyEntityId } from "../utils/entity-form.js";
 import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { entityPhotoMetadata } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
+import { formatAudioCapability } from "../utils/audio-capability.js";
 import {
   appendQuietWindow,
   collectQuietWindows,
@@ -230,6 +231,12 @@ export class SettingsModal {
     this.publicUrlEffective = this.modal
       ? this.modal.querySelector("#public-url-effective")
       : null;
+    this.companionAppLinksToggle = this.modal
+      ? this.modal.querySelector("#setting-companion-app-links")
+      : null;
+    this.companionAppEffective = this.modal
+      ? this.modal.querySelector("#companion-app-effective")
+      : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
     this.catalogDropzone = this.modal ? this.modal.querySelector("#catalog-dropzone") : null;
     this.catalogFileInput = this.modal
@@ -252,7 +259,9 @@ export class SettingsModal {
       "face-gallery": () => this.loadFaces(),
       "home-assistant": () => this.loadHomeAssistant(),
       "camera-management": () => this.loadCameraManagement(),
-      notifications: () => this.loadNotificationTargets(),
+      notifications: async () => {
+        await Promise.all([this.loadNotificationTargets(), this.loadPublicUrl()]);
+      },
       integrations: () => this.loadIntegrations(),
       storage: () => this.loadStorage(),
       hardware: async () => {},
@@ -1871,7 +1880,8 @@ export class SettingsModal {
   }
 
   async loadAudioCameras() {
-    if (!this.audioCameraList) return;    try {
+    if (!this.audioCameraList) return;
+    try {
       const res = await this.fetchImpl("api/cameras");
       if (!res || !res.ok) {
         this.audioCameraList.textContent = "Camera list unavailable";
@@ -1884,6 +1894,8 @@ export class SettingsModal {
         this.audioCameraList.textContent = "No cameras configured";
         return;
       }
+      const triStateValue = (value) =>
+        value === true ? "true" : value === false ? "false" : "";
       cameras.forEach((cam) => {
         const card = document.createElement("div");
         card.className = "camera-notification-card";
@@ -1895,6 +1907,26 @@ export class SettingsModal {
         header.appendChild(title);
         const flags = document.createElement("div");
         flags.className = "cam-notif-flags";
+
+        const recordLabel = document.createElement("label");
+        const recordText = document.createElement("span");
+        recordText.textContent = "Record audio";
+        const recordSelect = document.createElement("select");
+        recordSelect.className = "input-control";
+        [
+          ["", "Inherit"],
+          ["true", "On"],
+          ["false", "Off"],
+        ].forEach(([value, label]) => {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = label;
+          recordSelect.appendChild(option);
+        });
+        recordSelect.value = triStateValue(cam.record_audio);
+        recordLabel.appendChild(recordText);
+        recordLabel.appendChild(recordSelect);
+
         const label = document.createElement("label");
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
@@ -1903,24 +1935,44 @@ export class SettingsModal {
         text.textContent = "Acoustic classification";
         label.appendChild(checkbox);
         label.appendChild(text);
+        flags.appendChild(recordLabel);
         flags.appendChild(label);
+
+        const capability = document.createElement("div");
+        capability.className = "cam-notif-status";
+        capability.textContent = cam.audio_capability
+          ? formatAudioCapability(cam.audio_capability)
+          : "Audio capability not probed yet";
+
         const status = document.createElement("div");
         status.className = "cam-notif-status";
+
+        const save = async (previous) => {
+          const result = await this.saveCameraAudioSetting(
+            cam,
+            checkbox.checked,
+            recordSelect.value
+          );
+          if (result && result.ok) {
+            status.textContent = "Saved";
+            status.classList.remove("is-error");
+          } else {
+            status.textContent = "Couldn't save";
+            status.classList.add("is-error");
+            checkbox.checked = previous.checkbox;
+            recordSelect.value = previous.record;
+          }
+        };
         checkbox.addEventListener("change", () => {
-          void (async () => {
-            const result = await this.saveCameraAudioSetting(cam, checkbox.checked);
-            if (result && result.ok) {
-              status.textContent = "Saved";
-              status.classList.remove("is-error");
-            } else {
-              status.textContent = "Couldn't save";
-              status.classList.add("is-error");
-              checkbox.checked = !checkbox.checked;
-            }
-          })();
+          void save({ checkbox: !checkbox.checked, record: recordSelect.value });
+        });
+        recordSelect.addEventListener("change", () => {
+          const previousRecord = triStateValue(cam.record_audio);
+          void save({ checkbox: checkbox.checked, record: previousRecord });
         });
         card.appendChild(header);
         card.appendChild(flags);
+        card.appendChild(capability);
         card.appendChild(status);
         this.audioCameraList.appendChild(card);
       });
@@ -1929,8 +1981,11 @@ export class SettingsModal {
     }
   }
 
-  async saveCameraAudioSetting(cam, enabled) {
-    const payload = buildCameraSettingsPayload({ audioClassificationEnabled: enabled });
+  async saveCameraAudioSetting(cam, enabled, recordAudio) {
+    const payload = buildCameraSettingsPayload({
+      audioClassificationEnabled: enabled,
+      recordAudio,
+    });
     return runMutation({
       label: `Save audio setting for ${cam.name || cam.id}`,
       path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
@@ -3131,17 +3186,31 @@ export class SettingsModal {
   }
 
   async loadPublicUrl() {
-    if (!this.publicUrlInput) return;
+    if (!this.publicUrlInput && !this.companionAppLinksToggle) return;
     try {
       const res = await this.fetchImpl("api/settings/links");
       if (!res || !res.ok) return;
       const data = await res.json();
-      this.publicUrlInput.value = data.public_url || "";
+      if (this.publicUrlInput) this.publicUrlInput.value = data.public_url || "";
       if (this.publicUrlEffective) {
         this.publicUrlEffective.style.color = "";
         this.publicUrlEffective.textContent = data.deep_link_base
           ? `${data.deep_link_base} (${this.publicUrlSourceLabel(data.deep_link_source)})`
           : "no base configured — notification links are omitted";
+      }
+      if (this.companionAppLinksToggle) {
+        this.companionAppLinksToggle.checked = data.companion_app_links !== false;
+        this.companionAppLinksToggle.disabled = data.companion_app_available === false;
+      }
+      if (this.companionAppEffective) {
+        if (data.companion_app_available === false) {
+          this.companionAppEffective.textContent =
+            "Home Assistant is not configured — Companion App links unavailable";
+        } else {
+          this.companionAppEffective.textContent = data.companion_app_links === false
+            ? "Companion App links disabled — web links only"
+            : "Companion App links enabled";
+        }
       }
     } catch (_) {
       // Keep the field usable when the endpoint is unavailable.
@@ -3157,13 +3226,17 @@ export class SettingsModal {
       }
       return;
     }
+    const payload = { public_url: value || null };
+    if (this.companionAppLinksToggle) {
+      payload.companion_app_links = Boolean(this.companionAppLinksToggle.checked);
+    }
     const result = await runMutation({
       label: "Save notification link base",
       path: "api/settings/links",
       options: {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ public_url: value || null }),
+        body: JSON.stringify(payload),
       },
       fetchImpl: this.fetchImpl,
       toastCenter: this.toastCenter,

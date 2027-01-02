@@ -1767,6 +1767,12 @@ class LookoutConfig(BaseModel):
             "and attached media"
         ),
     )
+    companion_app_links: bool = Field(
+        default=True,
+        description=(
+            "Emit Home Assistant Companion App homeassistant:// links when an HA base is configured"
+        ),
+    )
 
     @field_validator("public_url", mode="after")
     @classmethod

@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
+from lookout.adapters.audio_capability import CameraAudioCapabilityDetector
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
 from lookout.adapters.clip_audio import ClipAudioMuxer, extract_audio_for_window
 from lookout.adapters.clip_frames import ClipFrameExtractor
@@ -100,7 +101,11 @@ from lookout.adapters.wyze_pan_scan import WyzePanScanAdapter
 from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
 from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.compat import describe_load_error
-from lookout.config.deep_links import get_deep_link_base
+from lookout.config.deep_links import (
+    get_deep_link_base,
+    home_assistant_link_base,
+    public_link_base,
+)
 from lookout.config.loader import load_config
 from lookout.config.schema import (
     LookoutConfig,
@@ -405,15 +410,20 @@ def _target_type(target: Any) -> str:
 
 
 def _build_dispatcher(cfg: LookoutConfig, target: Any) -> NtfyDispatcher:
-    ha_url = (cfg.home_assistant_url or "").rstrip("/")
-    public_url = (cfg.public_url or "").rstrip("/")
     # Shared with the HA sync manager so ntfy and discovery links stay in sync.
     deep_base = get_deep_link_base(cfg)
+    companion_base = home_assistant_link_base(cfg)
+    public_base = public_link_base(cfg)
+    companion_enabled = (
+        bool(getattr(cfg, "companion_app_links", True)) and companion_base is not None
+    )
     return NtfyDispatcher(
         destination=target.destination,
         deep_link_base_url=deep_base,
-        media_base_url=public_url or None,
-        use_companion_app=bool(ha_url),
+        companion_link_base_url=companion_base,
+        web_link_base_url=public_base,
+        media_base_url=public_base,
+        use_companion_app=companion_enabled,
     )
 
 
@@ -2451,6 +2461,11 @@ def create_app(
     app.state.audio_provisioning_lock = asyncio.Lock()
     app.state.audio_model_factory = None
     app.state.media_audio_extractor = media_audio
+    app.state.audio_capability_detector = CameraAudioCapabilityDetector(
+        ffprobe_path=str(
+            getattr(getattr(active_config, "transcode", None), "ffprobe_path", None) or "ffprobe"
+        )
+    )
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
     app.state.sd_coverage = None

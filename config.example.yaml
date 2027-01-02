@@ -20,6 +20,8 @@ display_timezone: ""
 # notification links and attached media when Home Assistant ingress is not set.
 # Leave unset to omit links from notifications (Lookout never links to localhost).
 # public_url: "https://lookout.example.com"
+# Emit Home Assistant Companion App (homeassistant://navigate/...) links alongside web links.
+# companion_app_links: true
 
 residents:
   - id: "resident-alice"

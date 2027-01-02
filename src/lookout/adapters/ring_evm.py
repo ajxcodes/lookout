@@ -781,7 +781,11 @@ class RingEvmClient:
     async def fetch_media(
         self, media: RingCloudMedia | None, *, max_bytes: int = MAX_MEDIA_BYTES
     ) -> MediaProbe:
-        """Validate a media reference, downloading only content-typed MP4."""
+        """Validate a media reference, downloading only content-typed MP4.
+
+        The downloaded MP4 bytes are returned verbatim (never re-encoded), so
+        any audio track Ring included is preserved for the caller.
+        """
         if media is None or not media.url:
             return MediaProbe(kind=MediaKind.UNKNOWN, reason="missing_url")
         if media.is_e2ee:
