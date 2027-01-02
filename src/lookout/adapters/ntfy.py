@@ -441,14 +441,15 @@ class NtfyDispatcher(NotificationPort):
         if self.use_companion_app:
             deep_base = self.deep_link_base_url or ""
             ha_path = "cameras/events" if "/cameras/events" in deep_base else "lookout/viewer"
-            ha_app_event = f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&event_id={event.id}"
+            ha_app_event = f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&event_id={event.id}&review=1"
             ha_app_live = (
                 f"homeassistant://navigate/{ha_path}?camera_id={event.camera_id}&live=true"
             )
             actions = f"view, View in App, {ha_app_event}; view, Live Stream, {ha_app_live}"
             if self.media_base_url:
                 browser_url = (
-                    f"{self.media_base_url}/?camera_id={event.camera_id}&event_id={event.id}"
+                    f"{self.media_base_url}/?camera_id={event.camera_id}"
+                    f"&event_id={event.id}&review=1"
                 )
                 actions = f"{actions}; view, Web Browser, {browser_url}"
             headers["Actions"] = actions
@@ -458,11 +459,11 @@ class NtfyDispatcher(NotificationPort):
             base_clean = base.rstrip("/")
             if "?" in base:
                 sep = "&" if "?" in base else "?"
-                event_url = f"{base}{sep}camera_id={event.camera_id}&event_id={event.id}"
+                event_url = f"{base}{sep}camera_id={event.camera_id}&event_id={event.id}&review=1"
                 stream_url = f"{base}{sep}camera_id={event.camera_id}&live=true"
             elif base_clean.endswith(("/lookout", "/lookout/viewer", "/cameras/events")):
                 # Home Assistant panel_iframe / Lovelace view path
-                event_url = f"{base}?camera_id={event.camera_id}&event_id={event.id}"
+                event_url = f"{base}?camera_id={event.camera_id}&event_id={event.id}&review=1"
                 stream_url = f"{base}?camera_id={event.camera_id}&live=true"
             else:
                 event_url = f"{base}/events/{event.id}"

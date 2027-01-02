@@ -88,7 +88,7 @@ def reference_metadata(value: Any) -> dict[str, Any] | None:
         camera_id_norm = str(camera_id).strip() if camera_id is not None else None
         camera_id_norm = camera_id_norm or None
         kind = str(value.get("kind") or "unknown").strip().lower() or "unknown"
-        if kind not in {"color", "ir", "night", "unknown"}:
+        if kind not in {"color", "day", "ir", "night", "unknown"}:
             kind = "unknown"
         if camera_id_norm is None and kind == "unknown":
             return None
@@ -103,7 +103,7 @@ def reference_metadata(value: Any) -> dict[str, Any] | None:
     camera_id_norm = str(camera_id).strip() if camera_id is not None else None
     camera_id_norm = camera_id_norm or None
     kind = str(getattr(value, "kind", "unknown") or "unknown").strip().lower() or "unknown"
-    if kind not in {"color", "ir", "night", "unknown"}:
+    if kind not in {"color", "day", "ir", "night", "unknown"}:
         kind = "unknown"
     if camera_id_norm is None and kind == "unknown":
         return None

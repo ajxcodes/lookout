@@ -211,6 +211,70 @@
                 <p class="visually-hidden" id="player-story-correction-status" role="status" aria-live="polite"></p>
               </section>
             </aside>
+
+            <!-- Operator quick-fix actions (#344): deep-linked from notifications. -->
+            <div class="event-review-actions" id="event-review-actions" data-player-scope="event" hidden>
+              <button class="btn btn-sm event-review-action" id="event-identify-btn" type="button" data-icon="🏷️" aria-label="Identify / Assign Entity" aria-controls="event-review-panel" aria-expanded="false" hidden>Identify / Assign Entity</button>
+              <button class="btn btn-sm event-review-action" id="event-false-positive-btn" type="button" data-icon="🚫" aria-label="Mark False Positive" aria-controls="event-review-panel" aria-expanded="false" hidden>Mark False Positive</button>
+            </div>
+
+            <aside class="event-review-panel" id="event-review-panel" data-player-scope="event" hidden role="region" aria-labelledby="event-review-title" tabindex="-1">
+              <div class="event-review-header">
+                <h3 class="event-review-title" id="event-review-title">Identify / Fix event</h3>
+                <button class="btn btn-sm event-review-close" id="event-review-close" type="button" data-icon="✕" aria-label="Close event review panel" title="Close event review panel">✕</button>
+              </div>
+              <form class="event-assign-form" id="event-assign-form">
+                <fieldset class="event-review-fieldset">
+                  <legend class="event-review-legend">Identify / Assign Entity</legend>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-entity">Entity</label>
+                    <select class="event-review-select" id="event-assign-entity" name="entity_id">
+                      <option value="">Choose entity</option>
+                    </select>
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-bbox">Detection</label>
+                    <select class="event-review-select" id="event-assign-bbox" name="bbox_index">
+                      <option value="">Whole frame</option>
+                    </select>
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-kind">Lighting</label>
+                    <select class="event-review-select" id="event-assign-kind" name="kind">
+                      <option value="auto">auto</option>
+                      <option value="day">day</option>
+                      <option value="night">night</option>
+                      <option value="ir">ir</option>
+                    </select>
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-reviewer">Reviewer</label>
+                    <input class="event-review-input" id="event-assign-reviewer" name="reviewer" type="text" maxlength="80" />
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-note">Note</label>
+                    <textarea class="event-review-textarea" id="event-assign-note" name="note" rows="2" maxlength="500"></textarea>
+                  </div>
+                  <button class="btn btn-sm event-review-submit" id="event-assign-submit" type="submit">Assign Entity</button>
+                </fieldset>
+              </form>
+              <form class="event-false-positive-form" id="event-false-positive-form">
+                <fieldset class="event-review-fieldset">
+                  <legend class="event-review-legend">Mark False Positive</legend>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-false-positive-reason">Reason</label>
+                    <input class="event-review-input" id="event-false-positive-reason" name="reason" type="text" maxlength="200" />
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-false-positive-reviewer">Reviewer</label>
+                    <input class="event-review-input" id="event-false-positive-reviewer" name="reviewer" type="text" maxlength="80" />
+                  </div>
+                  <button class="btn btn-sm event-review-submit" id="event-false-positive-submit" type="submit">Mark False Positive</button>
+                </fieldset>
+              </form>
+              <p class="visually-hidden" id="event-assign-status" role="status" aria-live="polite"></p>
+              <p class="visually-hidden" id="event-false-positive-status" role="status" aria-live="polite"></p>
+            </aside>
           </div>
 
           <!-- One translucent control bar at the TOP of the player. Both the

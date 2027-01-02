@@ -75,6 +75,7 @@ from lookout.adapters.web.routes import (
     backup_router,
     cameras_router,
     entities_router,
+    event_feedback_router,
     events_router,
     home_assistant_router,
     native_alias_router,
@@ -2740,6 +2741,7 @@ def create_app(
     app.include_router(native_alias_router, prefix="/api")
     app.include_router(cameras_router, prefix="/api")
     app.include_router(entities_router, prefix="/api")
+    app.include_router(event_feedback_router, prefix="/api")
     app.include_router(zones_router, prefix="/api")
     app.include_router(settings_router, prefix="/api")
     app.include_router(home_assistant_router, prefix="/api")

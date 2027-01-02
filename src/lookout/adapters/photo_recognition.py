@@ -97,7 +97,7 @@ class PhotoMatchReport:
     evaluated: dict[int, dict[str, PhotoMatch]]
 
 
-_REFERENCE_KINDS = {"color", "ir", "night", "unknown"}
+_REFERENCE_KINDS = {"color", "day", "ir", "night", "unknown"}
 _ACHROMATIC_SATURATION_MAX = 0.08
 # Normalized mean luminance (0..1) at or below which a crop is treated as a
 # night/IR-domain query even when colour remains. Live night evidence measured
@@ -229,6 +229,20 @@ def _mean_luma(image: Image.Image) -> float:
         return float(stat.mean[0]) / 255.0
     except Exception:  # noqa: BLE001 - heuristic must never break matching
         return 1.0
+
+
+def infer_reference_kind(image: Image.Image) -> str:
+    """Infer the lighting kind of a reference crop (``day``/``night``/``ir``).
+
+    Low saturation identifies grayscale/IR footage first; otherwise a dark
+    color frame is a night reference and a bright color frame is a day
+    reference.
+    """
+    if _mean_saturation(image) <= _ACHROMATIC_SATURATION_MAX:
+        return "ir"
+    if _mean_luma(image) <= _NIGHT_LUMA_MAX:
+        return "night"
+    return "day"
 
 
 def _is_achromatic(image: Image.Image) -> bool:
@@ -591,6 +605,10 @@ class PhotoRecognitionAdapter:
         reason = getattr(self.backend, "unavailable_reason", None)
         return str(reason) if reason else None
 
+    def clear_cache(self) -> None:
+        """Drop every cached reference descriptor so the next match re-scores."""
+        self._cache.clear()
+
     @property
     def backend_name(self) -> str:
         return str(getattr(self.backend, "name", "unknown"))
@@ -753,7 +771,7 @@ class PhotoRecognitionAdapter:
             return False
         if is_achromatic:
             return ref.kind in {"ir", "night", "unknown"}
-        return ref.kind in {"color", "unknown"}
+        return ref.kind in {"color", "day", "unknown"}
 
     def _match_entity(
         self,

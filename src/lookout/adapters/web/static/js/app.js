@@ -39,6 +39,7 @@ import { liveUnavailableControlTitle } from "./utils/live-health.js";
 import { resolveAcousticPresentation } from "./utils/focus-layout.js";
 import { DialogController } from "./utils/dialog-controller.js";
 import { buildEventSource, buildSegmentSource } from "./utils/playback-source.js";
+import { deepLinkWantsReview } from "./utils/event-assignment.js";
 import {
   eventSearchFiltersFromSaved,
   filtersFromEventSearch,
@@ -384,6 +385,7 @@ class LookoutApp {
       onOpenCatalog: (entityId) => {
         if (this.settingsModal) this.settingsModal.openEntity(entityId);
       },
+      onEventUpdated: (updated) => this._onEventUpdated(updated),
       onEnded: () => {
         // Analysis stops; the Web Audio graph is kept for the next event.
         this.acousticVis.stop();
@@ -2307,10 +2309,34 @@ class LookoutApp {
     if (this.scrubber) this.scrubber.setCoverage(null);
   }
 
-  async playEvent(eventItem, { openStory = false, fromRecording = false } = {}) {
+  /** Merge an updated event into the live timeline/list state. */
+  _onEventUpdated(updated) {
+    if (!updated || !updated.id) return;
+    const index = Array.isArray(this.events)
+      ? this.events.findIndex((item) => item && item.id === updated.id)
+      : -1;
+    if (index >= 0) {
+      this.events[index] = updated;
+    }
+    if (this.currentEventItem && this.currentEventItem.id === updated.id) {
+      this.currentEventItem = updated;
+    }
+    if (this.timeline) {
+      if (typeof this.timeline.addEvent === "function") {
+        this.timeline.addEvent(updated);
+      } else if (typeof this.timeline.setEvents === "function") {
+        this.timeline.setEvents(this.events || []);
+      }
+    }
+  }
+
+  async playEvent(
+    eventItem,
+    { openStory = false, fromRecording = false, openReview = false } = {},
+  ) {
     return this._openRecordedPlayback(
       buildEventSource(eventItem, { kind: openStory ? "story" : "event" }),
-      { openStory, fromRecording },
+      { openStory, fromRecording, openReview },
     );
   }
 
@@ -2319,7 +2345,10 @@ class LookoutApp {
    * continuous-recording segments. The source descriptor decides the kind;
    * everything else (one element, one bar, one controller) is shared.
    */
-  async _openRecordedPlayback(source, { openStory = false, fromRecording = false } = {}) {
+  async _openRecordedPlayback(
+    source,
+    { openStory = false, fromRecording = false, openReview = false } = {},
+  ) {
     const item = source.mediaItem;
     if (!fromRecording && this.recordingsBrowser) {
       this.recordingsBrowser.setSelectedSegment(null);
@@ -2358,6 +2387,9 @@ class LookoutApp {
     this.playerController.setSeekable(!this.eventPlayer.isSnapshotOnly());
     if (source.kind === "story") {
       this.eventPlayer.setStoryOpen(true, { focus: true });
+    }
+    if (openReview) {
+      this.eventPlayer.openReviewPanel({ focus: "entity" });
     }
     this.eventPlayer.setMuted(this.eventMuted);
     this._applyAiDetailsVisibility();
@@ -3910,6 +3942,7 @@ class LookoutApp {
     const eventId = urlParams.get("event_id") || urlParams.get("event");
     const camId = urlParams.get("camera_id") || urlParams.get("camera");
     const live = urlParams.get("live") === "true";
+    const wantsReview = deepLinkWantsReview(search);
 
     const path = window.location.pathname;
     const eventMatch = path.match(/\/events\/([^/?#]+)/);
@@ -3921,7 +3954,7 @@ class LookoutApp {
     if (targetEventId) {
       const found = this._matchEventByTarget(this.events, targetEventId, targetCamId);
       if (found) {
-        this.playEvent(found);
+        this.playEvent(found, { openReview: wantsReview });
       }
       fetch(resolveUrl(`/api/events/${encodeURIComponent(targetEventId)}`))
         .then((r) => (r.ok ? r.json() : null))
@@ -3935,7 +3968,7 @@ class LookoutApp {
             }
             this.timeline.setEvents(this.events);
             if (!found || ev.media_uri !== found.media_uri) {
-              this.playEvent(ev);
+              this.playEvent(ev, { openReview: wantsReview });
             }
           } else if (!found && targetCamId) {
             const cam = this.cameras.find((c) => c.id === targetCamId);

@@ -64,8 +64,9 @@ class FaceRecognitionAdapter(FaceRecognitionPort):
 
         if residents:
             for res in residents:
-                if res.enrolled_faces:
-                    self.replace_resident_faces(res.id, list(res.enrolled_faces))
+                face_refs = [ref for ref in res.enrolled_faces if isinstance(ref, str)]
+                if face_refs:
+                    self.replace_resident_faces(res.id, face_refs)
 
     @property
     def gallery(self) -> dict[str, list[list[float]]]:
