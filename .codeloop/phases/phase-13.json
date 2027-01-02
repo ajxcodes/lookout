@@ -4,7 +4,10 @@
   "title": "Phase 13: Reliability, Identity, Notifications, and Local AI (v0.12.0)",
   "collectorBranch": "phase/13-reliability-identity-notifications",
   "baseBranch": "main",
-  "milestone": { "number": 9, "title": "Phase 13" },
+  "milestone": {
+    "number": 9,
+    "title": "Phase 13"
+  },
   "label": "phase:13",
   "umbrellaIssue": 348,
   "excludedIssues": [],
@@ -80,9 +83,20 @@
       "risks": [
         "Never add a second transcode pass on the hot path; diagnostic probes must be lightweight and cached."
       ]
+    },
+    {
+      "number": 357,
+      "rationale": "P1 live-validation follow-up: transient RTSP startup port conflict falls back permanently and leaves /api/health 503 even after preferred port frees; must self-heal within Phase 13.",
+      "mode": "bug",
+      "risks": [
+        "Preferred-port re-probe/rebind must be bounded, single-flight, and rate-limited with no overlapping go2rtc processes."
+      ]
     }
   ],
-  "mergePolicy": { "method": "merge", "allowNoChecks": false },
+  "mergePolicy": {
+    "method": "merge",
+    "allowNoChecks": false
+  },
   "waitPolicy": {
     "checkTimeoutSeconds": 900,
     "checkIntervalSeconds": 30,
@@ -98,9 +112,15 @@
     "tagPolicy": "required",
     "tagPrefix": "v",
     "tagWaitTimeoutSeconds": 1200,
-    "versionSource": { "kind": "json", "file": "package.json", "field": "version" }
+    "versionSource": {
+      "kind": "json",
+      "file": "package.json",
+      "field": "version"
+    }
   },
-  "postRelease": { "checks": [] },
+  "postRelease": {
+    "checks": []
+  },
   "standingRules": [
     "Execute issues serially in the ordered list using the CodeLoop subagent contract: the root orchestrator never edits src/, tests/, templates/, or other tracked source files.",
     "Every issue must pass QUALITY_GATE, Two-Tier REVIEW, and GitHub CI checks before merge; never force-push or merge with pending/failing checks.",
@@ -116,5 +136,8 @@
     "Stop if release label/version evidence mismatches v0.12.0 / release:minor.",
     "Stop if a post-merge live validation failure cannot be captured as a scoped issue and fixed within the phase."
   ],
-  "reporting": { "updateUmbrella": true, "redactPatterns": [] }
+  "reporting": {
+    "updateUmbrella": true,
+    "redactPatterns": []
+  }
 }
