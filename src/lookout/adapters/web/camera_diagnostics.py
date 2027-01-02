@@ -253,6 +253,8 @@ def _rtsp_section(rtsp: dict[str, Any] | None) -> dict[str, Any]:
             "rtsp_port_source": None,
             "rtsp_bound": None,
             "rtsp_port_conflict": None,
+            "rtsp_port_recovery_attempts": 0,
+            "rtsp_port_rebinds": 0,
             "last_bind_error": None,
             "rtsp_url": None,
         }
@@ -263,6 +265,8 @@ def _rtsp_section(rtsp: dict[str, Any] | None) -> dict[str, Any]:
         "rtsp_port_source": rtsp.get("rtsp_port_source"),
         "rtsp_bound": rtsp.get("rtsp_bound"),
         "rtsp_port_conflict": rtsp.get("rtsp_port_conflict"),
+        "rtsp_port_recovery_attempts": rtsp.get("rtsp_port_recovery_attempts", 0),
+        "rtsp_port_rebinds": rtsp.get("rtsp_port_rebinds", 0),
         "last_bind_error": _redacted_optional(rtsp.get("last_bind_error")),
         "rtsp_url": rtsp.get("rtsp_url"),
     }

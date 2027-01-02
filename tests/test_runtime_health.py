@@ -1069,6 +1069,35 @@ async def test_health_reports_rtsp_fallback_as_degraded() -> None:
     assert stream_manager["rtsp_port"] == 19554
 
 
+async def test_health_clears_rtsp_fallback_after_preferred_port_rebind() -> None:
+    """TR-10: rebinding to the preferred port clears the degraded fallback reason."""
+    now = datetime.now(UTC)
+    manager = _rtsp_manager(
+        rtsp_bound=True,
+        rtsp_port_conflict=True,
+        requested_rtsp_port=8554,
+        rtsp_port=19554,
+        rtsp_port_source="fallback",
+    )
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=manager,
+    )
+    before = await _collect(state, now=now)
+    assert "rtsp_port_fallback" in before["reasons"]
+    assert before["status"] == "degraded"
+
+    manager.rtsp_port = 8554
+    manager.rtsp_port_source = "configured"
+    manager.rtsp_port_conflict = False
+    manager.rtsp_bound = True
+
+    after = await _collect(state, now=now)
+    assert "rtsp_port_fallback" not in after["reasons"]
+    assert after["status"] == "ok"
+
+
 class _PortConflictRecorder:
     def status(self) -> dict[str, Any]:
         return {

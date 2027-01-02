@@ -205,8 +205,13 @@ continuous_recording:
 # defaults to 8554, which is commonly owned by a host-network legacy
 # wyze-bridge/go2rtc. Lookout verifies the actual listener; with
 # `native_rtsp_port_auto_fallback` enabled it uses a free port from the reserved
-# 19554-19574 range instead. The effective port, bind state and redacted bind
-# error are exposed by /api/native/status and /health.
+# 19554-19574 range instead. While on a fallback port the preferred port is
+# re-probed in the background with bounded exponential backoff; once free, the
+# manager performs one single-flight rebind, clears the conflict/fallback state
+# and reports `rtsp_port_source: configured`, so /health recovers without a
+# restart. A persistent conflict stays reported honestly as fallback. The
+# effective port, bind state and redacted bind error are exposed by
+# /api/native/status and /health.
 go2rtc:
   api_url: "http://localhost:1984"
   timeout_seconds: 10.0

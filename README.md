@@ -256,8 +256,15 @@ free port from the reserved `19554-19574` range. `api/native/status` and
 `rtsp_port_source`, `rtsp_bound`, `rtsp_port_conflict` and a redacted
 `last_bind_error`. A failed bind reports the `rtsp_port_in_use` health reason
 and the recorder reports `failure_reason: rtsp_port_conflict` instead of a
-generic 404; a verified fallback reports `rtsp_port_fallback` (degraded). Stop
-the legacy bridge or pin `go2rtc.native_rtsp_port` to a free port to resolve it.
+generic 404; a verified fallback reports `rtsp_port_fallback` (degraded).
+While on a fallback port, the manager re-probes the preferred port in the
+background with bounded exponential backoff (capped at 300 s) and, once it is
+free, performs one single-flight restart to rebind. After a successful rebind
+`rtsp_port_source` is `configured`, `rtsp_port_conflict` is false and the
+`rtsp_port_fallback` reason clears without a container restart. A persistent
+conflict stays truthfully reported as fallback and never claims the configured
+port is bound; stop the legacy bridge or pin `go2rtc.native_rtsp_port` to a free
+port to resolve it.
 
 Sidecars remain supported as an optional fallback for deployments that already run them. Use
 `docker-compose.sidecar.yml` to link Lookout with external stream ingestors:

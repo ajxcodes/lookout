@@ -64,6 +64,8 @@ _LOG_TAIL_LINES = 200
 # host-network wyze-bridge/go2rtc, so when the configured port is busy Lookout
 # can fall back to this reserved loopback range.
 RTSP_FALLBACK_PORTS: tuple[int, ...] = tuple(range(19554, 19575))
+RTSP_PORT_RECOVERY_BASE_SECONDS = 15.0
+RTSP_PORT_RECOVERY_MAX_SECONDS = 300.0
 _RTSP_VERIFY_TIMEOUT_DEFAULT = 3.0
 _RTSP_LISTEN_ADDR_RE = re.compile(r"\[rtsp\]\s+listen\s+addr=127\.0\.0\.1:(\d+)")
 _RTSP_LISTEN_ERROR_RE = re.compile(r"\[rtsp\]\s+listen\s+error=(.*)")
@@ -110,6 +112,8 @@ def rtsp_diagnostics(manager: Any) -> dict[str, Any]:
         "rtsp_port_source": getattr(manager, "rtsp_port_source", None) or "configured",
         "rtsp_bound": getattr(manager, "rtsp_bound", None),
         "rtsp_port_conflict": bool(getattr(manager, "rtsp_port_conflict", False)),
+        "rtsp_port_recovery_attempts": int(getattr(manager, "rtsp_port_recovery_attempts", 0) or 0),
+        "rtsp_port_rebinds": int(getattr(manager, "rtsp_port_rebinds", 0) or 0),
         "last_bind_error": redact_error(raw_error) or None,
         "rtsp_url": f"rtsp://127.0.0.1:{port}" if port else None,
     }
@@ -248,6 +252,9 @@ class NativeStreamManager(VideoRecorderPort):
         self.rtsp_bound: bool | None = None
         self.rtsp_port_conflict = False
         self.last_bind_error: str | None = None
+        self.rtsp_port_recovery_attempts = 0
+        self.rtsp_port_rebinds = 0
+        self._rtsp_recovery_next_at: float | None = None
         self.webrtc_port = int(
             webrtc_port
             or getattr(go2rtc_cfg, "native_webrtc_port", None)
@@ -361,6 +368,24 @@ class NativeStreamManager(VideoRecorderPort):
             except OSError:
                 return False
         return True
+
+    def _rtsp_recovery_pending(self) -> bool:
+        """Whether the RTSP listener needs background preferred-port recovery."""
+        return bool(
+            self.running
+            and (
+                self.rtsp_port_source != "configured"
+                or self.rtsp_port != self.requested_rtsp_port
+                or self.rtsp_port_conflict
+                or self.rtsp_bound is False
+            )
+        )
+
+    @staticmethod
+    def _rtsp_recovery_delay(attempts: int) -> float:
+        """Return the capped exponential backoff delay for failed attempt ``attempts``."""
+        delay = compute_reconnect_backoff(RTSP_PORT_RECOVERY_BASE_SECONDS, attempts)
+        return min(RTSP_PORT_RECOVERY_MAX_SECONDS, delay)
 
     def _resolve_rtsp_port(self, *, exclude: set[int]) -> tuple[int, str, bool]:
         """Return ``(port, source, requested_busy)`` for the RTSP listener.
@@ -573,6 +598,8 @@ class NativeStreamManager(VideoRecorderPort):
         self.rtsp_bound = None
         self.rtsp_port_conflict = False
         self.last_bind_error = None
+        self.rtsp_port_recovery_attempts = 0
+        self._rtsp_recovery_next_at = None
         fallback_enabled = self._auto_fallback_enabled()
         attempted: set[int] = set()
         attempt = 0
@@ -637,6 +664,10 @@ class NativeStreamManager(VideoRecorderPort):
                 # HTTP client or log handle behind.
                 await self._stop_process_locked(clear_streams=False)
                 raise
+        if self._rtsp_recovery_pending():
+            self._rtsp_recovery_next_at = time.monotonic() + RTSP_PORT_RECOVERY_BASE_SECONDS
+        else:
+            self._rtsp_recovery_next_at = None
         logger.info(
             "Embedded go2rtc listening on %s (binary=%s, rtsp=127.0.0.1:%s source=%s)",
             self._api_url,
@@ -867,6 +898,82 @@ class NativeStreamManager(VideoRecorderPort):
                     )
             return self.consumer_status()
 
+    async def check_rtsp_port_recovery(self, now: float | None = None) -> bool:
+        """Re-probe the preferred RTSP port and rebind once when it becomes free."""
+        async with self._maintenance_lock:
+            current = time.monotonic() if now is None else float(now)
+            if not self._rtsp_recovery_pending():
+                return False
+            if self._rtsp_recovery_next_at is None:
+                self._rtsp_recovery_next_at = current + RTSP_PORT_RECOVERY_BASE_SECONDS
+                return False
+            if current < self._rtsp_recovery_next_at:
+                return False
+            if not self._is_loopback_port_free(self.requested_rtsp_port):
+                self.rtsp_port_recovery_attempts += 1
+                self._rtsp_recovery_next_at = current + self._rtsp_recovery_delay(
+                    self.rtsp_port_recovery_attempts
+                )
+                logger.debug(
+                    "Preferred RTSP port 127.0.0.1:%s still busy; retrying in %.1fs",
+                    self.requested_rtsp_port,
+                    self._rtsp_recovery_next_at - current,
+                )
+                return False
+            async with self._lock:
+                if not self._rtsp_recovery_pending():
+                    return False
+                if not self._is_loopback_port_free(self.requested_rtsp_port):
+                    self.rtsp_port_recovery_attempts += 1
+                    self._rtsp_recovery_next_at = current + self._rtsp_recovery_delay(
+                        self.rtsp_port_recovery_attempts
+                    )
+                    return False
+                try:
+                    await self._restart_process_locked()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - maintenance must survive
+                    self.rtsp_port_recovery_attempts += 1
+                    self._rtsp_recovery_next_at = current + self._rtsp_recovery_delay(
+                        self.rtsp_port_recovery_attempts
+                    )
+                    self._log_consumer_warning(
+                        "rtsp_port_recovery",
+                        self._rtsp_recovery_delay(self.rtsp_port_recovery_attempts),
+                        "Failed to rebind embedded go2rtc to preferred RTSP port: %s",
+                        exc,
+                    )
+                    return False
+                if self._rtsp_recovery_pending():
+                    self.rtsp_port_recovery_attempts += 1
+                    self._rtsp_recovery_next_at = current + self._rtsp_recovery_delay(
+                        self.rtsp_port_recovery_attempts
+                    )
+                    self._log_consumer_warning(
+                        "rtsp_port_recovery",
+                        self._rtsp_recovery_delay(self.rtsp_port_recovery_attempts),
+                        "Embedded go2rtc did not bind preferred RTSP port 127.0.0.1:%s; "
+                        "still on 127.0.0.1:%s (%s)",
+                        self.requested_rtsp_port,
+                        self.rtsp_port,
+                        self.rtsp_port_source,
+                    )
+                    return False
+                self.rtsp_port_recovery_attempts = 0
+                self._rtsp_recovery_next_at = None
+                self.rtsp_port_rebinds += 1
+                self._consumer_counts = {}
+                self._consumer_total = 0
+                self._consumer_last_refresh = current
+                self._consumer_high_streak.clear()
+                logger.info(
+                    "Embedded go2rtc rebound to preferred RTSP port 127.0.0.1:%s (rebind #%d)",
+                    self.rtsp_port,
+                    self.rtsp_port_rebinds,
+                )
+                return True
+
     def start_maintenance(self) -> None:
         """Start the single consumer-maintenance task (idempotent)."""
         task = self._maintenance_task
@@ -897,6 +1004,17 @@ class NativeStreamManager(VideoRecorderPort):
                     "maintenance_loop",
                     interval,
                     "Consumer maintenance check failed: %s",
+                    exc,
+                )
+            try:
+                await self.check_rtsp_port_recovery()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - maintenance must not die
+                self._log_consumer_warning(
+                    "rtsp_port_recovery_loop",
+                    interval,
+                    "RTSP port recovery check failed: %s",
                     exc,
                 )
             with contextlib.suppress(TimeoutError):
