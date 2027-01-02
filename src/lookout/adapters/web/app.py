@@ -488,6 +488,7 @@ def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntim
         targets=targets,
         controls=controls,
         timezone=timezone,
+        cameras=getattr(cfg, "cameras", None),
         threshold=threshold,
         target="default",
         deep_link_base=get_deep_link_base(cfg),

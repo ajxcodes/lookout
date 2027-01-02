@@ -722,6 +722,7 @@ class NotificationRuntime:
         targets: list[NotificationTargetRuntime] | None = None,
         controls: Any = None,
         timezone: str | None = None,
+        cameras: list[Any] | None = None,
     ) -> None:
         if targets is not None:
             self._targets = list(targets)
@@ -743,6 +744,7 @@ class NotificationRuntime:
         self.deep_link_base = deep_link_base
         self.unsupported_targets = [dict(item) for item in (unsupported or [])]
         self.controls = controls
+        self._cameras = list(cameras or [])
         if timezone is None and controls is not None:
             timezone = getattr(controls, "timezone", None)
         self._timezone_name = timezone
@@ -900,9 +902,26 @@ class NotificationRuntime:
             updated.append(entry)
         metadata["notification_delivery"] = updated
 
-    def _in_quiet_hours(self, now: datetime) -> bool:
-        windows = self._control_value("quiet_hours", []) or []
-        return any(_in_quiet_hours(window, now, self._tz) for window in windows)
+    def _camera_for(self, camera_id: str | None) -> Any:
+        if not camera_id:
+            return None
+        for camera in self._cameras:
+            if str(getattr(camera, "id", "")) == str(camera_id):
+                return camera
+        return None
+
+    def _in_quiet_hours(self, now: datetime, event: CameraEvent | None = None) -> bool:
+        camera = self._camera_for(getattr(event, "camera_id", None) if event is not None else None)
+        camera_windows = getattr(camera, "quiet_hours", None) if camera is not None else None
+        if camera_windows is not None:
+            windows = list(camera_windows)
+        else:
+            windows = list(self._control_value("quiet_hours", []) or [])
+        tz = self._tz
+        camera_tz = getattr(camera, "quiet_hours_timezone", None) if camera is not None else None
+        if camera_tz:
+            tz = _resolve_timezone(camera_tz) or self._tz
+        return any(_in_quiet_hours(window, now, tz) for window in windows)
 
     async def _dispatch_target(
         self,
@@ -941,7 +960,7 @@ class NotificationRuntime:
             )
             return False
 
-        if self._in_quiet_hours(now):
+        if self._in_quiet_hours(now, event):
             with self._lock:
                 target.record_suppression("quiet_hours")
                 self._record_delivery(

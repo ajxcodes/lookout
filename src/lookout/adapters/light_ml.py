@@ -14,8 +14,14 @@ from typing import Any, Protocol, cast, runtime_checkable
 from lookout.config.schema import LightMLConfig, PolygonZoneConfig
 from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import BoundingBox
+from lookout.domain.notification_filters import category_tokens_for_label
 from lookout.domain.object_labels import YOLO_LABEL_BY_CLASS_ID
 from lookout.domain.story import FrameObservation, TimedFrame
+from lookout.domain.zones import (
+    box_matches_zone,
+    point_in_polygon,
+    zone_ignores_category,
+)
 from lookout.model_paths import resolve_model_path as resolve_model_path
 
 logger = logging.getLogger(__name__)
@@ -1009,6 +1015,10 @@ class LightMLObjectDetector:
                 except Exception:  # noqa: BLE001 - matcher names are best effort
                     logger.debug("Entity matcher failed for timed story frame", exc_info=True)
                     boxes = list(outcome.boxes)
+            if z_evaluator is not None:
+                boxes = [
+                    box for box in boxes if not z_evaluator.is_excluded(box, camera_id=camera_id)
+                ]
             frame_elimination = False
             for box in boxes:
                 label = str(box.label)
@@ -1160,6 +1170,10 @@ class LightMLObjectDetector:
 
         for frame in frames:
             boxes, _ = self.detect_objects(frame)
+            if z_evaluator is not None:
+                boxes = [
+                    box for box in boxes if not z_evaluator.is_excluded(box, camera_id=camera_id)
+                ]
             frame_conf = max((b.confidence for b in boxes), default=0.0)
             if frame_conf > best_confidence or best_frame_bytes is None:
                 best_confidence = frame_conf
@@ -1396,48 +1410,53 @@ class SpatialZoneEvaluator:
     def __init__(self, zones: list[PolygonZoneConfig] | None = None) -> None:
         self.zones = zones or []
 
+    def _zones_for_camera(self, camera_id: str | None) -> list[PolygonZoneConfig]:
+        return [
+            zone
+            for zone in self.zones
+            if not (
+                camera_id is not None
+                and getattr(zone, "camera_id", None) is not None
+                and zone.camera_id != camera_id
+            )
+        ]
+
     def resolve_zone(
         self,
         box: BoundingBox,
         camera_id: str | None = None,
     ) -> PolygonZoneConfig | None:
-        """Resolve which spatial zone contains the object's ground contact point."""
-        # Calculate ground contact point: bottom-center of bounding box
-        px = (box.x_min + box.x_max) / 2.0
-        py = box.y_max
-
-        for zone in self.zones:
-            if camera_id is not None and zone.camera_id is not None and zone.camera_id != camera_id:
+        """Resolve the first matching include zone for the box."""
+        for zone in self._zones_for_camera(camera_id):
+            if str(getattr(zone, "mode", "include") or "include").lower() == "exclude":
                 continue
-
-            if self._point_in_polygon(px, py, zone.polygon):
+            if box_matches_zone(box, zone):
                 return zone
-
-            # Also fallback test centroid in case zone covers upper body
-            cx = (box.x_min + box.x_max) / 2.0
-            cy = (box.y_min + box.y_max) / 2.0
-            if self._point_in_polygon(cx, cy, zone.polygon):
-                return zone
-
         return None
+
+    def is_excluded(
+        self,
+        box: BoundingBox,
+        camera_id: str | None = None,
+        category: str | None = None,
+    ) -> bool:
+        """Return True when a box falls in a zone that ignores its category."""
+        tokens = (
+            category_tokens_for_label(category)
+            if category is not None
+            else category_tokens_for_label(box.label)
+        )
+        for zone in self._zones_for_camera(camera_id):
+            if not box_matches_zone(box, zone):
+                continue
+            if zone_ignores_category(zone, tokens):
+                return True
+        return False
 
     @staticmethod
     def _point_in_polygon(x: float, y: float, polygon: list[tuple[float, float]]) -> bool:
         """Ray-casting algorithm to test point inside 2D polygon."""
-        n = len(polygon)
-        if n < 3:
-            return False
-        inside = False
-        p1x, p1y = polygon[0]
-        for i in range(1, n + 1):
-            p2x, p2y = polygon[i % n]
-            if min(p1y, p2y) < y <= max(p1y, p2y) and x <= max(p1x, p2x):
-                if p1y != p2y:
-                    xinters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
-                if p1x == p2x or x <= xinters:
-                    inside = not inside
-            p1x, p1y = p2x, p2y
-        return inside
+        return point_in_polygon(x, y, polygon)
 
 
 def analyze_clip_frames(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from lookout.domain.errors import (
     CaptureFailedError,
@@ -23,6 +23,8 @@ from lookout.domain.models import (
     PushSettingsState,
     PushSettingsWriteResult,
 )
+from lookout.domain.notification_filters import normalize_notification_categories
+from lookout.domain.timezones import normalize_timezone_name
 
 if TYPE_CHECKING:
     from lookout.ports.egress import (
@@ -34,6 +36,34 @@ if TYPE_CHECKING:
         VideoRecorderPort,
         WyzePushSettingsPort,
     )
+
+
+def _quiet_hours_model_for(camera: Any) -> Any:
+    fields = getattr(type(camera), "model_fields", None)
+    if not isinstance(fields, dict):
+        return None
+    model_field = fields.get("quiet_hours")
+    annotation = getattr(model_field, "annotation", None)
+    for arg in get_args(annotation):
+        if not get_args(arg) and hasattr(arg, "model_validate"):
+            return arg
+        nested = get_args(arg)
+        if nested and hasattr(nested[0], "model_validate"):
+            return nested[0]
+    return None
+
+
+def _coerce_quiet_hours(camera: Any, value: Any) -> Any:
+    if value is None:
+        return None
+    model_cls = _quiet_hours_model_for(camera)
+    coerced: list[Any] = []
+    for item in value:
+        if model_cls is not None and not isinstance(item, model_cls):
+            coerced.append(model_cls.model_validate(item))
+        else:
+            coerced.append(item)
+    return coerced
 
 
 class PtzControlService:
@@ -419,6 +449,23 @@ class PtzControlService:
             camera.audio_classification_enabled = (
                 bool(raw_audio_enabled) if raw_audio_enabled is not None else None
             )
+        if "notification_categories" in settings:
+            camera.notification_categories = normalize_notification_categories(
+                settings["notification_categories"], allow_none=True
+            )
+        if "ignored_categories" in settings:
+            raw_ignored = settings["ignored_categories"]
+            camera.ignored_categories = (
+                (normalize_notification_categories(raw_ignored, allow_none=False) or [])
+                if raw_ignored is not None
+                else []
+            )
+        if "ignore_stationary_vehicles" in settings:
+            camera.ignore_stationary_vehicles = bool(settings["ignore_stationary_vehicles"])
+        if "quiet_hours" in settings:
+            camera.quiet_hours = _coerce_quiet_hours(camera, settings["quiet_hours"])
+        if "quiet_hours_timezone" in settings:
+            camera.quiet_hours_timezone = normalize_timezone_name(settings["quiet_hours_timezone"])
         if "icon" in settings:
             raw_icon = settings["icon"]
             value = raw_icon.strip() if isinstance(raw_icon, str) else ""

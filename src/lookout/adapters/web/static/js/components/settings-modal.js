@@ -13,6 +13,11 @@ import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { entityPhotoMetadata } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
 import {
+  appendQuietWindow,
+  collectQuietWindows,
+  renderQuietWindows,
+} from "../utils/quiet-hours.js";
+import {
   AUDIO_CLASS_MAP_ACCEPT,
   AUDIO_MODEL_ACCEPT,
   audioProvisioningView,
@@ -188,11 +193,14 @@ export class SettingsModal {
     this.notificationTargetCancel = this.modal
       ? this.modal.querySelector("#notification-target-cancel")
       : null;
-    this.notificationQuietStart = this.modal
-      ? this.modal.querySelector("#notification-quiet-start")
+    this.notificationQuietWindows = this.modal
+      ? this.modal.querySelector("#notification-quiet-windows")
       : null;
-    this.notificationQuietEnd = this.modal
-      ? this.modal.querySelector("#notification-quiet-end")
+    this.notificationQuietAddWindow = this.modal
+      ? this.modal.querySelector("#notification-quiet-add-window")
+      : null;
+    this.notificationTimezoneStatus = this.modal
+      ? this.modal.querySelector("#notification-timezone-status")
       : null;
     this.notificationQuietTimezone = this.modal
       ? this.modal.querySelector("#notification-quiet-timezone")
@@ -433,6 +441,11 @@ export class SettingsModal {
     if (this.notificationControlsSave) {
       this.notificationControlsSave.addEventListener("click", () => {
         void this.saveNotificationControls();
+      });
+    }
+    if (this.notificationQuietAddWindow) {
+      this.notificationQuietAddWindow.addEventListener("click", () => {
+        appendQuietWindow(this.notificationQuietWindows, {});
       });
     }
 
@@ -2678,6 +2691,23 @@ export class SettingsModal {
       this.cameraNotificationsContainer.innerHTML = "";
       const defaultEventTypes = ["motion", "sound", "person", "ding"];
       const eventTypes = ["motion", "sound", "person", "ding", "pet_vocalization"];
+      const allCategories = [
+        "unknown_visitor",
+        "verified_resident",
+        "security_intrusion",
+        "courier_delivery",
+        "food_delivery",
+        "known_pet",
+        "pet_elimination",
+        "animal_wildlife",
+        "vehicle",
+        "package_event",
+        "acoustic_anomaly",
+        "false_positive",
+        "abstained",
+      ];
+      const suppressedByDefault = new Set(["false_positive", "abstained"]);
+      const defaultCategories = allCategories.filter((name) => !suppressedByDefault.has(name));
       const threatLevels = [
         { value: "", label: "Global Default" },
         { value: "INFO", label: "INFO" },
@@ -2704,6 +2734,13 @@ export class SettingsModal {
         const detectionCooldownSeconds = cam.detection_cooldown_seconds;
         const detectionClipSeconds = cam.detection_clip_seconds;
         const detectionAiEnabled = cam.detection_ai_enabled !== false;
+        const selectedCategories = new Set(cam.notification_categories ?? defaultCategories);
+        const ignoredCategories = new Set(cam.ignored_categories || []);
+        const ignoreStationaryVehicles = cam.ignore_stationary_vehicles === true;
+        const inheritQuietHours = cam.quiet_hours === null || cam.quiet_hours === undefined;
+        const quietHoursTimezone = cam.quiet_hours_timezone || "";
+        const quietTimezoneWarning = cam.quiet_hours_timezone_warning || "";
+        const effectiveQuietTimezone = cam.effective_quiet_hours_timezone || "";
 
         card.innerHTML = `
           <div class="cam-notif-header">
@@ -2734,6 +2771,31 @@ export class SettingsModal {
               ${eventTypes.map((t) => `<label><input type="checkbox" class="cam-notif-type" value="${t}" ${selectedTypes.has(t) ? "checked" : ""}><span>${t === "pet_vocalization" ? "pet vocalization" : t}</span></label>`).join("")}
             </div>
           </div>
+          <div class="cam-notif-flags">
+            ${allCategories.map((name) => `<label><input type="checkbox" data-notif-category value="${name}" ${selectedCategories.has(name) ? "checked" : ""}><span>${name.replace(/_/g, " ")}</span></label>`).join("")}
+          </div>
+          <div class="cam-notif-flags">
+            ${allCategories.map((name) => `<label><input type="checkbox" data-ignored-category value="${name}" ${ignoredCategories.has(name) ? "checked" : ""}><span>ignore ${name.replace(/_/g, " ")}</span></label>`).join("")}
+          </div>
+          <div class="cam-notif-flags">
+            <label>
+              <input type="checkbox" data-cam-ignore-stationary ${ignoreStationaryVehicles ? "checked" : ""}>
+              <span>Ignore stationary vehicles</span>
+            </label>
+            <label>
+              <input type="checkbox" data-cam-quiet-inherit ${inheritQuietHours ? "checked" : ""}>
+              <span>Inherit global quiet hours</span>
+            </label>
+          </div>
+          <div class="quiet-windows" data-cam-quiet-windows></div>
+          <div class="cam-notif-flags">
+            <button class="btn btn-sm" type="button" data-cam-quiet-add>Add quiet window</button>
+            <label>
+              <span>Quiet timezone</span>
+              <input class="input-control" type="text" data-cam-quiet-timezone placeholder="America/Chicago" value="${quietHoursTimezone}">
+            </label>
+          </div>
+          <div class="cam-notif-status" data-cam-quiet-timezone-status role="status"></div>
           <div class="cam-notif-flags">
             <label>
               <input type="checkbox" class="cam-notif-pass1" ${pass1 ? "checked" : ""}>
@@ -2802,10 +2864,36 @@ export class SettingsModal {
           statusEl.classList.toggle("is-error", !ok);
         };
 
+        const quietWindowsEl = card.querySelector("[data-cam-quiet-windows]");
+        const quietInheritEl = card.querySelector("[data-cam-quiet-inherit]");
+        const quietTimezoneStatusEl = card.querySelector("[data-cam-quiet-timezone-status]");
+        renderQuietWindows(
+          quietWindowsEl,
+          inheritQuietHours ? [] : (cam.quiet_hours || [])
+        );
+        if (quietTimezoneStatusEl) {
+          quietTimezoneStatusEl.textContent = quietTimezoneWarning
+            ? quietTimezoneWarning
+            : `Active timezone: ${effectiveQuietTimezone || "host local"}`;
+        }
+        const syncQuietOverrideUi = () => {
+          const inherit = Boolean(quietInheritEl && quietInheritEl.checked);
+          if (quietWindowsEl) quietWindowsEl.hidden = inherit;
+        };
+        syncQuietOverrideUi();
+
         const saveChanges = async () => {
           const detectionIntervalValue = card.querySelector(
             '[data-detection-field="interval"]'
           ).value;
+          const inheritQuiet = Boolean(quietInheritEl && quietInheritEl.checked);
+          let quietHours;
+          try {
+            quietHours = inheritQuiet ? null : collectQuietWindows(quietWindowsEl);
+          } catch (error) {
+            setCardStatus(`Couldn't save: ${error?.message || "invalid quiet hours"}`, false);
+            return;
+          }
           const payload = buildCameraSettingsPayload({
             notificationsEnabled: card.querySelector(".cam-notif-enabled").checked,
             minThreat: card.querySelector(".cam-notif-threat").value || null,
@@ -2826,6 +2914,16 @@ export class SettingsModal {
             ).value,
             detectionClipSeconds: card.querySelector('[data-detection-field="clip"]').value,
             detectionAiEnabled: card.querySelector('[data-detection-field="ai"]').checked,
+            notificationCategories: Array.from(
+              card.querySelectorAll("[data-notif-category]:checked")
+            ).map((el) => el.value),
+            ignoredCategories: Array.from(
+              card.querySelectorAll("[data-ignored-category]:checked")
+            ).map((el) => el.value),
+            ignoreStationaryVehicles: card.querySelector("[data-cam-ignore-stationary]")
+              .checked,
+            quietHours,
+            quietHoursTimezone: card.querySelector("[data-cam-quiet-timezone]").value || null,
           });
           setCardStatus("Saving…", true);
           const result = await runMutation({
@@ -2905,6 +3003,23 @@ export class SettingsModal {
             if (statusEl) statusEl.textContent = "Sync status unavailable.";
           }
         })();
+
+        if (quietInheritEl) {
+          quietInheritEl.addEventListener("change", syncQuietOverrideUi);
+        }
+        const quietAddBtn = card.querySelector("[data-cam-quiet-add]");
+        if (quietAddBtn) {
+          quietAddBtn.addEventListener("click", () => {
+            if (quietInheritEl) quietInheritEl.checked = false;
+            syncQuietOverrideUi();
+            const row = appendQuietWindow(quietWindowsEl, {});
+            if (row) {
+              row.querySelectorAll("input, select").forEach((el) => {
+                el.addEventListener("change", saveChanges);
+              });
+            }
+          });
+        }
 
         card.querySelectorAll("input, select").forEach((el) => {
           el.addEventListener("change", saveChanges);
@@ -3329,13 +3444,28 @@ export class SettingsModal {
       });
   }
 
-  _renderNotificationControls(controls) {
-    const quiet = (controls && controls.quiet_hours && controls.quiet_hours[0]) || {};
-    if (this.notificationQuietStart) this.notificationQuietStart.value = quiet.start || "";
-    if (this.notificationQuietEnd) this.notificationQuietEnd.value = quiet.end || "";
+  _renderNotificationTimezoneStatus(status) {
+    const container = this.notificationTimezoneStatus;
+    if (!container) return;
+    container.textContent = "";
+    if (!status) return;
+    const active = document.createElement("span");
+    active.textContent = `Active timezone: ${status.active_timezone || "UTC"}`;
+    container.appendChild(active);
+    if (status.warning) {
+      const warning = document.createElement("span");
+      warning.className = "timezone-warning";
+      warning.textContent = status.warning;
+      container.appendChild(warning);
+    }
+  }
+
+  _renderNotificationControls(controls, timezoneStatus = null) {
+    renderQuietWindows(this.notificationQuietWindows, (controls && controls.quiet_hours) || []);
     if (this.notificationQuietTimezone) {
       this.notificationQuietTimezone.value = (controls && controls.timezone) || "";
     }
+    this._renderNotificationTimezoneStatus(timezoneStatus);
     if (this.notificationMaxPerHour) {
       this.notificationMaxPerHour.value = Number(controls?.max_per_hour || 0);
     }
@@ -3359,7 +3489,7 @@ export class SettingsModal {
       if (!res.ok) throw new Error("Failed to load notification targets");
       const data = await res.json();
       this._notificationSnapshot = data;
-      this._renderNotificationControls(data.controls || {});
+      this._renderNotificationControls(data.controls || {}, data.timezone_status || null);
       const targets = data.targets || [];
       this._renderNotificationTargets(targets);
       const suppressed = Number(data.status?.suppressed?.total || 0);
@@ -3549,14 +3679,23 @@ export class SettingsModal {
   }
 
   async saveNotificationControls() {
-    const start = (this.notificationQuietStart?.value || "").trim();
-    const end = (this.notificationQuietEnd?.value || "").trim();
     const timezone = (this.notificationQuietTimezone?.value || "").trim();
+    let windows;
+    try {
+      windows = collectQuietWindows(this.notificationQuietWindows);
+    } catch (error) {
+      this._setNotificationText(
+        this.notificationControlsStatus,
+        error?.message || "Invalid quiet-hours window.",
+        true
+      );
+      return;
+    }
     const eventTypes = this.notificationEventTypes
       .filter((input) => input.checked)
       .map((input) => input.value);
     const payload = {
-      quiet_hours: start && end ? [{ start, end, days: [] }] : [],
+      quiet_hours: windows,
       timezone: timezone || null,
       max_per_hour: Number(this.notificationMaxPerHour?.value || 0),
       cooldown_seconds: Number(this.notificationCooldown?.value || 0),

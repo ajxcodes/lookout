@@ -16,6 +16,12 @@ import { TimelineScrubber } from "./components/scrubber.js";
 import { RecordingsBrowser } from "./components/recordings-browser.js";
 import { MultiCameraReview } from "./components/multi-camera-review.js";
 import { SettingsModal } from "./components/settings-modal.js";
+import { ZoneEditor } from "./components/zone-editor.js";
+import {
+  appendQuietWindow,
+  collectQuietWindows,
+  renderQuietWindows,
+} from "./utils/quiet-hours.js";
 import { ZoomController } from "./components/zoom-controller.js";
 import { CaptureController } from "./components/capture-controller.js";
 import { ToastCenter } from "./components/toast.js";
@@ -232,6 +238,20 @@ class LookoutApp {
     this.csCamEnabled = document.getElementById("cs-cam-enabled");
     this.csCamMinThreat = document.getElementById("cs-cam-min-threat");
     this.csCamEventTypes = document.getElementById("cs-cam-event-types");
+    this.csCamNotificationCategories = document.getElementById(
+      "cs-cam-notification-categories"
+    );
+    this.csCamIgnoredCategories = document.getElementById("cs-cam-ignored-categories");
+    this.csCamIgnoreStationaryVehicles = document.getElementById(
+      "cs-cam-ignore-stationary-vehicles"
+    );
+    this.csCamQuietHoursInherit = document.getElementById("cs-cam-quiet-hours-inherit");
+    this.csCamQuietWindows = document.getElementById("cs-cam-quiet-windows");
+    this.csCamQuietAddWindow = document.getElementById("cs-cam-quiet-add-window");
+    this.csCamQuietTimezone = document.getElementById("cs-cam-quiet-timezone");
+    this.csCamTimezoneStatus = document.getElementById("cs-cam-timezone-status");
+    this.csZoneEditorContainer = document.getElementById("cs-zone-editor");
+    this.zoneEditor = null;
     this.csCamNotifyPass1 = document.getElementById("cs-cam-notify-pass1");
     this.csCamNotifyPass2 = document.getElementById("cs-cam-notify-pass2");
     this.csMotionTagGroup = document.getElementById("cs-motion-tag-group");
@@ -1726,6 +1746,18 @@ class LookoutApp {
         if (this.currentSettingsCamera) this.reauthenticateCamera(this.currentSettingsCamera);
       });
     }
+    if (this.csCamQuietAddWindow) {
+      this.csCamQuietAddWindow.addEventListener("click", () => {
+        if (this.csCamQuietHoursInherit) this.csCamQuietHoursInherit.checked = false;
+        this._syncCsQuietOverrideUi();
+        appendQuietWindow(this.csCamQuietWindows, {});
+      });
+    }
+    if (this.csCamQuietHoursInherit) {
+      this.csCamQuietHoursInherit.addEventListener("change", () => {
+        this._syncCsQuietOverrideUi();
+      });
+    }
     if (this.cameraSettingsModal) {
       this.cameraSettingsModal.addEventListener("click", (e) => {
         if (e.target === this.cameraSettingsModal) this.closeCameraSettings();
@@ -2580,6 +2612,11 @@ class LookoutApp {
     this.fitFocusStage();
   }
 
+  _syncCsQuietOverrideUi() {
+    const inherit = Boolean(this.csCamQuietHoursInherit && this.csCamQuietHoursInherit.checked);
+    if (this.csCamQuietWindows) this.csCamQuietWindows.hidden = inherit;
+  }
+
   openCameraSettings(cam) {
     this.currentSettingsCamera = cam || null;
     if (!this.cameraSettingsModal) return;
@@ -2599,8 +2636,59 @@ class LookoutApp {
           cb.checked = types.has(cb.value);
         });
       }
+      if (this.csCamNotificationCategories) {
+        const allValues = Array.from(
+          this.csCamNotificationCategories.querySelectorAll("input[type=checkbox]")
+        ).map((cb) => cb.value);
+        const selected = new Set(
+          Array.isArray(cam.notification_categories)
+            ? cam.notification_categories
+            : allValues.filter((value) => value !== "abstained" && value !== "false_positive")
+        );
+        this.csCamNotificationCategories.querySelectorAll("input[type=checkbox]").forEach((cb) => {
+          cb.checked = selected.has(cb.value);
+        });
+      }
+      if (this.csCamIgnoredCategories) {
+        const ignored = new Set(cam.ignored_categories || []);
+        this.csCamIgnoredCategories.querySelectorAll("input[type=checkbox]").forEach((cb) => {
+          cb.checked = ignored.has(cb.value);
+        });
+      }
+      if (this.csCamIgnoreStationaryVehicles) {
+        this.csCamIgnoreStationaryVehicles.checked = cam.ignore_stationary_vehicles === true;
+      }
+      const inheritQuiet = cam.quiet_hours === null || cam.quiet_hours === undefined;
+      if (this.csCamQuietHoursInherit) this.csCamQuietHoursInherit.checked = inheritQuiet;
+      renderQuietWindows(this.csCamQuietWindows, inheritQuiet ? [] : cam.quiet_hours || []);
+      this._syncCsQuietOverrideUi();
+      if (this.csCamQuietTimezone) {
+        this.csCamQuietTimezone.value = cam.quiet_hours_timezone || "";
+      }
+      if (this.csCamTimezoneStatus) {
+        this.csCamTimezoneStatus.textContent = "";
+        const warning = cam.quiet_hours_timezone_warning || "";
+        const status = document.createElement("span");
+        status.textContent = warning
+          ? warning
+          : `Active timezone: ${cam.effective_quiet_hours_timezone || "host local"}`;
+        if (warning) status.className = "timezone-warning";
+        this.csCamTimezoneStatus.appendChild(status);
+      }
       if (this.csCamNotifyPass1) this.csCamNotifyPass1.checked = cam.notify_pass1 !== false;
       if (this.csCamNotifyPass2) this.csCamNotifyPass2.checked = cam.notify_pass2 !== false;
+    }
+    if (this.zoneEditor) {
+      this.zoneEditor.destroy();
+      this.zoneEditor = null;
+    }
+    if (cam && cam.id && this.csZoneEditorContainer) {
+      this.zoneEditor = new ZoneEditor(this.csZoneEditorContainer, {
+        cameraId: cam.id,
+        cameraName: cam.name || cam.id,
+        fetchImpl: apiFetch,
+      });
+      void this.zoneEditor.loadZones();
     }
     if (this.csMotionTagGroup) {
       this.csMotionTagGroup.style.display = "none";
@@ -2646,6 +2734,10 @@ class LookoutApp {
 
   _afterCameraSettingsClosed() {
     this.currentSettingsCamera = null;
+    if (this.zoneEditor) {
+      this.zoneEditor.destroy();
+      this.zoneEditor = null;
+    }
     this.cameraSettingsModal.style.display = "none";
   }
 
@@ -2751,6 +2843,25 @@ class LookoutApp {
       saveBtn.textContent = "Saving…";
     }
 
+    const inheritQuiet = Boolean(
+      this.csCamQuietHoursInherit && this.csCamQuietHoursInherit.checked
+    );
+    let quietHours;
+    try {
+      quietHours = inheritQuiet ? null : collectQuietWindows(this.csCamQuietWindows);
+    } catch (error) {
+      if (saveErrorEl) {
+        saveErrorEl.textContent =
+          (error && error.message) || "Invalid quiet-hours window.";
+        saveErrorEl.hidden = false;
+      }
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = originalLabel;
+      }
+      this._savingCameraSettings = false;
+      return;
+    }
     const payload = buildCameraSettingsPayload({
       name: this.csCamName ? this.csCamName.value : undefined,
       location: this.csCamLocation ? this.csCamLocation.value : undefined,
@@ -2764,6 +2875,25 @@ class LookoutApp {
       notifyPass1: this.csCamNotifyPass1 ? this.csCamNotifyPass1.checked : undefined,
       notifyPass2: this.csCamNotifyPass2 ? this.csCamNotifyPass2.checked : undefined,
       icon: this.csCamIcon ? this.csCamIcon.value : undefined,
+      notificationCategories: this.csCamNotificationCategories
+        ? Array.from(
+            this.csCamNotificationCategories.querySelectorAll("input[type=checkbox]")
+          )
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.value)
+        : undefined,
+      ignoredCategories: this.csCamIgnoredCategories
+        ? Array.from(this.csCamIgnoredCategories.querySelectorAll("input[type=checkbox]"))
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.value)
+        : undefined,
+      ignoreStationaryVehicles: this.csCamIgnoreStationaryVehicles
+        ? this.csCamIgnoreStationaryVehicles.checked
+        : undefined,
+      quietHours,
+      quietHoursTimezone: this.csCamQuietTimezone
+        ? this.csCamQuietTimezone.value.trim() || null
+        : undefined,
     });
 
     try {

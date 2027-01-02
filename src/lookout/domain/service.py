@@ -32,7 +32,6 @@ from lookout.domain.copy import (
     unknown_subject_phrase,
     unverified_motion_summary,
 )
-from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
     PERSON_LABELS,
     has_provider_person_signal,
@@ -66,6 +65,7 @@ from lookout.domain.models import (
     InferenceProvenance,
     ThreatLevel,
 )
+from lookout.domain.notification_filters import category_allowed_for_event
 from lookout.domain.object_labels import is_vehicle_label
 from lookout.domain.story import (
     STORY_VERSION,
@@ -82,6 +82,7 @@ from lookout.domain.story import (
     story_is_candidate,
     summarize_story,
 )
+from lookout.domain.zones import is_event_suppressed_by_zones
 from lookout.ports.egress import (
     AudioClassifierPort,
     EntityIdentityPort,
@@ -637,6 +638,8 @@ class EventProcessingService(EventIngressPort):
                     override = getattr(camera, "suppress_stationary_objects", None)
                     if override is not None:
                         enabled = bool(override)
+                    if getattr(camera, "ignore_stationary_vehicles", False):
+                        enabled = True
                     break
         return enabled
 
@@ -1344,11 +1347,21 @@ class EventProcessingService(EventIngressPort):
 
     def should_notify(self, event: CameraEvent, pass_num: int = 1) -> bool:
         """Evaluate per-camera notification granularity rules for Pass 1 or Pass 2."""
-        # An ignored row never pages anyone, on either pass.
-        if is_ignored_event(event):
+        cam = self.get_camera(event.camera_id)
+        # Category gate: abstained/false_positive are suppressed by default and
+        # require an explicit camera opt-in; ignore always wins over allow.
+        allowed_categories = (
+            getattr(cam, "notification_categories", None) if cam is not None else None
+        )
+        ignored_categories = getattr(cam, "ignored_categories", None) if cam is not None else None
+        if not category_allowed_for_event(event, allowed_categories, ignored_categories):
             return False
         # No-detection motion is not an alert; the AI-disabled marker is exempt.
         if is_no_evidence_classification(event):
+            return False
+        # Events matched by a configured zone exclusion/category rule stay stored
+        # for audit/search but never page.
+        if is_event_suppressed_by_zones(event, getattr(self.config, "zones", None) or []):
             return False
         # A row whose Pass 1 state was ignored stays silent even after a Pass 2
         # correction moves it into the visible feed.
@@ -1399,7 +1412,6 @@ class EventProcessingService(EventIngressPort):
             if confidence < min_confidence:
                 return False
 
-        cam = self.get_camera(event.camera_id)
         if cam is None:
             return event.threat_level >= self.notification_threshold
 

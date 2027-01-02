@@ -24,6 +24,11 @@ export function buildCameraSettingsPayload({
   detectionClipSeconds,
   detectionAiEnabled,
   audioClassificationEnabled,
+  notificationCategories,
+  ignoredCategories,
+  ignoreStationaryVehicles,
+  quietHours,
+  quietHoursTimezone,
 } = {}) {
   const payload = {};
   if (name !== undefined) payload.name = String(name).trim();
@@ -61,6 +66,25 @@ export function buildCameraSettingsPayload({
     // Explicit null clears the override and inherits the global switch.
     payload.audio_classification_enabled =
       audioClassificationEnabled === null ? null : Boolean(audioClassificationEnabled);
+  }
+  if (notificationCategories !== undefined) {
+    payload.notification_categories =
+      notificationCategories === null ? null : Array.from(notificationCategories || []);
+  }
+  if (ignoredCategories !== undefined) {
+    payload.ignored_categories = Array.from(ignoredCategories || []);
+  }
+  if (ignoreStationaryVehicles !== undefined) {
+    payload.ignore_stationary_vehicles = Boolean(ignoreStationaryVehicles);
+  }
+  if (quietHours !== undefined) {
+    payload.quiet_hours = quietHours === null ? null : Array.from(quietHours || []);
+  }
+  if (quietHoursTimezone !== undefined) {
+    payload.quiet_hours_timezone =
+      quietHoursTimezone === null || quietHoursTimezone === ""
+        ? null
+        : String(quietHoursTimezone).trim();
   }
   return payload;
 }
