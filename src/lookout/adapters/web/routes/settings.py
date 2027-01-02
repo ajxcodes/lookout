@@ -49,6 +49,7 @@ from lookout.config.schema import (
     PhotoRecognitionConfig,
 )
 from lookout.domain.models import EventCategory
+from lookout.domain.timezones import timezone_status
 from lookout.media_paths import reference_media_url, resolve_entity_reference
 from lookout.providers.config_io import (
     ConfigWriteError,
@@ -1061,6 +1062,7 @@ def _notification_targets_snapshot(request: Request) -> dict[str, Any]:
         "targets": targets,
         "controls": _controls_payload(config),
         "status": runtime.status() if runtime is not None else None,
+        "timezone_status": timezone_status(config),
     }
 
 

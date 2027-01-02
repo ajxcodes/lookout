@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsAuthError,
@@ -31,10 +31,12 @@ from lookout.adapters.web.helpers import (
 )
 from lookout.adapters.web.manual_capture import CaptureResult, ManualCaptureService
 from lookout.adapters.web.serialization import serialize_event
-from lookout.config.schema import resolve_record_audio
+from lookout.config.schema import QuietHoursWindowConfig, resolve_record_audio
 from lookout.domain.acoustic import resolve_audio_classification_enabled
 from lookout.domain.models import PUSH_SETTING_KEYS
+from lookout.domain.notification_filters import normalize_notification_categories
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
+from lookout.domain.timezones import normalize_timezone_name, timezone_status
 from lookout.providers import config_io
 
 atomic_write_config = config_io.atomic_write_config
@@ -110,6 +112,7 @@ async def list_cameras(request: Request) -> dict[str, Any]:
     snapshot_cameras = snapshot.get("cameras") if isinstance(snapshot, dict) else None
     continuous_config = getattr(config, "continuous_recording", None)
     continuous_enabled = bool(getattr(continuous_config, "enabled", False))
+    tz_status = timezone_status(config)
     cameras = []
     for cam in config.cameras:
         buffer_frames: int | None = None
@@ -124,6 +127,7 @@ async def list_cameras(request: Request) -> dict[str, Any]:
             in auth_required_cameras,
             buffer_frames=buffer_frames,
             continuous_enabled=continuous_enabled,
+            timezone_status=tz_status,
         )
         if isinstance(snapshot_cameras, dict):
             cam_health = snapshot_cameras.get(cam.id)
@@ -671,6 +675,26 @@ class CameraSettingsRequest(BaseModel):
     detection_clip_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
     detection_ai_enabled: bool | None = None
     audio_classification_enabled: bool | None = None
+    notification_categories: list[str] | None = None
+    ignored_categories: list[str] | None = None
+    ignore_stationary_vehicles: bool | None = None
+    quiet_hours: list[QuietHoursWindowConfig] | None = None
+    quiet_hours_timezone: str | None = None
+
+    @field_validator("notification_categories", mode="before")
+    @classmethod
+    def _normalize_notification_categories(cls, value: Any) -> list[str] | None:
+        return normalize_notification_categories(value, allow_none=True)
+
+    @field_validator("ignored_categories", mode="before")
+    @classmethod
+    def _normalize_ignored_categories(cls, value: Any) -> list[str] | None:
+        return normalize_notification_categories(value, allow_none=True)
+
+    @field_validator("quiet_hours_timezone")
+    @classmethod
+    def _normalize_quiet_hours_timezone(cls, value: str | None) -> str | None:
+        return normalize_timezone_name(value)
 
 
 class MotionTagRequest(BaseModel):
@@ -900,6 +924,14 @@ async def camera_settings(
     # False disables only this camera's classification.
     if "audio_classification_enabled" in payload.model_fields_set:
         settings["audio_classification_enabled"] = payload.audio_classification_enabled
+    for field in (
+        "notification_categories",
+        "ignored_categories",
+        "quiet_hours",
+        "quiet_hours_timezone",
+    ):
+        if field in payload.model_fields_set:
+            settings[field] = getattr(payload, field)
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:

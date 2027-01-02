@@ -790,12 +790,15 @@
 
           <div class="setting-group" id="notification-controls-form">
             <label class="setting-label">Quiet Hours &amp; Rate Limits</label>
-            <p class="setting-desc">Quiet hours silence pushes inside a local-time window (cross-midnight supported). Rate caps suppress excess pushes without dropping the stored event. Global event types and minimum confidence filter every target; per-camera settings can only narrow them.</p>
+            <p class="setting-desc">Quiet hours silence pushes inside one or more local-time windows (cross-midnight and weekday selection supported). Rate caps suppress excess pushes without dropping the stored event. Global event types and minimum confidence filter every target; per-camera settings can only narrow them.</p>
             <div class="cam-notif-controls">
-              <label><span>Quiet start</span><input class="input-control" id="notification-quiet-start" type="text" placeholder="23:00" autocomplete="off"></label>
-              <label><span>Quiet end</span><input class="input-control" id="notification-quiet-end" type="text" placeholder="07:00" autocomplete="off"></label>
               <label><span>Timezone</span><input class="input-control" id="notification-quiet-timezone" type="text" placeholder="UTC" autocomplete="off"></label>
             </div>
+            <div id="notification-quiet-windows" class="quiet-windows"></div>
+            <div class="cam-notif-flags">
+              <button class="btn btn-sm" id="notification-quiet-add-window" type="button">Add quiet window</button>
+            </div>
+            <div class="timezone-status" id="notification-timezone-status" role="status" aria-live="polite"></div>
             <div class="cam-notif-flags">
               <label><span>Max per hour</span><input class="input-control" id="notification-max-per-hour" type="number" min="0" step="1" value="0"></label>
               <label><span>Cooldown (s)</span><input class="input-control" id="notification-cooldown" type="number" min="0" step="0.1" value="0"></label>
@@ -1109,6 +1112,63 @@
             <label><input type="checkbox" class="cs-cam-event-type" value="ding" checked> ding</label>
             <label><input type="checkbox" class="cs-cam-event-type" value="pet_vocalization"> pet vocalization (bark/whimper)</label>
           </div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Notification Categories</label>
+          <p class="setting-desc">Detected categories that may notify. abstained and false_positive stay silent unless checked here.</p>
+          <div id="cs-cam-notification-categories" class="cs-cam-event-types">
+            <label><input type="checkbox" value="unknown_visitor" checked> unknown visitor</label>
+            <label><input type="checkbox" value="verified_resident" checked> verified resident</label>
+            <label><input type="checkbox" value="security_intrusion" checked> security intrusion</label>
+            <label><input type="checkbox" value="courier_delivery" checked> courier delivery</label>
+            <label><input type="checkbox" value="food_delivery" checked> food delivery</label>
+            <label><input type="checkbox" value="known_pet" checked> known pet</label>
+            <label><input type="checkbox" value="pet_elimination" checked> pet elimination</label>
+            <label><input type="checkbox" value="animal_wildlife" checked> animal wildlife</label>
+            <label><input type="checkbox" value="vehicle" checked> vehicle</label>
+            <label><input type="checkbox" value="package_event" checked> package event</label>
+            <label><input type="checkbox" value="acoustic_anomaly" checked> acoustic anomaly</label>
+            <label><input type="checkbox" value="false_positive"> false positive</label>
+            <label><input type="checkbox" value="abstained"> abstained</label>
+          </div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Ignored Categories</label>
+          <p class="setting-desc">Always suppress these detected categories for this camera.</p>
+          <div id="cs-cam-ignored-categories" class="cs-cam-event-types">
+            <label><input type="checkbox" value="unknown_visitor"> unknown visitor</label>
+            <label><input type="checkbox" value="verified_resident"> verified resident</label>
+            <label><input type="checkbox" value="security_intrusion"> security intrusion</label>
+            <label><input type="checkbox" value="courier_delivery"> courier delivery</label>
+            <label><input type="checkbox" value="food_delivery"> food delivery</label>
+            <label><input type="checkbox" value="known_pet"> known pet</label>
+            <label><input type="checkbox" value="pet_elimination"> pet elimination</label>
+            <label><input type="checkbox" value="animal_wildlife"> animal wildlife</label>
+            <label><input type="checkbox" value="vehicle"> vehicle</label>
+            <label><input type="checkbox" value="package_event"> package event</label>
+            <label><input type="checkbox" value="acoustic_anomaly"> acoustic anomaly</label>
+            <label><input type="checkbox" value="false_positive"> false positive</label>
+            <label><input type="checkbox" value="abstained"> abstained</label>
+          </div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label"><input type="checkbox" id="cs-cam-ignore-stationary-vehicles"> Ignore stationary vehicles</label>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Quiet Hours Override</label>
+          <label class="setting-label"><input type="checkbox" id="cs-cam-quiet-hours-inherit"> Inherit global quiet hours</label>
+          <div id="cs-cam-quiet-windows" class="quiet-windows"></div>
+          <div class="cam-notif-flags">
+            <button class="btn btn-sm" id="cs-cam-quiet-add-window" type="button">Add quiet window</button>
+          </div>
+          <label class="setting-label" for="cs-cam-quiet-timezone">Quiet-hours timezone</label>
+          <input class="input-control" id="cs-cam-quiet-timezone" type="text" placeholder="America/Chicago" autocomplete="off">
+          <div id="cs-cam-timezone-status" class="timezone-status" role="status" aria-live="polite"></div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Detection Zones</label>
+          <p class="setting-desc">Draw an include or exclude polygon on the camera snapshot. Exclude zones suppress matching alerts; include zones can ignore selected categories.</p>
+          <div id="cs-zone-editor"></div>
         </div>
         <div class="setting-group" style="display:flex;gap:12px;flex-wrap:wrap;">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
