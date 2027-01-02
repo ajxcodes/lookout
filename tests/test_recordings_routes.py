@@ -275,3 +275,26 @@ def test_recorder_status_endpoint(tmp_path: Path) -> None:
     client = TestClient(app)
     response = client.get("/api/recordings/status")
     assert response.status_code == 200 and "cam1" in response.json()
+
+
+def test_continuous_status_exposes_recovery_fields(tmp_path: Path) -> None:
+    app, _media = _make_app(tmp_path)
+    recorder = app.state.continuous_recorder
+    client = TestClient(app)
+
+    fresh = client.get("/api/continuous/status").json()["cam1"]
+    assert fresh["restart_count"] == 0
+    assert fresh["next_retry_at"] is None
+    assert fresh["last_recovery_at"] is None
+
+    recorder._state["cam1"].update(
+        {
+            "restart_count": 3,
+            "next_retry_at": "2027-01-01T00:00:05+00:00",
+            "last_recovery_at": "2027-01-01T00:00:01+00:00",
+        }
+    )
+    status = client.get("/api/continuous/status").json()["cam1"]
+    assert status["restart_count"] == 3
+    assert status["next_retry_at"] == "2027-01-01T00:00:05+00:00"
+    assert status["last_recovery_at"] == "2027-01-01T00:00:01+00:00"

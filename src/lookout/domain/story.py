@@ -71,17 +71,21 @@ from hashlib import sha256
 from typing import Any
 
 from lookout.domain.frame_window import MediaBounds, TimeWindow
+from lookout.domain.object_labels import (
+    ENTITY_LABELS,
+    PACKAGE_LABELS,
+    PERSON_LABELS,
+    PET_LABELS,
+    VEHICLE_LABELS,
+    coarse_class,
+    specific_sublabel,
+)
+from lookout.domain.stationary import assess_stationary
 
 STORY_VERSION = 1
 
-ENTITY_LABELS = frozenset({"person", "vehicle", "pet", "dog", "cat"})
-PET_LABELS = frozenset({"pet", "dog", "cat"})
-VEHICLE_LABELS = frozenset({"vehicle", "car", "truck", "bus", "motorcycle"})
-PACKAGE_LABELS = frozenset({"package", "box", "parcel"})
 # Entity strings that name a class rather than a physical instance.
-_GENERIC_ENTITY_NAMES = frozenset(
-    ENTITY_LABELS | PET_LABELS | VEHICLE_LABELS | PACKAGE_LABELS | {"object", "visitor"}
-)
+_GENERIC_ENTITY_NAMES = frozenset(ENTITY_LABELS)
 
 _MAX_TIMELINE_ACTIONS = 24
 _MAX_TRACKS = 8
@@ -248,16 +252,7 @@ def _category_value(category: Any) -> str:
 
 def _class_for_label(label: str) -> str:
     """Map one detection label to its coarse association class."""
-    lowered = str(label).strip().lower()
-    if lowered in PET_LABELS:
-        return "pet"
-    if lowered in VEHICLE_LABELS:
-        return "vehicle"
-    if lowered == "person":
-        return "person"
-    if lowered in PACKAGE_LABELS:
-        return "package"
-    return lowered or "object"
+    return coarse_class(label)
 
 
 def _name_or_none(entity: object, label: object) -> str | None:
@@ -269,6 +264,9 @@ def _name_or_none(entity: object, label: object) -> str | None:
     if lowered == str(label).strip().lower():
         return None
     if lowered in _GENERIC_ENTITY_NAMES:
+        return None
+    base, separator, suffix = lowered.rpartition("-")
+    if separator and suffix.isdigit() and base in _GENERIC_ENTITY_NAMES:
         return None
     return text
 
@@ -308,6 +306,7 @@ class FrameObservation:
     bbox: tuple[float, float, float, float]
     zone_id: str | None = None
     posture: str | None = None
+    motion_overlap: float | None = None
 
 
 @dataclass
@@ -367,6 +366,8 @@ class Track:
     last_bbox: tuple[float, float, float, float]
     observations: tuple[FrameObservation, ...] = ()
     track_id: str = ""
+    stationary: bool = False
+    parked: bool = False
 
 
 @dataclass(frozen=True)
@@ -514,6 +515,8 @@ class Story:
                     "first_bbox": [round(float(v), 4) for v in track.first_bbox],
                     "last_bbox": [round(float(v), 4) for v in track.last_bbox],
                     "track_id": track.track_id,
+                    "stationary": bool(track.stationary),
+                    "parked": bool(track.parked),
                 }
                 for track in bounded_tracks[:_MAX_TRACKS]
             ],
@@ -688,9 +691,11 @@ def _track_from_run(run: Sequence[FrameObservation]) -> Track:
     for observation in ordered:
         if observation.zone_id and observation.zone_id not in zones:
             zones.append(observation.zone_id)
+    label = str(ordered[0].label)
+    assessment = assess_stationary(ordered, label=label)
     return Track(
         entity=_preferred_entity(ordered),
-        label=str(ordered[0].label),
+        label=label,
         first_at=_utc(ordered[0].at),
         last_at=_utc(ordered[-1].at),
         frame_count=len(ordered),
@@ -699,6 +704,8 @@ def _track_from_run(run: Sequence[FrameObservation]) -> Track:
         first_bbox=tuple(ordered[0].bbox),  # type: ignore[arg-type]
         last_bbox=tuple(ordered[-1].bbox),  # type: ignore[arg-type]
         observations=tuple(ordered),
+        stationary=assessment.stationary,
+        parked=assessment.parked,
     )
 
 
@@ -970,6 +977,7 @@ def build_timeline(
     min_absence_seconds: float = _MIN_ABSENCE_SECONDS,
     min_absent_samples: int = _MIN_ABSENT_SAMPLES,
     relationships: Sequence[StoryRelationship] | None = None,
+    suppress_stationary: bool = True,
 ) -> tuple[StoryAction, ...]:
     """Derive a deterministic structured timeline from tracked entities.
 
@@ -1005,6 +1013,8 @@ def build_timeline(
     actions: list[StoryAction] = []
 
     for track in tracks:
+        if suppress_stationary and getattr(track, "parked", False):
+            continue
         ordered = list(track.observations)
         label = track.label.lower()
         base_confidence = float(track.max_confidence)
@@ -1148,7 +1158,7 @@ def _subject_for_label(label: str) -> str:
         return "pet"
     if lowered in VEHICLE_LABELS:
         return "vehicle"
-    if lowered == "person":
+    if lowered in PERSON_LABELS:
         return "person"
     return lowered or "object"
 
@@ -1219,6 +1229,9 @@ def _subject_phrase(track: Track) -> str:
     name = _track_name(track)
     if name is not None:
         return f"{name} the {subject}"
+    sublabel = specific_sublabel(track.label)
+    if sublabel is not None and subject in ("vehicle", "pet"):
+        return f"A {subject} ({sublabel})"
     return f"A {subject}"
 
 
@@ -1504,19 +1517,21 @@ def _consecutive_elimination_frames(observations: Sequence[FrameObservation]) ->
 
 def _ignored_label_target(label: str) -> tuple[str, str, str] | None:
     """Map one track label onto the corrected category, threat and summary."""
+    sublabel = specific_sublabel(label)
+    detail = f" ({sublabel})" if sublabel is not None else ""
     if label in PET_LABELS:
         return (
             "known_pet",
             "INFO",
-            "Known pet activity confirmed by sustained object detection",
+            f"Known pet activity{detail} confirmed by sustained object detection",
         )
     if label in VEHICLE_LABELS:
         return (
             "vehicle",
             "LOW",
-            "Vehicle activity confirmed by sustained object detection",
+            f"Vehicle activity{detail} confirmed by sustained object detection",
         )
-    if label == "person":
+    if label in PERSON_LABELS:
         return (
             "unknown_visitor",
             "MEDIUM",
@@ -1535,6 +1550,7 @@ def decide_correction(
     sustained_elimination: bool,
     backend: str | None = None,
     unverified_fallback: bool = False,
+    suppress_stationary: bool = True,
 ) -> StoryCorrection | None:
     """Decide whether temporal evidence justifies an additive correction.
 
@@ -1592,11 +1608,15 @@ def decide_correction(
     )
     if repairable:
         sustained_tracks = [track for track in tracks if track.frame_count >= 2]
+        if suppress_stationary:
+            sustained_tracks = [
+                track for track in sustained_tracks if not getattr(track, "parked", False)
+            ]
         if len(observations) < 2 or not sustained_tracks:
             return None
 
         def _precedence(label: str) -> int:
-            if label == "person":
+            if label in PERSON_LABELS:
                 return 0
             if label in PET_LABELS:
                 return 1
@@ -1638,6 +1658,7 @@ def decide_correction(
                     "source": "pass2_story",
                     "backend": backend or "unknown",
                     "entity": track.entity,
+                    "label": track.label,
                     "frames": track.frame_count,
                     "max_confidence": round(float(track.max_confidence), 3),
                 },

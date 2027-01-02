@@ -148,6 +148,7 @@ def _parse_provenance(raw: dict[str, Any]) -> list[InferenceProvenance]:
                         confidence=float(p.get("confidence", 0.0)),
                         tokens_used=p.get("tokens_used"),
                         raw_output=p.get("raw_output"),
+                        summary=p.get("summary"),
                         timestamp=ts,
                     )
                 )

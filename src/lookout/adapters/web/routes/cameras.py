@@ -1,5 +1,6 @@
 """REST API endpoints for camera discovery, snapshot serving, and WebRTC metadata."""
 
+import asyncio
 import contextlib
 import inspect
 import logging
@@ -12,8 +13,9 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from lookout.adapters.audio_capability import resolve_camera_audio_candidates
 from lookout.adapters.ring_device_settings import (
     RingDeviceSettingsAuthError,
     RingDeviceSettingsError,
@@ -31,10 +33,12 @@ from lookout.adapters.web.helpers import (
 )
 from lookout.adapters.web.manual_capture import CaptureResult, ManualCaptureService
 from lookout.adapters.web.serialization import serialize_event
-from lookout.config.schema import resolve_record_audio
+from lookout.config.schema import QuietHoursWindowConfig, resolve_record_audio
 from lookout.domain.acoustic import resolve_audio_classification_enabled
 from lookout.domain.models import PUSH_SETTING_KEYS
+from lookout.domain.notification_filters import normalize_notification_categories
 from lookout.domain.sd_coverage import MAX_EPOCH_SECONDS
+from lookout.domain.timezones import normalize_timezone_name, timezone_status
 from lookout.providers import config_io
 
 atomic_write_config = config_io.atomic_write_config
@@ -110,8 +114,19 @@ async def list_cameras(request: Request) -> dict[str, Any]:
     snapshot_cameras = snapshot.get("cameras") if isinstance(snapshot, dict) else None
     continuous_config = getattr(config, "continuous_recording", None)
     continuous_enabled = bool(getattr(continuous_config, "enabled", False))
+    tz_status = timezone_status(config)
+    detector = getattr(request.app.state, "audio_capability_detector", None)
+    snapshot_fn = getattr(detector, "snapshot", None)
     cameras = []
     for cam in config.cameras:
+        audio_capability: dict[str, Any] | None = None
+        if callable(snapshot_fn):
+            try:
+                cached = snapshot_fn(cam.id)
+                if isinstance(cached, dict):
+                    audio_capability = dict(cached)
+            except Exception:  # noqa: BLE001 - card capability is best effort
+                audio_capability = None
         buffer_frames: int | None = None
         if recorder is not None:
             try:
@@ -124,6 +139,9 @@ async def list_cameras(request: Request) -> dict[str, Any]:
             in auth_required_cameras,
             buffer_frames=buffer_frames,
             continuous_enabled=continuous_enabled,
+            timezone_status=tz_status,
+            record_audio_effective=resolve_record_audio(cam, config),
+            audio_capability=audio_capability,
         )
         if isinstance(snapshot_cameras, dict):
             cam_health = snapshot_cameras.get(cam.id)
@@ -559,6 +577,30 @@ async def get_camera_diagnostics(camera_id: str, request: Request) -> dict[str, 
     if audio_status is None:
         audio_status = {"available": False, "reason": "audio_classifier_missing"}
 
+    audio_capability: dict[str, Any] | None = None
+    detector = getattr(request.app.state, "audio_capability_detector", None)
+    detect = getattr(detector, "detect", None)
+    if callable(detect):
+        storage = getattr(config, "storage", None) if config is not None else None
+        storage_base = (
+            getattr(storage, "base_path", None)
+            if storage is not None
+            else getattr(request.app.state, "media_dir", None)
+        ) or getattr(request.app.state, "media_dir", None)
+        candidates = resolve_camera_audio_candidates(
+            camera_id,
+            cam,
+            storage_base=storage_base,
+            recorder_entry=recorder_entry,
+            include_stream=False,
+        )
+        try:
+            result = await asyncio.to_thread(detect, camera_id, candidates)
+            if isinstance(result, dict):
+                audio_capability = dict(result)
+        except Exception:  # noqa: BLE001 - audio capability is best effort
+            audio_capability = None
+
     runtime = getattr(request.app.state, "notification_runtime", None)
     notification_status: dict[str, Any] | None = None
     if runtime is not None:
@@ -586,6 +628,7 @@ async def get_camera_diagnostics(camera_id: str, request: Request) -> dict[str, 
         notification_status=notification_status,
         logs_url=f"/api/cameras/{camera_id}/diagnostics/logs",
         audio_enabled=resolve_audio_classification_enabled(cam, config),
+        audio_capability=audio_capability,
     )
 
 
@@ -670,7 +713,28 @@ class CameraSettingsRequest(BaseModel):
     detection_cooldown_seconds: float | None = Field(default=None, ge=0.0)
     detection_clip_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
     detection_ai_enabled: bool | None = None
+    record_audio: bool | None = None
     audio_classification_enabled: bool | None = None
+    notification_categories: list[str] | None = None
+    ignored_categories: list[str] | None = None
+    ignore_stationary_vehicles: bool | None = None
+    quiet_hours: list[QuietHoursWindowConfig] | None = None
+    quiet_hours_timezone: str | None = None
+
+    @field_validator("notification_categories", mode="before")
+    @classmethod
+    def _normalize_notification_categories(cls, value: Any) -> list[str] | None:
+        return normalize_notification_categories(value, allow_none=True)
+
+    @field_validator("ignored_categories", mode="before")
+    @classmethod
+    def _normalize_ignored_categories(cls, value: Any) -> list[str] | None:
+        return normalize_notification_categories(value, allow_none=True)
+
+    @field_validator("quiet_hours_timezone")
+    @classmethod
+    def _normalize_quiet_hours_timezone(cls, value: str | None) -> str | None:
+        return normalize_timezone_name(value)
 
 
 class MotionTagRequest(BaseModel):
@@ -896,10 +960,20 @@ async def camera_settings(
     for field in ("detection_mode", "detection_cooldown_seconds", "detection_clip_seconds"):
         if field in payload.model_fields_set:
             settings[field] = getattr(payload, field)
-    # The acoustic opt-out is tri-state too: omitted inherits, null inherits,
-    # False disables only this camera's classification.
+    # Audio toggles are tri-state too: omitted inherits, null clears to
+    # inherit, true/false pins the per-camera override.
+    if "record_audio" in payload.model_fields_set:
+        settings["record_audio"] = payload.record_audio
     if "audio_classification_enabled" in payload.model_fields_set:
         settings["audio_classification_enabled"] = payload.audio_classification_enabled
+    for field in (
+        "notification_categories",
+        "ignored_categories",
+        "quiet_hours",
+        "quiet_hours_timezone",
+    ):
+        if field in payload.model_fields_set:
+            settings[field] = getattr(payload, field)
     try:
         cam = await service.update_settings(camera_id, settings)
     except Exception as exc:
@@ -914,6 +988,7 @@ async def camera_settings(
         "detection_cooldown_seconds",
         "detection_clip_seconds",
         "detection_ai_enabled",
+        "record_audio",
     }
     if recorder is not None and recorder_fields & set(settings):
         if hasattr(recorder, "reconcile_camera"):

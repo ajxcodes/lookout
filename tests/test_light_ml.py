@@ -39,7 +39,7 @@ def test_light_ml_multi_entity_tracking_boxes() -> None:
     detector = LightMLObjectDetector()
     boxes, _ = detector.detect_objects(b"person resident walking near car vehicle and dog pet")
 
-    assert len(boxes) >= 3 and {"person", "vehicle", "dog"}.issubset({b.label for b in boxes})
+    assert len(boxes) >= 3 and {"person", "car", "dog"}.issubset({b.label for b in boxes})
 
 
 @pytest.mark.asyncio
@@ -132,7 +132,7 @@ def test_postprocess_yolo_output_accepts_both_layouts() -> None:
         "original_height": 640,
         "confidence_threshold": 0.45,
     }
-    expected = [("person", 0.91), ("vehicle", 0.83)]
+    expected = [("person", 0.91), ("car", 0.83)]
 
     row_major = postprocess_yolo_output(rows, **kwargs)
     channel_first = postprocess_yolo_output(_channel_first(rows), **kwargs)
@@ -179,7 +179,7 @@ def test_postprocess_yolo_output_unletterboxes_to_normalized_frame() -> None:
 
 
 def test_postprocess_yolo_output_maps_coco_classes_and_drops_unmapped() -> None:
-    """TR-13: only the mapped COCO classes survive postprocessing."""
+    """TR-13: all COCO classes survive postprocessing with their specific labels."""
     rows = _frames(
         _candidate_row(100.0, 100.0, 50.0, 50.0, 0, 0.91),
         _candidate_row(200.0, 200.0, 50.0, 50.0, 2, 0.83),
@@ -196,8 +196,7 @@ def test_postprocess_yolo_output_maps_coco_classes_and_drops_unmapped() -> None:
         original_height=640,
         confidence_threshold=0.45,
     )
-    assert [b.label for b in boxes] == ["person", "vehicle", "dog", "cat"]
-    assert "airplane" not in [b.label for b in boxes]
+    assert [b.label for b in boxes] == ["airplane", "person", "car", "dog", "cat"]
 
 
 # Deliberately generous wall-clock ceiling: this guards against pathological CPU cost
@@ -634,8 +633,8 @@ def test_tiled_detection_no_false_positives_on_vehicle_only_and_empty() -> None:
         onnx=YoloOnnxDetector(session=single_sess, confidence_threshold=0.45),
     )
     single_boxes, _ = single.detect_objects(frame)
-    assert all(b.label == "vehicle" for b in single_boxes)
-    single_vehicle_count = len([b for b in single_boxes if b.label == "vehicle"])
+    assert all(b.label == "car" for b in single_boxes)
+    single_vehicle_count = len([b for b in single_boxes if b.label == "car"])
     assert single_vehicle_count >= 1
 
     tiled_sess = _VehicleOnlySession()
@@ -647,7 +646,7 @@ def test_tiled_detection_no_false_positives_on_vehicle_only_and_empty() -> None:
     )
     tiled_boxes, _ = tiled.detect_objects(frame)
     assert not any(b.label == "person" for b in tiled_boxes)
-    tiled_vehicle_count = len([b for b in tiled_boxes if b.label == "vehicle"])
+    tiled_vehicle_count = len([b for b in tiled_boxes if b.label == "car"])
     # Same-class overlapping detections from tiles/full-frame must be merged (no duplicates).
     assert tiled_vehicle_count == single_vehicle_count
 

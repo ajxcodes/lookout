@@ -165,6 +165,38 @@ def media_path_candidates(uri: str | None, base_path: str | Path) -> list[Path]:
     return candidates
 
 
+def media_file_size(uri: str | None, base_path: str | Path | None) -> int:
+    """Return the size in bytes of the file behind ``uri``, or ``0``.
+
+    When a storage root is supplied the URI is resolved with
+    :func:`media_path_candidates`; otherwise only an existing absolute
+    filesystem path (or ``file://`` URI) is considered. Symlinks, non-files,
+    missing paths, and filesystem errors all yield ``0``.
+    """
+    if not uri:
+        return 0
+    candidates: list[Path]
+    if base_path is not None:
+        candidates = media_path_candidates(uri, base_path)
+    else:
+        raw = uri[7:] if uri.startswith("file://") else uri
+        raw = raw.strip()
+        if not raw or raw.startswith(_MEDIA_PREFIX):
+            return 0
+        path = Path(raw)
+        if not path.is_absolute():
+            return 0
+        candidates = [path]
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            return int(candidate.stat().st_size)
+        except OSError:
+            continue
+    return 0
+
+
 def resolve_entity_reference(
     media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
 ) -> Path | None:
@@ -197,6 +229,75 @@ def resolve_entity_reference(
     if len(path.parts) == 1:
         return root / "entities" / entity_id / path
     return root / path
+
+
+def reference_crop_path(
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
+) -> Path | None:
+    """Return the contained auto-crop sidecar path for one entity reference.
+
+    Sidecars live under ``<media_root>/crops/<relative original path>``. The
+    original path is derived through :func:`resolve_entity_reference` and must
+    resolve strictly inside the media root with no symlink components or
+    traversal; otherwise ``None`` is returned.
+    """
+    resolved = resolve_entity_reference(media_root, entity_id, reference)
+    if resolved is None:
+        return None
+    try:
+        root = Path(media_root)
+        root_resolved = root.resolve()
+        target = resolved.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if target != root_resolved and root_resolved not in target.parents:
+        return None
+    try:
+        relative = target.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if not relative.parts or any(part in ("", ".", "..") for part in relative.parts):
+        return None
+    # Reject symlinks anywhere along the original path below the media root.
+    cursor = root_resolved
+    for part in relative.parts:
+        cursor = cursor / part
+        try:
+            if cursor.is_symlink():
+                return None
+        except OSError:
+            return None
+    return _resolve_contained(root_resolved, Path("crops") / relative)
+
+
+def resolve_reference_for_recognition(
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
+) -> Path | None:
+    """Resolve the file recognition should score: crop sidecar else original."""
+    crop = reference_crop_path(media_root, entity_id, reference)
+    if crop is not None:
+        try:
+            if crop.is_file() and not crop.is_symlink():
+                return crop
+        except OSError:
+            pass
+    return resolve_entity_reference(media_root, entity_id, reference)
+
+
+def unlink_reference_crop(
+    media_root: str | Path, entity_id: str, reference: str | dict[str, Any] | None
+) -> bool:
+    """Delete a contained auto-crop sidecar if present; never raise."""
+    crop = reference_crop_path(media_root, entity_id, reference)
+    if crop is None:
+        return False
+    try:
+        if not crop.is_file() or crop.is_symlink():
+            return False
+        crop.unlink()
+        return True
+    except OSError:
+        return False
 
 
 def reference_media_url(

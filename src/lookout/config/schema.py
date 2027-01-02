@@ -14,6 +14,8 @@ from lookout.domain.acoustic import (
 )
 from lookout.domain.local_detection import DetectionMode
 from lookout.domain.models import EventCategory, ThreatLevel
+from lookout.domain.notification_filters import normalize_notification_categories
+from lookout.domain.timezones import normalize_timezone_name
 
 logger = logging.getLogger(__name__)
 
@@ -21,31 +23,6 @@ RING_CONTINUOUS_UNSUPPORTED_REASON = (
     "Ring continuous recording is unsupported: Ring live bridge sessions "
     "are on-demand and cannot be continuously segmented safely."
 )
-
-
-class ResidentConfig(BaseModel):
-    """Configuration for an enrolled household resident."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(..., description="Unique resident identifier")
-    name: str = Field(..., description="Full or display name")
-    notification_targets: list[str] = Field(
-        default_factory=list, description="Target names to alert for this resident"
-    )
-    enrolled_faces: list[str] = Field(
-        default_factory=list, description="List of face embedding or reference image paths"
-    )
-    emoji: str = Field(default="👤", description="Display emoji for this catalog entity")
-
-    @property
-    def enrolled_photos(self) -> list[str]:
-        """Compatibility alias: residents store their reference images as faces."""
-        return self.enrolled_faces
-
-    @enrolled_photos.setter
-    def enrolled_photos(self, value: list[str]) -> None:
-        self.enrolled_faces = list(value or [])
 
 
 class EntityPhotoReferenceConfig(BaseModel):
@@ -57,7 +34,7 @@ class EntityPhotoReferenceConfig(BaseModel):
     camera_id: str | None = Field(
         default=None, description="Camera this reference is scoped to (None = global)"
     )
-    kind: Literal["color", "ir", "night", "unknown"] = Field(
+    kind: Literal["color", "day", "ir", "night", "unknown"] = Field(
         default="unknown", description="Reference illumination/domain kind"
     )
 
@@ -81,7 +58,7 @@ class EntityPhotoReferenceConfig(BaseModel):
     @classmethod
     def _normalize_kind(cls, value: Any) -> str:
         kind = str(value or "unknown").strip().lower()
-        if kind not in {"color", "ir", "night", "unknown"}:
+        if kind not in {"color", "day", "ir", "night", "unknown"}:
             return "unknown"
         return kind
 
@@ -104,6 +81,40 @@ def _normalize_photo_refs(
             if stripped:
                 normalized.append(stripped)
     return normalized
+
+
+class ResidentConfig(BaseModel):
+    """Configuration for an enrolled household resident."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., description="Unique resident identifier")
+    name: str = Field(..., description="Full or display name")
+    notification_targets: list[str] = Field(
+        default_factory=list, description="Target names to alert for this resident"
+    )
+    enrolled_faces: list[str | EntityPhotoReferenceConfig] = Field(
+        default_factory=list, description="List of face embedding or reference image paths"
+    )
+    emoji: str = Field(default="👤", description="Display emoji for this catalog entity")
+
+    @field_validator("enrolled_faces", mode="before")
+    @classmethod
+    def _normalize_enrolled_faces(cls, value: Any) -> list[str | EntityPhotoReferenceConfig]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return _normalize_photo_refs(value)
+        return _normalize_photo_refs(list(value))
+
+    @property
+    def enrolled_photos(self) -> list[str | EntityPhotoReferenceConfig]:
+        """Compatibility alias: residents store their reference images as faces."""
+        return self.enrolled_faces
+
+    @enrolled_photos.setter
+    def enrolled_photos(self, value: list[str | EntityPhotoReferenceConfig]) -> None:
+        self.enrolled_faces = _normalize_photo_refs(list(value or []))
 
 
 class PetConfig(BaseModel):
@@ -188,6 +199,40 @@ class PolygonZoneConfig(BaseModel):
     polygon: list[tuple[float, float]] = Field(
         ..., description="Normalized (x, y) coordinates defining polygon perimeter"
     )
+    mode: Literal["include", "exclude"] = Field(
+        default="include",
+        description="Whether the zone is an include region or an exclusion mask",
+    )
+    ignore_categories: list[str] = Field(
+        default_factory=list,
+        description="Notification category tokens ignored for this zone",
+    )
+
+    @field_validator("id", "name")
+    @classmethod
+    def _validate_non_blank(cls, value: str) -> str:
+        stripped = str(value).strip()
+        if not stripped:
+            raise ValueError("zone id and name must not be blank")
+        return stripped
+
+    @field_validator("polygon")
+    @classmethod
+    def _validate_polygon(cls, value: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        if len(value) < 3:
+            raise ValueError("zone polygon requires at least 3 points")
+        normalized: list[tuple[float, float]] = []
+        for point in value:
+            x, y = point
+            if not (0.0 <= float(x) <= 1.0) or not (0.0 <= float(y) <= 1.0):
+                raise ValueError("zone polygon coordinates must be within [0.0, 1.0]")
+            normalized.append((float(x), float(y)))
+        return normalized
+
+    @field_validator("ignore_categories", mode="before")
+    @classmethod
+    def _normalize_ignore_categories(cls, value: Any) -> list[str]:
+        return normalize_notification_categories(value, allow_none=False) or []
 
     def __eq__(self, other: Any) -> bool:
         if isinstance(other, str):
@@ -238,7 +283,9 @@ class LightMLConfig(BaseModel):
         default=False,
         description=(
             "Run tiled inference (NxN overlapping crops plus optional full-frame pass) to "
-            "improve small/distant-subject recall. Opt-in; disabled preserves single-pass behavior."
+            "improve small/distant-subject recall. Opt-in; bounded to single-frame/Pass 1 "
+            "analysis (multi-frame Pass 2 falls back to one single-pass run per frame to "
+            "respect the i5-3339Y CPU budget). Disabled preserves single-pass behavior."
         ),
     )
     tile_grid: int = Field(
@@ -383,6 +430,45 @@ class ContinuousRecordingConfig(BaseModel):
         ge=1,
         description="Hours to retain finished continuous-recording exports",
     )
+    restart_backoff_min_seconds: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=3600.0,
+        description="Minimum delay before restarting a failed continuous recorder FFmpeg process",
+    )
+    restart_backoff_max_seconds: float = Field(
+        default=120.0,
+        gt=0.0,
+        le=3600.0,
+        description="Maximum delay for jittered exponential recorder restart backoff",
+    )
+    restart_jitter_fraction: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description="Fractional jitter applied around the exponential restart backoff delay",
+    )
+    restart_circuit_failure_threshold: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description="Consecutive rapid recorder failures that open the per-camera circuit breaker",
+    )
+    restart_circuit_probe_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        le=3600.0,
+        description="Interval between stream probes while a camera's restart circuit is open",
+    )
+    restart_stream_recycle_threshold: int = Field(
+        default=2,
+        ge=1,
+        le=100,
+        description=(
+            "Consecutive recorder failures before recycling the go2rtc stream registration "
+            "prior to the next FFmpeg restart"
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_buffer_coverage(self) -> Self:
@@ -391,6 +477,15 @@ class ContinuousRecordingConfig(BaseModel):
         ):
             raise ValueError(
                 "buffer_seconds must cover window_pre_seconds + window_max_side_seconds"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_restart_backoff_bounds(self) -> Self:
+        if self.restart_backoff_max_seconds < self.restart_backoff_min_seconds:
+            raise ValueError(
+                "restart_backoff_max_seconds must be greater than or equal to "
+                "restart_backoff_min_seconds"
             )
         return self
 
@@ -446,6 +541,30 @@ class CameraRetentionConfig(BaseModel):
     )
 
 
+_TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class QuietHoursWindowConfig(BaseModel):
+    """One local-time quiet-hours window; silence pushes inside it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: str = Field(..., pattern=_TIME_PATTERN, description="Window start (HH:MM, local)")
+    end: str = Field(..., pattern=_TIME_PATTERN, description="Window end (HH:MM, local)")
+    days: list[int] = Field(
+        default_factory=list,
+        description="Weekdays the window starts on (Monday=0, Sunday=6); empty means every day",
+    )
+
+    @field_validator("days")
+    @classmethod
+    def _validate_days(cls, value: list[int]) -> list[int]:
+        invalid = [day for day in value if day < 0 or day > 6]
+        if invalid:
+            raise ValueError("quiet-hours days must be integers between 0 (Monday) and 6 (Sunday)")
+        return value
+
+
 class CameraConfig(BaseModel):
     """Configuration for an ingested camera feed."""
 
@@ -479,6 +598,32 @@ class CameraConfig(BaseModel):
     notification_event_types: list[str] = Field(
         default_factory=lambda: ["motion", "sound", "person", "ding"],
         description="Event types that trigger notifications",
+    )
+    notification_categories: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional notification category allowlist (None allows every category except "
+            "the default-suppressed abstained/false_positive; including one opts in)"
+        ),
+    )
+    ignored_categories: list[str] = Field(
+        default_factory=list,
+        description="Notification category tokens ignored for this camera (always wins)",
+    )
+    ignore_stationary_vehicles: bool = Field(
+        default=False,
+        description="Suppress parked/stationary vehicle notifications for this camera",
+    )
+    quiet_hours: list[QuietHoursWindowConfig] | None = Field(
+        default=None,
+        description=(
+            "Per-camera quiet-hours windows; None inherits notifications.quiet_hours, "
+            "an empty list disables quiet hours for this camera"
+        ),
+    )
+    quiet_hours_timezone: str | None = Field(
+        default=None,
+        description="Optional IANA timezone override for this camera's quiet hours",
     )
     notify_pass1: bool = Field(default=True, description="Whether to send instant Pass 1 alerts")
     notify_pass2: bool = Field(
@@ -623,6 +768,13 @@ class CameraConfig(BaseModel):
             "Enable to improve small/distant-subject recall on high-resolution cameras."
         ),
     )
+    suppress_stationary_objects: bool | None = Field(
+        default=None,
+        description=(
+            "Optional per-camera override for parked/stationary vehicle suppression "
+            "(None inherits story.suppress_stationary_objects)"
+        ),
+    )
     motion_tag_enabled: bool | None = Field(
         default=None,
         description=(
@@ -644,6 +796,21 @@ class CameraConfig(BaseModel):
             "(None = never synced/hidden)"
         ),
     )
+
+    @field_validator("notification_categories", mode="before")
+    @classmethod
+    def _validate_notification_categories(cls, value: Any) -> list[str] | None:
+        return normalize_notification_categories(value, allow_none=True)
+
+    @field_validator("ignored_categories", mode="before")
+    @classmethod
+    def _validate_ignored_categories(cls, value: Any) -> list[str]:
+        return normalize_notification_categories(value, allow_none=False) or []
+
+    @field_validator("quiet_hours_timezone")
+    @classmethod
+    def _validate_quiet_hours_timezone(cls, value: str | None) -> str | None:
+        return normalize_timezone_name(value)
 
     @model_validator(mode="after")
     def _sync_notification_flags(self) -> Self:
@@ -983,29 +1150,6 @@ class NotificationTargetConfig(BaseModel):
 
 NOTIFICATION_EVENT_TYPES = ("motion", "sound", "person", "ding", "pet_vocalization")
 
-_TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
-
-
-class QuietHoursWindowConfig(BaseModel):
-    """One local-time quiet-hours window; silence pushes inside it."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    start: str = Field(..., pattern=_TIME_PATTERN, description="Window start (HH:MM, local)")
-    end: str = Field(..., pattern=_TIME_PATTERN, description="Window end (HH:MM, local)")
-    days: list[int] = Field(
-        default_factory=list,
-        description="Weekdays the window starts on (Monday=0, Sunday=6); empty means every day",
-    )
-
-    @field_validator("days")
-    @classmethod
-    def _validate_days(cls, value: list[int]) -> list[int]:
-        invalid = [day for day in value if day < 0 or day > 6]
-        if invalid:
-            raise ValueError("quiet-hours days must be integers between 0 (Monday) and 6 (Sunday)")
-        return value
-
 
 class NotificationControlsConfig(BaseModel):
     """Global notification controls: quiet hours, rate limits, and filters."""
@@ -1049,13 +1193,7 @@ class NotificationControlsConfig(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _validate_timezone(cls, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as err:
-            raise ValueError(f"Unknown timezone '{value}'") from err
-        return value
+        return normalize_timezone_name(value)
 
     @field_validator("event_types")
     @classmethod
@@ -1144,7 +1282,12 @@ class OllamaConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    host: str = Field(default="http://localhost:11434", description="Ollama server endpoint")
+    host: str = Field(
+        default="",
+        description=(
+            "Ollama server endpoint; empty means the Ollama tier is not_configured and skipped"
+        ),
+    )
     model: str = Field(default="moondream", description="Ollama vision model tag")
     timeout_seconds: float = Field(default=5.0, gt=0.0, description="Request timeout in seconds")
     enabled: bool = Field(default=True, description="Whether Ollama inference is active")
@@ -1189,11 +1332,11 @@ class CascadeConfig(BaseModel):
 
     tiers: list[str] = Field(
         default_factory=lambda: [
+            "local_edge",
             "ollama",
             "opencode_go",
             "gemini",
             "opencode_free",
-            "local_edge",
             "offline",
         ],
         description="Ordered sequence of inference tier identifiers",
@@ -1237,9 +1380,72 @@ class FaceRecognitionConfig(BaseModel):
     similarity_threshold: float = Field(
         default=0.6, ge=0.0, le=1.0, description="Cosine similarity threshold for resident match"
     )
-    model_name: str = Field(default="facenet-light", description="Face embedding model identifier")
+    model_name: str = Field(default="mobilefacenet", description="Face embedding model identifier")
+    detector_model_path: str = Field(
+        default="models/yunet.onnx",
+        description="Micro-footprint ONNX face detector (YuNet) model path",
+    )
+    embedding_model_path: str = Field(
+        default="models/mobilefacenet.onnx",
+        description="Micro-footprint ONNX face embedding model path",
+    )
+    detector_input_size: int = Field(
+        default=320,
+        ge=160,
+        le=640,
+        description="Square detector input size for the YuNet ONNX export",
+    )
+    embedding_input_size: int = Field(
+        default=112,
+        ge=64,
+        le=224,
+        description="Square face-crop input size for the embedding export",
+    )
+    min_face_confidence: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Minimum face detection confidence before embedding",
+    )
+    max_faces: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum faces processed per frame",
+    )
+    max_reference_embeddings: int = Field(
+        default=8,
+        ge=1,
+        le=64,
+        description="Maximum reference embeddings stored per resident",
+    )
     gallery_dir: str | None = Field(default=None, description="Optional local directory for faces")
     enabled: bool = Field(default=True, description="Whether face recognition is active")
+
+
+class PhotoRecognitionConfig(BaseModel):
+    """Configuration for pet/vehicle reference-photo recognition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether reference-photo recognition is active")
+    backend: Literal["auto", "onnx", "pillow"] = Field(
+        default="auto",
+        description=(
+            "Descriptor backend: auto tries ONNX then falls back to Pillow, "
+            "onnx prefers the ONNX embedding model, pillow forces the baseline"
+        ),
+    )
+    model_path: str = Field(
+        default="models/mobilenetv3_small.onnx",
+        description="Micro-footprint ONNX visual embedding model path",
+    )
+    input_size: int = Field(
+        default=224,
+        ge=64,
+        le=640,
+        description="Square ONNX input size for visual embeddings",
+    )
 
 
 class EntityMatchingConfig(BaseModel):
@@ -1431,10 +1637,10 @@ class NativeConfig(BaseModel):
         ),
     )
     ring_history_limit: int = Field(
-        default=200, ge=1, le=1000, description="Events requested per Ring history page"
+        default=50, ge=1, le=1000, description="Events requested per Ring history page"
     )
     ring_history_max_pages: int = Field(
-        default=3, ge=1, le=10, description="Maximum Ring history pages fetched per poll"
+        default=2, ge=1, le=10, description="Maximum Ring history pages fetched per poll"
     )
     wyze_page_limit: int = Field(
         default=20, ge=1, le=20, description="Wyze events.list page size (SDK cap is 20)"
@@ -1481,6 +1687,13 @@ class StoryConfig(BaseModel):
             "and correct it additively; the row is never deleted"
         ),
     )
+    suppress_stationary_objects: bool = Field(
+        default=True,
+        description=(
+            "Suppress parked/stationary vehicle Pass 2 timeline actions, corrections, and "
+            "push alerts; configurable per camera"
+        ),
+    )
 
 
 class LookoutConfig(BaseModel):
@@ -1524,6 +1737,7 @@ class LookoutConfig(BaseModel):
     opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     face_recognition: FaceRecognitionConfig = Field(default_factory=FaceRecognitionConfig)
+    photo_recognition: PhotoRecognitionConfig = Field(default_factory=PhotoRecognitionConfig)
     entity_matching: EntityMatchingConfig = Field(default_factory=EntityMatchingConfig)
     immich: ImmichConfig = Field(default_factory=ImmichConfig)
     audio_classifier: AudioClassifierConfig = Field(default_factory=AudioClassifierConfig)
@@ -1553,11 +1767,28 @@ class LookoutConfig(BaseModel):
             "and attached media"
         ),
     )
+    companion_app_links: bool = Field(
+        default=True,
+        description=(
+            "Emit Home Assistant Companion App homeassistant:// links when an HA base is configured"
+        ),
+    )
 
     @field_validator("public_url", mode="after")
     @classmethod
     def _validate_public_url(cls, value: str | None) -> str | None:
         return normalize_public_url(value)
+
+    @field_validator("display_timezone")
+    @classmethod
+    def _validate_display_timezone(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        try:
+            ZoneInfo(value.strip())
+        except (ZoneInfoNotFoundError, ValueError) as err:
+            raise ValueError(f"Unknown timezone '{value}'") from err
+        return value.strip()
 
     home_assistant_url: str | None = Field(
         default=None,

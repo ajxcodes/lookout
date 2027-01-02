@@ -12,6 +12,12 @@ import { slugifyEntityId } from "../utils/entity-form.js";
 import { entityPhotoFilename, entityPhotoUrl } from "../utils/entity-photo.js";
 import { entityPhotoMetadata } from "../utils/entity-photo.js";
 import { buildCameraSettingsPayload } from "../utils/camera-settings.js";
+import { formatAudioCapability } from "../utils/audio-capability.js";
+import {
+  appendQuietWindow,
+  collectQuietWindows,
+  renderQuietWindows,
+} from "../utils/quiet-hours.js";
 import {
   AUDIO_CLASS_MAP_ACCEPT,
   AUDIO_MODEL_ACCEPT,
@@ -32,6 +38,7 @@ import {
   renderCorrectionSummary,
 } from "../utils/story-corrections.js";
 import { formatBytes, formatRetentionForecast } from "../utils/recordings.js";
+import { renderAiTierStatus } from "../utils/ai-tier-status.js";
 
 export class SettingsModal {
   constructor({
@@ -62,6 +69,15 @@ export class SettingsModal {
 
     this.aiSelect = this.modal ? this.modal.querySelector("#setting-ai-mode") : null;
     this.aiFeedback = this.modal ? this.modal.querySelector("#ai-mode-feedback") : null;
+    this.aiPrimaryTier = this.modal ? this.modal.querySelector("#ai-primary-tier") : null;
+    this.aiEscalationConfig = this.modal ? this.modal.querySelector("#ai-escalation-config") : null;
+    this.aiTierStatusList = this.modal ? this.modal.querySelector("#ai-tier-status-list") : null;
+    this.faceRecognitionStatus = this.modal
+      ? this.modal.querySelector("#face-recognition-status")
+      : null;
+    this.photoRecognitionStatus = this.modal
+      ? this.modal.querySelector("#photo-recognition-status")
+      : null;
     this.themeSelect = this.modal ? this.modal.querySelector("#setting-theme-mode") : null;
     this._aiMode = "auto";
     this.dropzone = this.modal ? this.modal.querySelector("#face-dropzone") : null;
@@ -178,11 +194,14 @@ export class SettingsModal {
     this.notificationTargetCancel = this.modal
       ? this.modal.querySelector("#notification-target-cancel")
       : null;
-    this.notificationQuietStart = this.modal
-      ? this.modal.querySelector("#notification-quiet-start")
+    this.notificationQuietWindows = this.modal
+      ? this.modal.querySelector("#notification-quiet-windows")
       : null;
-    this.notificationQuietEnd = this.modal
-      ? this.modal.querySelector("#notification-quiet-end")
+    this.notificationQuietAddWindow = this.modal
+      ? this.modal.querySelector("#notification-quiet-add-window")
+      : null;
+    this.notificationTimezoneStatus = this.modal
+      ? this.modal.querySelector("#notification-timezone-status")
       : null;
     this.notificationQuietTimezone = this.modal
       ? this.modal.querySelector("#notification-quiet-timezone")
@@ -212,6 +231,12 @@ export class SettingsModal {
     this.publicUrlEffective = this.modal
       ? this.modal.querySelector("#public-url-effective")
       : null;
+    this.companionAppLinksToggle = this.modal
+      ? this.modal.querySelector("#setting-companion-app-links")
+      : null;
+    this.companionAppEffective = this.modal
+      ? this.modal.querySelector("#companion-app-effective")
+      : null;
     this.fileInput = this.modal ? this.modal.querySelector("#face-file-input") : null;
     this.catalogDropzone = this.modal ? this.modal.querySelector("#catalog-dropzone") : null;
     this.catalogFileInput = this.modal
@@ -234,7 +259,9 @@ export class SettingsModal {
       "face-gallery": () => this.loadFaces(),
       "home-assistant": () => this.loadHomeAssistant(),
       "camera-management": () => this.loadCameraManagement(),
-      notifications: () => this.loadNotificationTargets(),
+      notifications: async () => {
+        await Promise.all([this.loadNotificationTargets(), this.loadPublicUrl()]);
+      },
       integrations: () => this.loadIntegrations(),
       storage: () => this.loadStorage(),
       hardware: async () => {},
@@ -423,6 +450,11 @@ export class SettingsModal {
     if (this.notificationControlsSave) {
       this.notificationControlsSave.addEventListener("click", () => {
         void this.saveNotificationControls();
+      });
+    }
+    if (this.notificationQuietAddWindow) {
+      this.notificationQuietAddWindow.addEventListener("click", () => {
+        appendQuietWindow(this.notificationQuietWindows, {});
       });
     }
 
@@ -1585,9 +1617,46 @@ export class SettingsModal {
           this.aiSelect.value = data.active_mode;
           this._aiMode = data.active_mode;
         }
+        renderAiTierStatus(
+          {
+            primaryEl: this.aiPrimaryTier,
+            escalationEl: this.aiEscalationConfig,
+            listEl: this.aiTierStatusList,
+          },
+          data
+        );
       }
     } catch (err) {
       console.warn("Could not load AI mode setting:", err);
+    }
+    try {
+      const visionRes = await this.fetchImpl("api/settings/vision");
+      if (visionRes && visionRes.ok && typeof visionRes.json === "function") {
+        const vision = await visionRes.json();
+        const face = vision && typeof vision.face === "object" ? vision.face : {};
+        const photo = vision && typeof vision.photo === "object" ? vision.photo : {};
+        if (this.faceRecognitionStatus) {
+          const parts = [
+            `Face recognition: ${face.available ? "available" : "unavailable"}`,
+          ];
+          if (face.backend) parts.push(`backend ${face.backend}`);
+          if (face.reason) parts.push(`reason ${face.reason}`);
+          this.faceRecognitionStatus.textContent = parts.join(" · ");
+          this.faceRecognitionStatus.classList.toggle("is-error", !face.available);
+        }
+        if (this.photoRecognitionStatus) {
+          const parts = [
+            `Photo recognition: ${photo.available ? "available" : "unavailable"}`,
+          ];
+          if (photo.backend) parts.push(`backend ${photo.backend}`);
+          if (photo.fallback_reason) parts.push(`fallback ${photo.fallback_reason}`);
+          else if (photo.reason) parts.push(`reason ${photo.reason}`);
+          this.photoRecognitionStatus.textContent = parts.join(" · ");
+          this.photoRecognitionStatus.classList.toggle("is-error", !photo.available);
+        }
+      }
+    } catch (_err) {
+      // Identity status is informational telemetry; AI mode remains usable.
     }
   }
 
@@ -1811,7 +1880,8 @@ export class SettingsModal {
   }
 
   async loadAudioCameras() {
-    if (!this.audioCameraList) return;    try {
+    if (!this.audioCameraList) return;
+    try {
       const res = await this.fetchImpl("api/cameras");
       if (!res || !res.ok) {
         this.audioCameraList.textContent = "Camera list unavailable";
@@ -1824,6 +1894,8 @@ export class SettingsModal {
         this.audioCameraList.textContent = "No cameras configured";
         return;
       }
+      const triStateValue = (value) =>
+        value === true ? "true" : value === false ? "false" : "";
       cameras.forEach((cam) => {
         const card = document.createElement("div");
         card.className = "camera-notification-card";
@@ -1835,6 +1907,26 @@ export class SettingsModal {
         header.appendChild(title);
         const flags = document.createElement("div");
         flags.className = "cam-notif-flags";
+
+        const recordLabel = document.createElement("label");
+        const recordText = document.createElement("span");
+        recordText.textContent = "Record audio";
+        const recordSelect = document.createElement("select");
+        recordSelect.className = "input-control";
+        [
+          ["", "Inherit"],
+          ["true", "On"],
+          ["false", "Off"],
+        ].forEach(([value, label]) => {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = label;
+          recordSelect.appendChild(option);
+        });
+        recordSelect.value = triStateValue(cam.record_audio);
+        recordLabel.appendChild(recordText);
+        recordLabel.appendChild(recordSelect);
+
         const label = document.createElement("label");
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
@@ -1843,24 +1935,44 @@ export class SettingsModal {
         text.textContent = "Acoustic classification";
         label.appendChild(checkbox);
         label.appendChild(text);
+        flags.appendChild(recordLabel);
         flags.appendChild(label);
+
+        const capability = document.createElement("div");
+        capability.className = "cam-notif-status";
+        capability.textContent = cam.audio_capability
+          ? formatAudioCapability(cam.audio_capability)
+          : "Audio capability not probed yet";
+
         const status = document.createElement("div");
         status.className = "cam-notif-status";
+
+        const save = async (previous) => {
+          const result = await this.saveCameraAudioSetting(
+            cam,
+            checkbox.checked,
+            recordSelect.value
+          );
+          if (result && result.ok) {
+            status.textContent = "Saved";
+            status.classList.remove("is-error");
+          } else {
+            status.textContent = "Couldn't save";
+            status.classList.add("is-error");
+            checkbox.checked = previous.checkbox;
+            recordSelect.value = previous.record;
+          }
+        };
         checkbox.addEventListener("change", () => {
-          void (async () => {
-            const result = await this.saveCameraAudioSetting(cam, checkbox.checked);
-            if (result && result.ok) {
-              status.textContent = "Saved";
-              status.classList.remove("is-error");
-            } else {
-              status.textContent = "Couldn't save";
-              status.classList.add("is-error");
-              checkbox.checked = !checkbox.checked;
-            }
-          })();
+          void save({ checkbox: !checkbox.checked, record: recordSelect.value });
+        });
+        recordSelect.addEventListener("change", () => {
+          const previousRecord = triStateValue(cam.record_audio);
+          void save({ checkbox: checkbox.checked, record: previousRecord });
         });
         card.appendChild(header);
         card.appendChild(flags);
+        card.appendChild(capability);
         card.appendChild(status);
         this.audioCameraList.appendChild(card);
       });
@@ -1869,8 +1981,11 @@ export class SettingsModal {
     }
   }
 
-  async saveCameraAudioSetting(cam, enabled) {
-    const payload = buildCameraSettingsPayload({ audioClassificationEnabled: enabled });
+  async saveCameraAudioSetting(cam, enabled, recordAudio) {
+    const payload = buildCameraSettingsPayload({
+      audioClassificationEnabled: enabled,
+      recordAudio,
+    });
     return runMutation({
       label: `Save audio setting for ${cam.name || cam.id}`,
       path: `api/cameras/${encodeURIComponent(cam.id)}/settings`,
@@ -2631,6 +2746,23 @@ export class SettingsModal {
       this.cameraNotificationsContainer.innerHTML = "";
       const defaultEventTypes = ["motion", "sound", "person", "ding"];
       const eventTypes = ["motion", "sound", "person", "ding", "pet_vocalization"];
+      const allCategories = [
+        "unknown_visitor",
+        "verified_resident",
+        "security_intrusion",
+        "courier_delivery",
+        "food_delivery",
+        "known_pet",
+        "pet_elimination",
+        "animal_wildlife",
+        "vehicle",
+        "package_event",
+        "acoustic_anomaly",
+        "false_positive",
+        "abstained",
+      ];
+      const suppressedByDefault = new Set(["false_positive", "abstained"]);
+      const defaultCategories = allCategories.filter((name) => !suppressedByDefault.has(name));
       const threatLevels = [
         { value: "", label: "Global Default" },
         { value: "INFO", label: "INFO" },
@@ -2657,6 +2789,13 @@ export class SettingsModal {
         const detectionCooldownSeconds = cam.detection_cooldown_seconds;
         const detectionClipSeconds = cam.detection_clip_seconds;
         const detectionAiEnabled = cam.detection_ai_enabled !== false;
+        const selectedCategories = new Set(cam.notification_categories ?? defaultCategories);
+        const ignoredCategories = new Set(cam.ignored_categories || []);
+        const ignoreStationaryVehicles = cam.ignore_stationary_vehicles === true;
+        const inheritQuietHours = cam.quiet_hours === null || cam.quiet_hours === undefined;
+        const quietHoursTimezone = cam.quiet_hours_timezone || "";
+        const quietTimezoneWarning = cam.quiet_hours_timezone_warning || "";
+        const effectiveQuietTimezone = cam.effective_quiet_hours_timezone || "";
 
         card.innerHTML = `
           <div class="cam-notif-header">
@@ -2687,6 +2826,31 @@ export class SettingsModal {
               ${eventTypes.map((t) => `<label><input type="checkbox" class="cam-notif-type" value="${t}" ${selectedTypes.has(t) ? "checked" : ""}><span>${t === "pet_vocalization" ? "pet vocalization" : t}</span></label>`).join("")}
             </div>
           </div>
+          <div class="cam-notif-flags">
+            ${allCategories.map((name) => `<label><input type="checkbox" data-notif-category value="${name}" ${selectedCategories.has(name) ? "checked" : ""}><span>${name.replace(/_/g, " ")}</span></label>`).join("")}
+          </div>
+          <div class="cam-notif-flags">
+            ${allCategories.map((name) => `<label><input type="checkbox" data-ignored-category value="${name}" ${ignoredCategories.has(name) ? "checked" : ""}><span>ignore ${name.replace(/_/g, " ")}</span></label>`).join("")}
+          </div>
+          <div class="cam-notif-flags">
+            <label>
+              <input type="checkbox" data-cam-ignore-stationary ${ignoreStationaryVehicles ? "checked" : ""}>
+              <span>Ignore stationary vehicles</span>
+            </label>
+            <label>
+              <input type="checkbox" data-cam-quiet-inherit ${inheritQuietHours ? "checked" : ""}>
+              <span>Inherit global quiet hours</span>
+            </label>
+          </div>
+          <div class="quiet-windows" data-cam-quiet-windows></div>
+          <div class="cam-notif-flags">
+            <button class="btn btn-sm" type="button" data-cam-quiet-add>Add quiet window</button>
+            <label>
+              <span>Quiet timezone</span>
+              <input class="input-control" type="text" data-cam-quiet-timezone placeholder="America/Chicago" value="${quietHoursTimezone}">
+            </label>
+          </div>
+          <div class="cam-notif-status" data-cam-quiet-timezone-status role="status"></div>
           <div class="cam-notif-flags">
             <label>
               <input type="checkbox" class="cam-notif-pass1" ${pass1 ? "checked" : ""}>
@@ -2755,10 +2919,36 @@ export class SettingsModal {
           statusEl.classList.toggle("is-error", !ok);
         };
 
+        const quietWindowsEl = card.querySelector("[data-cam-quiet-windows]");
+        const quietInheritEl = card.querySelector("[data-cam-quiet-inherit]");
+        const quietTimezoneStatusEl = card.querySelector("[data-cam-quiet-timezone-status]");
+        renderQuietWindows(
+          quietWindowsEl,
+          inheritQuietHours ? [] : (cam.quiet_hours || [])
+        );
+        if (quietTimezoneStatusEl) {
+          quietTimezoneStatusEl.textContent = quietTimezoneWarning
+            ? quietTimezoneWarning
+            : `Active timezone: ${effectiveQuietTimezone || "host local"}`;
+        }
+        const syncQuietOverrideUi = () => {
+          const inherit = Boolean(quietInheritEl && quietInheritEl.checked);
+          if (quietWindowsEl) quietWindowsEl.hidden = inherit;
+        };
+        syncQuietOverrideUi();
+
         const saveChanges = async () => {
           const detectionIntervalValue = card.querySelector(
             '[data-detection-field="interval"]'
           ).value;
+          const inheritQuiet = Boolean(quietInheritEl && quietInheritEl.checked);
+          let quietHours;
+          try {
+            quietHours = inheritQuiet ? null : collectQuietWindows(quietWindowsEl);
+          } catch (error) {
+            setCardStatus(`Couldn't save: ${error?.message || "invalid quiet hours"}`, false);
+            return;
+          }
           const payload = buildCameraSettingsPayload({
             notificationsEnabled: card.querySelector(".cam-notif-enabled").checked,
             minThreat: card.querySelector(".cam-notif-threat").value || null,
@@ -2779,6 +2969,16 @@ export class SettingsModal {
             ).value,
             detectionClipSeconds: card.querySelector('[data-detection-field="clip"]').value,
             detectionAiEnabled: card.querySelector('[data-detection-field="ai"]').checked,
+            notificationCategories: Array.from(
+              card.querySelectorAll("[data-notif-category]:checked")
+            ).map((el) => el.value),
+            ignoredCategories: Array.from(
+              card.querySelectorAll("[data-ignored-category]:checked")
+            ).map((el) => el.value),
+            ignoreStationaryVehicles: card.querySelector("[data-cam-ignore-stationary]")
+              .checked,
+            quietHours,
+            quietHoursTimezone: card.querySelector("[data-cam-quiet-timezone]").value || null,
           });
           setCardStatus("Saving…", true);
           const result = await runMutation({
@@ -2858,6 +3058,23 @@ export class SettingsModal {
             if (statusEl) statusEl.textContent = "Sync status unavailable.";
           }
         })();
+
+        if (quietInheritEl) {
+          quietInheritEl.addEventListener("change", syncQuietOverrideUi);
+        }
+        const quietAddBtn = card.querySelector("[data-cam-quiet-add]");
+        if (quietAddBtn) {
+          quietAddBtn.addEventListener("click", () => {
+            if (quietInheritEl) quietInheritEl.checked = false;
+            syncQuietOverrideUi();
+            const row = appendQuietWindow(quietWindowsEl, {});
+            if (row) {
+              row.querySelectorAll("input, select").forEach((el) => {
+                el.addEventListener("change", saveChanges);
+              });
+            }
+          });
+        }
 
         card.querySelectorAll("input, select").forEach((el) => {
           el.addEventListener("change", saveChanges);
@@ -2969,17 +3186,31 @@ export class SettingsModal {
   }
 
   async loadPublicUrl() {
-    if (!this.publicUrlInput) return;
+    if (!this.publicUrlInput && !this.companionAppLinksToggle) return;
     try {
       const res = await this.fetchImpl("api/settings/links");
       if (!res || !res.ok) return;
       const data = await res.json();
-      this.publicUrlInput.value = data.public_url || "";
+      if (this.publicUrlInput) this.publicUrlInput.value = data.public_url || "";
       if (this.publicUrlEffective) {
         this.publicUrlEffective.style.color = "";
         this.publicUrlEffective.textContent = data.deep_link_base
           ? `${data.deep_link_base} (${this.publicUrlSourceLabel(data.deep_link_source)})`
           : "no base configured — notification links are omitted";
+      }
+      if (this.companionAppLinksToggle) {
+        this.companionAppLinksToggle.checked = data.companion_app_links !== false;
+        this.companionAppLinksToggle.disabled = data.companion_app_available === false;
+      }
+      if (this.companionAppEffective) {
+        if (data.companion_app_available === false) {
+          this.companionAppEffective.textContent =
+            "Home Assistant is not configured — Companion App links unavailable";
+        } else {
+          this.companionAppEffective.textContent = data.companion_app_links === false
+            ? "Companion App links disabled — web links only"
+            : "Companion App links enabled";
+        }
       }
     } catch (_) {
       // Keep the field usable when the endpoint is unavailable.
@@ -2995,13 +3226,17 @@ export class SettingsModal {
       }
       return;
     }
+    const payload = { public_url: value || null };
+    if (this.companionAppLinksToggle) {
+      payload.companion_app_links = Boolean(this.companionAppLinksToggle.checked);
+    }
     const result = await runMutation({
       label: "Save notification link base",
       path: "api/settings/links",
       options: {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ public_url: value || null }),
+        body: JSON.stringify(payload),
       },
       fetchImpl: this.fetchImpl,
       toastCenter: this.toastCenter,
@@ -3282,13 +3517,28 @@ export class SettingsModal {
       });
   }
 
-  _renderNotificationControls(controls) {
-    const quiet = (controls && controls.quiet_hours && controls.quiet_hours[0]) || {};
-    if (this.notificationQuietStart) this.notificationQuietStart.value = quiet.start || "";
-    if (this.notificationQuietEnd) this.notificationQuietEnd.value = quiet.end || "";
+  _renderNotificationTimezoneStatus(status) {
+    const container = this.notificationTimezoneStatus;
+    if (!container) return;
+    container.textContent = "";
+    if (!status) return;
+    const active = document.createElement("span");
+    active.textContent = `Active timezone: ${status.active_timezone || "UTC"}`;
+    container.appendChild(active);
+    if (status.warning) {
+      const warning = document.createElement("span");
+      warning.className = "timezone-warning";
+      warning.textContent = status.warning;
+      container.appendChild(warning);
+    }
+  }
+
+  _renderNotificationControls(controls, timezoneStatus = null) {
+    renderQuietWindows(this.notificationQuietWindows, (controls && controls.quiet_hours) || []);
     if (this.notificationQuietTimezone) {
       this.notificationQuietTimezone.value = (controls && controls.timezone) || "";
     }
+    this._renderNotificationTimezoneStatus(timezoneStatus);
     if (this.notificationMaxPerHour) {
       this.notificationMaxPerHour.value = Number(controls?.max_per_hour || 0);
     }
@@ -3312,7 +3562,7 @@ export class SettingsModal {
       if (!res.ok) throw new Error("Failed to load notification targets");
       const data = await res.json();
       this._notificationSnapshot = data;
-      this._renderNotificationControls(data.controls || {});
+      this._renderNotificationControls(data.controls || {}, data.timezone_status || null);
       const targets = data.targets || [];
       this._renderNotificationTargets(targets);
       const suppressed = Number(data.status?.suppressed?.total || 0);
@@ -3502,14 +3752,23 @@ export class SettingsModal {
   }
 
   async saveNotificationControls() {
-    const start = (this.notificationQuietStart?.value || "").trim();
-    const end = (this.notificationQuietEnd?.value || "").trim();
     const timezone = (this.notificationQuietTimezone?.value || "").trim();
+    let windows;
+    try {
+      windows = collectQuietWindows(this.notificationQuietWindows);
+    } catch (error) {
+      this._setNotificationText(
+        this.notificationControlsStatus,
+        error?.message || "Invalid quiet-hours window.",
+        true
+      );
+      return;
+    }
     const eventTypes = this.notificationEventTypes
       .filter((input) => input.checked)
       .map((input) => input.value);
     const payload = {
-      quiet_hours: start && end ? [{ start, end, days: [] }] : [],
+      quiet_hours: windows,
       timezone: timezone || null,
       max_per_hour: Number(this.notificationMaxPerHour?.value || 0),
       cooldown_seconds: Number(this.notificationCooldown?.value || 0),

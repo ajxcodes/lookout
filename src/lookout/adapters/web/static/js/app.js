@@ -16,6 +16,12 @@ import { TimelineScrubber } from "./components/scrubber.js";
 import { RecordingsBrowser } from "./components/recordings-browser.js";
 import { MultiCameraReview } from "./components/multi-camera-review.js";
 import { SettingsModal } from "./components/settings-modal.js";
+import { ZoneEditor } from "./components/zone-editor.js";
+import {
+  appendQuietWindow,
+  collectQuietWindows,
+  renderQuietWindows,
+} from "./utils/quiet-hours.js";
 import { ZoomController } from "./components/zoom-controller.js";
 import { CaptureController } from "./components/capture-controller.js";
 import { ToastCenter } from "./components/toast.js";
@@ -27,6 +33,7 @@ import { apiFetch, readErrorDetail } from "./utils/api.js";
 import { runMutation } from "./utils/mutation.js";
 import { ConnectionState } from "./utils/connection-state.js";
 import { buildCameraSettingsPayload } from "./utils/camera-settings.js";
+import { formatAudioCapability } from "./utils/audio-capability.js";
 import {
   eventTimeWithLocalHint,
   formatInBrowserZone,
@@ -39,6 +46,7 @@ import { liveUnavailableControlTitle } from "./utils/live-health.js";
 import { resolveAcousticPresentation } from "./utils/focus-layout.js";
 import { DialogController } from "./utils/dialog-controller.js";
 import { buildEventSource, buildSegmentSource } from "./utils/playback-source.js";
+import { deepLinkWantsReview } from "./utils/event-assignment.js";
 import {
   eventSearchFiltersFromSaved,
   filtersFromEventSearch,
@@ -231,6 +239,23 @@ class LookoutApp {
     this.csCamEnabled = document.getElementById("cs-cam-enabled");
     this.csCamMinThreat = document.getElementById("cs-cam-min-threat");
     this.csCamEventTypes = document.getElementById("cs-cam-event-types");
+    this.csCamNotificationCategories = document.getElementById(
+      "cs-cam-notification-categories"
+    );
+    this.csCamIgnoredCategories = document.getElementById("cs-cam-ignored-categories");
+    this.csCamIgnoreStationaryVehicles = document.getElementById(
+      "cs-cam-ignore-stationary-vehicles"
+    );
+    this.csCamQuietHoursInherit = document.getElementById("cs-cam-quiet-hours-inherit");
+    this.csCamQuietWindows = document.getElementById("cs-cam-quiet-windows");
+    this.csCamQuietAddWindow = document.getElementById("cs-cam-quiet-add-window");
+    this.csCamQuietTimezone = document.getElementById("cs-cam-quiet-timezone");
+    this.csCamTimezoneStatus = document.getElementById("cs-cam-timezone-status");
+    this.csCamRecordAudio = document.getElementById("cs-cam-record-audio");
+    this.csCamAudioClassification = document.getElementById("cs-cam-audio-classification");
+    this.csCamAudioCapability = document.getElementById("cs-cam-audio-capability");
+    this.csZoneEditorContainer = document.getElementById("cs-zone-editor");
+    this.zoneEditor = null;
     this.csCamNotifyPass1 = document.getElementById("cs-cam-notify-pass1");
     this.csCamNotifyPass2 = document.getElementById("cs-cam-notify-pass2");
     this.csMotionTagGroup = document.getElementById("cs-motion-tag-group");
@@ -384,6 +409,7 @@ class LookoutApp {
       onOpenCatalog: (entityId) => {
         if (this.settingsModal) this.settingsModal.openEntity(entityId);
       },
+      onEventUpdated: (updated) => this._onEventUpdated(updated),
       onEnded: () => {
         // Analysis stops; the Web Audio graph is kept for the next event.
         this.acousticVis.stop();
@@ -1724,6 +1750,18 @@ class LookoutApp {
         if (this.currentSettingsCamera) this.reauthenticateCamera(this.currentSettingsCamera);
       });
     }
+    if (this.csCamQuietAddWindow) {
+      this.csCamQuietAddWindow.addEventListener("click", () => {
+        if (this.csCamQuietHoursInherit) this.csCamQuietHoursInherit.checked = false;
+        this._syncCsQuietOverrideUi();
+        appendQuietWindow(this.csCamQuietWindows, {});
+      });
+    }
+    if (this.csCamQuietHoursInherit) {
+      this.csCamQuietHoursInherit.addEventListener("change", () => {
+        this._syncCsQuietOverrideUi();
+      });
+    }
     if (this.cameraSettingsModal) {
       this.cameraSettingsModal.addEventListener("click", (e) => {
         if (e.target === this.cameraSettingsModal) this.closeCameraSettings();
@@ -2307,10 +2345,34 @@ class LookoutApp {
     if (this.scrubber) this.scrubber.setCoverage(null);
   }
 
-  async playEvent(eventItem, { openStory = false, fromRecording = false } = {}) {
+  /** Merge an updated event into the live timeline/list state. */
+  _onEventUpdated(updated) {
+    if (!updated || !updated.id) return;
+    const index = Array.isArray(this.events)
+      ? this.events.findIndex((item) => item && item.id === updated.id)
+      : -1;
+    if (index >= 0) {
+      this.events[index] = updated;
+    }
+    if (this.currentEventItem && this.currentEventItem.id === updated.id) {
+      this.currentEventItem = updated;
+    }
+    if (this.timeline) {
+      if (typeof this.timeline.addEvent === "function") {
+        this.timeline.addEvent(updated);
+      } else if (typeof this.timeline.setEvents === "function") {
+        this.timeline.setEvents(this.events || []);
+      }
+    }
+  }
+
+  async playEvent(
+    eventItem,
+    { openStory = false, fromRecording = false, openReview = false } = {},
+  ) {
     return this._openRecordedPlayback(
       buildEventSource(eventItem, { kind: openStory ? "story" : "event" }),
-      { openStory, fromRecording },
+      { openStory, fromRecording, openReview },
     );
   }
 
@@ -2319,7 +2381,10 @@ class LookoutApp {
    * continuous-recording segments. The source descriptor decides the kind;
    * everything else (one element, one bar, one controller) is shared.
    */
-  async _openRecordedPlayback(source, { openStory = false, fromRecording = false } = {}) {
+  async _openRecordedPlayback(
+    source,
+    { openStory = false, fromRecording = false, openReview = false } = {},
+  ) {
     const item = source.mediaItem;
     if (!fromRecording && this.recordingsBrowser) {
       this.recordingsBrowser.setSelectedSegment(null);
@@ -2358,6 +2423,9 @@ class LookoutApp {
     this.playerController.setSeekable(!this.eventPlayer.isSnapshotOnly());
     if (source.kind === "story") {
       this.eventPlayer.setStoryOpen(true, { focus: true });
+    }
+    if (openReview) {
+      this.eventPlayer.openReviewPanel({ focus: "entity" });
     }
     this.eventPlayer.setMuted(this.eventMuted);
     this._applyAiDetailsVisibility();
@@ -2548,6 +2616,38 @@ class LookoutApp {
     this.fitFocusStage();
   }
 
+  _syncCsQuietOverrideUi() {
+    const inherit = Boolean(this.csCamQuietHoursInherit && this.csCamQuietHoursInherit.checked);
+    if (this.csCamQuietWindows) this.csCamQuietWindows.hidden = inherit;
+  }
+
+  async _loadCameraAudioCapability(cam) {
+    if (!this.csCamAudioCapability) return;
+    if (!cam || !cam.id) {
+      this.csCamAudioCapability.textContent = "";
+      return;
+    }
+    if (cam.audio_capability && typeof cam.audio_capability === "object") {
+      this.csCamAudioCapability.textContent = formatAudioCapability(cam.audio_capability);
+      return;
+    }
+    this.csCamAudioCapability.textContent = "Checking audio capability…";
+    try {
+      const res = await apiFetch(
+        `api/cameras/${encodeURIComponent(cam.id)}/diagnostics`
+      );
+      if (!res || !res.ok) {
+        this.csCamAudioCapability.textContent = "Audio capability unavailable";
+        return;
+      }
+      const data = await res.json();
+      const capability = data && data.audio ? data.audio.capability : null;
+      this.csCamAudioCapability.textContent = formatAudioCapability(capability);
+    } catch (_err) {
+      this.csCamAudioCapability.textContent = "Audio capability unavailable";
+    }
+  }
+
   openCameraSettings(cam) {
     this.currentSettingsCamera = cam || null;
     if (!this.cameraSettingsModal) return;
@@ -2567,8 +2667,70 @@ class LookoutApp {
           cb.checked = types.has(cb.value);
         });
       }
+      if (this.csCamNotificationCategories) {
+        const allValues = Array.from(
+          this.csCamNotificationCategories.querySelectorAll("input[type=checkbox]")
+        ).map((cb) => cb.value);
+        const selected = new Set(
+          Array.isArray(cam.notification_categories)
+            ? cam.notification_categories
+            : allValues.filter((value) => value !== "abstained" && value !== "false_positive")
+        );
+        this.csCamNotificationCategories.querySelectorAll("input[type=checkbox]").forEach((cb) => {
+          cb.checked = selected.has(cb.value);
+        });
+      }
+      if (this.csCamIgnoredCategories) {
+        const ignored = new Set(cam.ignored_categories || []);
+        this.csCamIgnoredCategories.querySelectorAll("input[type=checkbox]").forEach((cb) => {
+          cb.checked = ignored.has(cb.value);
+        });
+      }
+      if (this.csCamIgnoreStationaryVehicles) {
+        this.csCamIgnoreStationaryVehicles.checked = cam.ignore_stationary_vehicles === true;
+      }
+      const inheritQuiet = cam.quiet_hours === null || cam.quiet_hours === undefined;
+      if (this.csCamQuietHoursInherit) this.csCamQuietHoursInherit.checked = inheritQuiet;
+      renderQuietWindows(this.csCamQuietWindows, inheritQuiet ? [] : cam.quiet_hours || []);
+      this._syncCsQuietOverrideUi();
+      if (this.csCamQuietTimezone) {
+        this.csCamQuietTimezone.value = cam.quiet_hours_timezone || "";
+      }
+      if (this.csCamTimezoneStatus) {
+        this.csCamTimezoneStatus.textContent = "";
+        const warning = cam.quiet_hours_timezone_warning || "";
+        const status = document.createElement("span");
+        status.textContent = warning
+          ? warning
+          : `Active timezone: ${cam.effective_quiet_hours_timezone || "host local"}`;
+        if (warning) status.className = "timezone-warning";
+        this.csCamTimezoneStatus.appendChild(status);
+      }
       if (this.csCamNotifyPass1) this.csCamNotifyPass1.checked = cam.notify_pass1 !== false;
       if (this.csCamNotifyPass2) this.csCamNotifyPass2.checked = cam.notify_pass2 !== false;
+      const triState = (value) =>
+        value === true ? "true" : value === false ? "false" : "";
+      if (this.csCamRecordAudio) {
+        this.csCamRecordAudio.value = triState(cam.record_audio);
+      }
+      if (this.csCamAudioClassification) {
+        this.csCamAudioClassification.value = triState(
+          cam.audio_classification_enabled
+        );
+      }
+      void this._loadCameraAudioCapability(cam);
+    }
+    if (this.zoneEditor) {
+      this.zoneEditor.destroy();
+      this.zoneEditor = null;
+    }
+    if (cam && cam.id && this.csZoneEditorContainer) {
+      this.zoneEditor = new ZoneEditor(this.csZoneEditorContainer, {
+        cameraId: cam.id,
+        cameraName: cam.name || cam.id,
+        fetchImpl: apiFetch,
+      });
+      void this.zoneEditor.loadZones();
     }
     if (this.csMotionTagGroup) {
       this.csMotionTagGroup.style.display = "none";
@@ -2614,6 +2776,10 @@ class LookoutApp {
 
   _afterCameraSettingsClosed() {
     this.currentSettingsCamera = null;
+    if (this.zoneEditor) {
+      this.zoneEditor.destroy();
+      this.zoneEditor = null;
+    }
     this.cameraSettingsModal.style.display = "none";
   }
 
@@ -2719,6 +2885,25 @@ class LookoutApp {
       saveBtn.textContent = "Saving…";
     }
 
+    const inheritQuiet = Boolean(
+      this.csCamQuietHoursInherit && this.csCamQuietHoursInherit.checked
+    );
+    let quietHours;
+    try {
+      quietHours = inheritQuiet ? null : collectQuietWindows(this.csCamQuietWindows);
+    } catch (error) {
+      if (saveErrorEl) {
+        saveErrorEl.textContent =
+          (error && error.message) || "Invalid quiet-hours window.";
+        saveErrorEl.hidden = false;
+      }
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = originalLabel;
+      }
+      this._savingCameraSettings = false;
+      return;
+    }
     const payload = buildCameraSettingsPayload({
       name: this.csCamName ? this.csCamName.value : undefined,
       location: this.csCamLocation ? this.csCamLocation.value : undefined,
@@ -2732,6 +2917,29 @@ class LookoutApp {
       notifyPass1: this.csCamNotifyPass1 ? this.csCamNotifyPass1.checked : undefined,
       notifyPass2: this.csCamNotifyPass2 ? this.csCamNotifyPass2.checked : undefined,
       icon: this.csCamIcon ? this.csCamIcon.value : undefined,
+      notificationCategories: this.csCamNotificationCategories
+        ? Array.from(
+            this.csCamNotificationCategories.querySelectorAll("input[type=checkbox]")
+          )
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.value)
+        : undefined,
+      ignoredCategories: this.csCamIgnoredCategories
+        ? Array.from(this.csCamIgnoredCategories.querySelectorAll("input[type=checkbox]"))
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.value)
+        : undefined,
+      ignoreStationaryVehicles: this.csCamIgnoreStationaryVehicles
+        ? this.csCamIgnoreStationaryVehicles.checked
+        : undefined,
+      quietHours,
+      quietHoursTimezone: this.csCamQuietTimezone
+        ? this.csCamQuietTimezone.value.trim() || null
+        : undefined,
+      recordAudio: this.csCamRecordAudio ? this.csCamRecordAudio.value : undefined,
+      audioClassificationEnabled: this.csCamAudioClassification
+        ? this.csCamAudioClassification.value
+        : undefined,
     });
 
     try {
@@ -3910,6 +4118,7 @@ class LookoutApp {
     const eventId = urlParams.get("event_id") || urlParams.get("event");
     const camId = urlParams.get("camera_id") || urlParams.get("camera");
     const live = urlParams.get("live") === "true";
+    const wantsReview = deepLinkWantsReview(search);
 
     const path = window.location.pathname;
     const eventMatch = path.match(/\/events\/([^/?#]+)/);
@@ -3921,7 +4130,7 @@ class LookoutApp {
     if (targetEventId) {
       const found = this._matchEventByTarget(this.events, targetEventId, targetCamId);
       if (found) {
-        this.playEvent(found);
+        this.playEvent(found, { openReview: wantsReview });
       }
       fetch(resolveUrl(`/api/events/${encodeURIComponent(targetEventId)}`))
         .then((r) => (r.ok ? r.json() : null))
@@ -3935,7 +4144,7 @@ class LookoutApp {
             }
             this.timeline.setEvents(this.events);
             if (!found || ev.media_uri !== found.media_uri) {
-              this.playEvent(ev);
+              this.playEvent(ev, { openReview: wantsReview });
             }
           } else if (!found && targetCamId) {
             const cam = this.cameras.find((c) => c.id === targetCamId);

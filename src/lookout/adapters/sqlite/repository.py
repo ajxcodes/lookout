@@ -28,6 +28,7 @@ from lookout.domain.story_corrections import (
     StoryCorrectionCount,
     StoryCorrectionRecord,
 )
+from lookout.media_paths import media_file_size
 from lookout.ports.egress import EventRepositoryPort, StoryCorrectionPort
 from lookout.ports.ingress import ViewerApiPort
 
@@ -244,6 +245,7 @@ def _serialize_provenance(provenance_list: list[InferenceProvenance]) -> str:
                 "confidence": p.confidence,
                 "tokens_used": p.tokens_used,
                 "raw_output": p.raw_output,
+                "summary": p.summary,
                 "timestamp": p.timestamp.isoformat(),
             }
             for p in provenance_list
@@ -267,6 +269,7 @@ def _deserialize_provenance(raw_json: str) -> list[InferenceProvenance]:
                 confidence=float(p["confidence"]),
                 tokens_used=p.get("tokens_used"),
                 raw_output=p.get("raw_output"),
+                summary=p.get("summary"),
                 timestamp=ts,
             )
         )
@@ -369,17 +372,30 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
         wal_mode: bool = True,
         busy_timeout_ms: int = 5000,
         connection_manager: SqliteConnectionManager | None = None,
+        media_base_path: str | Path | None = None,
     ) -> None:
         self._manager = connection_manager or SqliteConnectionManager(
             db_path=db_path,
             wal_mode=wal_mode,
             busy_timeout_ms=busy_timeout_ms,
         )
+        self._media_base_path: Path | None = (
+            Path(media_base_path) if media_base_path is not None else None
+        )
 
     @property
     def manager(self) -> SqliteConnectionManager:
         """Return the underlying connection manager."""
         return self._manager
+
+    @property
+    def media_base_path(self) -> Path | None:
+        """Return the storage root used to resolve relative media URIs."""
+        return self._media_base_path
+
+    def set_media_base_path(self, base_path: str | Path | None) -> None:
+        """Attach or clear the storage root used to size media files."""
+        self._media_base_path = Path(base_path) if base_path is not None else None
 
     async def save(self, event: CameraEvent) -> None:
         """Persist a camera event and synchronize related media assets."""
@@ -405,6 +421,13 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
                         stored.metadata, stored.bookmarked, event.metadata, is_bm
                     )
                     event.bookmarked = is_bm
+
+            gif_uri = event.gif_url or event.metadata.get("gif_uri")
+            if isinstance(gif_uri, str) and gif_uri:
+                event.gif_url = gif_uri
+                event.metadata["gif_uri"] = gif_uri
+            else:
+                gif_uri = None
 
             cursor.execute(
                 """
@@ -457,47 +480,44 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
                 ),
             )
 
-            # Record media asset if media_uri is set
-            if event.media_uri:
-                retention_days = 30 if event.threat_level >= ThreatLevel.HIGH else 7
-                expires_at = (event.timestamp + timedelta(days=retention_days)).isoformat()
+            # Record media asset rows (clip, snapshot, gif) keyed deterministically.
+            retention_days = 30 if event.threat_level >= ThreatLevel.HIGH else 7
+            expires_at = (event.timestamp + timedelta(days=retention_days)).isoformat()
+
+            def _upsert_asset(asset_id: str, asset_type: str, uri: str) -> None:
+                size = media_file_size(uri, self._media_base_path)
                 cursor.execute(
                     """
-                    INSERT OR IGNORE INTO media_assets (
+                    INSERT INTO media_assets (
                         id, event_id, asset_type, file_path, file_size_bytes, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        event_id = excluded.event_id,
+                        asset_type = excluded.asset_type,
+                        file_path = excluded.file_path,
+                        file_size_bytes = CASE
+                            WHEN excluded.file_size_bytes > 0 THEN excluded.file_size_bytes
+                            ELSE media_assets.file_size_bytes
+                        END,
+                        expires_at = excluded.expires_at;
                     """,
                     (
-                        f"{event.id}-media",
+                        asset_id,
                         event.id,
-                        "clip",
-                        event.media_uri,
-                        0,
+                        asset_type,
+                        uri,
+                        size,
                         event.timestamp.isoformat(),
                         expires_at,
                     ),
                 )
 
-            # Record snapshot asset if snapshot_uri is set
+            if event.media_uri:
+                _upsert_asset(f"{event.id}-media", "clip", event.media_uri)
             if event.snapshot_uri:
-                retention_days = 30 if event.threat_level >= ThreatLevel.HIGH else 7
-                expires_at = (event.timestamp + timedelta(days=retention_days)).isoformat()
-                cursor.execute(
-                    """
-                    INSERT OR IGNORE INTO media_assets (
-                        id, event_id, asset_type, file_path, file_size_bytes, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        f"{event.id}-snapshot",
-                        event.id,
-                        "snapshot",
-                        event.snapshot_uri,
-                        0,
-                        event.timestamp.isoformat(),
-                        expires_at,
-                    ),
-                )
+                _upsert_asset(f"{event.id}-snapshot", "snapshot", event.snapshot_uri)
+            if gif_uri:
+                _upsert_asset(f"{event.id}-gif", "gif", gif_uri)
 
         await self._manager.execute_write(_write)
 
@@ -1072,11 +1092,20 @@ class SqliteEventRepository(EventRepositoryPort, StoryCorrectionPort, ViewerApiP
                 """,
                 (med_uri, snap_uri, json.dumps(meta), event_id),
             )
-            if med_uri:
+
+            def _update_asset(asset_type: str, uri: str) -> None:
                 cursor.execute(
-                    "UPDATE media_assets SET file_path = ? WHERE event_id = ?;",
-                    (med_uri, event_id),
+                    "UPDATE media_assets SET file_path = ?, file_size_bytes = ? "
+                    "WHERE event_id = ? AND asset_type = ?;",
+                    (uri, media_file_size(uri, self._media_base_path), event_id, asset_type),
                 )
+
+            if new_media_uri is not None:
+                _update_asset("clip", new_media_uri)
+            if new_snapshot_uri is not None:
+                _update_asset("snapshot", new_snapshot_uri)
+            if new_gif_uri is not None:
+                _update_asset("gif", new_gif_uri)
             return True
 
         return await self._manager.execute_write(_write)

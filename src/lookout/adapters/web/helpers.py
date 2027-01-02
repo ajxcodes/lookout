@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from lookout.config.schema import RING_CONTINUOUS_UNSUPPORTED_REASON, CameraConfig
+from lookout.config.schema import (
+    RING_CONTINUOUS_UNSUPPORTED_REASON,
+    CameraConfig,
+    resolve_record_audio,
+)
 from lookout.domain.frame_window import WindowPolicy
 from lookout.domain.models import ThreatLevel
 
@@ -81,6 +85,32 @@ def infer_camera_icon(name_or_location: str | None) -> str:
     return "📹"
 
 
+def _quiet_hours_card(windows: Any) -> list[dict[str, Any]] | None:
+    if windows is None:
+        return None
+    serialized: list[dict[str, Any]] = []
+    for window in windows:
+        if hasattr(window, "model_dump"):
+            serialized.append(window.model_dump(mode="json"))
+        elif isinstance(window, dict):
+            serialized.append(
+                {
+                    "start": window.get("start"),
+                    "end": window.get("end"),
+                    "days": list(window.get("days") or []),
+                }
+            )
+        else:
+            serialized.append(
+                {
+                    "start": getattr(window, "start", None),
+                    "end": getattr(window, "end", None),
+                    "days": list(getattr(window, "days", None) or []),
+                }
+            )
+    return serialized
+
+
 def build_camera_card_data(
     cam: CameraConfig,
     event_count: int = 0,
@@ -88,6 +118,9 @@ def build_camera_card_data(
     auth_required: bool = False,
     buffer_frames: int | None = None,
     continuous_enabled: bool = False,
+    timezone_status: dict[str, Any] | None = None,
+    record_audio_effective: bool | None = None,
+    audio_capability: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate structured camera card metadata with provider and stream badges."""
     provider_candidate = cam.provider or cam.native_provider or cam.camera_type
@@ -144,6 +177,21 @@ def build_camera_card_data(
     )
     record_duration = float(getattr(cam, "record_duration", 10.0) or 10.0)
     buffer_available = bool(buffer_frames)
+    notification_categories = getattr(cam, "notification_categories", None)
+    camera_quiet_timezone = getattr(cam, "quiet_hours_timezone", None)
+    active_timezone = (
+        (timezone_status or {}).get("active_timezone")
+        if isinstance(timezone_status, dict)
+        else None
+    )
+    effective_quiet_timezone = camera_quiet_timezone or active_timezone
+    quiet_timezone_warning = (
+        None
+        if camera_quiet_timezone
+        else (timezone_status or {}).get("warning")
+        if isinstance(timezone_status, dict)
+        else None
+    )
 
     card: dict[str, Any] = {
         "id": cam.id,
@@ -167,6 +215,13 @@ def build_camera_card_data(
         "detection_clip_seconds": getattr(cam, "detection_clip_seconds", None),
         "detection_ai_enabled": getattr(cam, "detection_ai_enabled", True),
         "audio_classification_enabled": getattr(cam, "audio_classification_enabled", None),
+        "record_audio": getattr(cam, "record_audio", None),
+        "record_audio_effective": (
+            record_audio_effective
+            if record_audio_effective is not None
+            else resolve_record_audio(cam)
+        ),
+        "audio_capability": audio_capability,
         "record_duration": record_duration,
         "buffer_available": buffer_available,
         "capture_mode": "instant" if buffer_available else "on_demand",
@@ -193,6 +248,15 @@ def build_camera_card_data(
         ),
         "notify_pass1": getattr(cam, "notify_pass1", True),
         "notify_pass2": getattr(cam, "notify_pass2", True),
+        "notification_categories": list(notification_categories)
+        if notification_categories is not None
+        else None,
+        "ignored_categories": list(getattr(cam, "ignored_categories", None) or []),
+        "ignore_stationary_vehicles": bool(getattr(cam, "ignore_stationary_vehicles", False)),
+        "quiet_hours": _quiet_hours_card(getattr(cam, "quiet_hours", None)),
+        "quiet_hours_timezone": camera_quiet_timezone,
+        "effective_quiet_hours_timezone": effective_quiet_timezone,
+        "quiet_hours_timezone_warning": quiet_timezone_warning,
         "ha_enabled": getattr(cam, "ha_enabled", True),
         "ha_entity_name": getattr(cam, "ha_entity_name", None),
         "ha_unique_id": getattr(cam, "ha_unique_id", None),

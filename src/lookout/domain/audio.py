@@ -36,6 +36,40 @@ AUDIO_PARTIAL = AudioSpanStatus.PARTIAL.value
 AUDIO_UNAVAILABLE = AudioSpanStatus.UNAVAILABLE.value
 AUDIO_DISABLED = AudioSpanStatus.DISABLED.value
 
+AUDIO_UNAVAILABLE_EXPLANATIONS: dict[str, str] = {
+    "no_audio_track": (
+        "No audio track was found in the media (no_audio_track). Ring clips recorded "
+        "without an audio stream cannot be classified as audio_unavailable; check the "
+        "camera/device audio setting or record_audio toggle."
+    ),
+    "record_audio_disabled": "Audio recording is disabled for this camera (record_audio_disabled).",
+    "audio_disabled": "Audio classification is disabled for this camera (audio_disabled).",
+    "audio_classifier_disabled": (
+        "The acoustic classifier is disabled (audio_classifier_disabled)."
+    ),
+    "media_unavailable": (
+        "The event's media file is unavailable, so its audio could not be analyzed "
+        "(media_unavailable)."
+    ),
+    "media_unprobeable": (
+        "ffprobe could not read an audio stream from this media (media_unprobeable)."
+    ),
+    "buffer_audio_unavailable": (
+        "The buffered audio for this event is unavailable (buffer_audio_unavailable)."
+    ),
+    "no_media": "No recorded clip or segment is available to probe yet.",
+}
+
+
+def explain_audio_unavailable(reason: Any) -> str | None:
+    """Return the operator-facing explanation for one audio-unavailable reason."""
+    if not isinstance(reason, str):
+        return None
+    key = reason.strip()
+    if not key:
+        return None
+    return AUDIO_UNAVAILABLE_EXPLANATIONS.get(key)
+
 
 @dataclass(frozen=True)
 class MediaAudioSample:
@@ -328,10 +362,12 @@ __all__ = [
     "AUDIO_DISABLED",
     "AUDIO_PARTIAL",
     "AUDIO_UNAVAILABLE",
+    "AUDIO_UNAVAILABLE_EXPLANATIONS",
     "AudioAnalysisSpan",
     "AudioSpanStatus",
     "MediaAudioSample",
     "decode_pcm_wav",
+    "explain_audio_unavailable",
     "media_bounds_from_metadata",
     "resolve_audio_span",
     "time_window_from_payload",

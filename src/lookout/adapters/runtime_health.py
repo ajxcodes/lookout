@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from lookout import __version__
-from lookout.adapters.native_stream_manager import redact_error, rtsp_diagnostics
+from lookout.adapters.native_stream_manager import (
+    consumer_diagnostics,
+    redact_error,
+    rtsp_diagnostics,
+)
 from lookout.config.compat import CONFIG_LOAD_FAILED_REASON
 from lookout.config.schema import RuntimeHealthConfig
 from lookout.domain.local_detection import uses_cloud_events
@@ -279,15 +283,28 @@ class RuntimeHealthProbe:
 
     def _shallow_with_notifications(self) -> dict[str, Any]:
         payload = self._shallow()
-        snapshot = self._notification_status()
-        if snapshot is None:
-            return payload
-        checks = payload.setdefault("checks", {})
-        checks["notifications"] = snapshot
         reasons = list(payload.get("reasons") or [])
-        for reason in snapshot.get("reasons") or []:
-            if reason not in reasons:
-                reasons.append(reason)
+        snapshot = self._notification_status()
+        if snapshot is not None:
+            checks = payload.setdefault("checks", {})
+            checks["notifications"] = snapshot
+            for reason in snapshot.get("reasons") or []:
+                if reason not in reasons:
+                    reasons.append(reason)
+        ai_health = self._ai_health() if getattr(self.state, "config", None) is not None else None
+        if isinstance(ai_health, dict):
+            checks = payload.setdefault("checks", {})
+            checks["ai"] = ai_health
+            if ai_health.get("degraded") is True and REASON_AI_CASCADE_DEGRADED not in reasons:
+                reasons.append(REASON_AI_CASCADE_DEGRADED)
+        face_health = self._face_health()
+        if isinstance(face_health, dict):
+            checks = payload.setdefault("checks", {})
+            checks["face_recognition"] = face_health
+        photo_health = self._photo_health()
+        if isinstance(photo_health, dict):
+            checks = payload.setdefault("checks", {})
+            checks["photo_recognition"] = photo_health
         if reasons:
             payload["reasons"] = reasons
             if payload.get("status") == "ok":
@@ -315,7 +332,68 @@ class RuntimeHealthProbe:
             return None
         return snapshot if isinstance(snapshot, dict) else None
 
-    def _audio_health(self) -> dict[str, Any] | None:
+    async def _audio_capabilities(self, cameras: list[Any]) -> dict[str, Any]:
+        """Collect cached per-camera audio capabilities without network probes."""
+        detector = getattr(self.state, "audio_capability_detector", None)
+        detect = getattr(detector, "detect", None)
+        if not callable(detect):
+            return {}
+        config = getattr(self.state, "config", None)
+        storage = getattr(config, "storage", None) if config is not None else None
+        storage_base = (
+            getattr(storage, "base_path", None)
+            if storage is not None
+            else getattr(self.state, "media_dir", None)
+        ) or getattr(self.state, "media_dir", None)
+        recorder_entries: dict[str, Any] = {}
+        recorder = getattr(self.state, "continuous_recorder", None)
+        if recorder is not None:
+            status_fn = getattr(recorder, "status", None)
+            if callable(status_fn):
+                try:
+                    recorder_status = status_fn()
+                    if inspect.isawaitable(recorder_status):
+                        recorder_status = await recorder_status
+                    if isinstance(recorder_status, dict):
+                        recorder_entries = recorder_status
+                except Exception:  # noqa: BLE001 - best-effort recorder lookup
+                    recorder_entries = {}
+
+        capabilities: dict[str, Any] = {}
+        for camera in cameras:
+            camera_id = str(getattr(camera, "id", camera))
+            entry = recorder_entries.get(camera_id)
+            candidates: list[tuple[str, str]] = []
+            if storage_base is not None and str(storage_base).strip():
+                events_dir = Path(storage_base) / "events"
+                try:
+                    matches = [
+                        path for path in events_dir.glob(f"{camera_id}_*.mp4") if path.is_file()
+                    ]
+                    if matches:
+                        newest = max(matches, key=lambda path: path.stat().st_mtime)
+                        candidates.append(("clip", str(newest)))
+                except OSError:
+                    pass
+            if isinstance(entry, dict):
+                segment = entry.get("last_segment_path")
+                if isinstance(segment, str) and segment.strip():
+                    try:
+                        if Path(segment).is_file():
+                            candidates.append(("segment", segment))
+                    except OSError:
+                        pass
+            try:
+                result = await asyncio.to_thread(detect, camera_id, candidates)
+            except Exception:  # noqa: BLE001 - capability probes are best effort
+                continue
+            if isinstance(result, dict):
+                entry_payload = dict(result)
+                entry_payload.pop("cached", None)
+                capabilities[camera_id] = entry_payload
+        return capabilities
+
+    def _audio_health(self, capabilities: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Return the acoustic classifier capability; never raise into ``/health``.
 
         Duck-typed on the optional ``status()`` method so a mock/stub classifier
@@ -324,13 +402,37 @@ class RuntimeHealthProbe:
         classifier = getattr(self.state, "audio_classifier", None)
         status_fn = getattr(classifier, "status", None)
         if not callable(status_fn):
-            return None
+            if not capabilities:
+                return None
+            return {
+                "ok": True,
+                "enabled": None,
+                "available": None,
+                "reason": None,
+                "model_path": None,
+                "class_map_path": None,
+                "class_count": None,
+                "last_validation": None,
+                "capabilities": {str(k): dict(v) for k, v in capabilities.items()},
+            }
         try:
             snapshot = status_fn()
         except Exception:  # noqa: BLE001 - health telemetry is best effort
             return None
         if not isinstance(snapshot, dict):
-            return None
+            if not capabilities:
+                return None
+            return {
+                "ok": True,
+                "enabled": None,
+                "available": None,
+                "reason": None,
+                "model_path": None,
+                "class_map_path": None,
+                "class_count": None,
+                "last_validation": None,
+                "capabilities": {str(k): dict(v) for k, v in capabilities.items()},
+            }
         enabled = bool(snapshot.get("enabled", True))
         available = bool(snapshot.get("available", False))
         validation = getattr(self.state, "audio_validation", None)
@@ -341,7 +443,7 @@ class RuntimeHealthProbe:
                 "valid": validation.get("valid"),
                 "reason": validation.get("reason"),
             }
-        return {
+        payload: dict[str, Any] = {
             "ok": bool(available or not enabled),
             "enabled": enabled,
             "available": available,
@@ -350,6 +452,71 @@ class RuntimeHealthProbe:
             "class_map_path": snapshot.get("class_map_path"),
             "class_count": snapshot.get("class_count"),
             "last_validation": last_validation,
+        }
+        if capabilities:
+            payload["capabilities"] = {str(k): dict(v) for k, v in capabilities.items()}
+        return payload
+
+    def _face_health(self) -> dict[str, Any] | None:
+        """Return face-recognition status; never raise into ``/health``."""
+        if getattr(self.state, "config", None) is None:
+            return None
+        adapter = getattr(self.state, "face_recognition", None)
+        status_fn = getattr(adapter, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            snapshot = status_fn()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        enabled = bool(snapshot.get("enabled", True))
+        available = bool(snapshot.get("available", False))
+        return {
+            "ok": bool(available or not enabled),
+            "enabled": enabled,
+            "available": available,
+            "backend": snapshot.get("backend"),
+            "reason": snapshot.get("reason"),
+            "model_name": snapshot.get("model_name"),
+            "detector_model_path": snapshot.get("detector_model_path"),
+            "embedding_model_path": snapshot.get("embedding_model_path"),
+            "detector_available": snapshot.get("detector_available"),
+            "embedding_available": snapshot.get("embedding_available"),
+            "detector_reason": snapshot.get("detector_reason"),
+            "embedding_reason": snapshot.get("embedding_reason"),
+            "execution_provider": snapshot.get("execution_provider"),
+            "gallery_embeddings": snapshot.get("gallery_embeddings"),
+        }
+
+    def _photo_health(self) -> dict[str, Any] | None:
+        """Return photo-recognition backend status; never raise into ``/health``."""
+        if getattr(self.state, "config", None) is None:
+            return None
+        adapter = getattr(self.state, "photo_matcher", None)
+        status_fn = getattr(adapter, "status", None)
+        if not callable(status_fn):
+            return None
+        try:
+            snapshot = status_fn()
+        except Exception:  # noqa: BLE001 - health telemetry is best effort
+            return None
+        if not isinstance(snapshot, dict):
+            return None
+        enabled = bool(snapshot.get("enabled", True))
+        available = bool(snapshot.get("available", False))
+        return {
+            "ok": bool(available or not enabled),
+            "enabled": enabled,
+            "available": available,
+            "backend": snapshot.get("backend"),
+            "reason": snapshot.get("reason"),
+            "onnx_available": snapshot.get("onnx_available"),
+            "fallback_reason": snapshot.get("fallback_reason"),
+            "model_path": snapshot.get("model_path"),
+            "similarity_threshold": snapshot.get("similarity_threshold"),
+            "execution_provider": snapshot.get("execution_provider"),
         }
 
     def _native_required(self, cameras: list[Any]) -> bool:
@@ -620,6 +787,11 @@ class RuntimeHealthProbe:
                 "sampling_status": local.get("sampling_status"),
                 "sampling_status_detail": local.get("sampling_status_detail"),
                 "record_audio": entry.get("record_audio"),
+                "restart_count": int(entry.get("restart_count") or 0),
+                "backoff_seconds": entry.get("backoff_seconds"),
+                "next_retry_at": entry.get("next_retry_at"),
+                "last_recovery_at": entry.get("last_recovery_at"),
+                "circuit_state": entry.get("circuit_state") or "closed",
             }
             total_bytes += buffer_bytes
             total_candidates += candidates
@@ -905,7 +1077,10 @@ class RuntimeHealthProbe:
         ai_health = self._ai_health()
         if isinstance(ai_health, dict) and ai_health.get("degraded") is True:
             reasons.append(REASON_AI_CASCADE_DEGRADED)
-        audio_health = self._audio_health()
+        audio_capabilities = await self._audio_capabilities(cameras)
+        audio_health = self._audio_health(audio_capabilities)
+        face_health = self._face_health()
+        photo_health = self._photo_health()
         storage_health = await self._storage_health(getattr(self.state, "storage_service", None))
         if isinstance(storage_health, dict):
             for camera_id in storage_health.get("over_quota_cameras") or []:
@@ -996,11 +1171,18 @@ class RuntimeHealthProbe:
         if notification_status is not None:
             payload["checks"]["notifications"] = notification_status
         if manager is not None:
-            payload["checks"]["stream_manager"] = rtsp_diagnostics(manager)
+            payload["checks"]["stream_manager"] = {
+                **rtsp_diagnostics(manager),
+                **consumer_diagnostics(manager),
+            }
         if isinstance(ai_health, dict):
             payload["checks"]["ai"] = ai_health
         if isinstance(audio_health, dict):
             payload["checks"]["audio"] = audio_health
+        if isinstance(face_health, dict):
+            payload["checks"]["face_recognition"] = face_health
+        if isinstance(photo_health, dict):
+            payload["checks"]["photo_recognition"] = photo_health
         if isinstance(storage_health, dict):
             payload["checks"]["storage"] = storage_health
         return payload

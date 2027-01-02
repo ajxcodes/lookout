@@ -14,7 +14,14 @@ from typing import Any, Protocol, cast, runtime_checkable
 from lookout.config.schema import LightMLConfig, PolygonZoneConfig
 from lookout.domain.identity import EntityIdentityEvidence
 from lookout.domain.models import BoundingBox
+from lookout.domain.notification_filters import category_tokens_for_label
+from lookout.domain.object_labels import YOLO_LABEL_BY_CLASS_ID
 from lookout.domain.story import FrameObservation, TimedFrame
+from lookout.domain.zones import (
+    box_matches_zone,
+    point_in_polygon,
+    zone_ignores_category,
+)
 from lookout.model_paths import resolve_model_path as resolve_model_path
 
 logger = logging.getLogger(__name__)
@@ -23,16 +30,8 @@ logger = logging.getLogger(__name__)
 YOLO_NUM_CLASSES = 80
 YOLO_CHANNELS = 4 + YOLO_NUM_CLASSES  # 84
 
-YOLO_EVENT_LABELS: dict[int, str] = {
-    0: "person",
-    1: "vehicle",  # bicycle
-    2: "vehicle",  # car
-    3: "vehicle",  # motorcycle
-    5: "vehicle",  # bus
-    7: "vehicle",  # truck
-    15: "cat",
-    16: "dog",
-}
+# Kept as a module-level alias for compatibility; all COCO classes survive.
+YOLO_EVENT_LABELS: dict[int, str] = YOLO_LABEL_BY_CLASS_ID
 
 _ORT_PROVIDER_NAMES = {
     "cpu": "CPUExecutionProvider",
@@ -315,6 +314,83 @@ def postprocess_yolo_output(
         )
 
     return merge_nms_boxes(candidates, iou_threshold=iou_threshold, max_entities=max_entities)
+
+
+def _frame_diff_mask(
+    previous_frame: bytes | None,
+    current_frame: bytes,
+    *,
+    grid_size: int = 32,
+    delta: int = 18,
+) -> list[bool] | None:
+    """Return changed-cell flags over a low-res grayscale frame difference."""
+    if not previous_frame or not current_frame:
+        return None
+    grid = max(1, int(grid_size))
+    try:
+        from PIL import Image, ImageChops
+
+        with Image.open(BytesIO(previous_frame)) as previous_image:
+            previous = previous_image.convert("L").resize((grid, grid), Image.Resampling.BILINEAR)
+        with Image.open(BytesIO(current_frame)) as current_image:
+            current = current_image.convert("L").resize((grid, grid), Image.Resampling.BILINEAR)
+        difference = ImageChops.difference(previous, current)
+    except Exception:  # noqa: BLE001 - undecodable synthetic frames have no motion mask
+        return None
+    pixels = difference.tobytes()
+    threshold = max(0, int(delta))
+    return [int(value) > threshold for value in pixels]
+
+
+def _motion_overlap_from_mask(
+    mask: Sequence[bool] | None,
+    box: BoundingBox,
+    grid_size: int = 32,
+) -> float | None:
+    """Return changed-cell fraction inside ``box`` from a per-frame motion mask."""
+    if mask is None:
+        return None
+    grid = max(1, int(grid_size))
+    x_min = max(0, min(grid - 1, int(math.floor(float(box.x_min) * grid))))
+    y_min = max(0, min(grid - 1, int(math.floor(float(box.y_min) * grid))))
+    x_max = max(x_min + 1, min(grid, int(math.ceil(float(box.x_max) * grid))))
+    y_max = max(y_min + 1, min(grid, int(math.ceil(float(box.y_max) * grid))))
+    total = 0
+    changed = 0
+    for y in range(y_min, y_max):
+        row_offset = y * grid
+        for x in range(x_min, x_max):
+            total += 1
+            index = row_offset + x
+            if index < len(mask) and mask[index]:
+                changed += 1
+    if total <= 0:
+        return 0.0
+    return changed / total
+
+
+def motion_overlap_for_box(
+    previous_frame: bytes | None,
+    current_frame: bytes,
+    box: BoundingBox,
+    *,
+    grid_size: int = 32,
+    delta: int = 18,
+) -> float | None:
+    """Return the changed-cell fraction inside ``box`` between two frames.
+
+    Decodes both frames to a 32x32 grayscale grid, computes the absolute PIL
+    frame difference, and returns the fraction of cells inside the normalized
+    bbox whose difference exceeds ``delta`` (``0.0..1.0``). Returns ``None``
+    when either frame is missing or undecodable.
+    """
+    mask = _frame_diff_mask(
+        previous_frame,
+        current_frame,
+        grid_size=grid_size,
+        delta=delta,
+    )
+    return _motion_overlap_from_mask(mask, box, grid_size=grid_size)
 
 
 def _select_ort_providers(execution_provider: str, ort: Any) -> list[str]:
@@ -748,11 +824,23 @@ class LightMLObjectDetector:
                 )
             )
 
-        # Vehicle / Car
-        if any(cue in payload_lower for cue in (b"car", b"vehicle")):
+        # Vehicle / Car / Truck / Bus / Motorcycle / Bicycle
+        vehicle_label: str | None = None
+        for cue, label in (
+            (b"truck", "truck"),
+            (b"motorcycle", "motorcycle"),
+            (b"bicycle", "bicycle"),
+            (b"bus", "bus"),
+            (b"car", "car"),
+            (b"vehicle", "vehicle"),
+        ):
+            if cue in payload_lower:
+                vehicle_label = label
+                break
+        if vehicle_label is not None:
             boxes.append(
                 BoundingBox(
-                    label="vehicle",
+                    label=vehicle_label,
                     confidence=min(0.99, 0.92 + conf_boost),
                     x_min=0.45 + x_offset,
                     y_min=0.3,
@@ -763,9 +851,15 @@ class LightMLObjectDetector:
 
         # Pet / Dog / Cat
         if any(cue in payload_lower for cue in (b"dog", b"pet", b"cat")):
+            if b"cat" in payload_lower and b"dog" not in payload_lower:
+                pet_label = "cat"
+            elif b"dog" in payload_lower:
+                pet_label = "dog"
+            else:
+                pet_label = "pet"
             boxes.append(
                 BoundingBox(
-                    label="dog",
+                    label=pet_label,
                     confidence=min(0.99, 0.87 + conf_boost),
                     x_min=0.2 + x_offset,
                     y_min=0.45,
@@ -774,11 +868,36 @@ class LightMLObjectDetector:
                 )
             )
 
-        # Package
-        if b"package" in payload_lower or b"box" in payload_lower or b"delivery" in payload_lower:
+        # Bird / generic animal
+        if b"bird" in payload_lower or b"animal" in payload_lower:
             boxes.append(
                 BoundingBox(
-                    label="package",
+                    label="bird" if b"bird" in payload_lower else "animal",
+                    confidence=min(0.99, 0.85 + conf_boost),
+                    x_min=0.15 + x_offset,
+                    y_min=0.1,
+                    x_max=0.35 + x_offset,
+                    y_max=0.35,
+                )
+            )
+
+        # Package / Backpack / Suitcase
+        if (
+            b"backpack" in payload_lower
+            or b"suitcase" in payload_lower
+            or b"package" in payload_lower
+            or b"box" in payload_lower
+            or b"delivery" in payload_lower
+        ):
+            if b"backpack" in payload_lower:
+                package_label = "backpack"
+            elif b"suitcase" in payload_lower:
+                package_label = "suitcase"
+            else:
+                package_label = "package"
+            boxes.append(
+                BoundingBox(
+                    label=package_label,
                     confidence=min(0.99, 0.85 + conf_boost),
                     x_min=0.6,
                     y_min=0.7,
@@ -832,8 +951,21 @@ class LightMLObjectDetector:
                 sustained_elimination=False,
                 backend="unavailable",
                 unavailable_reason="no_frames",
-                telemetry={"frames_analyzed": 0, "backend": "unavailable", "frames": 0},
+                telemetry={
+                    "frames_analyzed": 0,
+                    "backend": "unavailable",
+                    "frames": 0,
+                    "tiling_applied": False,
+                    "tiled_frames": 0,
+                },
             )
+
+        # Tiling is bounded to single-frame (Pass 1 / one-frame fallback) analysis.
+        # Multi-frame Pass 2 clips always run one single-pass inference per frame.
+        requested_tile = (
+            self._tile_inference_default if tile_inference is None else bool(tile_inference)
+        )
+        allow_tile = requested_tile and len(frames) == 1
 
         classifier = pet_classifier or self.pet_classifier
         z_evaluator = zone_evaluator or self.zone_evaluator
@@ -848,12 +980,13 @@ class LightMLObjectDetector:
         analyzed = 0
         consecutive_elimination = 0
         max_consecutive_elimination = 0
+        previous_frame: bytes | None = None
 
         for index, frame in enumerate(frames):
             outcome = self.detect_outcome(
                 frame.data,
                 confidence_threshold=confidence_threshold,
-                tile_inference=tile_inference,
+                tile_inference=allow_tile,
             )
             if outcome.backend == "unavailable":
                 unavailable_reason = outcome.unavailable_reason
@@ -861,6 +994,7 @@ class LightMLObjectDetector:
             backend = outcome.backend
             provider = self._active_provider_label()
             analyzed += 1
+            motion_mask = _frame_diff_mask(previous_frame, frame.data)
             boxes = list(outcome.boxes)
             if matcher is not None and boxes:
                 frame_evidence = (
@@ -881,6 +1015,10 @@ class LightMLObjectDetector:
                 except Exception:  # noqa: BLE001 - matcher names are best effort
                     logger.debug("Entity matcher failed for timed story frame", exc_info=True)
                     boxes = list(outcome.boxes)
+            if z_evaluator is not None:
+                boxes = [
+                    box for box in boxes if not z_evaluator.is_excluded(box, camera_id=camera_id)
+                ]
             frame_elimination = False
             for box in boxes:
                 label = str(box.label)
@@ -923,6 +1061,7 @@ class LightMLObjectDetector:
                         ),
                         zone_id=zone_id,
                         posture=posture,
+                        motion_overlap=_motion_overlap_from_mask(motion_mask, box),
                     )
                 )
                 if entity not in tracked_entities:
@@ -934,6 +1073,7 @@ class LightMLObjectDetector:
                 )
             else:
                 consecutive_elimination = 0
+            previous_frame = frame.data
 
         if analyzed == 0:
             return ClipAnalysisResult(
@@ -950,6 +1090,8 @@ class LightMLObjectDetector:
                     "model_path": self.model_path,
                     "frames": len(frames),
                     "observations": 0,
+                    "tiling_applied": allow_tile,
+                    "tiled_frames": 1 if allow_tile else 0,
                 },
             )
 
@@ -962,6 +1104,8 @@ class LightMLObjectDetector:
             "observations": len(observations),
             "min_consecutive_frames": self.posture_min_frames,
             "max_consecutive_elimination_frames": max_consecutive_elimination,
+            "tiling_applied": allow_tile,
+            "tiled_frames": 1 if allow_tile else 0,
         }
         return ClipAnalysisResult(
             frames_analyzed=analyzed,
@@ -1026,6 +1170,10 @@ class LightMLObjectDetector:
 
         for frame in frames:
             boxes, _ = self.detect_objects(frame)
+            if z_evaluator is not None:
+                boxes = [
+                    box for box in boxes if not z_evaluator.is_excluded(box, camera_id=camera_id)
+                ]
             frame_conf = max((b.confidence for b in boxes), default=0.0)
             if frame_conf > best_confidence or best_frame_bytes is None:
                 best_confidence = frame_conf
@@ -1262,48 +1410,53 @@ class SpatialZoneEvaluator:
     def __init__(self, zones: list[PolygonZoneConfig] | None = None) -> None:
         self.zones = zones or []
 
+    def _zones_for_camera(self, camera_id: str | None) -> list[PolygonZoneConfig]:
+        return [
+            zone
+            for zone in self.zones
+            if not (
+                camera_id is not None
+                and getattr(zone, "camera_id", None) is not None
+                and zone.camera_id != camera_id
+            )
+        ]
+
     def resolve_zone(
         self,
         box: BoundingBox,
         camera_id: str | None = None,
     ) -> PolygonZoneConfig | None:
-        """Resolve which spatial zone contains the object's ground contact point."""
-        # Calculate ground contact point: bottom-center of bounding box
-        px = (box.x_min + box.x_max) / 2.0
-        py = box.y_max
-
-        for zone in self.zones:
-            if camera_id is not None and zone.camera_id is not None and zone.camera_id != camera_id:
+        """Resolve the first matching include zone for the box."""
+        for zone in self._zones_for_camera(camera_id):
+            if str(getattr(zone, "mode", "include") or "include").lower() == "exclude":
                 continue
-
-            if self._point_in_polygon(px, py, zone.polygon):
+            if box_matches_zone(box, zone):
                 return zone
-
-            # Also fallback test centroid in case zone covers upper body
-            cx = (box.x_min + box.x_max) / 2.0
-            cy = (box.y_min + box.y_max) / 2.0
-            if self._point_in_polygon(cx, cy, zone.polygon):
-                return zone
-
         return None
+
+    def is_excluded(
+        self,
+        box: BoundingBox,
+        camera_id: str | None = None,
+        category: str | None = None,
+    ) -> bool:
+        """Return True when a box falls in a zone that ignores its category."""
+        tokens = (
+            category_tokens_for_label(category)
+            if category is not None
+            else category_tokens_for_label(box.label)
+        )
+        for zone in self._zones_for_camera(camera_id):
+            if not box_matches_zone(box, zone):
+                continue
+            if zone_ignores_category(zone, tokens):
+                return True
+        return False
 
     @staticmethod
     def _point_in_polygon(x: float, y: float, polygon: list[tuple[float, float]]) -> bool:
         """Ray-casting algorithm to test point inside 2D polygon."""
-        n = len(polygon)
-        if n < 3:
-            return False
-        inside = False
-        p1x, p1y = polygon[0]
-        for i in range(1, n + 1):
-            p2x, p2y = polygon[i % n]
-            if min(p1y, p2y) < y <= max(p1y, p2y) and x <= max(p1x, p2x):
-                if p1y != p2y:
-                    xinters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
-                if p1x == p2x or x <= xinters:
-                    inside = not inside
-            p1x, p1y = p2x, p2y
-        return inside
+        return point_in_polygon(x, y, polygon)
 
 
 def analyze_clip_frames(

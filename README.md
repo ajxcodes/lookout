@@ -256,8 +256,15 @@ free port from the reserved `19554-19574` range. `api/native/status` and
 `rtsp_port_source`, `rtsp_bound`, `rtsp_port_conflict` and a redacted
 `last_bind_error`. A failed bind reports the `rtsp_port_in_use` health reason
 and the recorder reports `failure_reason: rtsp_port_conflict` instead of a
-generic 404; a verified fallback reports `rtsp_port_fallback` (degraded). Stop
-the legacy bridge or pin `go2rtc.native_rtsp_port` to a free port to resolve it.
+generic 404; a verified fallback reports `rtsp_port_fallback` (degraded).
+While on a fallback port, the manager re-probes the preferred port in the
+background with bounded exponential backoff (capped at 300 s) and, once it is
+free, performs one single-flight restart to rebind. After a successful rebind
+`rtsp_port_source` is `configured`, `rtsp_port_conflict` is false and the
+`rtsp_port_fallback` reason clears without a container restart. A persistent
+conflict stays truthfully reported as fallback and never claims the configured
+port is bound; stop the legacy bridge or pin `go2rtc.native_rtsp_port` to a free
+port to resolve it.
 
 Sidecars remain supported as an optional fallback for deployments that already run them. Use
 `docker-compose.sidecar.yml` to link Lookout with external stream ingestors:
@@ -332,14 +339,21 @@ storage:
 
 cascade:
   tiers:
+    - "local_edge"
     - "ollama"
     - "opencode_go"
     - "gemini"
     - "opencode_free"
-    - "local_edge"
     - "offline"
   total_timeout_seconds: 25.0
   fallback_category: "abstained"
+
+ollama:
+  # Blank host skips Ollama as not_configured; set a LAN URL to opt in.
+  host: ""
+  model: "moondream"
+  timeout_seconds: 5.0
+  enabled: true
 
 light_ml:
   enabled: true
@@ -367,11 +381,14 @@ cameras:
     tier: "standard"
 ```
 
-The cascade's `local_edge` tier runs a YOLOv8 ONNX model in-process, so it needs no
-cloud account or network access. Provision `models/yolov8n.onnx` (or point
-`light_ml.model_path` at a mounted file such as `/data/models/yolov8n.onnx`); when the
-model or the `ml` runtime extra is missing, the tier abstains with a stable reason
-instead of guessing `false_positive`.
+The cascade's `local_edge` tier is the default primary tier and runs a YOLOv8 ONNX
+model in-process, so it needs no cloud account or network access. Provision
+`models/yolov8n.onnx` (or point `light_ml.model_path` at a mounted file such as
+`/data/models/yolov8n.onnx`); when the model or the `ml` runtime extra is missing, the
+tier abstains with a stable reason instead of guessing `false_positive`. Remote VLM
+tiers (`ollama`, `opencode_go`, `gemini`, `opencode_free`) escalate only when
+explicitly configured and enabled: a blank `ollama.host` or missing/blank cloud
+`api_key` marks the tier `not_configured` and skips it with no HTTP calls.
 
 ### Acoustic classification (barking, glass break, alarms, sirens)
 
@@ -513,6 +530,13 @@ continuous_recording:
   window_quiet_seconds: 5.0
   window_max_samples: 12
   local_detection_enabled: false
+  # Auto-recovery for supervised stream recordings (Ring stays unsupported)
+  restart_backoff_min_seconds: 1.0      # minimum jittered backoff delay
+  restart_backoff_max_seconds: 120.0    # maximum jittered backoff delay
+  restart_jitter_fraction: 0.2          # +/- fraction applied around base delay
+  restart_circuit_failure_threshold: 5  # rapid failures before breaker opens
+  restart_circuit_probe_seconds: 60.0   # probe interval while breaker is open
+  restart_stream_recycle_threshold: 2   # consecutive failures before stream recycle
 
 cameras:
   - id: "front-porch"
@@ -526,6 +550,20 @@ In-memory frame retention is controlled by `buffer_seconds` / `buffer_max_bytes`
 segment retention remains `retention_days` / `max_storage_gb` with the existing
 FIFO sweep.
 
+Supervised stream recordings self-heal after transient disconnects. A failed
+FFmpeg process is restarted with bounded, jittered exponential backoff:
+`restart_backoff_min_seconds` (default `1.0`) doubles per consecutive failure
+up to `restart_backoff_max_seconds` (default `120.0`), with
+`restart_jitter_fraction` (default `0.2`) spreading each delay within the
+documented bounds. After `restart_circuit_failure_threshold` (default `5`)
+consecutive rapid failures a per-camera circuit breaker opens and blocks spawns
+until a periodic `probe_stream` every `restart_circuit_probe_seconds` (default
+`60.0`) succeeds; the first fresh segment then closes the breaker. After
+`restart_stream_recycle_threshold` (default `2`) consecutive failures the
+camera's go2rtc stream registration is deleted and re-registered (single-flight
+under the stream manager lock) before the next FFmpeg spawn. Ring cameras
+remain unsupported and are never supervised or restarted.
+
 Provider support matrix:
 
 | Provider/source | Continuous recording | Notes |
@@ -533,7 +571,7 @@ Provider support matrix:
 | Generic / Wyze / RTSP cameras | Supported (opt-in) | Requires ffmpeg to segment the camera's RTSP source. |
 | Ring | Unsupported | Ring live bridge sessions are on-demand and cannot be continuously segmented safely. Ring cameras are never preloaded/retried for continuous recording. |
 
-Status is reported by `GET /api/continuous/status` (aliases: `/api/recordings/status`). The status shows real segment path/bytes/time when healthy, and a clear `unsupported`/`unhealthy` state with `last_error` when not. Each entry also reports `buffer` (frames, bytes, pressure, latest frame age) and `local_detection` (candidates, deduped) counters. Unhealthy or unsupported cameras are not preloaded and are not retried in a loop.
+Status is reported by `GET /api/continuous/status` (aliases: `/api/recordings/status`). The status shows real segment path/bytes/time when healthy, and a clear `unsupported`/`unhealthy` state with `last_error` when not. Each entry also reports `restart_count`, `backoff_seconds`, `next_retry_at`, `last_recovery_at`, and `circuit_state` (mirrored in `/health` under `checks.recording.cameras`), plus `buffer` (frames, bytes, pressure, latest frame age) and `local_detection` (candidates, deduped) counters. Unhealthy or unsupported cameras are not preloaded; supported streams retry with bounded backoff while unsupported Ring cameras are never retried.
 
 When the buffer is fresh, `GET/POST /api/cameras/{id}/snapshot` serves the newest buffered JPEG (falling back to the on-demand path) and `POST /api/cameras/{id}/record` returns an MP4 assembled from the buffered 5 s pre + 5 s post window. Local motion candidates are deduped against provider cloud events by camera and time.
 

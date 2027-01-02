@@ -13,10 +13,19 @@ import pytest
 import yaml
 
 from lookout.adapters.native_stream_manager import (
+    CONSUMER_SUSTAINED_CHECKS,
+    MAX_BACKOFF_EXPONENT,
+    MAX_RECONNECT_BACKOFF,
+    MAX_STREAM_CONSUMERS,
+    MAX_TOTAL_CONSUMERS,
+    RTSP_PORT_RECOVERY_BASE_SECONDS,
+    RTSP_PORT_RECOVERY_MAX_SECONDS,
     Go2RtcUnavailableError,
     MediaCaptureError,
     NativeAwareRecorder,
     NativeStreamManager,
+    compute_reconnect_backoff,
+    parse_consumer_counts,
 )
 from lookout.config.schema import CameraConfig, Go2RtcConfig, LookoutConfig
 
@@ -41,12 +50,26 @@ class FakeProcess:
         return 0
 
 
+class TrackingProcess(FakeProcess):
+    """Fake process that removes itself from a live-process set when reaped."""
+
+    def __init__(self, active: set[Any]) -> None:
+        super().__init__()
+        self._active = active
+        self._active.add(self)
+
+    async def wait(self) -> int:
+        self._active.discard(self)
+        return await super().wait()
+
+
 class FakeGo2Rtc:
     """Minimal in-memory go2rtc HTTP API."""
 
     def __init__(self) -> None:
         self.streams: dict[str, str] = {}
         self.puts: list[tuple[str, str]] = []
+        self.deletes: list[str] = []
         self.frame_bytes = JPEG
         self.clip_bytes = MP4
         self.frame_status = 200
@@ -61,6 +84,7 @@ class FakeGo2Rtc:
             self.streams[name] = src
             return httpx.Response(200, json={})
         if path == "/api/streams" and request.method == "DELETE":
+            self.deletes.append(request.url.params["src"])
             self.streams.pop(request.url.params["src"], None)
             return httpx.Response(200, json={})
         if path == "/api/streams":
@@ -1018,6 +1042,240 @@ async def test_rtsp_post_start_race_retries_once_on_a_new_port(tmp_path: Any) ->
         await client.aclose()
 
 
+async def test_rtsp_port_rebinds_preferred_port_after_transient_conflict(tmp_path: Any) -> None:
+    """TR-6: releasing the preferred port lets the next recovery check rebind."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_source == "fallback"
+        await manager.ensure_stream("cam1", "rtsp://example/cam1")
+        first_process = manager._process
+        assert first_process is not None
+        occupied_sock.close()
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        assert await manager.check_rtsp_port_recovery(now=due) is True
+        assert manager.rtsp_port == requested
+        assert manager.rtsp_port_source == "configured"
+        assert manager.rtsp_port_conflict is False
+        assert manager.rtsp_bound is True
+        assert manager.streams["cam1"] == "rtsp://example/cam1"
+        assert spawned == [fallback, requested]
+        assert first_process.terminated is True
+        assert max_alive[0] <= 1
+        assert manager.rtsp_port_rebinds == 1
+        assert manager.rtsp_port_recovery_attempts == 0
+        status = await manager.status()
+        assert status["rtsp_port_rebinds"] == 1
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_port_recovery_is_rate_limited_and_bounded_under_persistent_conflict(
+    tmp_path: Any,
+) -> None:
+    """TR-7: persistent conflict keeps fallback and backs off with a 300s cap."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        assert await manager.check_rtsp_port_recovery(now=due - 1.0) is False
+        assert manager.rtsp_port_recovery_attempts == 0
+        assert spawned == [fallback]
+        delays: list[float] = []
+        now = due
+        for _ in range(7):
+            assert await manager.check_rtsp_port_recovery(now=now) is False
+            next_at = manager._rtsp_recovery_next_at
+            assert next_at is not None
+            delay = round(next_at - now, 3)
+            assert delay <= RTSP_PORT_RECOVERY_MAX_SECONDS
+            delays.append(delay)
+            now = next_at
+        assert delays == [15.0, 30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+        assert delays[0] == RTSP_PORT_RECOVERY_BASE_SECONDS
+        assert spawned == [fallback]
+        assert max_alive[0] == 1
+        assert manager.requested_rtsp_port == requested
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_port_recovery_is_single_flight_and_non_overlapping(tmp_path: Any) -> None:
+    """TR-8: concurrent recovery callers perform exactly one non-overlapping rebind."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        occupied_sock.close()
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        results = await asyncio.gather(
+            manager.check_rtsp_port_recovery(now=due),
+            manager.check_rtsp_port_recovery(now=due),
+        )
+        assert sum(bool(result) for result in results) == 1
+        assert spawned == [fallback, requested]
+        assert max_alive[0] <= 1
+        assert manager.rtsp_port == requested
+        assert manager.rtsp_port_source == "configured"
+        assert manager.rtsp_port_conflict is False
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_port_recovery_keeps_fallback_when_rebind_loses_race(tmp_path: Any) -> None:
+    """TR-9: a rebind whose child still fails to bind keeps fallback and backs off."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            if len(spawned) == 2:
+                handle.write(
+                    f'ERR [rtsp] listen error="listen tcp 127.0.0.1:{port}: '
+                    'bind: address already in use"\n'
+                )
+            else:
+                handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        occupied_sock.close()
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        assert await manager.check_rtsp_port_recovery(now=due) is False
+        assert spawned == [fallback, requested, fallback]
+        assert max_alive[0] <= 1
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        assert manager.rtsp_port_recovery_attempts == 1
+        retry_at = manager._rtsp_recovery_next_at
+        assert retry_at is not None
+        assert round(retry_at - due, 3) == RTSP_PORT_RECOVERY_BASE_SECONDS
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
 async def test_status_exposes_effective_rtsp_port_and_redacted_bind_error(tmp_path: Any) -> None:
     """TR-11: status carries the effective port and a redacted bind error."""
     occupied_sock, occupied = _occupied_loopback_port()
@@ -1137,4 +1395,201 @@ async def test_frame_records_error_when_go2rtc_api_unreachable(tmp_path: Any) ->
         assert health["error"]
     finally:
         await manager.stop()
+        await client.aclose()
+
+
+def test_compute_reconnect_backoff_caps_exponent_for_large_failure_counts() -> None:
+    """TR-1: huge failure counts never raise and stay bounded."""
+    assert compute_reconnect_backoff(30.0, 1213) == MAX_RECONNECT_BACKOFF
+    assert compute_reconnect_backoff(30.0, 2000) == MAX_RECONNECT_BACKOFF
+    assert compute_reconnect_backoff(30.0, 10000) == MAX_RECONNECT_BACKOFF
+    small = compute_reconnect_backoff(0.0001, 10000)
+    assert small == min(MAX_RECONNECT_BACKOFF, 0.0001 * (2**MAX_BACKOFF_EXPONENT))
+    assert small <= MAX_RECONNECT_BACKOFF
+
+
+def test_record_stream_error_handles_consecutive_failures_above_2000_and_10000(
+    tmp_path: Any,
+) -> None:
+    """TR-2: record_stream_error stays finite past 2,000 and 10,000 failures."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    manager._stream_health["office_cam"] = {"consecutive_failures": 1999}
+    manager.record_stream_error("office_cam", MediaCaptureError("Snapshot failed"))
+    health = manager.stream_health("office_cam")
+    assert health["consecutive_failures"] == 2000
+    assert health["retry_after_seconds"] <= MAX_RECONNECT_BACKOFF
+    assert manager.retry_after("office_cam") > 0
+
+    manager._stream_health["office_cam"] = {"consecutive_failures": 9999}
+    manager.record_stream_error("office_cam", MediaCaptureError("Snapshot failed"))
+    health = manager.stream_health("office_cam")
+    assert health["consecutive_failures"] == 10000
+    assert health["retry_after_seconds"] <= MAX_RECONNECT_BACKOFF
+    assert manager.retry_after("office_cam") > 0
+
+
+def test_parse_consumer_counts_handles_v1914_and_legacy_shapes() -> None:
+    """TR-4: consumer parsing supports v1.9.14 objects and legacy lists."""
+    assert parse_consumer_counts(
+        {
+            "wyze_a": {
+                "producers": [{"url": "wyze://x"}],
+                "consumers": [{"id": 1}, {"id": 2}],
+            },
+            "wyze_b": ["wyze://y"],
+            "ring_c": {"producers": []},
+        }
+    ) == {"wyze_a": 2, "wyze_b": 0, "ring_c": 0}
+
+
+def _consumer_handler(api: FakeGo2Rtc, consumers: dict[str, int]) -> Any:
+    original = api.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/streams" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    name: {
+                        "producers": [{"url": src}],
+                        "consumers": [{"id": index} for index in range(consumers.get(name, 0))],
+                    }
+                    for name, src in api.streams.items()
+                },
+            )
+        return original(request)
+
+    return handler
+
+
+async def test_consumer_maintenance_recycles_wedged_stream_and_rate_limits(
+    tmp_path: Any,
+) -> None:
+    """TR-5: sustained per-stream consumer count triggers one rate-limited recycle."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    consumers = {"cam1": MAX_STREAM_CONSUMERS}
+    client._transport = httpx.MockTransport(_consumer_handler(api, consumers))
+    try:
+        await manager.start()
+        await manager.ensure_stream("cam1", "rtsp://example/cam1")
+        puts_before = len(api.puts)
+        for _ in range(CONSUMER_SUSTAINED_CHECKS):
+            await manager.check_stream_consumers()
+        assert len(api.puts) == puts_before + 1
+        assert manager.streams["cam1"] == "rtsp://example/cam1"
+        assert manager.consumer_status()["stream_recycles"] == 1
+        assert manager.consumer_status()["total"] == 0
+
+        await manager.check_stream_consumers()
+        assert manager.consumer_status()["stream_recycles"] == 1
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_consumer_maintenance_restarts_go2rtc_above_total_ceiling_with_rate_limit(
+    tmp_path: Any,
+) -> None:
+    """TR-6: total consumer ceiling restarts go2rtc once per cooldown."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    factory_calls = 0
+
+    async def tracking_factory(*_args: Any) -> FakeProcess:
+        nonlocal factory_calls
+        factory_calls += 1
+        return FakeProcess()
+
+    manager._process_factory = tracking_factory
+    client._transport = httpx.MockTransport(_consumer_handler(api, {"cam1": MAX_TOTAL_CONSUMERS}))
+    try:
+        await manager.start()
+        await manager.ensure_stream("cam1", "rtsp://example/cam1")
+        assert factory_calls == 1
+
+        await manager.check_stream_consumers()
+        assert factory_calls == 2
+        status = manager.consumer_status()
+        assert status["process_restarts"] == 1
+        assert status["total"] == 0
+        assert manager.streams["cam1"] == "rtsp://example/cam1"
+
+        await manager.check_stream_consumers()
+        assert factory_calls == 2
+        assert manager.consumer_status()["process_restarts"] == 1
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_recycle_stream_deletes_and_reregisters_preserving_source(
+    tmp_path: Any,
+) -> None:
+    """TR-8: recycle_stream deletes and re-registers while preserving the source."""
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        source = "rtsp://example/cam1"
+        await manager.ensure_stream("cam1", source)
+        assert api.puts == [("cam1", source)]
+        manager.record_stream_error("cam1", RuntimeError("transient stream failure"))
+        assert manager.stream_health("cam1")["consecutive_failures"] == 1
+
+        assert await manager.recycle_stream("cam1") is True
+        assert api.deletes == ["cam1"]
+        assert api.puts == [("cam1", source), ("cam1", source)]
+        assert manager.streams["cam1"] == source
+        assert api.streams["cam1"] == source
+        assert manager.stream_health("cam1")["consecutive_failures"] == 0
+
+        puts_before = len(api.puts)
+        deletes_before = len(api.deletes)
+        assert await manager.recycle_stream("unknown") is False
+        assert len(api.puts) == puts_before
+        assert len(api.deletes) == deletes_before
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_recycle_stream_single_flight_across_concurrent_callers(tmp_path: Any) -> None:
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        source = "rtsp://example/cam1"
+        await manager.ensure_stream("cam1", source)
+        results = await asyncio.gather(
+            manager.recycle_stream("cam1"),
+            manager.recycle_stream("cam1"),
+        )
+        assert results == [True, True]
+        assert api.deletes == ["cam1"]
+        assert manager.streams["cam1"] == source
+        assert api.streams["cam1"] == source
+    finally:
+        await manager.stop()
+        await client.aclose()
+
+
+async def test_probe_stream_reregisters_missing_stream_and_fails_when_stopped(
+    tmp_path: Any,
+) -> None:
+    api = FakeGo2Rtc()
+    manager, client = _manager(tmp_path, api)
+    try:
+        await manager.start()
+        source = "rtsp://example/cam1"
+        await manager.ensure_stream("cam1", source)
+        api.streams.pop("cam1", None)
+        assert await manager.probe_stream("cam1") is True
+        assert api.streams["cam1"] == source
+        assert manager.streams["cam1"] == source
+        assert await manager.probe_stream("unknown") is False
+        await manager.stop()
+        assert await manager.probe_stream("cam1") is False
+    finally:
         await client.aclose()

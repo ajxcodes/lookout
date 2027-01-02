@@ -20,6 +20,8 @@ display_timezone: ""
 # notification links and attached media when Home Assistant ingress is not set.
 # Leave unset to omit links from notifications (Lookout never links to localhost).
 # public_url: "https://lookout.example.com"
+# Emit Home Assistant Companion App (homeassistant://navigate/...) links alongside web links.
+# companion_app_links: true
 
 residents:
   - id: "resident-alice"
@@ -52,6 +54,15 @@ cameras:
     detection_cooldown_seconds: null
     detection_clip_seconds: null
     detection_ai_enabled: true
+    # Parked/stationary vehicle suppression override; null inherits the global
+    # story.suppress_stationary_objects default (true).
+    # suppress_stationary_objects: null
+
+# Pass 2 temporal story controls. suppress_stationary_objects (default true)
+# suppresses parked/stationary vehicle timeline actions, corrections, and push
+# alerts; per-camera overrides can disable it for a specific camera.
+story:
+  suppress_stationary_objects: true
 
 notification_targets:
   - name: "ntfy-cameras"
@@ -141,6 +152,16 @@ continuous_recording:
   export_max_range_seconds: 21600
   export_max_bytes: 4294967296
   export_retention_hours: 24
+  # Auto-recovery for supervised stream recordings: bounded jittered exponential
+  # backoff, a per-camera circuit breaker with periodic stream probes, and
+  # go2rtc stream recycle/re-registration after consecutive failures. Ring
+  # cameras remain unsupported and are never supervised or restarted.
+  restart_backoff_min_seconds: 1.0
+  restart_backoff_max_seconds: 120.0
+  restart_jitter_fraction: 0.2
+  restart_circuit_failure_threshold: 5
+  restart_circuit_probe_seconds: 60.0
+  restart_stream_recycle_threshold: 2
 
 # Per-camera opt-in example:
 # cameras:
@@ -184,8 +205,13 @@ continuous_recording:
 # defaults to 8554, which is commonly owned by a host-network legacy
 # wyze-bridge/go2rtc. Lookout verifies the actual listener; with
 # `native_rtsp_port_auto_fallback` enabled it uses a free port from the reserved
-# 19554-19574 range instead. The effective port, bind state and redacted bind
-# error are exposed by /api/native/status and /health.
+# 19554-19574 range instead. While on a fallback port the preferred port is
+# re-probed in the background with bounded exponential backoff; once free, the
+# manager performs one single-flight rebind, clears the conflict/fallback state
+# and reports `rtsp_port_source: configured`, so /health recovers without a
+# restart. A persistent conflict stays reported honestly as fallback. The
+# effective port, bind state and redacted bind error are exposed by
+# /api/native/status and /health.
 go2rtc:
   api_url: "http://localhost:1984"
   timeout_seconds: 10.0
@@ -202,8 +228,8 @@ go2rtc:
 native:
   poll_interval_seconds: 15.0
   lookback_seconds: 600.0
-  ring_history_limit: 200
-  ring_history_max_pages: 3
+  ring_history_limit: 50
+  ring_history_max_pages: 2
   wyze_page_limit: 20
   wyze_max_pages: 8
   event_queue_size: 100
@@ -231,17 +257,21 @@ transcode:
 
 cascade:
   tiers:
+    # local_edge (in-process LightML / YOLOv8n ONNX) is the primary tier.
+    # Remote VLM tiers escalate only when explicitly configured and enabled.
+    - "local_edge"
     - "ollama"
     - "opencode_go"
     - "gemini"
     - "opencode_free"
-    - "local_edge"
     - "offline"
   total_timeout_seconds: 25.0
   fallback_category: "abstained"
 
 ollama:
-  host: "http://localhost:11434"
+  # Leave host blank to skip Ollama as not_configured; set it to opt in, e.g.
+  # host: "http://your-lan-host:11434"
+  host: ""
   model: "moondream"
   timeout_seconds: 5.0
   enabled: true
@@ -281,9 +311,27 @@ light_ml:
 
 face_recognition:
   similarity_threshold: 0.6
-  model_name: "facenet-light"
+  model_name: "mobilefacenet"
+  # CPU-only micro-footprint ONNX models; relative paths resolve under
+  # $LOOKOUT_MODEL_DIR, then $LOOKOUT_DATA_DIR/models, then <data root>/models.
+  # Missing weights abstain (reason "not_configured") instead of matching.
+  detector_model_path: "models/yunet.onnx"
+  embedding_model_path: "models/mobilefacenet.onnx"
+  detector_input_size: 320
+  embedding_input_size: 112
+  min_face_confidence: 0.6
+  max_faces: 5
+  max_reference_embeddings: 8
   gallery_dir: "./data/faces"
   enabled: true
+
+photo_recognition:
+  # auto tries the ONNX visual embedding model and falls back to the documented
+  # Pillow appearance baseline when weights/runtime are unavailable.
+  enabled: true
+  backend: "auto"
+  model_path: "models/mobilenetv3_small.onnx"
+  input_size: 224
 
 entity_matching:
   # Identity is evidence-only: a box is named only when recognition evidence

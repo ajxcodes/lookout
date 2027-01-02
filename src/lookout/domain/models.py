@@ -75,6 +75,7 @@ class InferenceProvenance:
     raw_output: str | None = None
     abstain_reason: str | None = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+    summary: str | None = None
 
 
 @dataclass

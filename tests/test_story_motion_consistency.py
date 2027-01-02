@@ -216,6 +216,7 @@ def test_one_object_leaves_while_another_remains() -> None:
         window_start=start,
         window_end=samples[-1],
         sample_times=samples,
+        suppress_stationary=False,
     )
     assert [action.action for action in actions].count("leaves") == 1
     leaving = next(track for track in tracks if track.frame_count == 6)

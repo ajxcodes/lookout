@@ -1,8 +1,6 @@
 """Immich photo library gallery synchronization adapter."""
 
-import hashlib
 import logging
-import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -12,24 +10,6 @@ import httpx
 from lookout.config.schema import ImmichConfig
 
 logger = logging.getLogger(__name__)
-
-
-def _generate_pseudo_embedding(seed: bytes, dim: int = 128) -> list[float]:
-    """Generate a normalized unit vector deterministically from byte payload."""
-    hasher = hashlib.sha256()
-    hasher.update(seed)
-    digest = hasher.digest()
-
-    vec: list[float] = []
-    for i in range(dim):
-        byte_val = digest[i % len(digest)]
-        val = ((byte_val ^ (i * 31 % 256)) / 127.5) - 1.0
-        vec.append(val)
-
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm > 0.0:
-        vec = [x / norm for x in vec]
-    return vec
 
 
 def _join_url(base: str, path: str) -> str:
@@ -178,15 +158,24 @@ class ImmichGalleryAdapter:
                 if not thumb_bytes:
                     thumb_bytes = name.encode("utf-8")
 
-                # Extract embedding from thumbnail bytes
+                # Only real face embeddings may enter the gallery: a missing or
+                # empty extractor abstains for this person instead of fabricating
+                # a pseudo-embedding.
                 extract_fn = getattr(face_target, "extract_embeddings", None)
-                if callable(extract_fn):
+                if not callable(extract_fn):
+                    continue
+                try:
                     embeddings = extract_fn(thumb_bytes)
-                else:
-                    embeddings = [_generate_pseudo_embedding(thumb_bytes)]
-
+                except Exception as exc:  # noqa: BLE001 - skip a failed person only
+                    logger.warning("Could not extract face embedding for '%s': %s", name, exc)
+                    continue
+                if not isinstance(embeddings, list) or not embeddings:
+                    continue
+                update_fn = getattr(face_target, "update_resident_embeddings", None)
+                if not callable(update_fn):
+                    continue
                 res_key = name.lower()
-                face_target.update_resident_embeddings(res_key, embeddings)
+                update_fn(res_key, embeddings)
                 synced.append(res_key)
 
             # Pet album and tag ingress

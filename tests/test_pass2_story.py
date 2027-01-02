@@ -310,7 +310,7 @@ def test_window_stops_after_five_seconds_of_quiet() -> None:
 
 def test_activity_times_excludes_low_confidence_and_non_entity_labels() -> None:
     observations = [
-        FrameObservation(ANCHOR, "noise", "package", 0.99, (0.0, 0.0, 0.1, 0.1)),
+        FrameObservation(ANCHOR, "noise", "chair", 0.99, (0.0, 0.0, 0.1, 0.1)),
         FrameObservation(ANCHOR, "dim", "person", 0.1, (0.0, 0.0, 0.1, 0.1)),
         FrameObservation(
             ANCHOR + timedelta(seconds=1), "car", "vehicle", 0.7, (0.0, 0.0, 0.1, 0.1)

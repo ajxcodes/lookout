@@ -12,6 +12,7 @@ from fastapi import Request
 
 from lookout.adapters.web.entity_catalog import build_reference_index, references_for_event
 from lookout.adapters.web.media_bounds import DurationProbe, resolve_story_media_bounds
+from lookout.domain.audio import explain_audio_unavailable
 from lookout.domain.copy import describe_event, matched_entity_types
 from lookout.domain.match_explanation import public_payload
 from lookout.domain.models import (
@@ -63,6 +64,7 @@ def serialize_provenance(prov: InferenceProvenance) -> dict[str, Any]:
         "confidence": prov.confidence,
         "tokens_used": prov.tokens_used,
         "raw_output": prov.raw_output,
+        "summary": prov.summary,
         "timestamp": prov.timestamp.isoformat(),
     }
 
@@ -102,6 +104,8 @@ def serialize_event(event: CameraEvent) -> dict[str, Any]:
         "match_explanation": public_payload(raw_metadata.get("identity_match")),
         "audio": event.metadata.get("audio_classification"),
         "audio_state": event.metadata.get("audio_state"),
+        "audio_reason": raw_metadata.get("audio_reason"),
+        "audio_explanation": explain_audio_unavailable(raw_metadata.get("audio_reason")),
         "pet_vocalization": bool(
             (event.metadata.get("audio_classification") or {}).get("pet_vocalization")
         ),

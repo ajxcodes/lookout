@@ -88,12 +88,42 @@ def get_deep_link_base(config: Any | None, *, public_url_override: str | None = 
     return resolve_deep_link(config, public_url_override=public_url_override)[0]
 
 
+def home_assistant_link_base(config: Any | None) -> str | None:
+    """Return the Home Assistant Companion App / panel link base, if configured.
+
+    Precedence: ``home_assistant.ingress_url`` then
+    ``<home_assistant_url>/lookout/viewer``. A public URL never resolves here.
+    """
+    ha_cfg = getattr(config, "home_assistant", None) if config is not None else None
+    ingress_url = getattr(ha_cfg, "ingress_url", None) if ha_cfg is not None else None
+    if ingress_url:
+        return str(ingress_url).rstrip("/")
+    ha_url = getattr(config, "home_assistant_url", None) if config is not None else None
+    if ha_url:
+        return f"{str(ha_url).rstrip('/')}/lookout/viewer"
+    return None
+
+
+def public_link_base(config: Any | None, *, public_url_override: str | None = None) -> str | None:
+    """Return the public web link base, never a Home Assistant base."""
+    if public_url_override is not None:
+        candidate: Any = public_url_override
+    else:
+        candidate = getattr(config, "public_url", None) if config is not None else None
+    if candidate:
+        text = str(candidate).strip().rstrip("/")
+        return text or None
+    return None
+
+
 __all__ = [
     "DEEP_LINK_SOURCE_HOME_ASSISTANT",
     "DEEP_LINK_SOURCE_INGRESS",
     "DEEP_LINK_SOURCE_PUBLIC_URL",
     "FALLBACK_DEEP_LINK_BASE",
     "get_deep_link_base",
+    "home_assistant_link_base",
     "normalize_public_url",
+    "public_link_base",
     "resolve_deep_link",
 ]

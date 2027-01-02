@@ -278,7 +278,7 @@ def test_should_notify_suppresses_false_positive_at_info_threshold() -> None:
 
 
 def test_should_notify_suppresses_no_detection_abstained() -> None:
-    """TR-14 (AC5): no-detection abstentions are silent; the AI-disabled marker is not."""
+    """TR-14 (AC5): abstentions stay silent by default even for the AI-disabled marker."""
     service = _info_service()
     no_detection = _event(
         EventCategory.ABSTAINED,
@@ -289,7 +289,7 @@ def test_should_notify_suppresses_no_detection_abstained() -> None:
         metadata={"kind": "motion", "abstain_reason": "ai_disabled_for_camera"},
     )
     assert service.should_notify(no_detection, pass_num=1) is False
-    assert service.should_notify(ai_disabled, pass_num=1) is True
+    assert service.should_notify(ai_disabled, pass_num=1) is False
 
 
 def test_pass2_does_not_renotify_previously_ignored_event() -> None:

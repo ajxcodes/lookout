@@ -7,6 +7,18 @@
  */
 import { normalizeEmoji } from "./emoji.js";
 
+/** Normalize a tri-state select/boolean into null, true, or false. */
+export function normalizeTriState(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase();
+    if (text === "" || text === "inherit" || text === "null") return null;
+    if (text === "true" || text === "on" || text === "enabled" || text === "1") return true;
+    if (text === "false" || text === "off" || text === "disabled" || text === "0") return false;
+  }
+  return Boolean(value);
+}
+
 export function buildCameraSettingsPayload({
   name,
   location,
@@ -23,7 +35,13 @@ export function buildCameraSettingsPayload({
   detectionCooldownSeconds,
   detectionClipSeconds,
   detectionAiEnabled,
+  recordAudio,
   audioClassificationEnabled,
+  notificationCategories,
+  ignoredCategories,
+  ignoreStationaryVehicles,
+  quietHours,
+  quietHoursTimezone,
 } = {}) {
   const payload = {};
   if (name !== undefined) payload.name = String(name).trim();
@@ -57,10 +75,32 @@ export function buildCameraSettingsPayload({
   if (detectionAiEnabled !== undefined) {
     payload.detection_ai_enabled = Boolean(detectionAiEnabled);
   }
+  if (recordAudio !== undefined) {
+    // Explicit null clears the override and inherits the global switch.
+    payload.record_audio = normalizeTriState(recordAudio);
+  }
   if (audioClassificationEnabled !== undefined) {
     // Explicit null clears the override and inherits the global switch.
-    payload.audio_classification_enabled =
-      audioClassificationEnabled === null ? null : Boolean(audioClassificationEnabled);
+    payload.audio_classification_enabled = normalizeTriState(audioClassificationEnabled);
+  }
+  if (notificationCategories !== undefined) {
+    payload.notification_categories =
+      notificationCategories === null ? null : Array.from(notificationCategories || []);
+  }
+  if (ignoredCategories !== undefined) {
+    payload.ignored_categories = Array.from(ignoredCategories || []);
+  }
+  if (ignoreStationaryVehicles !== undefined) {
+    payload.ignore_stationary_vehicles = Boolean(ignoreStationaryVehicles);
+  }
+  if (quietHours !== undefined) {
+    payload.quiet_hours = quietHours === null ? null : Array.from(quietHours || []);
+  }
+  if (quietHoursTimezone !== undefined) {
+    payload.quiet_hours_timezone =
+      quietHoursTimezone === null || quietHoursTimezone === ""
+        ? null
+        : String(quietHoursTimezone).trim();
   }
   return payload;
 }

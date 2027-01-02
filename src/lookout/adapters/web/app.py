@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from lookout import __version__
 from lookout.adapters.ai_cascade import CascadeVisionAdapter
+from lookout.adapters.audio_capability import CameraAudioCapabilityDetector
 from lookout.adapters.audio_classifier import YamnetAudioClassifierAdapter
 from lookout.adapters.clip_audio import ClipAudioMuxer, extract_audio_for_window
 from lookout.adapters.clip_frames import ClipFrameExtractor
@@ -26,6 +27,7 @@ from lookout.adapters.entity_matcher import EntityCatalogMatcher
 from lookout.adapters.face_recognition import FaceRecognitionAdapter
 from lookout.adapters.go2rtc import Go2RtcAdapter
 from lookout.adapters.go2rtc_ptz import Go2RtcPtzAdapter
+from lookout.adapters.immich import ImmichGalleryAdapter
 from lookout.adapters.light_ml import (
     LightMLObjectDetector,
     PetPostureClassifier,
@@ -59,11 +61,13 @@ from lookout.adapters.runtime_health import (
 from lookout.adapters.sidecar_sync import SidecarConfigSynchronizer
 from lookout.adapters.sqlite.audit import AuditLogger
 from lookout.adapters.sqlite.repository import SqliteEventRepository
+from lookout.adapters.sqlite.retention import MediaRetentionWorker
 from lookout.adapters.sqlite.saved_searches import SqliteSavedSearchRepository
 from lookout.adapters.storage_service import StorageService
 from lookout.adapters.web.audio_provisioning import AudioModelProvisioner
 from lookout.adapters.web.broadcast import SSEBroadcastHub
 from lookout.adapters.web.diagnostics_log import DiagnosticsLogBuffer
+from lookout.adapters.web.enrollment import build_reference_cropper
 from lookout.adapters.web.entity_catalog import hydrate_catalog_references
 from lookout.adapters.web.helpers import window_policy_from
 from lookout.adapters.web.media_bounds import CachedDurationProbe, resolve_media_bounds
@@ -72,6 +76,7 @@ from lookout.adapters.web.routes import (
     backup_router,
     cameras_router,
     entities_router,
+    event_feedback_router,
     events_router,
     home_assistant_router,
     native_alias_router,
@@ -96,7 +101,11 @@ from lookout.adapters.wyze_pan_scan import WyzePanScanAdapter
 from lookout.adapters.wyze_push_settings import WyzePushSettingsAdapter
 from lookout.adapters.wyze_sd_coverage import WyzeSdCoverageAdapter
 from lookout.config.compat import describe_load_error
-from lookout.config.deep_links import get_deep_link_base
+from lookout.config.deep_links import (
+    get_deep_link_base,
+    home_assistant_link_base,
+    public_link_base,
+)
 from lookout.config.loader import load_config
 from lookout.config.schema import (
     LookoutConfig,
@@ -117,6 +126,7 @@ from lookout.domain.story import TimedFrame, activity_times, evenly_spaced_times
 from lookout.media_paths import media_path_candidates
 from lookout.ports.egress import EventRepositoryPort, SavedSearchRepositoryPort
 from lookout.providers.ring.device_settings import build_ring_device_settings_adapter
+from lookout.providers.wyze.authenticator import configure_wyze_sdk_logging
 from lookout.storage_paths import resolve_lookout_storage
 
 logger = logging.getLogger(__name__)
@@ -400,15 +410,20 @@ def _target_type(target: Any) -> str:
 
 
 def _build_dispatcher(cfg: LookoutConfig, target: Any) -> NtfyDispatcher:
-    ha_url = (cfg.home_assistant_url or "").rstrip("/")
-    public_url = (cfg.public_url or "").rstrip("/")
     # Shared with the HA sync manager so ntfy and discovery links stay in sync.
     deep_base = get_deep_link_base(cfg)
+    companion_base = home_assistant_link_base(cfg)
+    public_base = public_link_base(cfg)
+    companion_enabled = (
+        bool(getattr(cfg, "companion_app_links", True)) and companion_base is not None
+    )
     return NtfyDispatcher(
         destination=target.destination,
         deep_link_base_url=deep_base,
-        media_base_url=public_url or None,
-        use_companion_app=bool(ha_url),
+        companion_link_base_url=companion_base,
+        web_link_base_url=public_base,
+        media_base_url=public_base,
+        use_companion_app=companion_enabled,
     )
 
 
@@ -483,6 +498,7 @@ def _build_notification_runtime(cfg: LookoutConfig | None) -> NotificationRuntim
         targets=targets,
         controls=controls,
         timezone=timezone,
+        cameras=getattr(cfg, "cameras", None),
         threshold=threshold,
         target="default",
         deep_link_base=get_deep_link_base(cfg),
@@ -831,6 +847,21 @@ async def activate_native_runtime(app: FastAPI) -> dict[str, Any]:
     }
 
 
+def _build_immich_gallery_adapter(config: LookoutConfig) -> ImmichGalleryAdapter | None:
+    """Build an Immich adapter only for an enabled, valid http(s) config with a key."""
+    immich = getattr(config, "immich", None)
+    if immich is None or not bool(getattr(immich, "enabled", False)):
+        return None
+    raw_url = str(getattr(immich, "url", "") or "").strip()
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    api_key = getattr(immich, "api_key", None)
+    if not isinstance(api_key, str) or not api_key.strip():
+        return None
+    return ImmichGalleryAdapter(immich)
+
+
 def create_app(
     config: LookoutConfig | None = None,
     repository: EventRepositoryPort | None = None,
@@ -982,6 +1013,11 @@ def create_app(
     except PermissionError:
         logger.warning("Could not create media directory at %s due to permissions", media_dir)
 
+    set_media_base_path = getattr(active_repo, "set_media_base_path", None)
+    if callable(set_media_base_path):
+        with suppress(Exception):
+            set_media_base_path(media_dir)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         log_level_name = os.getenv("LOOKOUT_LOG_LEVEL", "INFO").upper()
@@ -991,8 +1027,37 @@ def create_app(
             logging.basicConfig(level=log_level, format="%(levelname)s:     %(name)s - %(message)s")
         else:
             logging.getLogger().setLevel(log_level)
+        configure_wyze_sdk_logging()
 
         logger.info("Lookout web application starting up (log_level=%s)", log_level_name)
+        immich_sync_task: asyncio.Task[Any] | None = None
+        immich_adapter = getattr(app.state, "immich_gallery", None)
+        if immich_adapter is not None:
+            config_obj = getattr(app.state, "config", None)
+            immich_cfg = getattr(config_obj, "immich", None)
+            try:
+                interval_hours = float(getattr(immich_cfg, "sync_interval_hours", 24) or 24)
+            except (TypeError, ValueError):
+                interval_hours = 24.0
+            sync_interval = max(1.0, interval_hours * 3600.0)
+            face_target = getattr(app.state, "face_recognition", None)
+
+            async def _immich_sync_loop() -> None:
+                while True:
+                    try:
+                        await immich_adapter.sync_gallery(face_target)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - background sync is best effort
+                        logger.warning("Immich gallery synchronization failed: %s", exc)
+                    try:
+                        await asyncio.sleep(sync_interval)
+                    except asyncio.CancelledError:
+                        raise
+
+            immich_sync_task = asyncio.create_task(_immich_sync_loop())
+            app.state.immich_sync_task = immich_sync_task
+
         if app.state.config is not None:
             try:
                 SidecarConfigSynchronizer().sync_all(app.state.config)
@@ -1000,6 +1065,14 @@ def create_app(
                 logger.warning("Sidecar configuration synchronization error: %s", exc)
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             app.state.storage_service.start()
+
+        retention_worker = getattr(app.state, "media_retention_worker", None)
+        if retention_worker is not None:
+            try:
+                await retention_worker.backfill_media_assets()
+            except Exception as exc:  # noqa: BLE001 - backfill must not block startup
+                logger.warning("Media retention startup backfill failed: %s", exc)
+            retention_worker.start()
 
         try:
             hydrated = await hydrate_entity_matcher_from_members(app)
@@ -1029,6 +1102,13 @@ def create_app(
         # always builds a fresh one instead of reusing a stopped instance.
         app.state.native_event_poller = None
         await activate_native_runtime(app)
+        if (
+            native_manager is not None
+            and getattr(native_manager, "running", False)
+            and callable(getattr(native_manager, "start_maintenance", None))
+        ):
+            with suppress(Exception):
+                native_manager.start_maintenance()
 
         # Continuous recorder service (start if enabled).
         recorder = getattr(app.state, "continuous_recorder", None)
@@ -1076,6 +1156,14 @@ def create_app(
 
         yield
         logger.info("Lookout web application shutting down")
+        shutdown_immich = getattr(app.state, "immich_sync_task", None)
+        if shutdown_immich is None:
+            shutdown_immich = immich_sync_task
+        if shutdown_immich is not None:
+            shutdown_immich.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await shutdown_immich
+        app.state.immich_sync_task = None
         shutdown_log = getattr(app.state, "diagnostics_log", None)
         if shutdown_log is not None:
             logging.getLogger("lookout").removeHandler(shutdown_log)
@@ -1100,12 +1188,20 @@ def create_app(
             with suppress(Exception):
                 await ring_device_settings.close()
         if native_manager is not None:
+            stop_maintenance = getattr(native_manager, "stop_maintenance", None)
+            if callable(stop_maintenance):
+                with suppress(Exception):
+                    await stop_maintenance()
             with suppress(Exception):
                 await native_manager.stop()
         shutdown_notification = getattr(app.state, "notification_runtime", None)
         if shutdown_notification is not None:
             with suppress(Exception):
                 shutdown_notification.close()
+        shutdown_retention = getattr(app.state, "media_retention_worker", None)
+        if shutdown_retention is not None:
+            with suppress(Exception):
+                await shutdown_retention.stop()
         if hasattr(app.state, "storage_service") and app.state.storage_service is not None:
             await app.state.storage_service.stop()
         ha_sync_shutdown = getattr(app.state, "ha_sync", None)
@@ -1142,9 +1238,10 @@ def create_app(
     active_faces = (
         FaceRecognitionAdapter(
             config=active_config.face_recognition,
-            residents=active_config.residents if active_config else None,
+            residents=active_config.residents,
+            media_root=media_dir,
         )
-        if (active_config and active_config.face_recognition.enabled)
+        if active_config
         else FaceRecognitionAdapter()
     )
 
@@ -1152,9 +1249,21 @@ def create_app(
         PhotoRecognitionAdapter(
             media_dir,
             min_similarity=active_config.entity_matching.photo_similarity_threshold,
+            config=active_config.photo_recognition,
         )
         if active_config
         else None
+    )
+
+    reference_cropper: Any = None
+    if active_config is not None:
+        try:
+            reference_cropper = build_reference_cropper(active_config)
+        except Exception as exc:  # noqa: BLE001 - cropping is optional
+            logger.warning("Reference auto-cropper unavailable: %s", exc)
+            reference_cropper = None
+    immich_gallery = (
+        _build_immich_gallery_adapter(active_config) if active_config is not None else None
     )
 
     continuous_audio_source = None
@@ -2341,6 +2450,9 @@ def create_app(
     app.state.native_settings = native_settings
     app.state.vision_adapter = active_vision
     app.state.face_recognition = active_faces
+    app.state.photo_matcher = active_photo_matcher
+    app.state.reference_cropper = reference_cropper
+    app.state.immich_gallery = immich_gallery
     app.state.audio_classifier = active_audio
     app.state.audio_provisioner = audio_provisioner
     app.state.audio_validation = (
@@ -2349,6 +2461,11 @@ def create_app(
     app.state.audio_provisioning_lock = asyncio.Lock()
     app.state.audio_model_factory = None
     app.state.media_audio_extractor = media_audio
+    app.state.audio_capability_detector = CameraAudioCapabilityDetector(
+        ffprobe_path=str(
+            getattr(getattr(active_config, "transcode", None), "ffprobe_path", None) or "ffprobe"
+        )
+    )
     app.state.broadcast_hub = SSEBroadcastHub()
     app.state.custom_entities = {}
     app.state.sd_coverage = None
@@ -2376,6 +2493,25 @@ def create_app(
     ):
         audit_db = active_config.storage.database_path
     app.state.audit_logger = AuditLogger(db_path=audit_db)
+
+    app.state.media_retention_worker = None
+    sqlite_repository_type = (
+        SqliteEventRepository if isinstance(SqliteEventRepository, type) else None
+    )
+    if sqlite_repository_type is not None and isinstance(active_repo, sqlite_repository_type):
+        retention_storage = (
+            active_config.storage
+            if (active_config is not None and getattr(active_config, "storage", None) is not None)
+            else StorageConfig()
+        )
+        app.state.media_retention_worker = MediaRetentionWorker(
+            repository=active_repo,
+            routine_retention_days=retention_storage.routine_retention_days,
+            critical_retention_days=retention_storage.critical_retention_days,
+            audit_logger=app.state.audit_logger,
+            check_interval_seconds=retention_storage.cleanup_interval_seconds,
+            base_path=media_dir,
+        )
 
     # Native ingestion: one embedded go2rtc manager shared by all native adapters.
     native_manager = NativeStreamManager(config=active_config)
@@ -2621,6 +2757,7 @@ def create_app(
     app.include_router(native_alias_router, prefix="/api")
     app.include_router(cameras_router, prefix="/api")
     app.include_router(entities_router, prefix="/api")
+    app.include_router(event_feedback_router, prefix="/api")
     app.include_router(zones_router, prefix="/api")
     app.include_router(settings_router, prefix="/api")
     app.include_router(home_assistant_router, prefix="/api")
@@ -2812,6 +2949,24 @@ def create_app(
                         payload["reasons"] = reasons
                         if payload.get("status") == "ok":
                             payload["status"] = "degraded"
+            face_status = getattr(probe, "_face_health", None)
+            if callable(face_status):
+                try:
+                    live_face = face_status()
+                except Exception:  # noqa: BLE001 - health telemetry is best effort
+                    live_face = None
+                if isinstance(live_face, dict):
+                    checks["face_recognition"] = live_face
+                    payload["checks"] = checks
+            photo_status = getattr(probe, "_photo_health", None)
+            if callable(photo_status):
+                try:
+                    live_photo = photo_status()
+                except Exception:  # noqa: BLE001 - health telemetry is best effort
+                    live_photo = None
+                if isinstance(live_photo, dict):
+                    checks["photo_recognition"] = live_photo
+                    payload["checks"] = checks
         payload["storage_root"] = storage_root
         if payload.get("status") == "unhealthy":
             return JSONResponse(status_code=503, content=payload)

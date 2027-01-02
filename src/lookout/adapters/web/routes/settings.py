@@ -33,19 +33,27 @@ from lookout.adapters.web.entity_catalog import (
     canonical_face_ref,
     catalog_record,
     gallery_dir,
+    generate_reference_crop,
     photo_filename,
     remove_references_by_filename,
     sanitize_entity_id,
     union_references,
 )
 from lookout.config.compat import inspect_config_document
-from lookout.config.deep_links import normalize_public_url, resolve_deep_link
+from lookout.config.deep_links import (
+    home_assistant_link_base,
+    normalize_public_url,
+    resolve_deep_link,
+)
 from lookout.config.schema import (
     AudioClassifierConfig,
+    FaceRecognitionConfig,
     NotificationControlsConfig,
     NotificationTargetConfig,
+    PhotoRecognitionConfig,
 )
 from lookout.domain.models import EventCategory
+from lookout.domain.timezones import timezone_status
 from lookout.media_paths import reference_media_url, resolve_entity_reference
 from lookout.providers.config_io import (
     ConfigWriteError,
@@ -53,6 +61,7 @@ from lookout.providers.config_io import (
     atomic_write_document,
     read_config_document,
 )
+from lookout.vision_runtime import model_file_status, resolve_model_directory
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +78,7 @@ class LinksSettingsRequest(BaseModel):
     """Payload for the shared notification/media link base."""
 
     public_url: str | None = None
+    companion_app_links: bool | None = None
 
 
 def _links_snapshot(config: Any) -> dict[str, Any]:
@@ -78,6 +88,10 @@ def _links_snapshot(config: Any) -> dict[str, Any]:
         "public_url": getattr(config, "public_url", None) if config is not None else None,
         "deep_link_base": base,
         "deep_link_source": source,
+        "companion_app_links": bool(
+            getattr(config, "companion_app_links", True) if config is not None else True
+        ),
+        "companion_app_available": home_assistant_link_base(config) is not None,
     }
 
 
@@ -527,15 +541,92 @@ async def select_audio_model(payload: AudioModelSelectRequest, request: Request)
     )
 
 
+def _adapter_status(adapter: Any) -> dict[str, Any] | None:
+    status_fn = getattr(adapter, "status", None)
+    if not callable(status_fn):
+        return None
+    try:
+        snapshot = status_fn()
+    except Exception:  # noqa: BLE001 - capability reporting is best effort
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+@router.get("/settings/vision")
+async def get_vision_settings(request: Request) -> dict[str, Any]:
+    """Report identity model provisioning and active face/photo backends."""
+    config = getattr(request.app.state, "config", None)
+    face_config = getattr(config, "face_recognition", None) if config is not None else None
+    if not isinstance(face_config, FaceRecognitionConfig):
+        face_config = FaceRecognitionConfig()
+    photo_config = getattr(config, "photo_recognition", None) if config is not None else None
+    if not isinstance(photo_config, PhotoRecognitionConfig):
+        photo_config = PhotoRecognitionConfig()
+
+    face_status = _adapter_status(getattr(request.app.state, "face_recognition", None))
+    if face_status is None:
+        face_status = {"available": False, "reason": "face_adapter_missing"}
+    photo_status = _adapter_status(getattr(request.app.state, "photo_matcher", None))
+    if photo_status is None:
+        photo_status = {"available": False, "reason": "photo_matcher_missing"}
+
+    detector_status = model_file_status(face_config.detector_model_path)
+    embedding_status = model_file_status(face_config.embedding_model_path)
+    photo_model_status = model_file_status(photo_config.model_path)
+    return {
+        "config": {
+            "face_recognition": face_config.model_dump(mode="json"),
+            "photo_recognition": photo_config.model_dump(mode="json"),
+        },
+        "face": face_status,
+        "photo": photo_status,
+        "provisioning": {
+            "model_dir": str(resolve_model_directory()),
+            "face": {
+                "detector_model_path": detector_status["configured"],
+                "detector_resolved_path": detector_status["resolved"],
+                "detector_exists": detector_status["exists"],
+                "embedding_model_path": embedding_status["configured"],
+                "embedding_resolved_path": embedding_status["resolved"],
+                "embedding_exists": embedding_status["exists"],
+            },
+            "photo": {
+                "model_path": photo_model_status["configured"],
+                "resolved_path": photo_model_status["resolved"],
+                "exists": photo_model_status["exists"],
+            },
+        },
+    }
+
+
+def _vision_health_snapshot(request: Request) -> dict[str, Any] | None:
+    """Return the cascade adapter's health snapshot without ever raising."""
+    vision_adapter = getattr(request.app.state, "vision_adapter", None)
+    health = getattr(vision_adapter, "health", None)
+    if not callable(health):
+        return None
+    try:
+        snapshot = health()
+    except Exception:  # noqa: BLE001 - settings telemetry is best effort
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
 @router.get("/settings/ai-mode")
 async def get_ai_mode(request: Request) -> dict[str, Any]:
-    """Retrieve active runtime AI cascade inference mode."""
+    """Retrieve active runtime AI cascade inference mode and tier statuses."""
     vision_adapter = getattr(request.app.state, "vision_adapter", None)
     if vision_adapter is not None and hasattr(vision_adapter, "get_runtime_mode"):
         active_mode = vision_adapter.get_runtime_mode()
     else:
         active_mode = "auto"
-    return {"active_mode": active_mode}
+    health = _vision_health_snapshot(request)
+    return {
+        "active_mode": active_mode,
+        "primary_tier": health.get("primary_tier") if health else None,
+        "escalation": health.get("escalation") if health else {},
+        "tiers": health.get("tiers") if health else {},
+    }
 
 
 @router.post("/settings/ai-mode")
@@ -558,7 +649,7 @@ async def get_links_settings(request: Request) -> dict[str, Any]:
 
 @router.put("/settings/links")
 async def update_links_settings(payload: LinksSettingsRequest, request: Request) -> dict[str, Any]:
-    """Persist only ``public_url`` and rebind the notification dispatcher."""
+    """Persist link settings and rebind the notification dispatcher atomically."""
     config = getattr(request.app.state, "config", None)
     if config is None:
         raise HTTPException(status_code=404, detail="Not configured")
@@ -567,6 +658,13 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
         value = normalize_public_url(payload.public_url)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    fields_set = payload.model_fields_set
+    public_provided = "public_url" in fields_set or payload.public_url is not None
+    companion_provided = "companion_app_links" in fields_set
+    companion_value = (
+        bool(payload.companion_app_links) if payload.companion_app_links is not None else True
+    )
 
     config_path = getattr(request.app.state, "config_path", None)
     if config_path is None:
@@ -585,7 +683,10 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
                 ),
             ) from err
         candidate = dict(existing)
-        candidate["public_url"] = value
+        if public_provided:
+            candidate["public_url"] = value
+        if companion_provided:
+            candidate["companion_app_links"] = companion_value
         compatibility = inspect_config_document(candidate)
         if compatibility.unknown_fields:
             raise HTTPException(
@@ -604,13 +705,19 @@ async def update_links_settings(payload: LinksSettingsRequest, request: Request)
                     f"Configuration at {path} failed validation ({reason}); refusing to overwrite"
                 ),
             )
-        preserved = [key for key in existing if key != "public_url"]
+        preserved = [key for key in existing if key not in {"public_url", "companion_app_links"}]
     else:
         candidate = config.model_dump(mode="json")
-        candidate["public_url"] = value
+        if public_provided:
+            candidate["public_url"] = value
+        if companion_provided:
+            candidate["companion_app_links"] = companion_value
 
     atomic_write_document(candidate, path, preserved_blocks=preserved)
-    config.public_url = value
+    if public_provided:
+        config.public_url = value
+    if companion_provided:
+        config.companion_app_links = companion_value
 
     from lookout.adapters.web.app import rebind_notification
 
@@ -770,6 +877,13 @@ async def upload_face(
         reference,
         name=display_name,
         entity_type="resident",
+    )
+    await generate_reference_crop(
+        request.app,
+        safe_id,
+        reference,
+        dest_path,
+        "resident",
     )
 
     return {
@@ -973,6 +1087,7 @@ def _notification_targets_snapshot(request: Request) -> dict[str, Any]:
         "targets": targets,
         "controls": _controls_payload(config),
         "status": runtime.status() if runtime is not None else None,
+        "timezone_status": timezone_status(config),
     }
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import logging
 import os
 import re
@@ -26,7 +27,7 @@ _DEFAULT_LOOKBACK_SECONDS = 600.0
 _DEFAULT_EVENT_QUEUE_SIZE = 100
 _DEFAULT_EVENT_WORKERS = 1
 _DEFAULT_EVENT_PUT_TIMEOUT_SECONDS = 30.0
-_DEFAULT_RING_HISTORY_LIMIT = 200
+_DEFAULT_RING_HISTORY_LIMIT = 50
 _DEFAULT_WYZE_PAGE_LIMIT = 20
 _DEFAULT_WYZE_MAX_PAGES = 8
 _MAX_GIF_BYTES = 2_000_000
@@ -434,6 +435,22 @@ class NativeEventPoller:
             return self.ring
         return None
 
+    @staticmethod
+    def _accepts_seen_event_ids(adapter: Any) -> bool:
+        """Return True when ``adapter.poll_events`` accepts ``seen_event_ids``."""
+        poll = getattr(adapter, "poll_events", None)
+        if poll is None:
+            return False
+        try:
+            parameters = inspect.signature(poll).parameters
+        except (TypeError, ValueError):
+            return False
+        if "seen_event_ids" in parameters:
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+
     def _manager_for(self, provider: str) -> Any | None:
         if self.stream_manager is not None:
             return self.stream_manager
@@ -549,8 +566,15 @@ class NativeEventPoller:
         # from tick_now - lookback_seconds (not this timestamp) so overlapping
         # lookbacks remain safe and dedup is the source of truth.
         self._last_poll[camera_id] = tick_now
+        poll_kwargs: dict[str, Any] = {}
+        if provider == "ring" and self._accepts_seen_event_ids(adapter):
+            seen_ids = {
+                event_id for seen_provider, event_id in self._seen if seen_provider == "ring"
+            }
+            if seen_ids:
+                poll_kwargs["seen_event_ids"] = seen_ids
         try:
-            events = await adapter.poll_events(camera_id, since)
+            events = await adapter.poll_events(camera_id, since, **poll_kwargs)
         except Exception as exc:  # noqa: BLE001 - per-camera isolation
             self.consecutive_failures += 1
             failures = int(health.get("consecutive_failures") or 0) + 1

@@ -211,6 +211,70 @@
                 <p class="visually-hidden" id="player-story-correction-status" role="status" aria-live="polite"></p>
               </section>
             </aside>
+
+            <!-- Operator quick-fix actions (#344): deep-linked from notifications. -->
+            <div class="event-review-actions" id="event-review-actions" data-player-scope="event" hidden>
+              <button class="btn btn-sm event-review-action" id="event-identify-btn" type="button" data-icon="🏷️" aria-label="Identify / Assign Entity" aria-controls="event-review-panel" aria-expanded="false" hidden>Identify / Assign Entity</button>
+              <button class="btn btn-sm event-review-action" id="event-false-positive-btn" type="button" data-icon="🚫" aria-label="Mark False Positive" aria-controls="event-review-panel" aria-expanded="false" hidden>Mark False Positive</button>
+            </div>
+
+            <aside class="event-review-panel" id="event-review-panel" data-player-scope="event" hidden role="region" aria-labelledby="event-review-title" tabindex="-1">
+              <div class="event-review-header">
+                <h3 class="event-review-title" id="event-review-title">Identify / Fix event</h3>
+                <button class="btn btn-sm event-review-close" id="event-review-close" type="button" data-icon="✕" aria-label="Close event review panel" title="Close event review panel">✕</button>
+              </div>
+              <form class="event-assign-form" id="event-assign-form">
+                <fieldset class="event-review-fieldset">
+                  <legend class="event-review-legend">Identify / Assign Entity</legend>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-entity">Entity</label>
+                    <select class="event-review-select" id="event-assign-entity" name="entity_id">
+                      <option value="">Choose entity</option>
+                    </select>
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-bbox">Detection</label>
+                    <select class="event-review-select" id="event-assign-bbox" name="bbox_index">
+                      <option value="">Whole frame</option>
+                    </select>
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-kind">Lighting</label>
+                    <select class="event-review-select" id="event-assign-kind" name="kind">
+                      <option value="auto">auto</option>
+                      <option value="day">day</option>
+                      <option value="night">night</option>
+                      <option value="ir">ir</option>
+                    </select>
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-reviewer">Reviewer</label>
+                    <input class="event-review-input" id="event-assign-reviewer" name="reviewer" type="text" maxlength="80" />
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-assign-note">Note</label>
+                    <textarea class="event-review-textarea" id="event-assign-note" name="note" rows="2" maxlength="500"></textarea>
+                  </div>
+                  <button class="btn btn-sm event-review-submit" id="event-assign-submit" type="submit">Assign Entity</button>
+                </fieldset>
+              </form>
+              <form class="event-false-positive-form" id="event-false-positive-form">
+                <fieldset class="event-review-fieldset">
+                  <legend class="event-review-legend">Mark False Positive</legend>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-false-positive-reason">Reason</label>
+                    <input class="event-review-input" id="event-false-positive-reason" name="reason" type="text" maxlength="200" />
+                  </div>
+                  <div class="event-review-field">
+                    <label class="event-review-label" for="event-false-positive-reviewer">Reviewer</label>
+                    <input class="event-review-input" id="event-false-positive-reviewer" name="reviewer" type="text" maxlength="80" />
+                  </div>
+                  <button class="btn btn-sm event-review-submit" id="event-false-positive-submit" type="submit">Mark False Positive</button>
+                </fieldset>
+              </form>
+              <p class="visually-hidden" id="event-assign-status" role="status" aria-live="polite"></p>
+              <p class="visually-hidden" id="event-false-positive-status" role="status" aria-live="polite"></p>
+            </aside>
           </div>
 
           <!-- One translucent control bar at the TOP of the player. Both the
@@ -419,12 +483,27 @@
             <label class="setting-label" for="setting-ai-mode">Runtime AI Inference Mode</label>
             <p class="setting-desc">Switch active model cascade dynamically without restarting background services.</p>
             <select class="select-control" id="setting-ai-mode">
-              <option value="auto">Auto (Tiered Cascade: Ollama → Cloud → Edge)</option>
-              <option value="local_only">Local Only (Private LAN Ollama + Edge CPU)</option>
+              <option value="auto">Auto (Local Edge Primary → Configured Remote Escalation → Offline)</option>
+              <option value="local_only">Local Only (Local Edge + Configured LAN Ollama)</option>
               <option value="gemini_only">Google Gemini Only (Direct Cloud Vision)</option>
               <option value="off">Off (Zero-compute Fallback)</option>
             </select>
             <div id="ai-mode-feedback" class="setting-feedback" role="status" aria-live="polite" hidden></div>
+          </div>
+          <div class="setting-group" id="ai-tier-status-group">
+            <label class="setting-label">AI Tier Status</label>
+            <p class="setting-desc">Local Edge (LightML / YOLOv8n ONNX) is the default primary tier; remote VLM tiers escalate only when explicitly configured and enabled. Unconfigured tiers are skipped without HTTP calls.</p>
+            <div class="ai-tier-summary">
+              <div>Primary tier: <span id="ai-primary-tier" class="ai-tier-primary">local_edge</span></div>
+              <div id="ai-escalation-config" class="ai-tier-escalation">Escalation: waiting for status</div>
+            </div>
+            <div id="ai-tier-status-list" class="ai-tier-status-list" role="status" aria-live="polite"></div>
+          </div>
+          <div class="setting-group" id="identity-recognition-status-group">
+            <label class="setting-label">Identity Recognition</label>
+            <p class="setting-desc">CPU-only ONNX face and photo recognition status. Model weights are provisioned under LOOKOUT_MODEL_DIR or the data root's models directory; missing weights abstain rather than guessing.</p>
+            <div class="cam-notif-status" id="face-recognition-status" role="status" aria-live="polite">Face recognition: loading status</div>
+            <div class="cam-notif-status" id="photo-recognition-status" role="status" aria-live="polite">Photo recognition: loading status</div>
           </div>
         </section>
 
@@ -607,15 +686,6 @@
             <p class="setting-desc">Connection settings, test, and sync status.</p>
             <div id="home-assistant-settings"></div>
           </div>
-          <div class="setting-group" id="public-url-setting-group">
-            <label class="setting-label" for="setting-public-url">Notification link base</label>
-            <p class="setting-desc">Public base URL used for links in notifications and for attached media. Leave blank to omit links entirely — Lookout never links to localhost. Home Assistant ingress takes precedence when configured.</p>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <input class="input-control" id="setting-public-url" type="url" inputmode="url" placeholder="https://lookout.example.com" aria-describedby="public-url-effective">
-              <button class="btn btn-primary" id="save-public-url-btn" type="button">Save</button>
-            </div>
-            <p class="setting-desc" id="public-url-effective" role="status" aria-live="polite"></p>
-          </div>
         </section>
 
         <!-- Camera Management: native discovery + per-camera notification cards -->
@@ -711,12 +781,15 @@
 
           <div class="setting-group" id="notification-controls-form">
             <label class="setting-label">Quiet Hours &amp; Rate Limits</label>
-            <p class="setting-desc">Quiet hours silence pushes inside a local-time window (cross-midnight supported). Rate caps suppress excess pushes without dropping the stored event. Global event types and minimum confidence filter every target; per-camera settings can only narrow them.</p>
+            <p class="setting-desc">Quiet hours silence pushes inside one or more local-time windows (cross-midnight and weekday selection supported). Rate caps suppress excess pushes without dropping the stored event. Global event types and minimum confidence filter every target; per-camera settings can only narrow them.</p>
             <div class="cam-notif-controls">
-              <label><span>Quiet start</span><input class="input-control" id="notification-quiet-start" type="text" placeholder="23:00" autocomplete="off"></label>
-              <label><span>Quiet end</span><input class="input-control" id="notification-quiet-end" type="text" placeholder="07:00" autocomplete="off"></label>
               <label><span>Timezone</span><input class="input-control" id="notification-quiet-timezone" type="text" placeholder="UTC" autocomplete="off"></label>
             </div>
+            <div id="notification-quiet-windows" class="quiet-windows"></div>
+            <div class="cam-notif-flags">
+              <button class="btn btn-sm" id="notification-quiet-add-window" type="button">Add quiet window</button>
+            </div>
+            <div class="timezone-status" id="notification-timezone-status" role="status" aria-live="polite"></div>
             <div class="cam-notif-flags">
               <label><span>Max per hour</span><input class="input-control" id="notification-max-per-hour" type="number" min="0" step="1" value="0"></label>
               <label><span>Cooldown (s)</span><input class="input-control" id="notification-cooldown" type="number" min="0" step="0.1" value="0"></label>
@@ -732,6 +805,19 @@
               <button class="btn btn-sm" id="notification-controls-save" type="button">Save controls</button>
             </div>
             <div class="cam-notif-status" id="notification-controls-status" role="status" aria-live="polite"></div>
+          </div>
+
+          <div class="setting-group" id="public-url-setting-group">
+            <label class="setting-label" for="setting-public-url">Notification link base</label>
+            <p class="setting-desc">Public base URL used for links in notifications and for attached media. Leave blank to omit links entirely — Lookout never links to localhost. Home Assistant ingress takes precedence when configured.</p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input class="input-control" id="setting-public-url" type="url" inputmode="url" placeholder="https://lookout.example.com" aria-describedby="public-url-effective">
+              <button class="btn btn-primary" id="save-public-url-btn" type="button">Save</button>
+            </div>
+            <p class="setting-desc" id="public-url-effective" role="status" aria-live="polite"></p>
+            <label class="setting-label" for="setting-companion-app-links"><input type="checkbox" id="setting-companion-app-links" checked> Companion App links</label>
+            <p class="setting-desc">Emit Home Assistant Companion App links (homeassistant://navigate/...) alongside web links when a Home Assistant base is configured.</p>
+            <p class="setting-desc" id="companion-app-effective" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -1030,6 +1116,85 @@
             <label><input type="checkbox" class="cs-cam-event-type" value="ding" checked> ding</label>
             <label><input type="checkbox" class="cs-cam-event-type" value="pet_vocalization"> pet vocalization (bark/whimper)</label>
           </div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Notification Categories</label>
+          <p class="setting-desc">Detected categories that may notify. abstained and false_positive stay silent unless checked here.</p>
+          <div id="cs-cam-notification-categories" class="cs-cam-event-types">
+            <label><input type="checkbox" value="unknown_visitor" checked> unknown visitor</label>
+            <label><input type="checkbox" value="verified_resident" checked> verified resident</label>
+            <label><input type="checkbox" value="security_intrusion" checked> security intrusion</label>
+            <label><input type="checkbox" value="courier_delivery" checked> courier delivery</label>
+            <label><input type="checkbox" value="food_delivery" checked> food delivery</label>
+            <label><input type="checkbox" value="known_pet" checked> known pet</label>
+            <label><input type="checkbox" value="pet_elimination" checked> pet elimination</label>
+            <label><input type="checkbox" value="animal_wildlife" checked> animal wildlife</label>
+            <label><input type="checkbox" value="vehicle" checked> vehicle</label>
+            <label><input type="checkbox" value="package_event" checked> package event</label>
+            <label><input type="checkbox" value="acoustic_anomaly" checked> acoustic anomaly</label>
+            <label><input type="checkbox" value="false_positive"> false positive</label>
+            <label><input type="checkbox" value="abstained"> abstained</label>
+          </div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Ignored Categories</label>
+          <p class="setting-desc">Always suppress these detected categories for this camera.</p>
+          <div id="cs-cam-ignored-categories" class="cs-cam-event-types">
+            <label><input type="checkbox" value="unknown_visitor"> unknown visitor</label>
+            <label><input type="checkbox" value="verified_resident"> verified resident</label>
+            <label><input type="checkbox" value="security_intrusion"> security intrusion</label>
+            <label><input type="checkbox" value="courier_delivery"> courier delivery</label>
+            <label><input type="checkbox" value="food_delivery"> food delivery</label>
+            <label><input type="checkbox" value="known_pet"> known pet</label>
+            <label><input type="checkbox" value="pet_elimination"> pet elimination</label>
+            <label><input type="checkbox" value="animal_wildlife"> animal wildlife</label>
+            <label><input type="checkbox" value="vehicle"> vehicle</label>
+            <label><input type="checkbox" value="package_event"> package event</label>
+            <label><input type="checkbox" value="acoustic_anomaly"> acoustic anomaly</label>
+            <label><input type="checkbox" value="false_positive"> false positive</label>
+            <label><input type="checkbox" value="abstained"> abstained</label>
+          </div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label"><input type="checkbox" id="cs-cam-ignore-stationary-vehicles"> Ignore stationary vehicles</label>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Quiet Hours Override</label>
+          <label class="setting-label"><input type="checkbox" id="cs-cam-quiet-hours-inherit"> Inherit global quiet hours</label>
+          <div id="cs-cam-quiet-windows" class="quiet-windows"></div>
+          <div class="cam-notif-flags">
+            <button class="btn btn-sm" id="cs-cam-quiet-add-window" type="button">Add quiet window</button>
+          </div>
+          <label class="setting-label" for="cs-cam-quiet-timezone">Quiet-hours timezone</label>
+          <input class="input-control" id="cs-cam-quiet-timezone" type="text" placeholder="America/Chicago" autocomplete="off">
+          <div id="cs-cam-timezone-status" class="timezone-status" role="status" aria-live="polite"></div>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label" for="cs-cam-record-audio">Audio recording</label>
+          <select class="form-input" id="cs-cam-record-audio" name="record_audio">
+            <option value="">Inherit global setting</option>
+            <option value="true">On</option>
+            <option value="false">Off</option>
+          </select>
+          <p class="setting-desc">Record and preserve audio in clips and continuous segments for this camera. Off records video only (-an).</p>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label" for="cs-cam-audio-classification">Audio classification</label>
+          <select class="form-input" id="cs-cam-audio-classification" name="audio_classification_enabled">
+            <option value="">Inherit global setting</option>
+            <option value="true">Enabled</option>
+            <option value="false">Disabled</option>
+          </select>
+          <p class="setting-desc">Run acoustic classification on this camera's clips. Independent of audio recording.</p>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Detected audio capability</label>
+          <p class="cam-notif-status" id="cs-cam-audio-capability" role="status" aria-live="polite"></p>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Detection Zones</label>
+          <p class="setting-desc">Draw an include or exclude polygon on the camera snapshot. Exclude zones suppress matching alerts; include zones can ignore selected categories.</p>
+          <div id="cs-zone-editor"></div>
         </div>
         <div class="setting-group" style="display:flex;gap:12px;flex-wrap:wrap;">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">

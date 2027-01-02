@@ -28,10 +28,10 @@ from lookout.domain.copy import (
     neutral_subject_phrase_for_category,
     pet_name_for_event,
     resolve_zone_name,
+    subject_sublabel,
     unknown_subject_phrase,
     unverified_motion_summary,
 )
-from lookout.domain.event_filters import is_ignored_event
 from lookout.domain.evidence import (
     PERSON_LABELS,
     has_provider_person_signal,
@@ -65,6 +65,8 @@ from lookout.domain.models import (
     InferenceProvenance,
     ThreatLevel,
 )
+from lookout.domain.notification_filters import category_allowed_for_event
+from lookout.domain.object_labels import is_vehicle_label
 from lookout.domain.story import (
     STORY_VERSION,
     FrameObservation,
@@ -80,6 +82,7 @@ from lookout.domain.story import (
     story_is_candidate,
     summarize_story,
 )
+from lookout.domain.zones import is_event_suppressed_by_zones
 from lookout.ports.egress import (
     AudioClassifierPort,
     EntityIdentityPort,
@@ -93,6 +96,21 @@ from lookout.ports.egress import (
 from lookout.ports.ingress import EventIngressPort
 
 logger = logging.getLogger(__name__)
+
+_UNSAFE_VISION_SUMMARY_MARKERS = ("unverified", "unknown person")
+
+
+def _safe_vision_summary(summary: Any) -> str | None:
+    """Return a stripped, non-empty remote VLM summary safe to store verbatim."""
+    if not isinstance(summary, str):
+        return None
+    cleaned = summary.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _UNSAFE_VISION_SUMMARY_MARKERS):
+        return None
+    return cleaned
 
 
 def _round_seconds(value: float | None) -> float | None:
@@ -208,12 +226,15 @@ class EventProcessingService(EventIngressPort):
         matched_entities = list(getattr(event, "matched_entities", None) or [])
         subject_names = event_subject_names(boxes, category)
         subject_phrase = unknown_subject_phrase(boxes, category)
+        sublabel = subject_sublabel(boxes, category)
         if subject_names:
             subject = ", ".join(subject_names)
         elif subject_phrase is not None:
-            subject = subject_phrase
+            subject = f"{subject_phrase} ({sublabel})" if sublabel is not None else subject_phrase
         elif matched_entities:
             subject = ", ".join(matched_entities)
+        elif sublabel is not None:
+            subject = sublabel
         else:
             subject = neutral_subject_phrase_for_category(category) or category.value.replace(
                 "_", " "
@@ -607,6 +628,21 @@ class EventProcessingService(EventIngressPort):
     def _story_settings(self) -> Any:
         return getattr(self.config, "story", None)
 
+    def _stationary_suppression_enabled(self, camera_id: str | None) -> bool:
+        """Resolve the effective parked/stationary suppression toggle for a camera."""
+        story_cfg = self._story_settings()
+        enabled = bool(getattr(story_cfg, "suppress_stationary_objects", True))
+        if camera_id and self.config is not None:
+            for camera in getattr(self.config, "cameras", None) or []:
+                if str(getattr(camera, "id", "")) == str(camera_id):
+                    override = getattr(camera, "suppress_stationary_objects", None)
+                    if override is not None:
+                        enabled = bool(override)
+                    if getattr(camera, "ignore_stationary_vehicles", False):
+                        enabled = True
+                    break
+        return enabled
+
     def _story_detector_confidence_threshold(self, camera_id: str | None) -> float:
         """Resolve the effective Pass 2 detector floor (issue #318).
 
@@ -803,6 +839,7 @@ class EventProcessingService(EventIngressPort):
         vehicle_id: str | None = None
         matched_entities: list[str] = []
         summary = ""
+        vision_summary: str | None = None
 
         # Local candidates may explicitly bypass AI (camera detection_ai_enabled
         # false). Only a local payload can carry the flag; provider payloads are
@@ -971,6 +1008,7 @@ class EventProcessingService(EventIngressPort):
                 vis_cat, vis_metrics, vis_prov = await self.vision_inference.analyze_scene(
                     image_bytes
                 )
+                vision_summary = _safe_vision_summary(getattr(vis_prov, "summary", None))
                 evidence_threshold = self._evidence_confidence_threshold()
                 if vis_cat == EventCategory.VEHICLE and has_qualifying_person(
                     metrics.bounding_boxes, threshold=evidence_threshold
@@ -1168,15 +1206,23 @@ class EventProcessingService(EventIngressPort):
                 summary = f"Unclassified activity on camera {camera_id}"
             elif unverified_fallback:
                 summary = unverified_motion_summary(camera_id)
+            elif vision_summary:
+                summary = vision_summary
             else:
                 subject_names = event_subject_names(metrics.bounding_boxes, category)
                 subject_phrase = unknown_subject_phrase(metrics.bounding_boxes, category)
+                sublabel = subject_sublabel(metrics.bounding_boxes, category)
                 if subject_names:
                     summary = f"Detected {', '.join(subject_names)} on camera {camera_id}"
                 elif subject_phrase is not None:
-                    summary = f"Detected {subject_phrase} on camera {camera_id}"
+                    subject = (
+                        f"{subject_phrase} ({sublabel})" if sublabel is not None else subject_phrase
+                    )
+                    summary = f"Detected {subject} on camera {camera_id}"
                 elif matched_entities:
                     summary = f"Detected {', '.join(matched_entities)} on camera {camera_id}"
+                elif sublabel is not None:
+                    summary = f"Detected {sublabel} on camera {camera_id}"
                 else:
                     subject = neutral_subject_phrase_for_category(
                         category
@@ -1301,11 +1347,21 @@ class EventProcessingService(EventIngressPort):
 
     def should_notify(self, event: CameraEvent, pass_num: int = 1) -> bool:
         """Evaluate per-camera notification granularity rules for Pass 1 or Pass 2."""
-        # An ignored row never pages anyone, on either pass.
-        if is_ignored_event(event):
+        cam = self.get_camera(event.camera_id)
+        # Category gate: abstained/false_positive are suppressed by default and
+        # require an explicit camera opt-in; ignore always wins over allow.
+        allowed_categories = (
+            getattr(cam, "notification_categories", None) if cam is not None else None
+        )
+        ignored_categories = getattr(cam, "ignored_categories", None) if cam is not None else None
+        if not category_allowed_for_event(event, allowed_categories, ignored_categories):
             return False
         # No-detection motion is not an alert; the AI-disabled marker is exempt.
         if is_no_evidence_classification(event):
+            return False
+        # Events matched by a configured zone exclusion/category rule stay stored
+        # for audit/search but never page.
+        if is_event_suppressed_by_zones(event, getattr(self.config, "zones", None) or []):
             return False
         # A row whose Pass 1 state was ignored stays silent even after a Pass 2
         # correction moves it into the visible feed.
@@ -1328,6 +1384,15 @@ class EventProcessingService(EventIngressPort):
             self.config, "pet_elimination_notifications", False
         ):
             return False
+        if (
+            event.category == EventCategory.VEHICLE
+            and (
+                metadata.get("stationary_vehicle") is True
+                or metadata.get("motion_state") == "parked"
+            )
+            and self._stationary_suppression_enabled(event.camera_id)
+        ):
+            return False
 
         # Global filters run before per-camera checks: the per-camera settings may
         # only narrow this allowlist, never add a type the global list rejects.
@@ -1347,7 +1412,6 @@ class EventProcessingService(EventIngressPort):
             if confidence < min_confidence:
                 return False
 
-        cam = self.get_camera(event.camera_id)
         if cam is None:
             return event.threat_level >= self.notification_threshold
 
@@ -1912,8 +1976,29 @@ class EventProcessingService(EventIngressPort):
         tracks: list[Any] = []
         actions: tuple[Any, ...] = ()
         scene_id: str | None = None
+        suppress_stationary = self._stationary_suppression_enabled(event.camera_id)
         if skip_reason is None and timed_result is not None:
             tracks = build_tracks(observations, bounds=media_bounds)
+            parked_tracks = [track for track in tracks if getattr(track, "parked", False)]
+            if parked_tracks:
+                event.metadata["stationary_objects"] = [
+                    {
+                        "track_id": track.track_id,
+                        "label": track.label,
+                        "stationary": True,
+                        "parked": True,
+                        "last_bbox": [round(float(v), 4) for v in track.last_bbox],
+                    }
+                    for track in parked_tracks
+                ]
+                vehicle_tracks = [
+                    track for track in tracks if is_vehicle_label(str(getattr(track, "label", "")))
+                ]
+                if vehicle_tracks and all(
+                    getattr(track, "parked", False) for track in vehicle_tracks
+                ):
+                    event.metadata["motion_state"] = "parked"
+                    event.metadata["stationary_vehicle"] = True
             relationships = build_story_relationships(tracks)
             actions = build_timeline(
                 tracks,
@@ -1922,6 +2007,7 @@ class EventProcessingService(EventIngressPort):
                 window_end=story_window.end,
                 sample_times=[frame.at for frame in effective_timed],
                 relationships=relationships,
+                suppress_stationary=suppress_stationary,
             )
             summary = summarize_story(actions, tracks)
             merge_seconds = float(getattr(story_cfg, "scene_merge_seconds", 120.0) or 120.0)
@@ -1988,6 +2074,7 @@ class EventProcessingService(EventIngressPort):
                 ),
                 backend=backend,
                 unverified_fallback=pass1_unverified_fallback,
+                suppress_stationary=suppress_stationary,
             )
             if correction is not None:
                 correction_payload = correction.to_dict()
@@ -2087,6 +2174,7 @@ class EventProcessingService(EventIngressPort):
                     )
                 except Exception:  # pragma: no cover - best effort
                     continue
+                frame_vision_summary = _safe_vision_summary(getattr(vis_prov, "summary", None))
                 if vis_prov is not None and hasattr(vis_prov, "provider"):
                     if event.provenance is None:
                         event.provenance = []
@@ -2140,6 +2228,8 @@ class EventProcessingService(EventIngressPort):
                         event.metadata["unverified"] = True
                         event.metadata["unverified_reason"] = "no_person_signal_no_detections"
                         event.summary = unverified_motion_summary(event.camera_id)
+                    elif frame_vision_summary:
+                        event.summary = frame_vision_summary
                     elif event.matched_entities:
                         event.summary = (
                             f"Detected {', '.join(event.matched_entities)} "
@@ -2152,10 +2242,17 @@ class EventProcessingService(EventIngressPort):
                         boxes = event.metrics.bounding_boxes if event.metrics is not None else []
                         subject_names = event_subject_names(boxes, event.category)
                         subject_phrase = unknown_subject_phrase(boxes, event.category)
+                        sublabel = subject_sublabel(boxes, event.category)
                         if subject_names:
                             subject = ", ".join(subject_names)
                         elif subject_phrase is not None:
-                            subject = subject_phrase
+                            subject = (
+                                f"{subject_phrase} ({sublabel})"
+                                if sublabel is not None
+                                else subject_phrase
+                            )
+                        elif sublabel is not None:
+                            subject = sublabel
                         else:
                             subject = neutral_subject_phrase_for_category(
                                 event.category

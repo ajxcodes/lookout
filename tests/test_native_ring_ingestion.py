@@ -293,7 +293,7 @@ async def test_poll_events_maps_real_history_fields() -> None:
     assert payloads[0]["detection_type"] == "human"
     assert payloads[0]["answered"] is True
     assert payloads[0]["timestamp"] == created.isoformat()
-    assert device.history_calls == [{"limit": 200}]
+    assert device.history_calls == [{"limit": 50}]
 
 
 async def test_poll_events_filters_by_since() -> None:
@@ -1576,6 +1576,8 @@ async def test_poll_events_uses_configured_history_limit_and_paginates_until_sin
         config=RingConfig(refresh_token=RAW_TOKEN),
         client=FakeRingClient([device]),
         cameras=[_camera()],
+        history_limit=200,
+        history_max_pages=3,
     )
 
     await adapter.poll_events("front_door", since=since)

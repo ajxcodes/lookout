@@ -719,6 +719,7 @@ async def test_silence_then_bark_notifies_once_when_pet_vocalization_opted_in_el
                         "ding",
                         "pet_vocalization",
                     ],
+                    notification_categories=["abstained"],
                 )
             ]
         ),

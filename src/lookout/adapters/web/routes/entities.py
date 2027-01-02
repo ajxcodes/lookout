@@ -21,6 +21,7 @@ from lookout.adapters.web.entity_catalog import (
     catalog_record,
     delete_entity_references,
     entity_photos_dir,
+    generate_reference_crop,
     photo_filename,
     remove_references_by_filename,
     replace_references,
@@ -463,7 +464,7 @@ async def upload_entity_photo(
     reference_path_value = canonical_entity_ref(safe_id, filename)
     camera_id_norm = camera_id.strip() if isinstance(camera_id, str) and camera_id.strip() else None
     kind_norm = kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
-    if kind_norm not in {None, "color", "ir", "night", "unknown"}:
+    if kind_norm not in {None, "color", "day", "ir", "night", "unknown"}:
         kind_norm = "unknown"
     if camera_id_norm or kind_norm:
         reference: str | dict[str, Any] = {
@@ -484,6 +485,14 @@ async def upload_entity_photo(
     except Exception:
         dest_path.unlink(missing_ok=True)
         raise
+
+    await generate_reference_crop(
+        request.app,
+        safe_id,
+        reference_path_value,
+        dest_path,
+        resolved_type,
+    )
 
     return {
         "status": "ok",

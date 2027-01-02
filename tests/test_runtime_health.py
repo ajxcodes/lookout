@@ -1069,6 +1069,35 @@ async def test_health_reports_rtsp_fallback_as_degraded() -> None:
     assert stream_manager["rtsp_port"] == 19554
 
 
+async def test_health_clears_rtsp_fallback_after_preferred_port_rebind() -> None:
+    """TR-10: rebinding to the preferred port clears the degraded fallback reason."""
+    now = datetime.now(UTC)
+    manager = _rtsp_manager(
+        rtsp_bound=True,
+        rtsp_port_conflict=True,
+        requested_rtsp_port=8554,
+        rtsp_port=19554,
+        rtsp_port_source="fallback",
+    )
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=manager,
+    )
+    before = await _collect(state, now=now)
+    assert "rtsp_port_fallback" in before["reasons"]
+    assert before["status"] == "degraded"
+
+    manager.rtsp_port = 8554
+    manager.rtsp_port_source = "configured"
+    manager.rtsp_port_conflict = False
+    manager.rtsp_bound = True
+
+    after = await _collect(state, now=now)
+    assert "rtsp_port_fallback" not in after["reasons"]
+    assert after["status"] == "ok"
+
+
 class _PortConflictRecorder:
     def status(self) -> dict[str, Any]:
         return {
@@ -1096,6 +1125,64 @@ async def test_health_maps_recorder_port_conflict_reason() -> None:
     assert (
         payload["checks"]["recording"]["cameras"]["cam1"]["failure_reason"] == "rtsp_port_conflict"
     )
+
+
+class _RecoveryFieldsRecorder:
+    def status(self) -> dict[str, Any]:
+        return {
+            "cam1": {
+                "enabled": True,
+                "supported": True,
+                "state": "unhealthy",
+                "running": False,
+                "restart_count": 3,
+                "backoff_seconds": 4.0,
+                "next_retry_at": "2027-01-01T00:00:05+00:00",
+                "last_recovery_at": "2027-01-01T00:00:01+00:00",
+                "circuit_state": "closed",
+            },
+            "cam2": {
+                "enabled": True,
+                "supported": True,
+                "state": "recording",
+                "running": True,
+            },
+        }
+
+
+def test_health_exposes_recorder_recovery_fields() -> None:
+    now = datetime.now(UTC)
+    config = LookoutConfig(
+        cameras=[
+            CameraConfig(id="cam1", name="Cam 1", stream_url="rtsp://x/cam1"),
+            CameraConfig(id="cam2", name="Cam 2", stream_url="rtsp://x/cam2"),
+        ]
+    )
+    app = create_app(config=config, repository=InMemoryEventRepository())
+    app.state.continuous_recorder = _RecoveryFieldsRecorder()
+    app.state.runtime_health_probe = RuntimeHealthProbe(
+        config=config.runtime_health,
+        state=app.state,
+        repository=_Repo([SimpleNamespace(timestamp=now)]),
+        clock=lambda: now,
+        process_reader=_healthy_metrics,
+    )
+
+    response = TestClient(app).get("/health")
+    assert response.status_code in (200, 503)
+    cameras = response.json()["checks"]["recording"]["cameras"]
+    cam1 = cameras["cam1"]
+    assert cam1["restart_count"] == 3
+    assert cam1["backoff_seconds"] == 4.0
+    assert cam1["next_retry_at"] == "2027-01-01T00:00:05+00:00"
+    assert cam1["last_recovery_at"] == "2027-01-01T00:00:01+00:00"
+    assert cam1["circuit_state"] == "closed"
+    cam2 = cameras["cam2"]
+    assert cam2["restart_count"] == 0
+    assert cam2["backoff_seconds"] is None
+    assert cam2["next_retry_at"] is None
+    assert cam2["last_recovery_at"] is None
+    assert cam2["circuit_state"] == "closed"
 
 
 async def test_health_exposes_audio_capability() -> None:
@@ -1182,3 +1269,26 @@ async def test_health_storage_block_is_best_effort() -> None:
     fallback = await _collect(broken, repository=_Repo([SimpleNamespace(timestamp=now)]), now=now)
     assert "storage" not in fallback.get("checks", {})
     assert fallback["status"] in {"ok", "degraded", "unhealthy"}
+
+
+async def test_health_reports_stream_manager_consumer_counts() -> None:
+    """TR-8: /health reports cached consumer counts and defaults safely."""
+    now = datetime.now(UTC)
+    manager = _rtsp_manager(consumer_status=lambda: {"per_stream": {"door": 5}, "total": 5})
+    state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=manager,
+    )
+    payload = await _collect(state, now=now)
+    assert payload["checks"]["stream_manager"]["consumer_counts"] == {"door": 5}
+    assert payload["checks"]["stream_manager"]["consumer_total"] == 5
+
+    default_state = _state(
+        now=now,
+        poller=_running_poller(last_poll=now, last_success=now),
+        manager=_rtsp_manager(),
+    )
+    default_payload = await _collect(default_state, now=now)
+    assert default_payload["checks"]["stream_manager"]["consumer_counts"] == {}
+    assert default_payload["checks"]["stream_manager"]["consumer_total"] == 0

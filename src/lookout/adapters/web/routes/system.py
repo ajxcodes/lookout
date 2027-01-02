@@ -215,6 +215,11 @@ async def _execute_reset(scope: Any, request: Request) -> dict[str, Any]:
                         cam.notifications_muted = False
                         cam.notification_min_threat = None
                         cam.notification_event_types = ["motion", "sound", "person", "ding"]
+                        cam.notification_categories = None
+                        cam.ignored_categories = []
+                        cam.ignore_stationary_vehicles = False
+                        cam.quiet_hours = None
+                        cam.quiet_hours_timezone = None
                         cam.notify_pass1 = True
                         cam.notify_pass2 = True
                     except Exception:

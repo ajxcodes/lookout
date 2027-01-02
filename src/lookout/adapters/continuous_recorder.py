@@ -8,7 +8,9 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
+import random
 import subprocess
 import time
 from collections import deque
@@ -51,6 +53,7 @@ _MOTION_THUMBNAIL_SIZE = (64, 64)
 _DEFAULT_RING_DETECTION_INTERVAL_SECONDS = 6.0
 _DEFAULT_CANDIDATE_COOLDOWN_SECONDS = 30.0
 _DEFAULT_CAMERA_SENSITIVITY = 0.5
+_SAMPLER_GATE_SLEEP_SECONDS = 1.0
 
 # Slack within which a now-anchored clip is re-timed to the requested span. The
 # discrete sample grid costs up to one sampling interval, so an exact span
@@ -88,6 +91,65 @@ FAILURE_STREAM_MISSING = "stream_missing"
 FAILURE_AUTH = "auth_failed"
 FAILURE_UNREACHABLE = "unreachable"
 FAILURE_UNKNOWN = "unknown"
+
+DEFAULT_RESTART_BACKOFF_MIN_SECONDS = 1.0
+DEFAULT_RESTART_BACKOFF_MAX_SECONDS = 120.0
+DEFAULT_RESTART_JITTER_FRACTION = 0.2
+MAX_RESTART_BACKOFF_EXPONENT = 20
+
+
+def restart_backoff_bounds(
+    consecutive_failures: int,
+    *,
+    min_seconds: float,
+    max_seconds: float,
+    jitter_fraction: float,
+) -> tuple[float, float]:
+    """Return bounded ``(low, high)`` delays for a jittered exponential backoff."""
+    minimum = max(0.0, float(min_seconds))
+    maximum = max(minimum, float(max_seconds))
+    jitter = min(1.0, max(0.0, float(jitter_fraction)))
+    exponent = min(max(int(consecutive_failures) - 1, 0), MAX_RESTART_BACKOFF_EXPONENT)
+    try:
+        base = minimum * (2.0**exponent)
+    except OverflowError:
+        base = maximum
+    if not math.isfinite(base):
+        base = maximum
+    base = min(maximum, base)
+    low = max(minimum, base * (1.0 - jitter))
+    high = min(maximum, base * (1.0 + jitter))
+    return (min(low, high), max(low, high))
+
+
+def compute_restart_backoff(
+    consecutive_failures: int,
+    *,
+    min_seconds: float,
+    max_seconds: float,
+    jitter_fraction: float,
+    sample: float | None = None,
+) -> float:
+    """Return one bounded restart delay, with optional deterministic jitter sample."""
+    low, high = restart_backoff_bounds(
+        consecutive_failures,
+        min_seconds=min_seconds,
+        max_seconds=max_seconds,
+        jitter_fraction=jitter_fraction,
+    )
+    if high <= low:
+        return low
+    if sample is None:
+        sample_value = random.random()
+    else:
+        try:
+            sample_value = float(sample)
+        except (TypeError, ValueError):
+            sample_value = 0.0
+    if not math.isfinite(sample_value):
+        sample_value = 0.0
+    sample_value = min(1.0, max(0.0, sample_value))
+    return low + (high - low) * sample_value
 
 
 def classify_recorder_failure(stderr: str | None, *, rtsp_bound: bool | None = True) -> str:
@@ -167,6 +229,18 @@ class ClipWindowInfo:
     audio_status: str | None = None
     audio_reason: str | None = None
     audio_duration_seconds: float | None = None
+
+
+@dataclass
+class _RecoveryState:
+    """Tiny per-camera restart/circuit recovery state."""
+
+    consecutive_failures: int = 0
+    restart_count: int = 0
+    circuit_state: str = "closed"
+    backoff_seconds: float = 0.0
+    next_retry_at: datetime | None = None
+    last_recovery_at: datetime | None = None
 
 
 @dataclass
@@ -515,6 +589,43 @@ class ContinuousRecorderService:
             0.0,
             float(kwargs.get("stderr_drain_timeout", _DEFAULT_STDERR_DRAIN_TIMEOUT_SECONDS)),
         )
+        self.restart_backoff_min_seconds = float(
+            self._cfg(
+                "restart_backoff_min_seconds",
+                DEFAULT_RESTART_BACKOFF_MIN_SECONDS,
+            )
+        )
+        self.restart_backoff_max_seconds = float(
+            self._cfg(
+                "restart_backoff_max_seconds",
+                max(
+                    DEFAULT_RESTART_BACKOFF_MAX_SECONDS,
+                    self.restart_backoff_min_seconds,
+                ),
+            )
+        )
+        self.restart_jitter_fraction = float(
+            self._cfg(
+                "restart_jitter_fraction",
+                DEFAULT_RESTART_JITTER_FRACTION,
+            )
+        )
+        self.restart_circuit_failure_threshold = max(
+            1,
+            int(self._cfg("restart_circuit_failure_threshold", 5)),
+        )
+        self.restart_circuit_probe_seconds = max(
+            0.0,
+            float(self._cfg("restart_circuit_probe_seconds", 60.0)),
+        )
+        self.restart_stream_recycle_threshold = max(
+            1,
+            int(self._cfg("restart_stream_recycle_threshold", 2)),
+        )
+        self.recovery_sleep: Callable[[float], Awaitable[Any] | Any] | None = kwargs.get(
+            "recovery_sleep"
+        )
+        self.restart_random: Callable[[], float] = kwargs.get("restart_random") or random.random
         self.on_preload_change: PreloadCallback | None = kwargs.get("on_preload_change")
         self.frame_provider: Callable[[str], Awaitable[bytes] | bytes] | None = kwargs.get(
             "frame_provider"
@@ -541,14 +652,14 @@ class ContinuousRecorderService:
         self._healthy_ids: set[str] = set()
         self._rings: dict[str, FrameRing] = {}
         self._samplers: dict[str, asyncio.Task[None]] = {}
+        self._sampler_blocked: set[str] = set()
         self._candidate_tasks: set[asyncio.Task[None]] = set()
         self._motion_gates: dict[str, MotionGate] = {}
         self._motion_gate_signatures: dict[str, tuple[float, int, float]] = {}
         self._local_metrics: dict[str, _LocalDetectionMetrics] = {}
         self._motion_scorer = MotionScorer()
         self._last_hook_segment: dict[str, str] = {}
-        self.restart_count: int = 0
-        self.backoff_seconds: int = 1
+        self._recovery: dict[str, _RecoveryState] = {}
 
         # Prepare state for known cameras.
         self._refresh_camera_set()
@@ -774,7 +885,10 @@ class ContinuousRecorderService:
             "last_error": unsupported_reason if (enabled and not supported) else None,
             "failure_reason": None,
             "restart_count": 0,
-            "backoff_seconds": 1,
+            "backoff_seconds": 0.0,
+            "next_retry_at": None,
+            "last_recovery_at": None,
+            "circuit_state": "closed",
             "over_quota": False,
             "storage": None,
             "storage_reason": None,
@@ -784,6 +898,165 @@ class ContinuousRecorderService:
     def _is_ring_id(self, camera_id: str) -> bool:
         cam = self._camera_by_id(camera_id)
         return bool(cam is not None and self._is_ring(cam))
+
+    # ------------------------------------------------------------------
+    # Recovery state / backoff / stream recovery helpers
+    # ------------------------------------------------------------------
+    def _recovery_for(self, camera_id: str) -> _RecoveryState:
+        cid = str(camera_id)
+        recovery = self._recovery.get(cid)
+        if recovery is None:
+            recovery = _RecoveryState()
+            self._recovery[cid] = recovery
+        return recovery
+
+    def _sync_recovery_state(
+        self,
+        camera_id: str,
+        recovery: _RecoveryState | None = None,
+    ) -> None:
+        cid = str(camera_id)
+        rec = recovery if recovery is not None else self._recovery_for(cid)
+        state = self._state.setdefault(
+            cid,
+            self._new_state(cid, enabled=False, supported=False, unsupported_reason=None),
+        )
+        state["restart_count"] = int(rec.restart_count)
+        state["backoff_seconds"] = float(rec.backoff_seconds)
+        state["next_retry_at"] = (
+            rec.next_retry_at.isoformat() if rec.next_retry_at is not None else None
+        )
+        state["last_recovery_at"] = (
+            rec.last_recovery_at.isoformat() if rec.last_recovery_at is not None else None
+        )
+        state["circuit_state"] = rec.circuit_state
+
+    def _clear_pending_retry(self, camera_id: str) -> None:
+        cid = str(camera_id)
+        recovery = self._recovery.get(cid)
+        if recovery is not None:
+            recovery.next_retry_at = None
+            recovery.backoff_seconds = 0.0
+            self._sync_recovery_state(cid, recovery)
+            return
+        state = self._state.get(cid)
+        if state is not None:
+            state["next_retry_at"] = None
+            state["backoff_seconds"] = 0.0
+
+    async def _sleep_for_recovery(self, delay: float) -> None:
+        try:
+            value = float(delay)
+        except (TypeError, ValueError):
+            value = 0.0
+        if not math.isfinite(value) or value < 0.0:
+            value = 0.0
+        max_bound = max(
+            self.restart_backoff_max_seconds,
+            self.restart_circuit_probe_seconds,
+        )
+        if max_bound > 0.0:
+            value = min(value, max_bound)
+        sleeper = self.recovery_sleep
+        if sleeper is not None:
+            result = sleeper(value)
+            if inspect.isawaitable(result):
+                await result
+            return
+        await asyncio.sleep(value)
+
+    def _schedule_recovery_failure(
+        self,
+        camera_id: str,
+        cam: Any,
+        recovery: _RecoveryState,
+    ) -> None:
+        recovery.consecutive_failures += 1
+        now = datetime.now(UTC)
+        if recovery.consecutive_failures >= self.restart_circuit_failure_threshold:
+            probe_seconds = self.restart_circuit_probe_seconds
+            recovery.circuit_state = "open"
+            recovery.backoff_seconds = probe_seconds
+            recovery.next_retry_at = now + timedelta(seconds=probe_seconds)
+        else:
+            delay = compute_restart_backoff(
+                recovery.consecutive_failures,
+                min_seconds=self.restart_backoff_min_seconds,
+                max_seconds=self.restart_backoff_max_seconds,
+                jitter_fraction=self.restart_jitter_fraction,
+                sample=self.restart_random(),
+            )
+            recovery.circuit_state = "closed"
+            recovery.backoff_seconds = delay
+            recovery.next_retry_at = now + timedelta(seconds=delay)
+        self._sync_recovery_state(camera_id, recovery)
+
+    async def _probe_stream_ready(self, cam: Any) -> bool:
+        manager = self.native_stream_manager
+        if manager is None:
+            return True
+        cid = self._camera_id(cam)
+        probe = getattr(manager, "probe_stream", None)
+        if callable(probe):
+            try:
+                result = probe(cid)
+                if inspect.isawaitable(result):
+                    result = await result
+                return bool(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - probe failures keep the circuit open
+                return False
+        recycle = getattr(manager, "recycle_stream", None)
+        if callable(recycle):
+            try:
+                result = recycle(cid)
+                if inspect.isawaitable(result):
+                    result = await result
+                return bool(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - probe failures keep the circuit open
+                return False
+        return True
+
+    async def _recycle_stream_registration(self, cam: Any) -> bool:
+        manager = self.native_stream_manager
+        if manager is None:
+            return False
+        cid = self._camera_id(cam)
+        recycle = getattr(manager, "recycle_stream", None)
+        if callable(recycle):
+            try:
+                result = recycle(cid)
+                if inspect.isawaitable(result):
+                    result = await result
+                return bool(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - retry continues after best-effort recycle
+                return False
+        ensure = getattr(manager, "ensure_stream", None)
+        if callable(ensure):
+            try:
+                result = ensure(cid, force=True)
+                if inspect.isawaitable(result):
+                    result = await result
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - retry continues after best-effort recycle
+                return False
+        return False
+
+    def _probe_wait_seconds(self, recovery: _RecoveryState) -> float:
+        probe_seconds = self.restart_circuit_probe_seconds
+        if recovery.next_retry_at is not None:
+            remaining = (recovery.next_retry_at - datetime.now(UTC)).total_seconds()
+            return max(0.0, remaining)
+        if recovery.backoff_seconds > 0.0:
+            return recovery.backoff_seconds
+        return probe_seconds
 
     # ------------------------------------------------------------------
     # Segment paths / stats
@@ -810,6 +1083,33 @@ class ContinuousRecorderService:
             return max(segments, key=lambda p: p.stat().st_mtime)
         except OSError:
             return None
+
+    def _segment_signature(self, camera_id: str) -> tuple[str, int, int] | None:
+        latest = self._find_latest_segment(camera_id)
+        if latest is None:
+            return None
+        try:
+            stat = latest.stat()
+        except OSError:
+            return None
+        return (str(latest), int(stat.st_mtime_ns), int(stat.st_size))
+
+    def _is_fresh_segment(
+        self,
+        current: tuple[str, int, int] | None,
+        baseline: tuple[str, int, int] | None,
+    ) -> bool:
+        if current is None:
+            return False
+        if baseline is None:
+            return True
+        path, mtime_ns, size = current
+        baseline_path, baseline_mtime_ns, baseline_size = baseline
+        if path != baseline_path:
+            return True
+        if mtime_ns > baseline_mtime_ns:
+            return True
+        return size > baseline_size
 
     def _refresh_segment_stats(self, camera_id: str) -> None:
         state = self._state.setdefault(
@@ -1028,6 +1328,25 @@ class ContinuousRecorderService:
         metrics.last_successful_sample_at = now
         return streak
 
+    def _sampling_gate(self, camera_id: str, cam: Any) -> tuple[str | None, float]:
+        """Return ``(block_reason, sleep_seconds)`` when sampling must pause."""
+        if self._is_ring(cam):
+            return (None, 0.0)
+        if self._is_recorded(cam):
+            state = self._state.get(str(camera_id), {})
+            if state.get("state") != "recording" or state.get("healthy") is False:
+                return ("recorder_unhealthy", _SAMPLER_GATE_SLEEP_SECONDS)
+        manager = self.native_stream_manager
+        retry_after = getattr(manager, "retry_after", None)
+        if callable(retry_after):
+            try:
+                remaining = float(retry_after(camera_id) or 0.0)
+            except Exception:  # noqa: BLE001 - gate must fail open
+                remaining = 0.0
+            if remaining > 0:
+                return ("stream_backoff", _SAMPLER_GATE_SLEEP_SECONDS)
+        return (None, 0.0)
+
     async def _sample_loop(self, camera_id: str) -> None:
         """Sample frames from the camera's provider into its ring."""
         cam = self._camera_by_id(camera_id)
@@ -1061,6 +1380,19 @@ class ContinuousRecorderService:
                     sleep_after = sampling_interval(base_interval, pressure=pressure)
             if failures:
                 sleep_after = min(sleep_after * 2 ** min(failures, 4), 30.0)
+            blocked_reason, gate_delay = self._sampling_gate(camera_id, cam)
+            if blocked_reason is not None:
+                if camera_id not in self._sampler_blocked:
+                    self._sampler_blocked.add(camera_id)
+                    logger.debug("Frame sampling paused for %s: %s", camera_id, blocked_reason)
+                try:
+                    await asyncio.sleep(gate_delay)
+                except asyncio.CancelledError:
+                    raise
+                continue
+            if camera_id in self._sampler_blocked:
+                self._sampler_blocked.discard(camera_id)
+                logger.debug("Frame sampling resumed for %s", camera_id)
             try:
                 result = provider(camera_id)
                 frame = await result if inspect.isawaitable(result) else result
@@ -1124,6 +1456,7 @@ class ContinuousRecorderService:
         self._samplers[camera_id] = asyncio.create_task(self._sample_loop(camera_id))
 
     async def _stop_sampler(self, camera_id: str) -> None:
+        self._sampler_blocked.discard(str(camera_id))
         task = self._samplers.pop(camera_id, None)
         if task is None:
             return
@@ -1729,12 +2062,19 @@ class ContinuousRecorderService:
         if state.get("enabled") and state.get("supported"):
             logger.warning("Continuous recording unhealthy for camera %s: %s", camera_id, error)
         self._healthy_ids.discard(camera_id)
+        await self._stop_sampler(camera_id)
         self._refresh_segment_stats(camera_id)
         await terminate_and_reap(terminate_proc, cleanup_group=True)
         self._processes.pop(camera_id, None)
         await self._notify_preload_change()
 
-    async def _wait_for_first_segment(self, camera_id: str, proc: Any) -> bool:
+    async def _wait_for_first_segment(
+        self,
+        camera_id: str,
+        proc: Any,
+        *,
+        baseline: tuple[str, int, int] | None = None,
+    ) -> bool:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, self.health_check_seconds)
         poll = 0.5
@@ -1742,9 +2082,13 @@ class ContinuousRecorderService:
             if self._stop_event.is_set():
                 return False
             self._refresh_segment_stats(camera_id)
-            state = self._state.get(camera_id, {})
-            if state.get("last_segment_path"):
-                return True
+            if baseline is not None:
+                if self._is_fresh_segment(self._segment_signature(camera_id), baseline):
+                    return True
+            else:
+                state = self._state.get(camera_id, {})
+                if state.get("last_segment_path"):
+                    return True
             # If process exited before producing a segment, fail fast.
             returncode = getattr(proc, "returncode", None)
             if returncode is not None:
@@ -1924,63 +2268,187 @@ class ContinuousRecorderService:
         state["failure_reason"] = None
         state["running"] = False
 
+        recovery = self._recovery_for(cid)
+        recovery.next_retry_at = None
+        recovery.backoff_seconds = 0.0
+        self._sync_recovery_state(cid, recovery)
+
         proc: Any | None = None
         stderr_tail_task: asyncio.Task[str] | None = None
+        attempt = 0
         try:
-            # Shield the spawn so a cancellation that lands mid-spawn still
-            # lets us recover (and reap) the process that was created.
-            spawn_task = asyncio.ensure_future(self._spawn(cid))
-            try:
-                proc = await asyncio.shield(spawn_task)
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    proc = await spawn_task
-                raise
-            if proc is None:
-                raise RuntimeError(f"ffmpeg spawn for {cid} returned no process")
-            self._processes[cid] = proc
-            state["running"] = True
-            state["last_error"] = None
+            while not self._stop_event.is_set():
+                if attempt > 0:
+                    if recovery.circuit_state == "open":
+                        await self._sleep_for_recovery(self._probe_wait_seconds(recovery))
+                        if self._stop_event.is_set():
+                            break
+                        probed = await self._probe_stream_ready(cam)
+                        if not probed:
+                            now = datetime.now(UTC)
+                            probe_seconds = self.restart_circuit_probe_seconds
+                            recovery.circuit_state = "open"
+                            recovery.backoff_seconds = probe_seconds
+                            recovery.next_retry_at = now + timedelta(seconds=probe_seconds)
+                            self._sync_recovery_state(cid, recovery)
+                            continue
+                        recovery.circuit_state = "half_open"
+                        self._sync_recovery_state(cid, recovery)
+                    else:
+                        await self._sleep_for_recovery(recovery.backoff_seconds)
+                        if self._stop_event.is_set():
+                            break
+                if self._stop_event.is_set():
+                    break
 
-            if getattr(proc, "stderr", None) is not None:
-                stderr_tail_task = asyncio.create_task(self._read_stderr_tail(proc))
+                if recovery.consecutive_failures >= self.restart_stream_recycle_threshold:
+                    await self._recycle_stream_registration(cam)
+                    if self._stop_event.is_set():
+                        break
 
-            # Startup health check: require a real segment file to appear.
-            healthy = await self._wait_for_first_segment(cid, proc)
-            if self._stop_event.is_set():
-                if stderr_tail_task is not None:
-                    stderr_tail_task.cancel()
-                    with contextlib.suppress(Exception):
-                        await stderr_tail_task
-                await terminate_and_reap(proc, cleanup_group=True)
-                self._processes.pop(cid, None)
-                state["running"] = False
-                return
+                attempt += 1
+                if attempt > 1:
+                    recovery.restart_count += 1
+                    self._sync_recovery_state(cid, recovery)
 
-            if not healthy:
-                rc = self._exit_code(proc)
-                window = (
-                    int(self.health_check_seconds)
-                    if float(self.health_check_seconds).is_integer()
-                    else self.health_check_seconds
-                )
-                if rc is None:
-                    # The child is still running: reap it first so its stderr
-                    # pipe reaches EOF; otherwise draining the tail would block
-                    # forever on a hung process.
-                    await terminate_and_reap(proc, cleanup_group=True)
-                stderr_tail = await self._collect_stderr_tail(proc, stderr_tail_task)
-                if rc is None:
-                    err = f"No continuous segment written within {window}s"
-                    if stderr_tail:
-                        err = f"{err}: {stderr_tail}"
-                else:
-                    err = (
-                        f"No continuous segment written within {window}s "
-                        f"(ffmpeg exited with code {rc})"
+                baseline = self._segment_signature(cid)
+                proc = None
+                try:
+                    # Shield the spawn so a cancellation that lands mid-spawn still
+                    # lets us recover (and reap) the process that was created.
+                    spawn_task = asyncio.ensure_future(self._spawn(cid))
+                    try:
+                        proc = await asyncio.shield(spawn_task)
+                    except asyncio.CancelledError:
+                        with contextlib.suppress(Exception):
+                            proc = await spawn_task
+                        raise
+                    if proc is None:
+                        raise RuntimeError(f"ffmpeg spawn for {cid} returned no process")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    failure_reason = classify_recorder_failure(
+                        str(exc), rtsp_bound=self._rtsp_listener_state()[0]
                     )
-                    if stderr_tail:
-                        err = f"{err}: {stderr_tail}"
+                    await self._mark_unhealthy(
+                        cid,
+                        error=str(exc),
+                        terminate_proc=proc,
+                        failure_reason=failure_reason,
+                    )
+                    proc = None
+                    self._schedule_recovery_failure(cid, cam, recovery)
+                    continue
+
+                self._processes[cid] = proc
+                state["running"] = True
+                state["last_error"] = None
+
+                if getattr(proc, "stderr", None) is not None:
+                    stderr_tail_task = asyncio.create_task(self._read_stderr_tail(proc))
+
+                # Startup health check: require a fresh segment file to appear.
+                healthy = await self._wait_for_first_segment(cid, proc, baseline=baseline)
+                if self._stop_event.is_set():
+                    if stderr_tail_task is not None:
+                        stderr_tail_task.cancel()
+                        with contextlib.suppress(Exception):
+                            await stderr_tail_task
+                    stderr_tail_task = None
+                    await terminate_and_reap(proc, cleanup_group=True)
+                    self._processes.pop(cid, None)
+                    state["running"] = False
+                    proc = None
+                    break
+
+                if not healthy:
+                    rc = self._exit_code(proc)
+                    window = (
+                        int(self.health_check_seconds)
+                        if float(self.health_check_seconds).is_integer()
+                        else self.health_check_seconds
+                    )
+                    if rc is None:
+                        # The child is still running: reap it first so its stderr
+                        # pipe reaches EOF; otherwise draining the tail would block
+                        # forever on a hung process.
+                        await terminate_and_reap(proc, cleanup_group=True)
+                    stderr_tail = await self._collect_stderr_tail(proc, stderr_tail_task)
+                    stderr_tail_task = None
+                    if rc is None:
+                        err = f"No continuous segment written within {window}s"
+                        if stderr_tail:
+                            err = f"{err}: {stderr_tail}"
+                    else:
+                        err = (
+                            f"No continuous segment written within {window}s "
+                            f"(ffmpeg exited with code {rc})"
+                        )
+                        if stderr_tail:
+                            err = f"{err}: {stderr_tail}"
+                    failure_reason = classify_recorder_failure(
+                        stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
+                    )
+                    await self._mark_unhealthy(
+                        cid,
+                        error=err,
+                        terminate_proc=proc,
+                        failure_reason=failure_reason,
+                    )
+                    proc = None
+                    self._schedule_recovery_failure(cid, cam, recovery)
+                    continue
+
+                # Healthy: fresh real segment observed.
+                state["state"] = "recording"
+                state["running"] = True
+                state["healthy"] = True
+                state["last_error"] = None
+                state["failure_reason"] = None
+                was_recovering = recovery.consecutive_failures > 0 or recovery.restart_count > 0
+                recovery.consecutive_failures = 0
+                recovery.circuit_state = "closed"
+                recovery.backoff_seconds = 0.0
+                recovery.next_retry_at = None
+                if was_recovering:
+                    recovery.last_recovery_at = datetime.now(UTC)
+                self._sync_recovery_state(cid, recovery)
+                self._set_healthy(cid, True)
+                self._refresh_segment_stats(cid)
+                self._start_sampler(cid)
+                await self._notify_preload_change()
+
+                # Wait for process exit, then recover with bounded backoff.
+                if hasattr(proc, "wait"):
+                    await proc.wait()
+                else:
+                    # For simple fake processes, poll until stop or returncode appears.
+                    while not self._stop_event.is_set():
+                        rc = self._exit_code(proc)
+                        if rc is not None:
+                            break
+                        await asyncio.sleep(0.05)
+
+                stderr_tail = await self._collect_stderr_tail(proc, stderr_tail_task)
+                stderr_tail_task = None
+
+                if self._stop_event.is_set():
+                    await terminate_and_reap(proc, cleanup_group=True)
+                    self._processes.pop(cid, None)
+                    state["running"] = False
+                    proc = None
+                    break
+
+                rc = self._exit_code(proc)
+                if rc is not None:
+                    err = f"ffmpeg exited with code {rc}"
+                else:
+                    err = "ffmpeg exited unexpectedly"
+                if stderr_tail:
+                    err = f"{err}: {stderr_tail}"
+                # Refresh stats in case a final segment landed.
+                self._refresh_segment_stats(cid)
                 failure_reason = classify_recorder_failure(
                     stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
                 )
@@ -1990,54 +2458,8 @@ class ContinuousRecorderService:
                     terminate_proc=proc,
                     failure_reason=failure_reason,
                 )
-                return
-
-            # Healthy: real segment observed.
-            state["state"] = "recording"
-            state["running"] = True
-            state["healthy"] = True
-            state["last_error"] = None
-            state["failure_reason"] = None
-            self._set_healthy(cid, True)
-            self._refresh_segment_stats(cid)
-            self._start_sampler(cid)
-            await self._notify_preload_change()
-
-            # Wait for process exit. No auto-restart (prevents retry/live-session loops).
-            if hasattr(proc, "wait"):
-                await proc.wait()
-            else:
-                # For simple fake processes, poll until stop or returncode appears.
-                while not self._stop_event.is_set():
-                    rc = self._exit_code(proc)
-                    if rc is not None:
-                        break
-                    await asyncio.sleep(0.05)
-
-            stderr_tail = await self._collect_stderr_tail(proc, stderr_tail_task)
-
-            if self._stop_event.is_set():
-                return
-
-            rc = self._exit_code(proc)
-            if rc is not None:
-                err = f"ffmpeg exited with code {rc}"
-            else:
-                err = "ffmpeg exited unexpectedly"
-            if stderr_tail:
-                err = f"{err}: {stderr_tail}"
-            # Refresh stats in case a final segment landed.
-            self._refresh_segment_stats(cid)
-            failure_reason = classify_recorder_failure(
-                stderr_tail, rtsp_bound=self._rtsp_listener_state()[0]
-            )
-            await self._mark_unhealthy(
-                cid,
-                error=err,
-                terminate_proc=proc,
-                failure_reason=failure_reason,
-            )
-            return
+                proc = None
+                self._schedule_recovery_failure(cid, cam, recovery)
 
         except asyncio.CancelledError:
             if stderr_tail_task is not None:
@@ -2049,13 +2471,21 @@ class ContinuousRecorderService:
             state["running"] = False
             raise
         except Exception as exc:  # noqa: BLE001
-            # Spawn/start failure: report and do not auto-restart.
+            # Defensive: an unexpected loop error must report and be reaped.
             if stderr_tail_task is not None:
                 stderr_tail_task.cancel()
                 with contextlib.suppress(Exception):
                     await stderr_tail_task
-            await self._mark_unhealthy(cid, error=str(exc), terminate_proc=proc)
-            return
+            failure_reason = classify_recorder_failure(
+                str(exc), rtsp_bound=self._rtsp_listener_state()[0]
+            )
+            await self._mark_unhealthy(
+                cid,
+                error=str(exc),
+                terminate_proc=proc,
+                failure_reason=failure_reason,
+            )
+            self._schedule_recovery_failure(cid, cam, recovery)
         finally:
             current = self._processes.get(cid)
             state["running"] = current is proc and self._exit_code(current) is None
@@ -2109,7 +2539,11 @@ class ContinuousRecorderService:
 
         # Detection sampling is independent of a healthy continuous segment:
         # detection-only cameras and Ring snapshot cameras own only a sampler.
+        # Recorded cameras start their sampler once the supervisor observes a
+        # healthy stream.
         for cam in self.cameras:
+            if self._is_recorded(cam):
+                continue
             if self._buffer_eligible(cam):
                 self._start_sampler(self._camera_id(cam))
 
@@ -2204,6 +2638,7 @@ class ContinuousRecorderService:
                 state["state"] = "disabled"
                 state["running"] = False
                 state["healthy"] = False
+            self._clear_pending_retry(cid)
         await self._notify_preload_change()
 
     def _find_camera(self, camera_id: Any) -> Any | None:
@@ -2236,6 +2671,7 @@ class ContinuousRecorderService:
                 state["state"] = "disabled"
             else:
                 state["state"] = "stopped"
+            self._clear_pending_retry(cid)
         await self._notify_preload_change()
 
     async def stop(self, *args: Any, **kwargs: Any) -> None:
@@ -2262,12 +2698,13 @@ class ContinuousRecorderService:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._candidate_tasks.clear()
-        for state in self._state.values():
+        for cid, state in self._state.items():
             if state.get("running"):
                 state["running"] = False
             if state.get("state") == "recording":
                 state["state"] = "stopped"
                 state["healthy"] = False
+            self._clear_pending_retry(cid)
         # Preload must be cleared on stop.
         await self._notify_preload_change()
 

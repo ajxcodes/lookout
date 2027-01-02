@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-13",
+  "title": "Phase 13: Reliability, Identity, Notifications, and Local AI (v0.12.0)",
+  "collectorBranch": "phase/13-reliability-identity-notifications",
+  "baseBranch": "main",
+  "milestone": {
+    "number": 9,
+    "title": "Phase 13"
+  },
+  "label": "phase:13",
+  "umbrellaIssue": 348,
+  "excludedIssues": [],
+  "issues": [
+    {
+      "number": 339,
+      "rationale": "P0 memory/CPU stability: fix go2rtc keyframe consumer leak, sampler runaway, and backoff OverflowError before feature work.",
+      "mode": "bug",
+      "risks": [
+        "Stream cleanup/recycle must be single-flight and rate-limited; no tight reconnect loops or unbounded tasks on the i5-3339Y host."
+      ]
+    },
+    {
+      "number": 340,
+      "rationale": "P0 reliability: automatically recover Wyze continuous recording and streams after transient disconnects so clips, snapshots, and AI inference resume.",
+      "mode": "bug",
+      "risks": [
+        "Never supervise unsupported Ring cameras; backoff/restarts must be bounded and single-flight per camera."
+      ]
+    },
+    {
+      "number": 347,
+      "rationale": "P2 hygiene/security: start media retention worker, track GIF previews/file sizes, rotate config backups, reduce Ring poll churn/log flood, and stop exposing Ring refresh token in process args.",
+      "mode": "bug",
+      "risks": [
+        "Retention pruning must be batched and protect bookmarked events; token handoff must not weaken file permissions or leak secrets."
+      ]
+    },
+    {
+      "number": 341,
+      "rationale": "P1 AI cascade latency/correctness: make local LightML ONNX the primary tier and skip unconfigured remote tiers without tripping degradation.",
+      "mode": "enhancement",
+      "risks": [
+        "Keep local tier micro-footprint ONNX only; unconfigured tiers must make zero HTTP calls."
+      ]
+    },
+    {
+      "number": 342,
+      "rationale": "P1 detection quality: preserve specific COCO labels and suppress stationary/parked vehicle alerts/stories without exceeding the CPU budget.",
+      "mode": "enhancement",
+      "risks": [
+        "No multi-pass tiling across all 12 Pass 2 frames; canonical EventCategory mapping must remain compatible."
+      ]
+    },
+    {
+      "number": 343,
+      "rationale": "P1 identity: add real CPU-friendly ONNX face/photo recognition on cropped boxes with graceful abstention and optional Immich wiring.",
+      "mode": "enhancement",
+      "risks": [
+        "CPU-only ONNX with no AVX2/FMA requirement, <100 ms per crop and <80 MB additional RSS; missing weights must not crash or false match."
+      ]
+    },
+    {
+      "number": 344,
+      "rationale": "P1 identity feedback loop: add event-to-entity assignment (Teach from Event) and false-positive quick-fix workflow in API, UI, and notification deep links.",
+      "mode": "enhancement",
+      "risks": [
+        "Crop/enrollment runs on-demand only and does not block the event loop; audit log must persist."
+      ]
+    },
+    {
+      "number": 345,
+      "rationale": "P1 notification control: suppress abstained/false-positive pushes by default, add per-camera category filters, exclude zones CRUD/UI, and multi-window/day-of-week quiet hours with timezone safety.",
+      "mode": "enhancement",
+      "risks": [
+        "Zone CRUD must validate geometry and stay feature-gated/lightweight; timezone warning must not require network access."
+      ]
+    },
+    {
+      "number": 346,
+      "rationale": "P1 notifications/audio: emit both Web and HA Companion App ntfy deep links with attachments, preserve Ring audio where present, and surface per-camera audio diagnostics.",
+      "mode": "enhancement",
+      "risks": [
+        "Never add a second transcode pass on the hot path; diagnostic probes must be lightweight and cached."
+      ]
+    },
+    {
+      "number": 357,
+      "rationale": "P1 live-validation follow-up: transient RTSP startup port conflict falls back permanently and leaves /api/health 503 even after preferred port frees; must self-heal within Phase 13.",
+      "mode": "bug",
+      "risks": [
+        "Preferred-port re-probe/rebind must be bounded, single-flight, and rate-limited with no overlapping go2rtc processes."
+      ]
+    }
+  ],
+  "mergePolicy": {
+    "method": "merge",
+    "allowNoChecks": false
+  },
+  "waitPolicy": {
+    "checkTimeoutSeconds": 900,
+    "checkIntervalSeconds": 30,
+    "noChecksGraceSeconds": 30,
+    "commentGraceSeconds": 30,
+    "maxTriageRounds": 3,
+    "maxReviewRounds": 3
+  },
+  "release": {
+    "targetVersion": "0.12.0",
+    "baseBranch": "main",
+    "expectedSemVerLabel": "release:minor",
+    "tagPolicy": "required",
+    "tagPrefix": "v",
+    "tagWaitTimeoutSeconds": 1200,
+    "versionSource": {
+      "kind": "json",
+      "file": "package.json",
+      "field": "version"
+    }
+  },
+  "postRelease": {
+    "checks": []
+  },
+  "standingRules": [
+    "Execute issues serially in the ordered list using the CodeLoop subagent contract: the root orchestrator never edits src/, tests/, templates/, or other tracked source files.",
+    "Every issue must pass QUALITY_GATE, Two-Tier REVIEW, and GitHub CI checks before merge; never force-push or merge with pending/failing checks.",
+    "Target host is Intel Core i5-3339Y (2C/4T, AVX1-only, no AVX2/FMA), 8 GB RAM, SQLite backend; use micro-footprint ONNX only with bounded RAM/CPU.",
+    "After every merged issue, build the container image locally, deploy it to ajxcodes-yoga by replacing the running lookout container while preserving /data and /media, and run live validation/smoke checks; any failure must be filed as a new issue, appended to this phase, and fixed within the phase before release.",
+    "During issue work, live-container discovery/RCA inspection of ajxcodes-yoga must be read-only.",
+    "Update umbrella issue #348 with concise progress after each merged issue, and keep secrets/credentials out of issues, comments, and logs."
+  ],
+  "stopConditions": [
+    "Stop on ambiguous GitHub or git state.",
+    "Stop if checks remain pending beyond the wait policy or fail after triage without a clear remediation path.",
+    "Stop if a plan deviation remains unacknowledged or a merge conflict/non-fast-forward sync occurs.",
+    "Stop if release label/version evidence mismatches v0.12.0 / release:minor.",
+    "Stop if a post-merge live validation failure cannot be captured as a scoped issue and fixed within the phase."
+  ],
+  "reporting": {
+    "updateUmbrella": true,
+    "redactPatterns": []
+  }
+}

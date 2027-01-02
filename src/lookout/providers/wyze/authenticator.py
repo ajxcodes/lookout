@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import time
 import uuid
@@ -110,6 +111,26 @@ def _ensure_sdk_log_redaction() -> None:
         if already_installed:
             continue
         sdk_logger.addFilter(_WyzeSecretLogFilter())
+
+
+def configure_wyze_sdk_logging(level: str | int | None = None) -> None:
+    """Keep SDK redaction filters installed and default the SDK logs to WARNING.
+
+    An explicit ``level`` argument or the ``LOOKOUT_WYZE_SDK_LOG_LEVEL``
+    environment variable overrides the default; invalid values fall back to
+    ``WARNING``.
+    """
+    _ensure_sdk_log_redaction()
+    resolved: str | int | None = level
+    if resolved is None:
+        resolved = os.environ.get("LOOKOUT_WYZE_SDK_LOG_LEVEL") or None
+    if resolved is None:
+        resolved = "WARNING"
+    if isinstance(resolved, str):
+        parsed = logging.getLevelName(resolved.strip().upper())
+        resolved = parsed if isinstance(parsed, int) else logging.WARNING
+    for name in ("wyze_sdk", *_SDK_LOGGER_NAMES):
+        logging.getLogger(name).setLevel(resolved)
 
 
 class WyzeLoginError(RuntimeError):
@@ -324,7 +345,7 @@ class WyzeSdkIssuer:
     # Transport
     # ------------------------------------------------------------------
     def _get_transport(self) -> Any:
-        _ensure_sdk_log_redaction()
+        configure_wyze_sdk_logging()
         if self._transport is None:
             factory = self._transport_factory or self._default_transport_factory
             try:

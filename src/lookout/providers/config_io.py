@@ -26,6 +26,8 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+MAX_CONFIG_BACKUPS = 10
+
 
 class ConfigWriteError(RuntimeError):
     """Raised when a section-scoped write cannot safely read the existing file."""
@@ -166,6 +168,42 @@ def backup_path_for(config_path: str | Path, stamp: str | None = None) -> Path:
     return path.with_name(f"{path.name}.bak.{stamp}")
 
 
+def prune_config_backups(config_path: str | Path, keep: int = MAX_CONFIG_BACKUPS) -> list[Path]:
+    """Keep only the newest ``keep`` ``config.yaml.bak.*`` files, removing the rest.
+
+    Backup names embed a lexicographically sortable UTC timestamp suffix, so
+    sorting by filename descending yields newest-first.  Returns the paths that
+    were removed; unlink failures are logged and skipped.
+    """
+    path = Path(config_path)
+    try:
+        keep_count = max(0, int(keep))
+    except (TypeError, ValueError):
+        keep_count = MAX_CONFIG_BACKUPS
+    try:
+        backups = sorted(
+            (
+                candidate
+                for candidate in path.parent.glob(f"{path.name}.bak.*")
+                if candidate.is_file() and not candidate.is_symlink()
+            ),
+            key=lambda candidate: candidate.name,
+            reverse=True,
+        )
+    except OSError as exc:
+        logger.warning("Could not list config backups for %s: %s", path, exc)
+        return []
+    removed: list[Path] = []
+    for candidate in backups[keep_count:]:
+        try:
+            candidate.unlink()
+        except OSError as exc:
+            logger.warning("Could not remove old config backup %s: %s", candidate, exc)
+            continue
+        removed.append(candidate)
+    return removed
+
+
 def _preserve_disk_secrets(document: dict[str, Any], path: Path) -> dict[str, Any]:
     """Fill ``None`` provider credentials from disk (default-mode safety net)."""
     try:
@@ -219,6 +257,7 @@ def _atomic_replace(path: Path, data: str) -> Path | None:
         if backup is not None and backup.exists():
             os.replace(backup, path)
         raise
+    prune_config_backups(path)
     return backup
 
 

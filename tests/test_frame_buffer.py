@@ -127,8 +127,14 @@ def test_latest_frame_returns_fresh_buffer(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_sampler_pushes_frames_from_provider(tmp_path: Path) -> None:
     proc = _Proc()
+    seg_dir = tmp_path / "continuous" / "cam1"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    stale_segment = seg_dir / "2026-12-09_12-00-00.mp4"
+    stale_segment.write_bytes(b"fake")
 
     async def factory(*_args, **_kwargs):
+        # Grow the existing segment after the pre-spawn baseline so it is fresh.
+        stale_segment.write_bytes(b"fake-fresh-segment")
         return proc
 
     async def provider(_camera_id: str) -> bytes:
@@ -141,9 +147,6 @@ async def test_sampler_pushes_frames_from_provider(tmp_path: Path) -> None:
         frame_provider=provider,
         health_check_seconds=0.1,
     )
-    seg_dir = tmp_path / "continuous" / "cam1"
-    seg_dir.mkdir(parents=True, exist_ok=True)
-    (seg_dir / "2026-12-09_12-00-00.mp4").write_bytes(b"fake")
     await recorder.start()
     for _ in range(100):
         if recorder.buffer_stats("cam1")["frames"] >= 2:
@@ -208,8 +211,14 @@ def test_window_frames_samples_the_window(tmp_path: Path) -> None:
 def test_stop_camera_terminates_process_and_sampler(tmp_path: Path) -> None:
     async def scenario() -> None:
         proc = _Proc()
+        seg_dir = tmp_path / "continuous" / "cam1"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        stale_segment = seg_dir / "2026-12-09_12-00-00.mp4"
+        stale_segment.write_bytes(b"fake")
 
         async def factory(*_args, **_kwargs):
+            # Grow the existing segment after the pre-spawn baseline so it is fresh.
+            stale_segment.write_bytes(b"fake-fresh-segment")
             return proc
 
         async def provider(_camera_id: str) -> bytes:
@@ -221,9 +230,6 @@ def test_stop_camera_terminates_process_and_sampler(tmp_path: Path) -> None:
             frame_provider=provider,
             health_check_seconds=0.1,
         )
-        seg_dir = tmp_path / "continuous" / "cam1"
-        seg_dir.mkdir(parents=True, exist_ok=True)
-        (seg_dir / "2026-12-09_12-00-00.mp4").write_bytes(b"fake")
         await recorder.start()
         await _wait_healthy(recorder)
         assert "cam1" in recorder._samplers

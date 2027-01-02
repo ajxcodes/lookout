@@ -194,12 +194,12 @@ export class SetupWizard {
         thumbnail_count: 5,
       },
       cascade: {
-        tiers: ["ollama", "opencode_go", "gemini", "opencode_free", "local_edge", "offline"],
+        tiers: ["local_edge", "ollama", "opencode_go", "gemini", "opencode_free", "offline"],
         total_timeout_seconds: 25.0,
         fallback_category: "abstained",
       },
       ollama: {
-        host: "http://localhost:11434",
+        host: "",
         model: "moondream",
         timeout_seconds: 5.0,
         enabled: true,

@@ -11,7 +11,7 @@ import os
 import tempfile
 import uuid
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -365,8 +365,8 @@ class RingNativeAdapter(VideoRecorderPort):
         cameras: list[Any] | None = None,
         evm_client: Any | None = None,
         snapshot_client: Any | None = None,
-        history_limit: int = 200,
-        history_max_pages: int = 3,
+        history_limit: int = 50,
+        history_max_pages: int = 2,
         **kwargs: Any,
     ) -> None:
         self.config = config or RingConfig()
@@ -497,6 +497,9 @@ class RingNativeAdapter(VideoRecorderPort):
         if hardware_id:
             inner["hid"] = hardware_id
         self.config.refresh_token = encode_ring_token(inner)
+        setter = getattr(self.stream_manager, "set_ring_refresh_token", None)
+        if callable(setter):
+            setter(self.config.refresh_token)
 
     def _evm_access_token(self) -> str | None:
         """Return the current Ring bearer token for EVM history calls, if any."""
@@ -706,7 +709,10 @@ class RingNativeAdapter(VideoRecorderPort):
         """Build the go2rtc ``exec:`` source using the ring-client-api H.264 bridge."""
         bridge_path = Path(__file__).resolve().parent / "ring_bridge" / "index.mjs"
         token = refresh_token if refresh_token is not None else self._token()
-        return f"exec:node {bridge_path} --camera-id {camera_id} --refresh-token {token}"
+        setter = getattr(self.stream_manager, "set_ring_refresh_token", None)
+        if callable(setter):
+            setter(token)
+        return f"exec:node {bridge_path} --camera-id {camera_id}"
 
     def _resolve_source(self, camera_id: str, snapshot: bool = False) -> str:
         camera = self._camera_config(camera_id)
@@ -866,7 +872,12 @@ class RingNativeAdapter(VideoRecorderPort):
         return self._write_temp(".mp4", content)
 
     async def _record_cloud_clip(self, camera_id: str, event_id: str) -> str:
-        """Download and validate the recorded cloud MP4 for an EVM event."""
+        """Download and validate the recorded cloud MP4 for an EVM event.
+
+        The validated cloud bytes are written verbatim: Ring already provides
+        the final MP4 (including any audio track), so this path must never
+        transcode or remux and strip an existing audio stream.
+        """
         client = self._evm_client_or_none()
         if client is None:
             raise MediaCaptureError(f"No Ring EVM client for event '{event_id}'")
@@ -936,8 +947,11 @@ class RingNativeAdapter(VideoRecorderPort):
         manager = self._require_stream_manager()
         if hasattr(manager, "ensure_h264_stream"):
             return await manager.ensure_h264_stream(camera_id)
-        # Fallback for managers that only expose ensure_stream.
-        return await manager.ensure_stream(f"{camera_id}_h264", f"ffmpeg:{camera_id}#video=h264")
+        # Fallback for managers that only expose ensure_stream; keep audio so
+        # Ring-provided audio reaches go2rtc clips and streams.
+        return await manager.ensure_stream(
+            f"{camera_id}_h264", f"ffmpeg:{camera_id}#video=h264#audio=aac"
+        )
 
     # Compatibility aliases for H.264 transcoding helpers.
     async def ensure_transcoded_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -1182,7 +1196,11 @@ class RingNativeAdapter(VideoRecorderPort):
         return merged
 
     async def poll_events(
-        self, camera_id: str, since: datetime | None = None
+        self,
+        camera_id: str,
+        since: datetime | None = None,
+        *,
+        seen_event_ids: Set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Poll real Ring history events for a camera."""
         camera_id = str(camera_id)
@@ -1211,10 +1229,17 @@ class RingNativeAdapter(VideoRecorderPort):
                 if not rows:
                     break
                 page_full = len(rows) >= self.history_limit
+                page_all_seen = bool(seen_event_ids) and bool(rows)
                 oldest_created: datetime | None = None
                 oldest_id: int | None = None
                 for item in rows:
                     raw_id = str(item.get("id") or item.get("ding_id") or "")
+                    if (
+                        page_all_seen
+                        and seen_event_ids is not None
+                        and (not raw_id or raw_id not in seen_event_ids)
+                    ):
+                        page_all_seen = False
                     if raw_id and raw_id in seen_raw_ids:
                         continue
                     if raw_id:
@@ -1229,6 +1254,8 @@ class RingNativeAdapter(VideoRecorderPort):
                         numeric_id = None
                     if numeric_id is not None and (oldest_id is None or numeric_id < oldest_id):
                         oldest_id = numeric_id
+                if page_all_seen:
+                    break
                 if (
                     since_moment is not None
                     and oldest_created is not None
