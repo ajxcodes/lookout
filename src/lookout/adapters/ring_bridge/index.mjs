@@ -42,7 +42,7 @@ async function main() {
   }
 
   const session = await camera.streamVideo({
-    output: ["-f", "mpegts", "-c:v", "copy", "-an", "pipe:1"],
+    output: ["-f", "mpegts", "-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "pipe:1"],
     stdoutCallback: (data) => process.stdout.write(data),
   });
 

@@ -33,6 +33,7 @@ import { apiFetch, readErrorDetail } from "./utils/api.js";
 import { runMutation } from "./utils/mutation.js";
 import { ConnectionState } from "./utils/connection-state.js";
 import { buildCameraSettingsPayload } from "./utils/camera-settings.js";
+import { formatAudioCapability } from "./utils/audio-capability.js";
 import {
   eventTimeWithLocalHint,
   formatInBrowserZone,
@@ -250,6 +251,9 @@ class LookoutApp {
     this.csCamQuietAddWindow = document.getElementById("cs-cam-quiet-add-window");
     this.csCamQuietTimezone = document.getElementById("cs-cam-quiet-timezone");
     this.csCamTimezoneStatus = document.getElementById("cs-cam-timezone-status");
+    this.csCamRecordAudio = document.getElementById("cs-cam-record-audio");
+    this.csCamAudioClassification = document.getElementById("cs-cam-audio-classification");
+    this.csCamAudioCapability = document.getElementById("cs-cam-audio-capability");
     this.csZoneEditorContainer = document.getElementById("cs-zone-editor");
     this.zoneEditor = null;
     this.csCamNotifyPass1 = document.getElementById("cs-cam-notify-pass1");
@@ -2617,6 +2621,33 @@ class LookoutApp {
     if (this.csCamQuietWindows) this.csCamQuietWindows.hidden = inherit;
   }
 
+  async _loadCameraAudioCapability(cam) {
+    if (!this.csCamAudioCapability) return;
+    if (!cam || !cam.id) {
+      this.csCamAudioCapability.textContent = "";
+      return;
+    }
+    if (cam.audio_capability && typeof cam.audio_capability === "object") {
+      this.csCamAudioCapability.textContent = formatAudioCapability(cam.audio_capability);
+      return;
+    }
+    this.csCamAudioCapability.textContent = "Checking audio capability…";
+    try {
+      const res = await apiFetch(
+        `api/cameras/${encodeURIComponent(cam.id)}/diagnostics`
+      );
+      if (!res || !res.ok) {
+        this.csCamAudioCapability.textContent = "Audio capability unavailable";
+        return;
+      }
+      const data = await res.json();
+      const capability = data && data.audio ? data.audio.capability : null;
+      this.csCamAudioCapability.textContent = formatAudioCapability(capability);
+    } catch (_err) {
+      this.csCamAudioCapability.textContent = "Audio capability unavailable";
+    }
+  }
+
   openCameraSettings(cam) {
     this.currentSettingsCamera = cam || null;
     if (!this.cameraSettingsModal) return;
@@ -2677,6 +2708,17 @@ class LookoutApp {
       }
       if (this.csCamNotifyPass1) this.csCamNotifyPass1.checked = cam.notify_pass1 !== false;
       if (this.csCamNotifyPass2) this.csCamNotifyPass2.checked = cam.notify_pass2 !== false;
+      const triState = (value) =>
+        value === true ? "true" : value === false ? "false" : "";
+      if (this.csCamRecordAudio) {
+        this.csCamRecordAudio.value = triState(cam.record_audio);
+      }
+      if (this.csCamAudioClassification) {
+        this.csCamAudioClassification.value = triState(
+          cam.audio_classification_enabled
+        );
+      }
+      void this._loadCameraAudioCapability(cam);
     }
     if (this.zoneEditor) {
       this.zoneEditor.destroy();
@@ -2893,6 +2935,10 @@ class LookoutApp {
       quietHours,
       quietHoursTimezone: this.csCamQuietTimezone
         ? this.csCamQuietTimezone.value.trim() || null
+        : undefined,
+      recordAudio: this.csCamRecordAudio ? this.csCamRecordAudio.value : undefined,
+      audioClassificationEnabled: this.csCamAudioClassification
+        ? this.csCamAudioClassification.value
         : undefined,
     });
 

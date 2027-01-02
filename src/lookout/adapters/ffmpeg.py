@@ -9,6 +9,7 @@ from typing import Any
 
 from lookout.adapters.subprocess_utils import terminate_and_reap
 from lookout.adapters.tempfile import TempMediaManager
+from lookout.audio_probe import AudioStreamProbe, probe_audio_stream
 from lookout.config.schema import TranscodeConfig
 from lookout.ports.egress import MediaTranscoderPort
 
@@ -107,8 +108,26 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
 
         return "none"
 
+    def _audio_codec_args(self, input_path: str) -> list[str]:
+        """Return audio mapping codec flags that never strip a present track."""
+        probe: AudioStreamProbe | None = None
+        try:
+            if Path(input_path).is_file():
+                probe = probe_audio_stream(input_path, ffprobe_path=self.config.ffprobe_path)
+        except Exception:  # noqa: BLE001 - probe uncertainty keeps audio
+            probe = None
+        if probe is not None and not probe.has_audio and probe.reason == "no_audio_track":
+            return ["-an"]
+        if probe is not None and probe.has_audio and probe.codec_name == "aac":
+            return ["-c:a", "copy"]
+        return ["-c:a", "aac", "-b:a", "96k"]
+
     def _build_hwaccel_transcode_command(
-        self, method: str, input_path: str, output_path: str
+        self,
+        method: str,
+        input_path: str,
+        output_path: str,
+        audio_args: list[str] | None = None,
     ) -> list[str]:
         """Build hardware-accelerated transcoding command."""
         cmd = [self.config.ffmpeg_path, "-y"]
@@ -167,17 +186,9 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
         else:
             raise ValueError(f"Unsupported hwaccel method: {method}")
 
-        cmd.extend(
-            [
-                "-c:a",
-                "aac",
-                "-b:a",
-                "96k",
-                "-movflags",
-                "+faststart",
-                output_path,
-            ]
-        )
+        cmd.extend(["-map", "0:v:0?", "-map", "0:a:0?"])
+        cmd.extend(audio_args if audio_args is not None else ["-c:a", "aac", "-b:a", "96k"])
+        cmd.extend(["-movflags", "+faststart", output_path])
         return cmd
 
     async def normalize_mp4(self, input_path: str, output_path: str | None = None) -> str:
@@ -193,6 +204,10 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
                 "-y",
                 "-i",
                 input_path,
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
                 "-c",
                 "copy",
                 "-movflags",
@@ -210,6 +225,10 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
                 stderr.decode(errors="replace"),
             )
 
+        # Probe audio once before any transcode path so an AAC track is copied
+        # rather than re-encoded and a present track is never stripped.
+        audio_args = self._audio_codec_args(input_path)
+
         # 2. Hardware acceleration transcode path
         method = self.config.hwaccel
         if method == "auto":
@@ -217,7 +236,9 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
 
         if method != "none":
             try:
-                hw_cmd = self._build_hwaccel_transcode_command(method, input_path, output_path)
+                hw_cmd = self._build_hwaccel_transcode_command(
+                    method, input_path, output_path, audio_args
+                )
                 code, _, stderr = await self._run_command(hw_cmd)
                 if code == 0:
                     if not Path(output_path).exists():
@@ -243,6 +264,10 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
             "-y",
             "-i",
             input_path,
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
             "-c:v",
             "libx264",
             "-preset",
@@ -251,10 +276,7 @@ class FFmpegTranscoderAdapter(MediaTranscoderPort):
             "zerolatency",
             "-crf",
             "26",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "96k",
+            *audio_args,
             "-threads",
             str(self.config.max_threads),
             "-movflags",

@@ -18,11 +18,13 @@ Runner = Callable[..., Any]
 
 @dataclass(frozen=True)
 class AudioStreamProbe:
-    """Whether a media file has an audio track and its duration."""
+    """Whether a media file has an audio track, its duration, and stream details."""
 
     has_audio: bool
     duration_seconds: float | None = None
     reason: str | None = None
+    codec_name: str | None = None
+    sample_rate: int | None = None
 
 
 def probe_audio_stream(
@@ -30,6 +32,7 @@ def probe_audio_stream(
     *,
     ffprobe_path: str = "ffprobe",
     runner: Runner | None = None,
+    timeout_seconds: float = 10.0,
 ) -> AudioStreamProbe:
     """Probe the first audio stream without treating a probe failure as silence."""
     run = runner or subprocess.run
@@ -40,13 +43,13 @@ def probe_audio_stream(
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_type,duration",
+        "stream=codec_type,codec_name,sample_rate,duration",
         "-of",
         "json",
         str(path),
     ]
     try:
-        completed = run(cmd, capture_output=True, timeout=10.0, check=False)
+        completed = run(cmd, capture_output=True, timeout=float(timeout_seconds), check=False)
     except Exception:  # noqa: BLE001 - probing is best effort
         return AudioStreamProbe(False, None, "media_unprobeable")
     if getattr(completed, "returncode", 1) != 0:
@@ -60,15 +63,28 @@ def probe_audio_stream(
     streams = payload.get("streams") if isinstance(payload, dict) else None
     if not isinstance(streams, list) or not streams:
         return AudioStreamProbe(False, None, "no_audio_track")
+    first = streams[0] if isinstance(streams[0], dict) else {}
     duration: float | None = None
     try:
-        raw_duration = streams[0].get("duration")
+        raw_duration = first.get("duration")
         duration = float(raw_duration) if raw_duration is not None else None
     except (TypeError, ValueError, AttributeError):
         duration = None
     if duration is not None and duration <= 0:
         duration = None
-    return AudioStreamProbe(True, duration, None)
+    raw_codec = first.get("codec_name")
+    codec_name = (
+        str(raw_codec).strip() if isinstance(raw_codec, str) and raw_codec.strip() else None
+    )
+    raw_rate = first.get("sample_rate")
+    sample_rate: int | None = None
+    if raw_rate is not None:
+        try:
+            parsed_rate = int(float(str(raw_rate)))
+            sample_rate = parsed_rate if parsed_rate > 0 else None
+        except (TypeError, ValueError):
+            sample_rate = None
+    return AudioStreamProbe(True, duration, None, codec_name, sample_rate)
 
 
 __all__ = ["AudioStreamProbe", "probe_audio_stream"]

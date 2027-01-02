@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from lookout.adapters.native_stream_manager import redact_error
+from lookout.domain.audio import explain_audio_unavailable
 
 __all__ = ["build_camera_diagnostics", "redact_diagnostic_text"]
 
@@ -293,11 +294,58 @@ def _stream_section(stream: dict[str, Any] | None, health: dict[str, Any] | None
     }
 
 
+def _audio_capability_section(capability: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(capability, dict):
+        return {
+            "available": False,
+            "has_audio": None,
+            "codec": None,
+            "sample_rate": None,
+            "last_checked": None,
+            "reason": None,
+            "source": None,
+            "explanation": None,
+        }
+    has_audio = capability.get("has_audio")
+    raw_rate = capability.get("sample_rate")
+    sample_rate = raw_rate if isinstance(raw_rate, int) and not isinstance(raw_rate, bool) else None
+    return {
+        "available": bool(capability.get("available", False)),
+        "has_audio": has_audio if isinstance(has_audio, bool) else None,
+        "codec": _redacted_optional(capability.get("codec")),
+        "sample_rate": sample_rate,
+        "last_checked": _iso(capability.get("last_checked")),
+        "reason": _redacted_optional(capability.get("reason")),
+        "source": _redacted_optional(capability.get("source")),
+        "explanation": _redacted_optional(capability.get("explanation")),
+    }
+
+
+def _audio_explanation(
+    *,
+    capability: dict[str, Any],
+    classifier_reason: str | None,
+    audio_enabled: bool | None,
+    record_audio: bool | None,
+) -> str | None:
+    if capability.get("reason"):
+        return capability.get("explanation") or explain_audio_unavailable(capability["reason"])
+    if classifier_reason:
+        return explain_audio_unavailable(classifier_reason)
+    if audio_enabled is False:
+        return explain_audio_unavailable("audio_disabled")
+    if record_audio is False:
+        return explain_audio_unavailable("record_audio_disabled")
+    return None
+
+
 def _audio_section(
     status: dict[str, Any] | None,
     record_audio: bool | None,
     audio_enabled: bool | None = None,
+    audio_capability: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    capability = _audio_capability_section(audio_capability)
     if status is None:
         section: dict[str, Any] = {
             "available": False,
@@ -306,22 +354,30 @@ def _audio_section(
             "reason": None,
             "model_path": None,
             "class_map_path": None,
+            "capability": capability,
         }
         if audio_enabled is not None:
             section["enabled"] = audio_enabled
-        return section
-    section = {
-        "available": bool(status.get("available", False)),
-        "enabled": status.get("enabled") if audio_enabled is None else audio_enabled,
-        "record_audio": record_audio,
-        "reason": _redacted_optional(status.get("reason")),
-        "model_path": _redacted_optional(status.get("model_path")),
-        "class_map_path": _redacted_optional(status.get("class_map_path")),
-    }
-    if audio_enabled is not None:
-        section["classifier_enabled"] = bool(status.get("enabled", True))
-        if audio_enabled is False:
-            section["status"] = "audio_disabled"
+    else:
+        section = {
+            "available": bool(status.get("available", False)),
+            "enabled": status.get("enabled") if audio_enabled is None else audio_enabled,
+            "record_audio": record_audio,
+            "reason": _redacted_optional(status.get("reason")),
+            "model_path": _redacted_optional(status.get("model_path")),
+            "class_map_path": _redacted_optional(status.get("class_map_path")),
+            "capability": capability,
+        }
+        if audio_enabled is not None:
+            section["classifier_enabled"] = bool(status.get("enabled", True))
+            if audio_enabled is False:
+                section["status"] = "audio_disabled"
+    section["explanation"] = _audio_explanation(
+        capability=capability,
+        classifier_reason=section.get("reason"),
+        audio_enabled=audio_enabled,
+        record_audio=record_audio,
+    )
     return section
 
 
@@ -459,6 +515,7 @@ def build_camera_diagnostics(
     logs_url: str,
     now: datetime | None = None,
     audio_enabled: bool | None = None,
+    audio_capability: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the per-camera diagnostics payload from already-resolved sources."""
     moment = now or datetime.now(UTC)
@@ -484,7 +541,7 @@ def build_camera_diagnostics(
     detection = _detection_section(local_mapping)
     rtsp_section = _rtsp_section(rtsp_source)
     stream = _stream_section(stream_source, health_source)
-    audio = _audio_section(audio_source, record_audio, audio_enabled)
+    audio = _audio_section(audio_source, record_audio, audio_enabled, audio_capability)
     events = _events_section(health_source)
     notifications = _notifications_section(notification_source)
 

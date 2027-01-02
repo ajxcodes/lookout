@@ -872,7 +872,12 @@ class RingNativeAdapter(VideoRecorderPort):
         return self._write_temp(".mp4", content)
 
     async def _record_cloud_clip(self, camera_id: str, event_id: str) -> str:
-        """Download and validate the recorded cloud MP4 for an EVM event."""
+        """Download and validate the recorded cloud MP4 for an EVM event.
+
+        The validated cloud bytes are written verbatim: Ring already provides
+        the final MP4 (including any audio track), so this path must never
+        transcode or remux and strip an existing audio stream.
+        """
         client = self._evm_client_or_none()
         if client is None:
             raise MediaCaptureError(f"No Ring EVM client for event '{event_id}'")
@@ -942,8 +947,11 @@ class RingNativeAdapter(VideoRecorderPort):
         manager = self._require_stream_manager()
         if hasattr(manager, "ensure_h264_stream"):
             return await manager.ensure_h264_stream(camera_id)
-        # Fallback for managers that only expose ensure_stream.
-        return await manager.ensure_stream(f"{camera_id}_h264", f"ffmpeg:{camera_id}#video=h264")
+        # Fallback for managers that only expose ensure_stream; keep audio so
+        # Ring-provided audio reaches go2rtc clips and streams.
+        return await manager.ensure_stream(
+            f"{camera_id}_h264", f"ffmpeg:{camera_id}#video=h264#audio=aac"
+        )
 
     # Compatibility aliases for H.264 transcoding helpers.
     async def ensure_transcoded_stream(self, *args: Any, **kwargs: Any) -> Any:

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from lookout.config.schema import RING_CONTINUOUS_UNSUPPORTED_REASON, CameraConfig
+from lookout.config.schema import (
+    RING_CONTINUOUS_UNSUPPORTED_REASON,
+    CameraConfig,
+    resolve_record_audio,
+)
 from lookout.domain.frame_window import WindowPolicy
 from lookout.domain.models import ThreatLevel
 
@@ -115,6 +119,8 @@ def build_camera_card_data(
     buffer_frames: int | None = None,
     continuous_enabled: bool = False,
     timezone_status: dict[str, Any] | None = None,
+    record_audio_effective: bool | None = None,
+    audio_capability: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate structured camera card metadata with provider and stream badges."""
     provider_candidate = cam.provider or cam.native_provider or cam.camera_type
@@ -209,6 +215,13 @@ def build_camera_card_data(
         "detection_clip_seconds": getattr(cam, "detection_clip_seconds", None),
         "detection_ai_enabled": getattr(cam, "detection_ai_enabled", True),
         "audio_classification_enabled": getattr(cam, "audio_classification_enabled", None),
+        "record_audio": getattr(cam, "record_audio", None),
+        "record_audio_effective": (
+            record_audio_effective
+            if record_audio_effective is not None
+            else resolve_record_audio(cam)
+        ),
+        "audio_capability": audio_capability,
         "record_duration": record_duration,
         "buffer_available": buffer_available,
         "capture_mode": "instant" if buffer_available else "on_demand",
