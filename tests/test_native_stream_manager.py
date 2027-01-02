@@ -18,6 +18,8 @@ from lookout.adapters.native_stream_manager import (
     MAX_RECONNECT_BACKOFF,
     MAX_STREAM_CONSUMERS,
     MAX_TOTAL_CONSUMERS,
+    RTSP_PORT_RECOVERY_BASE_SECONDS,
+    RTSP_PORT_RECOVERY_MAX_SECONDS,
     Go2RtcUnavailableError,
     MediaCaptureError,
     NativeAwareRecorder,
@@ -46,6 +48,19 @@ class FakeProcess:
     async def wait(self) -> int:
         self.returncode = 0
         return 0
+
+
+class TrackingProcess(FakeProcess):
+    """Fake process that removes itself from a live-process set when reaped."""
+
+    def __init__(self, active: set[Any]) -> None:
+        super().__init__()
+        self._active = active
+        self._active.add(self)
+
+    async def wait(self) -> int:
+        self._active.discard(self)
+        return await super().wait()
 
 
 class FakeGo2Rtc:
@@ -1024,6 +1039,240 @@ async def test_rtsp_post_start_race_retries_once_on_a_new_port(tmp_path: Any) ->
         assert manager.rtsp_port_conflict is True
         await manager.stop()
     finally:
+        await client.aclose()
+
+
+async def test_rtsp_port_rebinds_preferred_port_after_transient_conflict(tmp_path: Any) -> None:
+    """TR-6: releasing the preferred port lets the next recovery check rebind."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_source == "fallback"
+        await manager.ensure_stream("cam1", "rtsp://example/cam1")
+        first_process = manager._process
+        assert first_process is not None
+        occupied_sock.close()
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        assert await manager.check_rtsp_port_recovery(now=due) is True
+        assert manager.rtsp_port == requested
+        assert manager.rtsp_port_source == "configured"
+        assert manager.rtsp_port_conflict is False
+        assert manager.rtsp_bound is True
+        assert manager.streams["cam1"] == "rtsp://example/cam1"
+        assert spawned == [fallback, requested]
+        assert first_process.terminated is True
+        assert max_alive[0] <= 1
+        assert manager.rtsp_port_rebinds == 1
+        assert manager.rtsp_port_recovery_attempts == 0
+        status = await manager.status()
+        assert status["rtsp_port_rebinds"] == 1
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_port_recovery_is_rate_limited_and_bounded_under_persistent_conflict(
+    tmp_path: Any,
+) -> None:
+    """TR-7: persistent conflict keeps fallback and backs off with a 300s cap."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        assert await manager.check_rtsp_port_recovery(now=due - 1.0) is False
+        assert manager.rtsp_port_recovery_attempts == 0
+        assert spawned == [fallback]
+        delays: list[float] = []
+        now = due
+        for _ in range(7):
+            assert await manager.check_rtsp_port_recovery(now=now) is False
+            next_at = manager._rtsp_recovery_next_at
+            assert next_at is not None
+            delay = round(next_at - now, 3)
+            assert delay <= RTSP_PORT_RECOVERY_MAX_SECONDS
+            delays.append(delay)
+            now = next_at
+        assert delays == [15.0, 30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+        assert delays[0] == RTSP_PORT_RECOVERY_BASE_SECONDS
+        assert spawned == [fallback]
+        assert max_alive[0] == 1
+        assert manager.requested_rtsp_port == requested
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_port_recovery_is_single_flight_and_non_overlapping(tmp_path: Any) -> None:
+    """TR-8: concurrent recovery callers perform exactly one non-overlapping rebind."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        occupied_sock.close()
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        results = await asyncio.gather(
+            manager.check_rtsp_port_recovery(now=due),
+            manager.check_rtsp_port_recovery(now=due),
+        )
+        assert sum(bool(result) for result in results) == 1
+        assert spawned == [fallback, requested]
+        assert max_alive[0] <= 1
+        assert manager.rtsp_port == requested
+        assert manager.rtsp_port_source == "configured"
+        assert manager.rtsp_port_conflict is False
+        await manager.stop()
+    finally:
+        occupied_sock.close()
+        await client.aclose()
+
+
+async def test_rtsp_port_recovery_keeps_fallback_when_rebind_loses_race(tmp_path: Any) -> None:
+    """TR-9: a rebind whose child still fails to bind keeps fallback and backs off."""
+    occupied_sock, requested = _occupied_loopback_port()
+    fallback = _free_loopback_port()
+    api = FakeGo2Rtc()
+    log = tmp_path / "go2rtc.log"
+    log.write_text("", encoding="utf-8")
+    spawned: list[int] = []
+    active: set[Any] = set()
+    max_alive = [0]
+    manager_box: dict[str, NativeStreamManager] = {}
+
+    async def factory(*_args: Any) -> TrackingProcess:
+        port = manager_box["m"].rtsp_port
+        spawned.append(port)
+        with log.open("a", encoding="utf-8") as handle:
+            if len(spawned) == 2:
+                handle.write(
+                    f'ERR [rtsp] listen error="listen tcp 127.0.0.1:{port}: '
+                    'bind: address already in use"\n'
+                )
+            else:
+                handle.write(f"INF [rtsp] listen addr=127.0.0.1:{port}\n")
+        proc = TrackingProcess(active)
+        max_alive[0] = max(max_alive[0], len(active))
+        return proc
+
+    manager, client = _rtsp_manager(
+        tmp_path,
+        api,
+        port=requested,
+        auto_fallback=True,
+        factory=factory,
+        fallback_ports=[fallback],
+    )
+    manager_box["m"] = manager
+    try:
+        await manager.start()
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        occupied_sock.close()
+        due = manager._rtsp_recovery_next_at
+        assert due is not None
+        assert await manager.check_rtsp_port_recovery(now=due) is False
+        assert spawned == [fallback, requested, fallback]
+        assert max_alive[0] <= 1
+        assert manager.rtsp_port == fallback
+        assert manager.rtsp_port_source == "fallback"
+        assert manager.rtsp_port_conflict is True
+        assert manager.rtsp_port_recovery_attempts == 1
+        retry_at = manager._rtsp_recovery_next_at
+        assert retry_at is not None
+        assert round(retry_at - due, 3) == RTSP_PORT_RECOVERY_BASE_SECONDS
+        await manager.stop()
+    finally:
+        occupied_sock.close()
         await client.aclose()
 
 
